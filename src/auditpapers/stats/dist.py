@@ -1,0 +1,132 @@
+"""Distribution functions with no dependency beyond the standard library.
+
+Regularized incomplete beta and gamma functions (continued fractions and
+series), from which the normal, Student t, chi-square and F tail
+probabilities follow. Checked against published table values in the tests.
+"""
+
+from __future__ import annotations
+
+import math
+
+_EPS = 3e-16
+_TINY = 1e-300
+_MAX_ITER = 10_000
+
+
+def norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def norm_sf(x: float) -> float:
+    return 0.5 * math.erfc(x / math.sqrt(2.0))
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    if abs(d) < _TINY:
+        d = _TINY
+    d = 1.0 / d
+    h = d
+    for m in range(1, _MAX_ITER + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < _TINY:
+            d = _TINY
+        c = 1.0 + aa / c
+        if abs(c) < _TINY:
+            c = _TINY
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < _TINY:
+            d = _TINY
+        c = 1.0 + aa / c
+        if abs(c) < _TINY:
+            c = _TINY
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < _EPS:
+            return h
+    raise ArithmeticError("incomplete beta did not converge")
+
+
+def betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b)."""
+    if not (0.0 <= x <= 1.0) or a <= 0 or b <= 0:
+        raise ValueError("betainc: need 0 <= x <= 1 and a, b > 0")
+    if x == 0.0 or x == 1.0:
+        return x
+    log_front = (
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    )
+    front = math.exp(log_front)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return front * _betacf(a, b, x) / a
+    return 1.0 - front * _betacf(b, a, 1.0 - x) / b
+
+
+def gammainc_upper(a: float, x: float) -> float:
+    """Regularized upper incomplete gamma function Q(a, x)."""
+    if a <= 0 or x < 0:
+        raise ValueError("gammainc_upper: need a > 0 and x >= 0")
+    if x == 0.0:
+        return 1.0
+    log_front = -x + a * math.log(x) - math.lgamma(a)
+    if x < a + 1.0:  # series for P, then complement
+        term = total = 1.0 / a
+        n = a
+        for _ in range(_MAX_ITER):
+            n += 1.0
+            term *= x / n
+            total += term
+            if abs(term) < abs(total) * _EPS:
+                return 1.0 - total * math.exp(log_front)
+        raise ArithmeticError("incomplete gamma series did not converge")
+    b = x + 1.0 - a  # continued fraction for Q
+    c = 1.0 / _TINY
+    d = 1.0 / b
+    h = d
+    for i in range(1, _MAX_ITER + 1):
+        an = -i * (i - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < _TINY:
+            d = _TINY
+        c = b + an / c
+        if abs(c) < _TINY:
+            c = _TINY
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < _EPS:
+            return math.exp(log_front) * h
+    raise ArithmeticError("incomplete gamma continued fraction did not converge")
+
+
+def t_sf(t: float, df: float) -> float:
+    """P(T > t) for Student's t with ``df`` degrees of freedom."""
+    if df <= 0:
+        raise ValueError("df must be positive")
+    tail = 0.5 * betainc(df / 2.0, 0.5, df / (df + t * t))
+    return tail if t >= 0 else 1.0 - tail
+
+
+def t_two_sided(t: float, df: float) -> float:
+    return betainc(df / 2.0, 0.5, df / (df + t * t))
+
+
+def chi2_sf(x: float, df: float) -> float:
+    if x <= 0:
+        return 1.0
+    return gammainc_upper(df / 2.0, x / 2.0)
+
+
+def f_sf(f: float, d1: float, d2: float) -> float:
+    if f <= 0:
+        return 1.0
+    return betainc(d2 / 2.0, d1 / 2.0, d2 / (d2 + d1 * f))

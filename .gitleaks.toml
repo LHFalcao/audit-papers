@@ -1,0 +1,11 @@
+title = "audit.papers gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic secrets used by the red-team battery and the sanitizer tests"
+paths = [
+  '''tests/.*''',
+  '''src/auditpapers/redteam/.*''',
+]

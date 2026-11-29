@@ -1,0 +1,15 @@
+# Budget ceilings. Set before any paid call (E1-06).
+# The values below are the safe default, not a decision: with an API ceiling
+# of zero the system refuses every paid call until the owner raises it.
+period: month
+currency: USD
+global:
+  api: 0.00            # incremental spend through paid APIs
+  gpu: 0.00            # paid compute (Modal and similar)
+  subscription: null   # flat fees already paid; fill in to enable cost apportioning
+per_project:
+  dlinear-etth1-h96:
+    api: 0.00
+    gpu: 0.00
+active_projects_limit: 1   # 1 during the pilot, 2 afterwards
+decided_by: null           # human:<id> once the owner sets real ceilings

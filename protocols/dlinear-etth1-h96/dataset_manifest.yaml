@@ -1,0 +1,26 @@
+name: ETTh1
+kind: real
+origin:
+  url: "https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv"
+  publisher: "ETDataset (Zhou et al., Informer, AAAI 2021)"
+sha256: null                 # pinned by `auditpapers data fetch` on first download
+bytes: null
+license: "CC BY-ND 4.0 (Creative Commons Attribution-NoDerivatives 4.0 International)"
+license_verified: true       # LICENSE file of github.com/zhouhaoyi/ETDataset read by the assistant on 2026-11-23
+redistributable: false       # kept out of the repository; always fetched from the official source
+shape: {rows: 17420, variables: 7}
+frequency: hourly
+columns: [HUFL, HULL, MUFL, MULL, LUFL, LULL, OT]
+time_column: date
+split:
+  scheme: "chronological, 12/4/4 months of 30 days"
+  train: [0, 8640]
+  val: [8640, 11520]
+  test: [11520, 14400]
+fetched_at: null
+notes: >
+  License: NoDerivatives. The file is used as published and is never
+  redistributed, modified or not; standardized values exist only in memory and
+  in prediction tables. Cite Zhou et al., Informer, AAAI 2021.
+  The file has 17420 hourly rows; the split uses the first 14400. Rows after
+  14400 are not used. Row counts are checked when the file is loaded.

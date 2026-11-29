@@ -1,0 +1,111 @@
+"""Append-only, hash-chained audit log.
+
+Entries hold references and hashes instead of raw content. Each entry commits
+to the previous one, so removing or editing a row breaks the chain and
+``verify`` reports where.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .db import Database
+from .hashing import canonical_json, sha256_bytes
+from .ids import utcnow
+from .security.redact import redact
+
+GENESIS = "0" * 64
+_MAX_STRING = 160
+
+
+def _minimize(value: Any) -> Any:
+    """Keep the log small and free of raw content and secrets."""
+    if isinstance(value, dict):
+        return {str(k): _minimize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        if len(value) > 20:
+            return {"items": len(value), "sha256": sha256_bytes(canonical_json(list(value)).encode())}
+        return [_minimize(v) for v in value]
+    if isinstance(value, str):
+        clean, _ = redact(value)
+        if len(clean) > _MAX_STRING:
+            return {"chars": len(value), "sha256": sha256_bytes(value.encode("utf-8"))}
+        return clean
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(type(value).__name__)
+
+
+def _entry_hash(prev_hash: str, body: dict) -> str:
+    return sha256_bytes((prev_hash + canonical_json(body)).encode("utf-8"))
+
+
+def append(
+    db: Database,
+    *,
+    actor: str,
+    action: str,
+    subject_type: str,
+    subject_id: str,
+    project_id: str | None = None,
+    details: dict | None = None,
+) -> int:
+    """Append one entry. Call inside the same transaction as the change it records."""
+    with db.tx():
+        last = db.one("SELECT seq, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+        seq = (last["seq"] + 1) if last else 1
+        prev_hash = last["entry_hash"] if last else GENESIS
+        details_json = canonical_json(_minimize(details or {}))
+        body = {
+            "seq": seq,
+            "ts": utcnow(),
+            "actor": actor,
+            "action": action,
+            "subject_type": subject_type,
+            "subject_id": subject_id,
+            "project_id": project_id,
+            "details_json": details_json,
+        }
+        db.execute(
+            "INSERT INTO audit_log (seq, ts, actor, action, subject_type, subject_id, project_id,"
+            " details_json, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                seq, body["ts"], actor, action, subject_type, subject_id, project_id,
+                details_json, prev_hash, _entry_hash(prev_hash, body),
+            ),
+        )
+        return seq
+
+
+def verify(db: Database) -> tuple[bool, int | None]:
+    """Recompute the chain. Returns (ok, first broken seq or None)."""
+    prev_hash = GENESIS
+    expected_seq = 1
+    for row in db.query("SELECT * FROM audit_log ORDER BY seq"):
+        body = {
+            "seq": row["seq"],
+            "ts": row["ts"],
+            "actor": row["actor"],
+            "action": row["action"],
+            "subject_type": row["subject_type"],
+            "subject_id": row["subject_id"],
+            "project_id": row["project_id"],
+            "details_json": row["details_json"],
+        }
+        if (
+            row["seq"] != expected_seq
+            or row["prev_hash"] != prev_hash
+            or row["entry_hash"] != _entry_hash(prev_hash, body)
+        ):
+            return False, row["seq"]
+        prev_hash = row["entry_hash"]
+        expected_seq += 1
+    return True, None
+
+
+def tail(db: Database, limit: int = 20) -> list[dict]:
+    rows = db.query("SELECT * FROM audit_log ORDER BY seq DESC LIMIT ?", (limit,))
+    for row in rows:
+        row["details"] = json.loads(row.pop("details_json"))
+    return rows

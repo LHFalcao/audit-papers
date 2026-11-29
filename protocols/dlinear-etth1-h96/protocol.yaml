@@ -1,0 +1,116 @@
+# Pre-registered protocol. Edit freely while status is "draft".
+# `auditpapers protocol sign` freezes it; any later edit un-signs it and
+# whatever runs afterwards is recorded as exploratory.
+id: dlinear-etth1-h96
+version: "0.1.0"
+status: draft
+paper: paper_manifest.yaml
+dataset: dataset_manifest.yaml
+
+task:
+  kind: multivariate_forecasting
+  lookback: 336
+  horizon: 96
+  features: [HUFL, HULL, MUFL, MULL, LUFL, LULL, OT]
+  # Nothing but the past values of the seven series is available at forecast time.
+  covariates_at_forecast_time: []
+
+split:
+  scheme: "chronological, 12/4/4 months of 30 days"
+  train: [0, 8640]
+  val: [8640, 11520]
+  test: [11520, 14400]
+
+normalization:
+  kind: standard
+  fit_on: train
+
+model:
+  name: DLinear
+  moving_average_kernel: 25
+  shared_across_channels: true
+  implementation: numpy
+
+baselines:
+  - name: Repeat
+    description: "repeat the last observed value across the horizon"
+
+training:
+  optimizer: adam
+  learning_rate: 0.005
+  lr_schedule: {kind: halve_each_epoch}
+  batch_size: 32
+  max_epochs: 10
+  early_stopping_patience: 3
+  loss: mse
+  shuffle_train: true
+  drop_last_train: true
+
+seeds: [2021, 2022, 2023, 2024, 2025]
+
+metrics: [mse, mae]
+metric_scale: standardized
+
+targets:
+  - cell_id: T2-ETTh1-96-DLinear-MSE
+    model: DLinear
+    metric: mse
+    published: 0.375
+    tolerance: {kind: absolute, value: 0.010}
+    central: true
+    aggregate: mean_over_seeds
+  - cell_id: T2-ETTh1-96-DLinear-MAE
+    model: DLinear
+    metric: mae
+    published: 0.399
+    tolerance: {kind: absolute, value: 0.010}
+    central: true
+    aggregate: mean_over_seeds
+  - cell_id: T2-ETTh1-96-Repeat-MSE
+    model: Repeat
+    metric: mse
+    published: 1.295
+    tolerance: {kind: absolute, value: 0.005}
+    central: false
+    aggregate: single
+  - cell_id: T2-ETTh1-96-Repeat-MAE
+    model: Repeat
+    metric: mae
+    published: 0.713
+    tolerance: {kind: absolute, value: 0.005}
+    central: false
+    aggregate: single
+
+variability:
+  report: "mean, standard deviation, minimum and maximum over the seeds"
+  rule: >
+    A target is met when the mean over the seeds is within the tolerance.
+    The spread is reported next to it and is not used to widen the tolerance.
+
+confirmatory_analysis:
+  test: diebold_mariano
+  comparison: [DLinear, Repeat]
+  loss: squared_error
+  alpha: 0.05
+  unit_of_analysis: forecast_origin
+  seed: 2021
+
+evaluation_mode: assisted
+
+stopping_rule: >
+  One execution of the five seeds plus the baseline. No tuning on the test
+  range. If a central target is missed, the result is reported as missed; any
+  further run is exploratory and recorded as such.
+
+deviations_from_paper:
+  - "NumPy implementation with a hand-written gradient and float64, instead of the authors' framework."
+  - "Test metrics use every test window; no trailing partial batch is dropped."
+  - "Validation loss for early stopping is computed over every validation window."
+  - "Five seeds with mean and spread, instead of a single run."
+  - "Hyperparameters the paper text does not state were set from prior knowledge of the public implementation, so this reproduction is registered as assisted, not as evaluation mode."
+
+notes: >
+  The Repeat baseline is deterministic and depends only on the data, the split
+  and the scaling. It is the first check of the pipeline: if Repeat misses its
+  target, the data handling differs from the paper's and the DLinear numbers
+  cannot be interpreted.

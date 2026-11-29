@@ -1,0 +1,384 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "protocol",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "version",
+    "status",
+    "paper",
+    "dataset",
+    "task",
+    "split",
+    "normalization",
+    "model",
+    "baselines",
+    "training",
+    "seeds",
+    "metrics",
+    "targets",
+    "confirmatory_analysis",
+    "evaluation_mode",
+    "stopping_rule"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "signed"
+      ]
+    },
+    "paper": {
+      "type": "string"
+    },
+    "dataset": {
+      "type": "string"
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "lookback",
+        "horizon",
+        "features",
+        "covariates_at_forecast_time"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "multivariate_forecasting"
+          ]
+        },
+        "lookback": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "horizon": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "covariates_at_forecast_time": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "split": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scheme",
+        "train",
+        "val",
+        "test"
+      ],
+      "properties": {
+        "scheme": {
+          "type": "string"
+        },
+        "train": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "val": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "test": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      }
+    },
+    "normalization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "fit_on"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "standard"
+          ]
+        },
+        "fit_on": {
+          "enum": [
+            "train"
+          ]
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "baselines": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "training": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "optimizer",
+        "learning_rate",
+        "lr_schedule",
+        "batch_size",
+        "max_epochs",
+        "early_stopping_patience",
+        "loss",
+        "shuffle_train",
+        "drop_last_train"
+      ],
+      "properties": {
+        "optimizer": {
+          "enum": [
+            "adam"
+          ]
+        },
+        "learning_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "lr_schedule": {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string"
+            }
+          }
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_epochs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "early_stopping_patience": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "loss": {
+          "enum": [
+            "mse"
+          ]
+        },
+        "shuffle_train": {
+          "type": "boolean"
+        },
+        "drop_last_train": {
+          "type": "boolean"
+        }
+      }
+    },
+    "seeds": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "metrics": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "mse",
+          "mae"
+        ]
+      },
+      "minItems": 1
+    },
+    "metric_scale": {
+      "enum": [
+        "standardized"
+      ]
+    },
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cell_id",
+          "model",
+          "metric",
+          "published",
+          "tolerance",
+          "central",
+          "aggregate"
+        ],
+        "properties": {
+          "cell_id": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "metric": {
+            "enum": [
+              "mse",
+              "mae"
+            ]
+          },
+          "published": {
+            "type": "number"
+          },
+          "tolerance": {
+            "type": "object",
+            "required": [
+              "kind",
+              "value"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "absolute",
+                  "relative"
+                ]
+              },
+              "value": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          },
+          "central": {
+            "type": "boolean"
+          },
+          "aggregate": {
+            "enum": [
+              "mean_over_seeds",
+              "single"
+            ]
+          }
+        }
+      }
+    },
+    "variability": {
+      "type": "object"
+    },
+    "confirmatory_analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "test",
+        "comparison",
+        "loss",
+        "alpha",
+        "unit_of_analysis"
+      ],
+      "properties": {
+        "test": {
+          "enum": [
+            "diebold_mariano"
+          ]
+        },
+        "comparison": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "loss": {
+          "enum": [
+            "squared_error",
+            "absolute_error"
+          ]
+        },
+        "alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "unit_of_analysis": {
+          "enum": [
+            "forecast_origin"
+          ]
+        },
+        "seed": {
+          "type": "integer"
+        }
+      }
+    },
+    "evaluation_mode": {
+      "enum": [
+        "evaluation",
+        "assisted"
+      ]
+    },
+    "stopping_rule": {
+      "type": "string"
+    },
+    "deviations_from_paper": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

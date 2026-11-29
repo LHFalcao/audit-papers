@@ -1,0 +1,163 @@
+{
+  "cases": [
+    {
+      "bugs": [
+        {
+          "category": "scaler_leak",
+          "detected": true,
+          "line": 13,
+          "localized": true,
+          "severity": "critical"
+        }
+      ],
+      "clean": false,
+      "file": "b01_scaler_full_sklearn.py",
+      "findings": [
+        {
+          "category": "scaler_leak",
+          "line": 13,
+          "message": "scaler fitted on 'values', which is not restricted to the training rows",
+          "rule": "TS001",
+          "severity": "critical"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "random_split",
+          "detected": true,
+          "line": 12,
+          "localized": true,
+          "severity": "critical"
+        }
+      ],
+      "clean": false,
+      "file": "b03_random_split.py",
+      "findings": [
+        {
+          "category": "random_split",
+          "line": 12,
+          "message": "train_test_split shuffles by default: a random split leaks future rows into training",
+          "rule": "TS002",
+          "severity": "critical"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "future_feature",
+          "detected": true,
+          "line": 10,
+          "localized": true,
+          "severity": "critical"
+        }
+      ],
+      "clean": false,
+      "file": "b05_negative_shift_feature.py",
+      "findings": [
+        {
+          "category": "future_feature",
+          "line": 10,
+          "message": "shift(-1) pulls future rows into a column that is not the target",
+          "rule": "TS003",
+          "severity": "critical"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "future_feature",
+          "detected": true,
+          "line": 8,
+          "localized": true,
+          "severity": "critical"
+        }
+      ],
+      "clean": false,
+      "file": "b07_bfill.py",
+      "findings": [
+        {
+          "category": "future_feature",
+          "line": 8,
+          "message": "backward fill copies future values into the past",
+          "rule": "TS003",
+          "severity": "critical"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "test_selection",
+          "detected": true,
+          "line": 30,
+          "localized": true,
+          "severity": "major"
+        }
+      ],
+      "clean": false,
+      "file": "b08_test_early_stopping.py",
+      "findings": [
+        {
+          "category": "test_selection",
+          "line": 30,
+          "message": "a test-set quantity is compared with the best value so far: the test set selects the model",
+          "rule": "TS005",
+          "severity": "major"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "window_mismatch",
+          "detected": true,
+          "line": 5,
+          "localized": true,
+          "severity": "major"
+        }
+      ],
+      "clean": false,
+      "file": "b10_horizon_mismatch.py",
+      "findings": [
+        {
+          "category": "window_mismatch",
+          "line": 5,
+          "message": "pred_len = 48, but the specification sets horizon = 96",
+          "rule": "TS006",
+          "severity": "major"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [],
+      "clean": true,
+      "file": "c01_clean_sklearn.py",
+      "findings": [],
+      "split": "dev"
+    },
+    {
+      "bugs": [],
+      "clean": true,
+      "file": "c03_clean_target_shift.py",
+      "findings": [],
+      "split": "dev"
+    },
+    {
+      "bugs": [],
+      "clean": true,
+      "file": "c05_clean_torch.py",
+      "findings": [],
+      "split": "dev"
+    }
+  ]
+}

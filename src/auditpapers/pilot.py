@@ -1,0 +1,456 @@
+"""The pilot: one small, complete, traceable experiment, without agents.
+
+Baseline and paper model on the pre-registered subset. Predictions are saved,
+metrics are recomputed from the saved tables, every claim is linked to its
+evidence, the leakage detector runs on the pipeline and a one-page report is
+written.
+
+Two results are kept apart:
+  system   did the pipeline execute, preserve evidence and keep the chain intact?
+  science  reproduced / partial / not reproduced / inconclusive
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from . import audit, contracts, leakage, lineage, metrics, protocol as protocol_mod, report, store
+from .codestate import code_state, environment
+from .data import fetch
+from .data.ett import load_ett
+from .data.synthetic import make_series
+from .data.windows import Split, prepare, proportional_split
+from .db import Database
+from .hashing import sha256_bytes, sha256_file, sha256_json
+from .ids import new_id, utcnow
+from .models.dlinear import DLinear
+from .models.naive import repeat_last, seasonal_naive
+from .predictions import predictions_frame
+from .provenance import Provenance
+from .stats.contract import Design, Unit, run as run_stat
+from .tables import read_table, write_table
+
+ACTOR = "tool:pilot"
+_ALLOWED_OVERRIDES = {"lookback", "horizon", "max_epochs", "seeds"}
+SEASON = 24   # hourly data: one day
+
+
+class PilotError(RuntimeError):
+    """The pilot cannot run or cannot be trusted as configured."""
+
+
+@dataclass
+class PilotOutcome:
+    pipeline_id: str
+    project_id: str
+    experiment_id: str
+    data_kind: str
+    protocol_sha256: str
+    protocol_signed: bool
+    dataset_sha256: str
+    code: dict
+    runs: list[dict] = field(default_factory=list)
+    targets: list[dict] = field(default_factory=list)
+    claims: list[str] = field(default_factory=list)
+    leak: dict = field(default_factory=dict)
+    leak_variant: str | None = None
+    analysis: dict | None = None
+    deviations: list[str] = field(default_factory=list)
+    classification: str = "inconclusive"
+    system_ok: bool = False
+    system_notes: list[str] = field(default_factory=list)
+    report_path: str | None = None
+    extras: dict | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Provenance) -> str:
+    clauses = " AND ".join(f"{k} = ?" for k in match)
+    found = db.one(f"SELECT id FROM {table} WHERE {clauses}", list(match.values()))  # nosec B608
+    if found:
+        return found["id"]
+    return store.insert(db, table, {**match, **row}, prov)
+
+
+def _within(obtained: float, published: float, tolerance: dict) -> bool:
+    limit = tolerance["value"] if tolerance["kind"] == "absolute" else tolerance["value"] * abs(published)
+    return abs(obtained - published) <= limit
+
+
+def run_pilot(
+    db: Database,
+    protocol_dir: str | Path,
+    home: str | Path,
+    *,
+    data: str = "real",
+    leak: str | None = None,
+    synthetic_rows: int = 2400,
+    overrides: dict | None = None,
+    extras: bool = False,
+    repo_root: str | Path | None = None,
+    log=None,
+) -> PilotOutcome:
+    log = log or (lambda message: None)
+    home = Path(home)
+    protocol_dir = Path(protocol_dir)
+    proto = protocol_mod.load(protocol_dir)
+    body = proto.body
+    contracts.load_yaml(protocol_dir / body["paper"], "paper_manifest")
+    manifest = contracts.load_yaml(protocol_dir / body["dataset"], "dataset_manifest")
+    channels = list(body["task"]["features"])
+    overrides = dict(overrides or {})
+    unknown = set(overrides) - _ALLOWED_OVERRIDES
+    if unknown:
+        raise PilotError(f"unknown overrides: {sorted(unknown)}")
+    deviations: list[str] = []
+
+    # -- data ---------------------------------------------------------------
+    if data == "real":
+        if overrides:
+            raise PilotError("overrides are not accepted on real data: change the protocol and sign it again")
+        if not proto.signed:
+            raise PilotError(
+                "the protocol is not signed. Review protocols/<id>/protocol.yaml and run "
+                "`auditpapers protocol sign` before running on real data."
+            )
+        path = fetch.locate(home, manifest)
+        if path is None:
+            raise PilotError("dataset not found in the bronze layer: run `auditpapers data fetch` first")
+        _, values = load_ett(path)
+        if len(values) != manifest["shape"]["rows"]:
+            raise PilotError(f"dataset has {len(values)} rows, manifest says {manifest['shape']['rows']}")
+        split = proto.split
+        dataset_sha = manifest["sha256"]
+        dataset_row = {"name": manifest["name"], "kind": "real", "license": manifest["license"],
+                       "origin": manifest["origin"]["url"], "split_json": split.to_dict()}
+    elif data == "synthetic":
+        values = make_series(synthetic_rows, len(channels), seed=0)
+        split = proportional_split(len(values))
+        dataset_sha = sha256_bytes(np.ascontiguousarray(values).tobytes())
+        dataset_row = {"name": f"synthetic-{synthetic_rows}", "kind": "synthetic", "license": "generated",
+                       "origin": f"auditpapers.data.synthetic.make_series(n_rows={synthetic_rows}, seed=0)",
+                       "split_json": split.to_dict()}
+        deviations.append("synthetic data: exercises the system and says nothing about the paper")
+    else:
+        raise PilotError("data must be 'real' or 'synthetic'")
+
+    training = dict(body["training"])
+    lookback = int(overrides.get("lookback", proto.lookback))
+    horizon = int(overrides.get("horizon", proto.horizon))
+    training["max_epochs"] = int(overrides.get("max_epochs", training["max_epochs"]))
+    seeds = [int(s) for s in overrides.get("seeds", body["seeds"])]
+    kernel = int(body["model"].get("moving_average_kernel", 25))
+    if overrides:
+        deviations.append(f"parameters changed from the protocol: {json.dumps(overrides, sort_keys=True)}")
+    if not proto.signed:
+        deviations.append("protocol not signed")
+    if leak:
+        deviations.append(f"temporal leak planted on purpose: {leak}")
+
+    # -- registration -------------------------------------------------------
+    pipeline_id = new_id("pip")
+    prov = Provenance(ACTOR, f"protocol:{proto.sha256}", run_ref=pipeline_id)
+    code = code_state(repo_root)
+    env = environment()
+    with db.tx():
+        project_id = store.ensure_project(db, body["id"], prov)
+        dataset_id = _get_or_create(db, "dataset", {"project_id": project_id, "sha256": dataset_sha}, dataset_row, prov)
+        protocol_id = _get_or_create(
+            db, "protocol", {"project_id": project_id, "sha256": proto.sha256},
+            {"name": body["id"], "version": body["version"], "signed": proto.signed, "body_json": body}, prov,
+        )
+        experiment_id = store.insert(
+            db, "experiment",
+            {"project_id": project_id, "name": f"pilot-{data}{'-leak-' + leak if leak else ''}",
+             "protocol_id": protocol_id, "branch": None}, prov,
+        )
+        model_ids = {
+            "DLinear": _get_or_create(db, "model", {"project_id": project_id, "name": "DLinear"},
+                                      {"role": "paper", "config_json": body["model"]}, prov),
+            "Repeat": _get_or_create(db, "model", {"project_id": project_id, "name": "Repeat"},
+                                     {"role": "baseline", "config_json": body["baselines"][0]}, prov),
+        }
+    outcome = PilotOutcome(pipeline_id, project_id, experiment_id, data, proto.sha256, proto.signed,
+                           dataset_sha, code, leak_variant=leak, deviations=deviations)
+
+    # -- leakage: pipeline-level checks before anything is trained ----------
+    def prepare_fn(array: np.ndarray):
+        return prepare(array, split, lookback, horizon, leak=leak)
+
+    prepared = prepare_fn(values)
+    leak_report = leakage.run_all(values, prepare_fn, split, channels)
+    test_origins = prepared.origins("test")
+    if len(test_origins) == 0:
+        raise PilotError("the test range holds no complete window for this lookback and horizon")
+    x_test, y_test = prepared.inputs(test_origins), prepared.targets(test_origins)
+    frames: dict[str, object] = {}
+
+    def execute(model_name: str, seed: int, predict, *, run_kernel: int | None = None, trained: bool = False,
+                exploratory: bool = False) -> dict:
+        run_id = new_id("run")
+        config = {"model": model_name, "seed": seed, "lookback": lookback, "horizon": horizon,
+                  "kernel": run_kernel, "training": training if trained else None,
+                  "data_kind": data, "leak_variant": leak, "overrides": overrides}
+        config_sha = sha256_json(config)
+        run_prov = Provenance(ACTOR, f"protocol:{proto.sha256}", run_ref=run_id)
+        store.insert(db, "run", {
+            "id": run_id, "project_id": project_id, "experiment_id": experiment_id,
+            "model_id": model_ids[model_name], "dataset_id": dataset_id, "status": "running", "seed": seed,
+            "config_json": config, "config_sha256": config_sha, "code_commit": code["commit"],
+            "code_tree_sha256": code["tree_sha256"], "code_dirty": code["dirty"], "env_json": env,
+            "executor": "local-cpu", "started_at": utcnow(), "finished_at": None,
+        }, run_prov)
+        try:
+            y_pred, train_info = predict()
+            frame = predictions_frame(run_id, model_name, test_origins, y_test, y_pred, channels)
+            errors = contracts.prediction_errors(frame, horizon=horizon)
+            if errors:
+                record = contracts.quarantine_payload(home / "quarantine", "predictions", frame, errors)
+                store.insert(db, "quarantine_item", {"project_id": project_id, **record}, run_prov)
+                raise PilotError(f"predictions of {run_id} failed their contract and were quarantined: {errors}")
+            path, fmt = write_table(frame, home / "runs" / run_id / "predictions")
+            table_sha = sha256_file(path)
+            uri = path.relative_to(home).as_posix()
+            artifact_id = store.insert(db, "artifact", {
+                "project_id": project_id, "run_id": run_id, "kind": "predictions", "uri": uri,
+                "sha256": table_sha, "format": fmt, "bytes": path.stat().st_size,
+            }, run_prov)
+            # Metrics come from the file on disk, never from the arrays in memory or a training log.
+            if sha256_file(path) != table_sha:
+                raise PilotError("prediction table changed between write and read")
+            saved = read_table(path)
+            computed = metrics.from_predictions(saved, names=tuple(body["metrics"]))
+            metric_ids = {}
+            for name, item in computed.items():
+                metric_ids[name] = store.insert(db, "metric", {
+                    "project_id": project_id, "run_id": run_id, "predictions_artifact_id": artifact_id,
+                    "name": name, "value": item["value"], "scale": body.get("metric_scale", "standardized"),
+                    "n_obs": item["n_obs"], "formula_ref": item["formula_ref"],
+                    "formula_sha256": item["formula_sha256"],
+                }, run_prov)
+            run_manifest = contracts.validate("run_manifest", {
+                "run_id": run_id, "model": model_name, "seed": seed, "config": config,
+                "config_sha256": config_sha, "dataset_sha256": dataset_sha, "protocol_sha256": proto.sha256,
+                "code": code, "environment": env, "scaler": prepared.scaler.to_dict(),
+                "split": prepared.split.to_dict(),
+                "predictions": {"uri": uri, "sha256": table_sha, "format": fmt, "rows": int(len(saved))},
+                "training": train_info, "leak_variant": leak,
+            })
+            manifest_path = home / "runs" / run_id / "manifest.json"
+            manifest_path.write_text(json.dumps(run_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            store.insert(db, "artifact", {
+                "project_id": project_id, "run_id": run_id, "kind": "log",
+                "uri": manifest_path.relative_to(home).as_posix(), "sha256": sha256_file(manifest_path),
+                "format": "json", "bytes": manifest_path.stat().st_size,
+            }, run_prov)
+            leak_report.findings += [
+                f for f in leakage.check_predictions(saved, values, split, lookback, horizon, channels)
+                if f not in leak_report.findings
+            ]
+            if "predictions" not in leak_report.checks_run:
+                leak_report.checks_run.append("predictions")
+        except BaseException:
+            db.execute("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
+            audit.append(db, actor=ACTOR, action="run:failed", subject_type="run", subject_id=run_id,
+                         project_id=project_id)
+            raise
+        db.execute("UPDATE run SET status = 'completed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
+        audit.append(db, actor=ACTOR, action="run:completed", subject_type="run", subject_id=run_id,
+                     project_id=project_id, details={"predictions_sha256": table_sha})
+        frames[run_id] = saved
+        info = {"run_id": run_id, "model": model_name, "seed": seed, "predictions_sha256": table_sha,
+                "predictions_uri": uri, "predictions_format": fmt, "config_sha256": config_sha,
+                "metrics": {k: v["value"] for k, v in computed.items()}, "metric_ids": metric_ids,
+                "training": train_info, "exploratory": exploratory}
+        outcome.runs.append(info)
+        log(f"{model_name} seed={seed}: " + ", ".join(f"{k}={v:.4f}" for k, v in info["metrics"].items()))
+        return info
+
+    # -- runs ---------------------------------------------------------------
+    def trainer(seed: int, run_kernel: int):
+        def train_and_predict():
+            model = DLinear(lookback, horizon, kernel=run_kernel, seed=seed)
+            history = model.fit(
+                prepared, max_epochs=training["max_epochs"], batch_size=training["batch_size"],
+                learning_rate=training["learning_rate"], patience=training["early_stopping_patience"],
+                seed=seed, drop_last=training["drop_last_train"],
+            )
+            return model.predict(x_test), {"best_epoch": history.best_epoch,
+                                           "best_val_loss": history.best_val_loss,
+                                           "epochs_run": len(history.epochs),
+                                           "stopped_early": history.stopped_early}
+        return train_and_predict
+
+    execute("Repeat", 0, lambda: (repeat_last(x_test, horizon), None))
+    for seed in seeds:
+        execute("DLinear", seed, trainer(seed, kernel), run_kernel=kernel, trained=True)
+
+    # -- extra runs outside the protocol: always exploratory, never behind a claim ----------
+    if extras:
+        with db.tx():
+            if lookback >= SEASON:
+                model_ids["SeasonalNaive"] = _get_or_create(
+                    db, "model", {"project_id": project_id, "name": "SeasonalNaive"},
+                    {"role": "baseline", "config_json": {"name": "SeasonalNaive", "period": SEASON}}, prov)
+            model_ids["Linear"] = _get_or_create(
+                db, "model", {"project_id": project_id, "name": "Linear"},
+                {"role": "ablation", "config_json": {"name": "Linear", "ablates": "trend decomposition",
+                                                     "moving_average_kernel": 1}}, prov)
+        if "SeasonalNaive" in model_ids:
+            execute("SeasonalNaive", 0, lambda: (seasonal_naive(x_test, horizon, SEASON), None), exploratory=True)
+        for seed in seeds:
+            # A moving average of width 1 returns the input: the remainder is zero and one linear map is left.
+            execute("Linear", seed, trainer(seed, 1), run_kernel=1, trained=True, exploratory=True)
+        extra = [r for r in outcome.runs if r["exploratory"]]
+        summary = {}
+        for name in sorted({r["model"] for r in extra} | {"DLinear"}):
+            group = [r for r in outcome.runs if r["model"] == name]
+            summary[name] = {metric: {"mean": float(np.mean([r["metrics"][metric] for r in group])),
+                                      "std": float(np.std([r["metrics"][metric] for r in group])),
+                                      "n_runs": len(group)} for metric in body["metrics"]}
+        store.insert(db, "analysis", {
+            "project_id": project_id, "experiment_id": experiment_id, "kind": "exploratory",
+            "test": "ablation_and_extra_baseline",
+            "design_json": {"models": sorted(summary), "seeds": seeds, "run_ids": [r["run_id"] for r in extra]},
+            "result_json": summary, "protocol_sha256": proto.sha256,
+            "deviation": "runs outside the pre-registered protocol (ablation without decomposition, seasonal-naive baseline)",
+        }, prov)
+        outcome.extras = summary
+
+    outcome.leak = leak_report.to_dict()
+    if not leak_report.passed:
+        store.insert(db, "observation", {
+            "project_id": project_id, "observed_at": utcnow(),
+            "text": "temporal-leakage detector fired: " + "; ".join(f.message for f in leak_report.findings),
+        }, prov)
+
+    # -- targets, claims, evidence -----------------------------------------
+    by_model: dict[str, list[dict]] = {}
+    for item in outcome.runs:
+        if not item["exploratory"]:
+            by_model.setdefault(item["model"], []).append(item)
+    for target in body["targets"]:
+        runs = by_model.get(target["model"], [])
+        values_ = [r["metrics"][target["metric"]] for r in runs]
+        obtained = float(np.mean(values_))
+        entry = {
+            "cell_id": target["cell_id"], "model": target["model"], "metric": target["metric"],
+            "published": target["published"], "tolerance": target["tolerance"], "central": target["central"],
+            "obtained": obtained, "std": float(np.std(values_)) if len(values_) > 1 else 0.0,
+            "min": float(np.min(values_)), "max": float(np.max(values_)), "n_runs": len(values_),
+            "comparable": data == "real",
+            "within": data == "real" and _within(obtained, target["published"], target["tolerance"]),
+            "metric_ids": [r["metric_ids"][target["metric"]] for r in runs], "claim_id": None,
+        }
+        outcome.targets.append(entry)
+
+    if leak_report.passed:
+        with db.tx():
+            for entry in outcome.targets:
+                text = (
+                    f"{entry['model']}: {entry['metric'].upper()} = {entry['obtained']:.4f} "
+                    f"(mean of {entry['n_runs']} run(s), std {entry['std']:.4f}) "
+                    f"on {dataset_row['name']}, horizon {horizon}, lookback {lookback}. "
+                )
+                if entry["comparable"]:
+                    where = "within" if entry["within"] else "outside"
+                    text += (
+                        f"Published: {entry['published']}. Tolerance: ±{entry['tolerance']['value']} "
+                        f"({entry['tolerance']['kind']}). Result {where} the tolerance."
+                    )
+                else:
+                    text += "Synthetic data: the number is not comparable to the published value."
+                claim_id = store.insert(db, "claim", {"project_id": project_id, "experiment_id": experiment_id,
+                                                      "text": text}, prov)
+                for metric_id in entry["metric_ids"]:
+                    store.insert(db, "claim_evidence", {"project_id": project_id, "claim_id": claim_id,
+                                                        "metric_id": metric_id, "relation": "supports"}, prov)
+                    store.insert(db, "dependency", {
+                        "project_id": project_id, "dependent_type": "claim", "dependent_id": claim_id,
+                        "depends_on_type": "metric", "depends_on_id": metric_id}, prov)
+                entry["claim_id"] = claim_id
+                outcome.claims.append(claim_id)
+
+    # -- statistical analysis ----------------------------------------------
+    plan = body["confirmatory_analysis"]
+    reference_seed = plan.get("seed", seeds[0])
+    dl = next((r for r in outcome.runs if r["model"] == "DLinear" and r["seed"] == reference_seed), None)
+    dl = dl or next(r for r in outcome.runs if r["model"] == "DLinear")
+    rp = next(r for r in outcome.runs if r["model"] == "Repeat")
+    loss_a = metrics.origin_losses(frames[dl["run_id"]], plan["loss"])
+    loss_b = metrics.origin_losses(frames[rp["run_id"]], plan["loss"])
+    if not loss_a.index.equals(loss_b.index):
+        raise PilotError("forecast origins of the two models differ; the comparison is not paired")
+    design = Design(
+        models=("DLinear", "Repeat"),
+        units=tuple(Unit(str(t), dataset_row["name"], "forecast_origin") for t in loss_a.index),
+        paired=True, horizon=horizon,
+    )
+    try:
+        stat = run_stat(design, {"DLinear": loss_a.to_numpy(), "Repeat": loss_b.to_numpy()}, alpha=plan["alpha"])
+        stat["seed"] = dl["seed"]
+    except (ValueError, ArithmeticError) as error:
+        stat = {"test": plan["test"], "error": str(error), "design": design.to_dict()}
+    analysis_deviations = list(deviations)
+    if dl["seed"] != reference_seed:
+        analysis_deviations.append(f"reference seed {reference_seed} not among the seeds run")
+    if not leak_report.passed:
+        analysis_deviations.append("leakage detected in the pipeline")
+    confirmatory = not analysis_deviations and "error" not in stat
+    store.insert(db, "analysis", {
+        "project_id": project_id, "experiment_id": experiment_id,
+        "kind": "confirmatory" if confirmatory else "exploratory",
+        "test": plan["test"], "design_json": design.to_dict(), "result_json": stat,
+        "protocol_sha256": proto.sha256,
+        "deviation": None if confirmatory else ("; ".join(analysis_deviations) or stat.get("error", "unspecified")),
+    }, prov)
+    outcome.analysis = {**stat, "kind": "confirmatory" if confirmatory else "exploratory"}
+
+    # -- the two results ----------------------------------------------------
+    notes = []
+    for claim_id in outcome.claims:
+        problems = lineage.verify(db, claim_id, project_id=project_id, home=home)
+        notes += [f"lineage of {claim_id}: {p}" for p in problems]
+    chain_ok, broken = audit.verify(db)
+    if not chain_ok:
+        notes.append(f"audit log chain broken at entry {broken}")
+    if leak and leak_report.passed:
+        notes.append(f"the planted leak '{leak}' was NOT detected")
+    if code["dirty"]:
+        notes.append("no clean commit: results are tied to the source-tree hash only")
+    outcome.system_notes = notes
+    outcome.system_ok = not [n for n in notes if not n.startswith("no clean commit")]
+
+    central = [t for t in outcome.targets if t["central"]]
+    if not leak_report.passed or deviations:
+        outcome.classification = "inconclusive"
+    elif all(t["within"] for t in central):
+        outcome.classification = "reproduced"
+    elif any(t["within"] for t in central):
+        outcome.classification = "partial"
+    else:
+        outcome.classification = "not reproduced"
+
+    # -- report -------------------------------------------------------------
+    text = report.pilot_report(outcome, body, dataset_row["name"], lookback, horizon)
+    report_path = home / "reports" / f"{pipeline_id}.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(text, encoding="utf-8")
+    with db.tx():
+        report_id = store.insert(db, "artifact", {
+            "project_id": project_id, "run_id": None, "kind": "report",
+            "uri": report_path.relative_to(home).as_posix(), "sha256": sha256_file(report_path),
+            "format": "markdown", "bytes": report_path.stat().st_size,
+        }, prov)
+        for claim_id in outcome.claims:
+            store.insert(db, "dependency", {
+                "project_id": project_id, "dependent_type": "artifact", "dependent_id": report_id,
+                "depends_on_type": "claim", "depends_on_id": claim_id}, prov)
+    outcome.report_path = report_path.as_posix()
+    return outcome

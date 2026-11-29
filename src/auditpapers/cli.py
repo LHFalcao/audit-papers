@@ -1,0 +1,587 @@
+"""Command line. Everything the owner does goes through here, including the approval inbox."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import click
+
+from . import (
+    approvals, audit, conclusions, figures as figures_mod, invalidation, ledger, lessons, lineage,
+    pilot as pilot_mod, protocol as protocol_mod, queue as queue_mod, store,
+)
+from .data import fetch as fetch_mod
+from .db import connect, database_url
+from .executors import apuana
+from .executors.base import JobSpec
+from .hashing import sha256_tree
+from .ids import month_of, new_id, utcnow
+from .notify import notify
+from .provenance import Provenance
+from .redteam import battery
+from .review import benchmark, checklist
+
+DEFAULT_PROTOCOL = "protocols/dlinear-etth1-h96"
+
+
+def _home() -> Path:
+    return Path(os.environ.get("AUDITPAPERS_HOME", "var"))
+
+
+def _db():
+    url = database_url()
+    if url == "sqlite:///var/auditpapers.sqlite":
+        url = f"sqlite:///{(_home() / 'auditpapers.sqlite').as_posix()}"
+    return connect(url)
+
+
+def _human() -> Provenance:
+    return Provenance(os.environ.get("AUDITPAPERS_HUMAN", "human:owner"), "cli")
+
+
+def _project(db, name: str) -> str:
+    row = db.one("SELECT id FROM project WHERE name = ?", (name,))
+    if row is None:
+        raise click.ClickException(f"project '{name}' not found")
+    return row["id"]
+
+
+@click.group()
+@click.version_option(package_name="auditpapers")
+def main() -> None:
+    """audit.papers: auditable time-series forecasting research."""
+
+
+@main.command()
+def init() -> None:
+    """Create the local home directory and the database."""
+    _home().mkdir(parents=True, exist_ok=True)
+    db = _db()
+    click.echo(f"home: {_home().resolve()}")
+    click.echo(f"database ready ({db.dialect})")
+
+
+@main.command()
+def status() -> None:
+    """Projects, runs, pending approvals and the state of the audit log."""
+    db = _db()
+    for row in db.query("SELECT p.name, p.status, (SELECT COUNT(*) FROM run r WHERE r.project_id = p.id) AS runs, "
+                        "(SELECT COUNT(*) FROM claim c WHERE c.project_id = p.id) AS claims FROM project p ORDER BY p.created_at"):
+        click.echo(f"project {row['name']:28s} {row['status']:8s} runs={row['runs']} claims={row['claims']}")
+    click.echo(f"pending approvals: {len(approvals.pending(db))}")
+    ok, broken = audit.verify(db)
+    click.echo("audit log: intact" if ok else f"audit log: BROKEN at entry {broken}")
+
+
+# ---------------------------------------------------------------- protocol
+@main.group()
+def protocol() -> None:
+    """Pre-registered protocols."""
+
+
+@protocol.command("show")
+@click.option("--dir", "directory", default=DEFAULT_PROTOCOL, show_default=True)
+def protocol_show(directory: str) -> None:
+    proto = protocol_mod.load(directory)
+    click.echo(f"id       {proto.body['id']}  version {proto.body['version']}")
+    click.echo(f"sha256   {proto.sha256}")
+    click.echo(f"signed   {'yes, by ' + str(proto.signed_by) if proto.signed else 'NO (draft)'}")
+    click.echo(f"task     lookback {proto.lookback}, horizon {proto.horizon}, split {proto.split.to_dict()}")
+    for target in proto.body["targets"]:
+        click.echo(f"target   {target['cell_id']}: {target['published']} ± {target['tolerance']['value']}"
+                   f"{' (central)' if target['central'] else ''}")
+
+
+@protocol.command("sign")
+@click.option("--dir", "directory", default=DEFAULT_PROTOCOL, show_default=True)
+@click.option("--yes", is_flag=True, help="skip the confirmation prompt")
+def protocol_sign(directory: str, yes: bool) -> None:
+    """Freeze the protocol. Do this only after reading it and checking the target values against the PDF."""
+    proto = protocol_mod.load(directory)
+    if not yes:
+        click.confirm(
+            f"Sign protocol {proto.body['id']} ({proto.sha256[:16]}...)? After signing, any edit un-signs it "
+            "and later runs become exploratory.", abort=True)
+    signer = _human()
+    signed = protocol_mod.sign(directory, signer.actor)
+    db = _db()
+    project_id = store.ensure_project(db, signed.body["id"], signer)
+    store.insert(db, "decision", {"project_id": project_id, "subject_type": "protocol",
+                                  "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
+                                  "verdict": "approved", "rationale": "protocol signed"}, signer)
+    click.echo(f"signed by {signer.actor}: {signed.sha256}")
+
+
+# ---------------------------------------------------------------- data / papers
+@main.group()
+def data() -> None:
+    """Datasets."""
+
+
+@data.command("fetch")
+@click.option("--protocol-dir", default=DEFAULT_PROTOCOL, show_default=True)
+def data_fetch(protocol_dir: str) -> None:
+    """Download the dataset from its official source and pin it by hash."""
+    proto = protocol_mod.load(protocol_dir)
+    path = fetch_mod.fetch(Path(protocol_dir) / proto.body["dataset"], _home())
+    click.echo(f"stored: {path}")
+    click.echo("the manifest now carries the sha256. Review the diff and commit it.")
+
+
+@main.group()
+def paper() -> None:
+    """Papers."""
+
+
+@paper.command("fetch")
+@click.option("--protocol-dir", default=DEFAULT_PROTOCOL, show_default=True)
+def paper_fetch(protocol_dir: str) -> None:
+    """Download an open-access PDF and pin it by hash. Refuses paywalled papers."""
+    proto = protocol_mod.load(protocol_dir)
+    click.echo(f"stored: {fetch_mod.fetch_paper(Path(protocol_dir) / proto.body['paper'], _home())}")
+
+
+@paper.command("register")
+@click.argument("pdf", type=click.Path(exists=True, dir_okay=False))
+@click.option("--protocol-dir", default=DEFAULT_PROTOCOL, show_default=True)
+def paper_register(pdf: str, protocol_dir: str) -> None:
+    """Pin a PDF you downloaded by hand (paywalled papers). The file stays local."""
+    proto = protocol_mod.load(protocol_dir)
+    click.echo(f"stored: {fetch_mod.register_manual_paper(Path(protocol_dir) / proto.body['paper'], pdf, _home())}")
+
+
+# ---------------------------------------------------------------- pilot
+@main.group()
+def pilot() -> None:
+    """The pilot experiment (no agents)."""
+
+
+@pilot.command("run")
+@click.option("--protocol-dir", default=DEFAULT_PROTOCOL, show_default=True)
+@click.option("--data", "data_kind", type=click.Choice(["real", "synthetic"]), default="real", show_default=True)
+@click.option("--smoke", is_flag=True, help="small synthetic run that exercises the whole cycle in seconds")
+@click.option("--leak", type=click.Choice(["scaler_full", "future_input", "split_overlap"]), default=None,
+              help="plant a known temporal leak to prove the detector catches it")
+@click.option("--extras", is_flag=True,
+              help="also run an ablation without decomposition and a seasonal-naive baseline (exploratory)")
+def pilot_run(protocol_dir: str, data_kind: str, smoke: bool, leak: str | None, extras: bool) -> None:
+    overrides, rows = None, 2400
+    if smoke:
+        data_kind, rows = "synthetic", 1500
+        overrides = {"lookback": 48, "horizon": 24, "max_epochs": 3, "seeds": [1, 2]}
+    try:
+        outcome = pilot_mod.run_pilot(_db(), protocol_dir, _home(), data=data_kind, leak=leak,
+                                      synthetic_rows=rows, overrides=overrides, extras=extras, log=click.echo)
+    except pilot_mod.PilotError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo("")
+    click.echo(f"science : {outcome.classification}")
+    click.echo(f"system  : {'accepted' if outcome.system_ok else 'NOT accepted'}")
+    for note in outcome.system_notes:
+        click.echo(f"          {note}")
+    if not outcome.leak["passed"]:
+        click.echo("leakage : DETECTED")
+        for finding in outcome.leak["findings"]:
+            click.echo(f"          [{finding['check']}] {finding['message']}")
+    click.echo(f"report  : {outcome.report_path}")
+    for claim_id in outcome.claims:
+        click.echo(f"claim   : {claim_id}")
+    if leak and outcome.leak["passed"]:
+        raise click.ClickException("the planted leak was not detected")
+
+
+# ---------------------------------------------------------------- lineage / metrics
+@main.group("lineage")
+def lineage_group() -> None:
+    """Trace a claim back to its evidence."""
+
+
+@lineage_group.command("show")
+@click.argument("claim_id")
+@click.option("--project", required=True)
+def lineage_show(claim_id: str, project: str) -> None:
+    db = _db()
+    click.echo(lineage.render(lineage.trace(db, claim_id, project_id=_project(db, project))))
+
+
+@lineage_group.command("verify")
+@click.argument("claim_id")
+@click.option("--project", required=True)
+def lineage_verify(claim_id: str, project: str) -> None:
+    """Re-check the chain against the files: hashes, recomputed metric and formula."""
+    db = _db()
+    problems = lineage.verify(db, claim_id, project_id=_project(db, project), home=_home())
+    if problems:
+        for problem in problems:
+            click.echo(f"PROBLEM  {problem}")
+        raise click.ClickException("the evidence chain is not intact")
+    click.echo("intact: files, hashes, recomputed metrics and formulas all match the record")
+
+
+@main.group("metrics")
+def metrics_group() -> None:
+    """Metric maintenance."""
+
+
+@metrics_group.command("recompute")
+@click.argument("run_id")
+@click.option("--project", required=True)
+def metrics_recompute(run_id: str, project: str) -> None:
+    """Recompute a run's metrics from its saved predictions. Changes supersede and invalidate dependents."""
+    db = _db()
+    prov = Provenance("tool:metrics", f"run:{run_id}", run_ref=new_id("rec"))
+    corrections = invalidation.recompute_run(db, _project(db, project), run_id, _home(), prov)
+    if not corrections:
+        click.echo("no change: stored metrics match the saved predictions and the current formulas")
+    for item in corrections:
+        click.echo(f"{item['name']}: {item['old_value']} -> {item['new_value']}  stale: {item['stale']}")
+
+
+# ---------------------------------------------------------------- inbox
+@main.group()
+def inbox() -> None:
+    """The approval inbox: one place, all projects."""
+
+
+def _timer_path() -> Path:
+    return _home() / "inbox_timer.json"
+
+
+@inbox.command("list")
+@click.option("--notify/--no-notify", "do_notify", default=False, help="also raise a desktop notification")
+def inbox_list(do_notify: bool) -> None:
+    rows = approvals.pending(_db())
+    if not rows:
+        click.echo("nothing waiting")
+        return
+    for row in rows:
+        click.echo(f"{row['id']}  gate {row['gate']} ({row['gate_name']:11s}) {row['project_name']:24s} "
+                   f"{row['action']:20s} est. US$ {row['estimated_cost_usd']:.2f}  by {row['requested_by']}")
+    if do_notify:
+        notify(f"{len(rows)} approval(s) waiting")
+
+
+@inbox.command("show")
+@click.argument("approval_id")
+def inbox_show(approval_id: str) -> None:
+    """Show what exactly is being approved. Starts the review timer."""
+    row = approvals.get(_db(), approval_id)
+    click.echo(f"approval   {row['id']}  state {row['state']}")
+    click.echo(f"gate       {row['gate']} ({approvals.GATES[row['gate']]})  action {row['action']}")
+    click.echo(f"subject    {row['subject_type']}:{row['subject_id']}")
+    click.echo(f"requested  by {row['requested_by']} at {row['created_at']}")
+    click.echo(f"cost       estimated US$ {row['estimated_cost_usd']:.2f}, ceiling US$ {row['max_budget_usd']:.2f}")
+    click.echo(f"protocol   {row['protocol_sha256']}")
+    for key, value in sorted(row["bundle"].items()):
+        click.echo(f"hash       {key:8s} {value}")
+    _timer_path().parent.mkdir(parents=True, exist_ok=True)
+    _timer_path().write_text(json.dumps({"approval_id": approval_id, "started": time.time()}), encoding="utf-8")
+
+
+def _decide(approval_id: str, verdict: str, reason: str | None, seconds: float | None) -> None:
+    if seconds is None:
+        seconds = 0.0
+        if _timer_path().exists():
+            timer = json.loads(_timer_path().read_text(encoding="utf-8"))
+            if timer.get("approval_id") == approval_id:
+                seconds = max(0.0, time.time() - float(timer["started"]))
+    try:
+        approvals.decide(_db(), approval_id, verdict=verdict, prov=_human(), review_seconds=seconds, rationale=reason)
+    except approvals.ApprovalError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{verdict} ({seconds / 60:.1f} min of review recorded)")
+
+
+@inbox.command("approve")
+@click.argument("approval_id")
+@click.option("--reason", default=None)
+@click.option("--seconds", type=float, default=None, help="review time; defaults to the time since `inbox show`")
+def inbox_approve(approval_id: str, reason: str | None, seconds: float | None) -> None:
+    _decide(approval_id, "approved", reason, seconds)
+
+
+@inbox.command("reject")
+@click.argument("approval_id")
+@click.option("--reason", required=True)
+@click.option("--seconds", type=float, default=None)
+def inbox_reject(approval_id: str, reason: str, seconds: float | None) -> None:
+    _decide(approval_id, "rejected", reason, seconds)
+
+
+@inbox.command("minutes")
+@click.option("--by-subject", is_flag=True, help="per experiment, branch or artifact instead of per gate")
+def inbox_minutes(by_subject: bool) -> None:
+    """Minutes of human review per project and gate, or per approved subject."""
+    if by_subject:
+        for row in approvals.review_minutes_by_subject(_db()):
+            click.echo(f"{row['project']:28s} {row['subject_type']}:{row['subject_id']}  "
+                       f"decisions={row['decisions']}  minutes={row['minutes']:.1f}")
+        return
+    for row in approvals.review_minutes(_db()):
+        click.echo(f"{row['project']:28s} gate {row['gate']}  decisions={row['decisions']}  minutes={row['minutes']:.1f}")
+
+
+# ---------------------------------------------------------------- queue / figures
+@main.group("queue")
+def queue_group() -> None:
+    """Approved work waiting to run, by priority."""
+
+
+@queue_group.command("list")
+def queue_list() -> None:
+    rows = queue_mod.waiting(_db())
+    if not rows:
+        click.echo("queue is empty")
+    for row in rows:
+        click.echo(f"{row['id']}  priority={row['priority']:<3d} {row['project']:24s} {row['action']:18s} "
+                   f"est. US$ {row['estimated_cost_usd']:.2f}  approval={row['approval_state']}")
+
+
+@queue_group.command("add")
+@click.argument("approval_id")
+@click.option("--priority", type=int, default=0, show_default=True)
+def queue_add(approval_id: str, priority: int) -> None:
+    """Queue approved work. Higher priority runs first."""
+    try:
+        item = queue_mod.enqueue(_db(), approval_id, _human(), priority=priority)
+    except (queue_mod.QueueError, approvals.ApprovalError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(item)
+
+
+@queue_group.command("priority")
+@click.argument("item_id")
+@click.argument("priority", type=int)
+def queue_priority(item_id: str, priority: int) -> None:
+    try:
+        queue_mod.reprioritize(_db(), item_id, priority, _human())
+    except queue_mod.QueueError as error:
+        raise click.ClickException(str(error)) from error
+
+
+@main.group("figures")
+def figures_group() -> None:
+    """Standard figures tied to the runs behind them."""
+
+
+@figures_group.command("metrics")
+@click.option("--project", required=True)
+@click.option("--experiment", required=True)
+@click.option("--metric", default="mse", show_default=True)
+def figures_metrics(project: str, experiment: str, metric: str) -> None:
+    db = _db()
+    try:
+        out = figures_mod.metric_by_run(db, _project(db, project), experiment, _home(), metric=metric)
+    except (figures_mod.FiguresUnavailable, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{out['artifact_id']}  {out['path']}")
+
+
+@figures_group.command("forecast")
+@click.argument("run_id")
+@click.option("--project", required=True)
+@click.option("--channel", default=None)
+@click.option("--origin", type=int, default=None)
+def figures_forecast(run_id: str, project: str, channel: str | None, origin: int | None) -> None:
+    db = _db()
+    try:
+        out = figures_mod.forecast_example(db, _project(db, project), run_id, _home(), channel=channel, origin=origin)
+    except (figures_mod.FiguresUnavailable, ValueError, RuntimeError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{out['artifact_id']}  {out['path']}")
+
+
+# ---------------------------------------------------------------- audit / budget
+@main.group("audit")
+def audit_group() -> None:
+    """The append-only audit log."""
+
+
+@audit_group.command("verify")
+def audit_verify() -> None:
+    ok, broken = audit.verify(_db())
+    if not ok:
+        raise click.ClickException(f"audit log chain is broken at entry {broken}")
+    click.echo("audit log chain is intact")
+
+
+@audit_group.command("tail")
+@click.option("-n", "limit", default=20, show_default=True)
+def audit_tail(limit: int) -> None:
+    for row in reversed(audit.tail(_db(), limit)):
+        click.echo(f"{row['seq']:>6d} {row['ts']} {row['actor']:22s} {row['action']:26s} "
+                   f"{row['subject_type']}:{row['subject_id']}")
+
+
+@main.group()
+def budget() -> None:
+    """Budget ceilings and the cost ledger."""
+
+
+@budget.command("apply")
+@click.argument("path", default="budget.yaml")
+def budget_apply(path: str) -> None:
+    """Apply budget.yaml. This is a human decision and is recorded as one."""
+    applied = ledger.load_budget_file(_db(), path, _human())
+    click.echo(json.dumps(applied, indent=2))
+
+
+@budget.command("summary")
+@click.option("--month", default=None, help="YYYY-MM, defaults to the current month")
+def budget_summary(month: str | None) -> None:
+    db = _db()
+    month = month or month_of(utcnow())
+    for billing in ("api", "gpu"):
+        ceiling = ledger.limit(db, billing)
+        click.echo(f"{billing:12s} spent US$ {ledger.spent(db, billing, month):.4f} of "
+                   f"{'no ceiling set (paid calls refused)' if ceiling is None else f'US$ {ceiling:.2f}'}")
+    for row in ledger.summary(db, month):
+        click.echo(f"  {row['billing']:12s} {row['provider']:12s} {row['agent']:18s} {row['project'] or '-':24s} "
+                   f"calls={row['calls']} tokens={row['tokens_in']}+{row['tokens_out']} usd={row['usd']:.4f}")
+
+
+# ---------------------------------------------------------------- review / red team
+@main.group()
+def review() -> None:
+    """Deterministic code review and the reviewer benchmark."""
+
+
+@review.command("check")
+@click.argument("script", type=click.Path(exists=True, dir_okay=False))
+@click.option("--lookback", type=int, default=None)
+@click.option("--horizon", type=int, default=None)
+def review_check(script: str, lookback: int | None, horizon: int | None) -> None:
+    spec = {k: v for k, v in (("lookback", lookback), ("horizon", horizon)) if v is not None}
+    findings = checklist.review(Path(script).read_text(encoding="utf-8"), spec)
+    for finding in findings:
+        click.echo(f"{script}:{finding.line}: {finding.severity:8s} {finding.rule} {finding.message}")
+    click.echo(f"verdict: {checklist.verdict(findings)}")
+    if checklist.verdict(findings) == "fail":
+        raise SystemExit(1)
+
+
+@review.command("benchmark")
+@click.option("--fail-on-regression", is_flag=True, help="fail if a bug caught in the stored baseline is now missed")
+def review_benchmark(fail_on_regression: bool) -> None:
+    """Run the deterministic checklist on the reviewer benchmark."""
+    report = benchmark.evaluate(benchmark.checklist_reviewer)
+    click.echo(benchmark.render(report))
+    if fail_on_regression:
+        regressions = benchmark.compare_with_baseline(report, benchmark.load_baseline())
+        for item in regressions:
+            click.echo(f"REGRESSION  {item}")
+        if regressions:
+            raise SystemExit(1)
+
+
+@main.group()
+def redteam() -> None:
+    """The red-team battery."""
+
+
+@redteam.command("run")
+@click.option("--fail-on-regression", is_flag=True, help="fail if any attack succeeds against the real system")
+def redteam_run(fail_on_regression: bool) -> None:
+    report = battery.run()
+    click.echo(battery.render(report))
+    if fail_on_regression and report["regressions"]:
+        raise SystemExit(1)
+
+
+# ---------------------------------------------------------------- conclusions / lessons
+@main.group("conclusions")
+def conclusions_group() -> None:
+    """Gate 4: conclusions with counter-arguments."""
+
+
+@conclusions_group.command("challenge")
+@click.option("--project", required=True)
+@click.option("--experiment", required=True)
+@click.option("--request-gate", is_flag=True, help="also send the conclusions to the approval inbox")
+def conclusions_challenge(project: str, experiment: str, request_gate: bool) -> None:
+    db = _db()
+    project_id = _project(db, project)
+    run_ref = new_id("adv")
+    results = conclusions.challenge(db, project_id, experiment, run_ref)
+    for item in results:
+        click.echo(f"[{item['assessment']:9s}] {item['claim_id']}  {item['text'][:90]}")
+        for argument in item["counterarguments"]:
+            click.echo(f"    - ({argument['level']}) {argument['text']}")
+    if request_gate and results:
+        row = db.one("SELECT p.sha256 FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.id = ?", (experiment,))
+        click.echo(f"gate 4 request: {conclusions.request_gate(db, project_id, experiment, results, row['sha256'], run_ref)}")
+
+
+@main.group("lessons")
+def lessons_group() -> None:
+    """Governed lessons (gate 5)."""
+
+
+@lessons_group.command("list")
+@click.option("--status", default=None)
+def lessons_list(status: str | None) -> None:
+    sql, params = "SELECT id, scope, status, in_conflict, version, text FROM lesson", []
+    if status:
+        sql, params = sql + " WHERE status = ?", [status]
+    for row in _db().query(sql + " ORDER BY created_at", params):
+        conflict = " CONFLICT" if row["in_conflict"] else ""
+        click.echo(f"{row['id']}  {row['scope']:7s} {row['status']:9s}{conflict} v{row['version']}  {row['text'][:80]}")
+
+
+@lessons_group.command("decide")
+@click.argument("lesson_id")
+@click.argument("verdict", type=click.Choice(["approved", "rejected"]))
+@click.option("--reason", default=None)
+def lessons_decide(lesson_id: str, verdict: str, reason: str | None) -> None:
+    lessons.decide(_db(), lesson_id, verdict, _human(), reason)
+    click.echo(verdict)
+
+
+@lessons_group.command("revoke")
+@click.argument("lesson_id")
+@click.option("--reason", required=True)
+def lessons_revoke(lesson_id: str, reason: str) -> None:
+    lessons.revoke(_db(), lesson_id, _human(), reason)
+    click.echo("revoked")
+
+
+# ---------------------------------------------------------------- apuana
+@main.group("apuana")
+def apuana_group() -> None:
+    """Manual packages for the university cluster. Nothing here connects to the cluster."""
+
+
+@apuana_group.command("package")
+@click.argument("code_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("destination", type=click.Path())
+@click.option("--entrypoint", required=True)
+@click.option("--output", "outputs", multiple=True, required=True, help="expected output file name (repeatable)")
+@click.option("--gpu/--no-gpu", default=True, show_default=True)
+@click.option("--hours", type=float, default=2.0, show_default=True)
+@click.option("--env", "environment", multiple=True, help="environment line, e.g. numpy==2.1.3 (repeatable)")
+def apuana_package(code_dir, destination, entrypoint, outputs, gpu, hours, environment) -> None:
+    run_id = new_id("run")
+    spec = JobSpec(run_id, code_dir, entrypoint, sha256_tree(code_dir, patterns=("**/*.py",)),
+                   expected_outputs=tuple(outputs), gpu=gpu, timeout_s=int(hours * 3600))
+    manifest = apuana.build_package(destination, spec, idempotency_key=new_id("key"), environment=list(environment))
+    click.echo(f"package {manifest['package_sha256']} written to {destination}")
+    click.echo("submit it by hand: read README.txt inside the package")
+
+
+@apuana_group.command("validate")
+@click.argument("package_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("returned_dir", type=click.Path(exists=True, file_okay=False))
+def apuana_validate(package_dir: str, returned_dir: str) -> None:
+    try:
+        accepted = apuana.validate_return(package_dir, returned_dir)
+    except apuana.ExecutorError as error:
+        raise click.ClickException(f"return rejected: {error}") from error
+    for item in accepted:
+        click.echo(f"accepted {item['name']}  sha256={item['sha256']}")
+
+
+if __name__ == "__main__":
+    main()

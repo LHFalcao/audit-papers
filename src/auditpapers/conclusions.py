@@ -1,0 +1,133 @@
+"""Gate 4: conclusions arrive with counter-arguments.
+
+The devil's-advocate profile is deterministic code. For every claim of an
+experiment it looks for reasons to doubt it (few seeds, no gain over the naive
+baseline, no confirmatory test, no ablation, synthetic data, code not tied to
+a commit) and grades the claim as supported, weak or refuted. A conclusion
+cannot be sent for approval without that list attached.
+"""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+
+from . import approvals, audit, store
+from .db import Database
+from .hashing import sha256_json
+from .provenance import Provenance
+
+ACTOR = "tool:advocate"
+
+
+def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -> list[dict]:
+    """Assess every non-stale claim of the experiment. Updates each claim's assessment."""
+    prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=run_ref)
+    analyses = db.query("SELECT kind, result_json FROM analysis WHERE project_id = ? AND experiment_id = ?",
+                        (project_id, experiment_id))
+    confirmatory = [json.loads(a["result_json"]) for a in analyses if a["kind"] == "confirmatory"]
+    results = []
+    for claim in db.query("SELECT id, text FROM claim WHERE project_id = ? AND experiment_id = ? AND stale = 0 "
+                          "ORDER BY created_at", (project_id, experiment_id)):
+        rows = db.query(
+            "SELECT * FROM v_claim_lineage WHERE claim_id = ? AND project_id = ? AND metric_status = 'current'",
+            (claim["id"], project_id),
+        )
+        arguments: list[dict] = []
+        refuted = False
+
+        def add(level: str, text: str) -> None:
+            arguments.append({"level": level, "text": text})
+
+        if not rows:
+            add("refutes", "no current metric supports this claim")
+            refuted = True
+        else:
+            head = rows[0]
+            values = [r["metric_value"] for r in rows]
+            seeds = sorted({r["seed"] for r in rows})
+            if head["dataset_kind"] != "real":
+                add("refutes", "the data is synthetic: the number says nothing about the paper")
+                refuted = True
+            if head["model_role"] == "paper":
+                if len(seeds) < 3:
+                    add("weakens", f"backed by {len(seeds)} seed(s); fewer than three do not show variability")
+                elif np.mean(values) and np.std(values) / abs(np.mean(values)) > 0.02:
+                    add("weakens", f"spread across seeds is {100 * np.std(values) / abs(np.mean(values)):.1f}% of the mean")
+                baseline = db.query(
+                    "SELECT m.value FROM metric m JOIN run r ON r.id = m.run_id JOIN model mo ON mo.id = r.model_id "
+                    "WHERE m.project_id = ? AND r.experiment_id = ? AND mo.role = 'baseline' AND m.name = ? "
+                    "AND m.status = 'current'", (project_id, experiment_id, head["metric_name"]),
+                )
+                if not baseline:
+                    add("weakens", "no naive baseline was run in the same experiment")
+                else:
+                    best_baseline = min(b["value"] for b in baseline)
+                    gain = (best_baseline - float(np.mean(values))) / best_baseline if best_baseline else 0.0
+                    if gain <= 0:
+                        add("refutes", f"does not beat the naive baseline ({np.mean(values):.4f} against {best_baseline:.4f})")
+                        refuted = True
+                    elif gain < 0.05:
+                        add("weakens", f"gain of only {100 * gain:.1f}% over the naive baseline")
+                if not confirmatory:
+                    add("weakens", "no confirmatory statistical analysis is recorded for this experiment")
+                elif not any(c.get("reject_h0") for c in confirmatory):
+                    add("weakens", "the confirmatory test did not reject equal error against the baseline")
+                ablation = db.query(
+                    "SELECT mo.name, m.value FROM metric m JOIN run r ON r.id = m.run_id "
+                    "JOIN model mo ON mo.id = r.model_id WHERE m.project_id = ? AND r.experiment_id = ? "
+                    "AND mo.role = 'ablation' AND m.name = ? AND m.status = 'current'",
+                    (project_id, experiment_id, head["metric_name"]),
+                )
+                if not ablation:
+                    add("weakens", "no ablation was recorded: it is unknown which component accounts for the result")
+                else:
+                    ablated = float(np.mean([a["value"] for a in ablation]))
+                    full = float(np.mean(values))
+                    if ablated <= full * 1.01:
+                        add("weakens", f"the ablation {ablation[0]['name']} reaches {ablated:.4f} against {full:.4f}: "
+                                       "the removed component does not explain the result")
+            if any(r["code_dirty"] for r in rows):
+                add("weakens", "the code is not tied to a clean commit, only to the source-tree hash")
+            if not head["protocol_signed"]:
+                add("weakens", "the protocol was not signed when the experiment ran")
+        assessment = "refuted" if refuted else ("weak" if any(a["level"] == "weakens" for a in arguments) else "supported")
+        with db.tx():
+            db.execute("UPDATE claim SET assessment = ? WHERE id = ?", (assessment, claim["id"]))
+            audit.append(db, actor=ACTOR, action="claim:assessed", subject_type="claim", subject_id=claim["id"],
+                         project_id=project_id, details={"assessment": assessment, "arguments": len(arguments),
+                                                         "run_ref": run_ref})
+            store.insert(db, "observation", {
+                "project_id": project_id, "observed_at": prov.at,
+                "text": f"counter-arguments for {claim['id']} ({assessment}): " + " | ".join(a["text"] for a in arguments),
+            }, prov)
+        results.append({"claim_id": claim["id"], "text": claim["text"], "assessment": assessment,
+                        "counterarguments": arguments})
+    return results
+
+
+def request_gate(
+    db: Database, project_id: str, experiment_id: str, challenges: list[dict], protocol_sha256: str, run_ref: str,
+) -> str:
+    """Send the conclusions to gate 4. Refused when a claim comes without its counter-arguments."""
+    if not challenges:
+        raise ValueError("no conclusions to approve")
+    missing = [c["claim_id"] for c in challenges if "counterarguments" not in c or c.get("assessment") is None]
+    if missing:
+        raise ValueError(f"claims without a counter-argument review: {missing}")
+    evidence = db.query(
+        "SELECT metric_id, metric_value FROM v_claim_lineage WHERE project_id = ? AND experiment_id = ? "
+        "ORDER BY metric_id", (project_id, experiment_id),
+    )
+    prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=run_ref)
+    return approvals.request(
+        db, project_id=project_id, gate=4, action="approve_conclusions", subject_type="experiment",
+        subject_id=experiment_id,
+        bundle={
+            "code": sha256_json([[c["claim_id"], c["text"]] for c in challenges]),
+            "data": sha256_json([[e["metric_id"], e["metric_value"]] for e in evidence]),
+            "config": sha256_json([[c["claim_id"], c["assessment"], c["counterarguments"]] for c in challenges]),
+        },
+        max_budget_usd=0.0, protocol_sha256=protocol_sha256, prov=prov,
+    )

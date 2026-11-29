@@ -1,0 +1,166 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "paper_manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "title",
+    "authors",
+    "venue",
+    "identifier",
+    "pdf",
+    "license",
+    "target_tables",
+    "human_verified"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "authors": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "venue": {
+      "type": "string"
+    },
+    "identifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "arxiv_id",
+        "arxiv_version"
+      ],
+      "properties": {
+        "arxiv_id": {
+          "type": "string"
+        },
+        "arxiv_version": {
+          "type": "string",
+          "pattern": "^v[0-9]+$"
+        },
+        "doi": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "pdf": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "sha256",
+        "open_access"
+      ],
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "open_access": {
+          "type": "boolean"
+        }
+      }
+    },
+    "license": {
+      "type": "string"
+    },
+    "official_code": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "access_in_evaluation_mode"
+      ],
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "access_in_evaluation_mode": {
+          "enum": [
+            "blocked"
+          ]
+        }
+      }
+    },
+    "target_tables": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "table",
+          "page",
+          "cells"
+        ],
+        "properties": {
+          "table": {
+            "type": "string"
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "cells": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cell_id",
+                "model",
+                "metric",
+                "value"
+              ],
+              "properties": {
+                "cell_id": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "metric": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "human_verified": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

@@ -1,0 +1,41 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - run: uv python install ${{ matrix.python }}
+      - run: uv sync --extra dev --python ${{ matrix.python }}
+      # The suite is written with unittest and also runs under pytest. This is the command it was developed with.
+      - run: uv run python -m unittest discover -s tests -t tests
+      # Lint and static analysis: reported, not blocking, until their first clean run is confirmed.
+      - run: uv run ruff check src tests
+        continue-on-error: true
+      - run: uv run bandit -c pyproject.toml -r src -q
+        continue-on-error: true
+      # Red-team battery: the build breaks if any defense regresses.
+      - run: uv run auditpapers redteam run --fail-on-regression
+      # Reviewer benchmark: a bug that the stored baseline caught and is now missed fails the build.
+      # Only the development split is in the repository; the reserved split is kept private.
+      - run: uv run auditpapers review benchmark --fail-on-regression

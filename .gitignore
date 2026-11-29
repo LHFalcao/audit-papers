@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local state: never committed
+.env
+.env.*
+!.env.example
+/var/
+*.sqlite
+*.sqlite3
+
+# Data: fetched from the official source, addressed by hash, never committed
+/data/
+# Paywalled PDFs dropped by hand (CAPES rule): never committed
+/papers_manual/
+# Private research data: never in the public repository
+/private/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

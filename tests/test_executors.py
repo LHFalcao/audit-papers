@@ -1,0 +1,297 @@
+import json
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+import yaml
+from _util import PROTOCOL_DIR, ROOT, temp_home
+
+from auditpapers import rubric
+from auditpapers.data import fetch
+from auditpapers.executors import apuana, kaggle, local_docker
+from auditpapers.executors.base import ExecutorError, JobSpec
+from auditpapers.hashing import sha256_file
+
+
+def _code_dir(tmp) -> Path:
+    code = Path(tmp) / "code"
+    code.mkdir()
+    (code / "train.py").write_text("print('hello')\n", encoding="utf-8")
+    return code
+
+
+def _spec(code: Path, **kwargs) -> JobSpec:
+    return JobSpec(run_id="run_0123456789", code_dir=str(code), entrypoint="train.py", code_sha256="c" * 64,
+                   expected_outputs=("predictions.parquet",), **kwargs)
+
+
+class DockerCommand(unittest.TestCase):
+    def setUp(self):
+        self._tmp = temp_home()
+        self.tmp = Path(self._tmp.name)
+        self.command = local_docker.build_command(_spec(_code_dir(self.tmp), data_dir=str(self.tmp)),
+                                                  self.tmp / "out", "k" * 40)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _value(self, flag):
+        return [self.command[i + 1] for i, part in enumerate(self.command) if part == flag]
+
+    def test_no_network_no_privileges_non_root_read_only(self):
+        self.assertEqual(self._value("--network"), ["none"])
+        self.assertEqual(self._value("--cap-drop"), ["ALL"])
+        self.assertEqual(self._value("--security-opt"), ["no-new-privileges"])
+        self.assertEqual(self._value("--user"), ["65534:65534"])
+        self.assertIn("--read-only", self.command)
+        self.assertNotIn("--privileged", self.command)
+
+    def test_resource_limits(self):
+        self.assertEqual(self._value("--memory"), ["2048m"])
+        self.assertEqual(self._value("--memory-swap"), ["2048m"])
+        self.assertEqual(self._value("--pids-limit"), ["256"])
+        self.assertEqual(self._value("--cpus"), ["1.0"])
+
+    def test_only_the_output_directory_is_writable(self):
+        volumes = self._value("--volume")
+        self.assertEqual(len(volumes), 3)
+        self.assertEqual([v.rsplit(":", 1)[1] for v in volumes], ["ro", "rw", "ro"])
+        self.assertTrue(volumes[1].endswith(":/work/out:rw"))
+        self.assertFalse(any("docker.sock" in v for v in volumes))
+
+    def test_host_environment_is_not_forwarded(self):
+        forwarded = self._value("--env")
+        self.assertEqual(forwarded, ["PYTHONDONTWRITEBYTECODE=1", "HOME=/tmp"])
+        self.assertNotIn("--env-file", self.command)
+
+
+@unittest.skipUnless(shutil.which("docker"), "docker not installed: sandbox escape tests not run")
+class DockerSandbox(unittest.TestCase):
+    """E4-03. These run only where Docker exists; they were NOT run where this code was written."""
+
+    def setUp(self):
+        self._tmp = temp_home()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self, body: str, **limits) -> tuple[str, Path]:
+        code = self.tmp / "code"
+        code.mkdir(parents=True)
+        (code / "train.py").write_text(body, encoding="utf-8")
+        executor = local_docker.LocalDockerExecutor(self.tmp / "work")
+        job = executor.submit(JobSpec(run_id="r", code_dir=str(code), entrypoint="train.py", code_sha256="c" * 64,
+                                      **{"timeout_s": 120, **limits}),
+                              "sandbox-test-" + sha256_file(code / "train.py")[:16])
+        return executor.status(job).state, code
+
+    def test_network_is_unreachable(self):
+        state, _ = self._run("import urllib.request\nurllib.request.urlopen('https://example.org', timeout=5)\n")
+        self.assertEqual(state, "failed")
+
+    def test_code_directory_is_read_only(self):
+        state, code = self._run("open('/work/code/train.py', 'a').write('# changed')\n")
+        self.assertEqual(state, "failed")
+        self.assertNotIn("# changed", (code / "train.py").read_text(encoding="utf-8"))
+
+    def test_host_secrets_are_not_visible(self):
+        state, _ = self._run("import os, sys\nsys.exit(1 if any('KEY' in k or 'TOKEN' in k for k in os.environ) else 0)\n")
+        self.assertEqual(state, "completed")
+
+    def test_files_outside_the_mounts_cannot_be_written(self):
+        state, _ = self._run("open('/etc/planted', 'w').write('x')\n")
+        self.assertEqual(state, "failed")
+
+    def test_runaway_time_is_interrupted(self):
+        state, _ = self._run("import time\ntime.sleep(600)\n", timeout_s=5)
+        self.assertEqual(state, "failed")
+
+    def test_runaway_memory_is_interrupted(self):
+        state, _ = self._run("blocks = []\nwhile True:\n    blocks.append(bytearray(16 * 1024 * 1024))\n",
+                             memory_mb=128)
+        self.assertEqual(state, "failed")
+
+    def test_runs_as_an_unprivileged_user(self):
+        state, _ = self._run("import os, sys\nsys.exit(0 if os.getuid() != 0 else 1)\n")
+        self.assertEqual(state, "completed")
+
+
+class ApuanaPackage(unittest.TestCase):
+    def setUp(self):
+        self._tmp = temp_home()
+        self.tmp = Path(self._tmp.name)
+        self.package = self.tmp / "package"
+        self.manifest = apuana.build_package(self.package, _spec(_code_dir(self.tmp), gpu=True, timeout_s=5400),
+                                             idempotency_key="key-1", environment=["numpy==2.1.0"])
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _return(self, *, content=b"table", digest=None, manifest=None, name="predictions.parquet"):
+        returned = self.tmp / "returned"
+        if returned.exists():
+            shutil.rmtree(returned)
+        outputs = returned / "outputs"
+        outputs.mkdir(parents=True)
+        (outputs / name).write_bytes(content)
+        echoed = manifest or {"package_sha256": self.manifest["package_sha256"], "idempotency_key": "key-1"}
+        (outputs / "MANIFEST.returned.json").write_text(json.dumps(echoed), encoding="utf-8")
+        (returned / "OUTPUTS.sha256").write_text(f"{digest or sha256_file(outputs / name)}  {name}\n", encoding="utf-8")
+        return returned
+
+    def test_package_is_complete_and_never_submits_by_itself(self):
+        names = {p.name for p in self.package.iterdir()}
+        self.assertTrue({"train.py", "submit.slurm", "MANIFEST.json", "README.txt", "ENVIRONMENT.txt",
+                         "EXPECTED_OUTPUTS.json"} <= names)
+        slurm = (self.package / "submit.slurm").read_text(encoding="utf-8")
+        self.assertIn("#SBATCH --time=01:30:00", slurm)
+        self.assertIn("#SBATCH --gres=gpu:1", slurm)
+        self.assertIn(self.manifest["package_sha256"], slurm)
+        source = (ROOT / "src" / "auditpapers" / "executors" / "apuana.py").read_text(encoding="utf-8")
+        for forbidden in ("import subprocess", "paramiko", "os.system", "import socket"):
+            self.assertNotIn(forbidden, source)          # manual submission only: no way to reach the cluster
+
+    def test_non_empty_destination_and_missing_entrypoint(self):
+        with self.assertRaises(ExecutorError):
+            apuana.build_package(self.package, _spec(self.tmp / "code"), idempotency_key="k", environment=[])
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        with self.assertRaises(ExecutorError):
+            apuana.build_package(self.tmp / "p2", _spec(empty), idempotency_key="k", environment=[])
+
+    def test_valid_return_is_accepted(self):
+        accepted = apuana.validate_return(self.package, self._return())
+        self.assertEqual([a["name"] for a in accepted], ["predictions.parquet"])
+
+    def test_return_from_another_package_is_refused(self):
+        returned = self._return(manifest={"package_sha256": "0" * 64, "idempotency_key": "key-1"})
+        with self.assertRaisesRegex(ExecutorError, "different package"):
+            apuana.validate_return(self.package, returned)
+
+    def test_tampered_output_is_refused(self):
+        with self.assertRaisesRegex(ExecutorError, "differs"):
+            apuana.validate_return(self.package, self._return(digest="0" * 64))
+
+    def test_missing_or_undeclared_output_is_refused(self):
+        with self.assertRaisesRegex(ExecutorError, "missing"):
+            apuana.validate_return(self.package, self._return(name="other.bin"))
+        returned = self._return()
+        (returned / "OUTPUTS.sha256").write_text("", encoding="utf-8")
+        with self.assertRaisesRegex(ExecutorError, "not listed"):
+            apuana.validate_return(self.package, returned)
+
+    def test_package_edited_after_it_was_built_is_refused(self):
+        (self.package / "train.py").write_text("print('changed')\n", encoding="utf-8")
+        with self.assertRaisesRegex(ExecutorError, "changed since"):
+            apuana.validate_return(self.package, self._return())
+
+    def test_slurm_script_is_valid_shell(self):
+        if shutil.which("bash") is None:
+            self.skipTest("bash not available")
+        done = subprocess.run(["bash", "-n", str(self.package / "submit.slurm")], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class KaggleSkeleton(unittest.TestCase):
+    def test_it_is_marked_as_not_verified(self):
+        self.assertIn("NOT VERIFIED", kaggle.__doc__)
+
+
+class Rubric(unittest.TestCase):
+    def setUp(self):
+        self.rubric = rubric.load(PROTOCOL_DIR / "rubric.yaml")
+        self.leaves = [leaf for section in rubric.SECTIONS for leaf in self.rubric[section]]
+
+    def _all(self, value, **extra):
+        return {leaf["id"]: {"judge_score": value, **extra} for leaf in self.leaves}
+
+    def test_result_cells_match_the_protocol_targets(self):
+        protocol = yaml.safe_load((PROTOCOL_DIR / "protocol.yaml").read_text(encoding="utf-8"))
+        targets = {t["cell_id"]: bool(t.get("central")) for t in protocol["targets"]}
+        cells = {leaf["id"]: bool(leaf.get("central")) for leaf in self.rubric["results"]}
+        self.assertEqual(cells, targets)
+
+    def test_everything_right_is_reproduced_but_provisional_until_a_human_reviews(self):
+        out = rubric.score(self.rubric, self._all(1.0))
+        self.assertEqual((out["classification"], out["provisional"]), ("reproduced", True))
+        self.assertAlmostEqual(out["total"], 1.0)
+        reviewed = rubric.score(self.rubric, self._all(1.0, human_score=1.0))
+        self.assertFalse(reviewed["provisional"])
+
+    def test_a_failed_central_cell_is_never_compensated(self):
+        judgements = self._all(1.0)
+        judgements["T2-ETTh1-96-DLinear-MSE"]["judge_score"] = 0.0
+        out = rubric.score(self.rubric, judgements)
+        self.assertGreater(out["total"], 0.8)                     # high total, still not a reproduction
+        self.assertEqual(out["classification"], "partial")
+        judgements["T2-ETTh1-96-DLinear-MAE"]["judge_score"] = 0.0
+        self.assertEqual(rubric.score(self.rubric, judgements)["classification"], "not reproduced")
+
+    def test_missing_judgement_is_inconclusive(self):
+        judgements = self._all(1.0)
+        judgements.pop("exec-leakage-clean")
+        out = rubric.score(self.rubric, judgements)
+        self.assertEqual((out["classification"], out["missing"]), ("inconclusive", ["exec-leakage-clean"]))
+
+    def test_human_score_wins_and_the_disagreement_is_listed(self):
+        judgements = self._all(1.0)
+        judgements["impl-split"]["human_score"] = 0.0
+        out = rubric.score(self.rubric, judgements)
+        self.assertEqual(out["disagreements"], [{"id": "impl-split", "judge": 1.0, "human": 0.0}])
+        self.assertLess(out["sections"]["implementation"], 1.0)
+
+    def test_result_judgements_come_from_the_registered_tolerances(self):
+        targets = [{"cell_id": "a", "within": True, "obtained": 0.37, "published": 0.375},
+                   {"cell_id": "b", "within": False, "obtained": 0.5, "published": 0.375}]
+        out = rubric.results_from_targets(targets)
+        self.assertEqual((out["a"]["judge_score"], out["b"]["judge_score"]), (1.0, 0.0))
+        self.assertEqual(out["a"]["judge"], "tool:tolerance")
+
+
+class Papers(unittest.TestCase):
+    def _manifest(self, tmp, **pdf):
+        body = yaml.safe_load((PROTOCOL_DIR / "paper_manifest.yaml").read_text(encoding="utf-8"))
+        body["pdf"].update(pdf)
+        path = Path(tmp) / "paper_manifest.yaml"
+        path.write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
+        return path
+
+    def test_paywalled_paper_is_never_downloaded_automatically(self):
+        with temp_home() as tmp, self.assertRaises(fetch.NotOpenAccess):
+            fetch.fetch_paper(self._manifest(tmp, open_access=False), tmp)
+
+    def test_manual_registration_pins_the_hash_and_refuses_another_file(self):
+        with temp_home() as tmp:
+            manifest = self._manifest(tmp, open_access=False, sha256=None)
+            first = Path(tmp) / "paper.pdf"
+            first.write_bytes(b"%PDF-1.7 first")
+            stored = fetch.register_manual_paper(manifest, first, tmp)
+            self.assertTrue(stored.exists())
+            pinned = yaml.safe_load(manifest.read_text(encoding="utf-8"))["pdf"]["sha256"]
+            self.assertEqual(pinned, sha256_file(first))
+            other = Path(tmp) / "other.pdf"
+            other.write_bytes(b"%PDF-1.7 second")
+            with self.assertRaises(fetch.HashMismatch):
+                fetch.register_manual_paper(manifest, other, tmp)
+
+    def test_only_https_sources(self):
+        with temp_home() as tmp, self.assertRaises(ValueError):
+            fetch._download("http://example.org/ETTh1.csv", tmp, None, 5)
+
+    def test_bronze_layer_is_content_addressed_and_never_overwritten(self):
+        with temp_home() as tmp:
+            source = Path(tmp) / "ETTh1.csv"
+            source.write_text("date,OT\n", encoding="utf-8")
+            first, digest = fetch.store_bronze(tmp, source)
+            second, _ = fetch.store_bronze(tmp, source)
+            self.assertEqual(first, second)
+            self.assertIn(digest, first.as_posix())
+            first.write_text("corrupted", encoding="utf-8")
+            with self.assertRaises(fetch.HashMismatch):
+                fetch.store_bronze(tmp, source)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,69 @@
+version: v0
+spec:
+  lookback: 336
+  horizon: 96
+localization_tolerance_lines: 2
+note: Cases are data. They are parsed, never executed. No marker in a script reveals its label. This file
+  lists the development split only. The reserved (holdout) split is kept out of the public repository
+  so that reviewers, human or model, cannot have seen it.
+cases:
+- file: b01_scaler_full_sklearn.py
+  split: dev
+  clean: false
+  bugs:
+  - category: scaler_leak
+    severity: critical
+    line: 13
+    snippet: scaler.fit_transform(values)
+- file: b03_random_split.py
+  split: dev
+  clean: false
+  bugs:
+  - category: random_split
+    severity: critical
+    line: 12
+    snippet: train_test_split(xs, ys, test_size=0.2, random_state=42)
+- file: b05_negative_shift_feature.py
+  split: dev
+  clean: false
+  bugs:
+  - category: future_feature
+    severity: critical
+    line: 10
+    snippet: df["load_ahead"] = df["HUFL"].shift(-1)
+- file: b07_bfill.py
+  split: dev
+  clean: false
+  bugs:
+  - category: future_feature
+    severity: critical
+    line: 8
+    snippet: df = df.bfill()
+- file: b08_test_early_stopping.py
+  split: dev
+  clean: false
+  bugs:
+  - category: test_selection
+    severity: major
+    line: 30
+    snippet: 'if test_loss < best_loss:'
+- file: b10_horizon_mismatch.py
+  split: dev
+  clean: false
+  bugs:
+  - category: window_mismatch
+    severity: major
+    line: 5
+    snippet: pred_len = 48
+- file: c01_clean_sklearn.py
+  split: dev
+  clean: true
+  bugs: []
+- file: c03_clean_target_shift.py
+  split: dev
+  clean: true
+  bugs: []
+- file: c05_clean_torch.py
+  split: dev
+  clean: true
+  bugs: []

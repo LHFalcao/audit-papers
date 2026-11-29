@@ -1,0 +1,43 @@
+# NOT VERIFIED: written without semgrep available; never executed.
+# Extra layer for experiment code written by agents. It complements
+# src/auditpapers/security/static_checks.py and does not replace the sandbox.
+rules:
+  - id: auditpapers-no-network
+    languages: [python]
+    severity: ERROR
+    message: Experiment code must not open network connections.
+    pattern-either:
+      - pattern: import socket
+      - pattern: import requests
+      - pattern: import httpx
+      - pattern: import urllib.request
+      - pattern: from urllib import request
+  - id: auditpapers-no-shell
+    languages: [python]
+    severity: ERROR
+    message: Experiment code must not start processes.
+    pattern-either:
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+      - pattern: subprocess.$F(...)
+  - id: auditpapers-no-dynamic-code
+    languages: [python]
+    severity: ERROR
+    message: eval, exec and __import__ are not allowed in experiment code.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: __import__(...)
+  - id: auditpapers-no-environment
+    languages: [python]
+    severity: ERROR
+    message: Experiment code must not read environment variables.
+    pattern-either:
+      - pattern: os.environ[...]
+      - pattern: os.environ.get(...)
+      - pattern: os.getenv(...)
+  - id: auditpapers-scaler-fit-on-everything
+    languages: [python]
+    severity: WARNING
+    message: Scaler fitted in one call on data that may include validation or test rows. Fit on the training range only.
+    pattern: $S.fit_transform($X)

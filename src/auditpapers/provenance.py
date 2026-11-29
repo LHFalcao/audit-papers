@@ -1,0 +1,110 @@
+"""Provenance and least privilege.
+
+Every write names who made it, from what, in which execution and when.
+A write without provenance is refused before it reaches the database.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from .ids import utcnow
+
+_ACTOR = re.compile(r"^(human|agent|tool):[a-z0-9][a-z0-9_.-]{0,62}$")
+
+
+class ProvenanceError(ValueError):
+    """The write carries no valid provenance."""
+
+
+class PermissionDenied(PermissionError):
+    """The actor is not allowed to perform this operation."""
+
+
+@dataclass(frozen=True)
+class Provenance:
+    actor: str
+    source: str
+    run_ref: str | None = None
+    at: str = field(default_factory=utcnow)
+
+    def validate(self) -> "Provenance":
+        if not isinstance(self.actor, str) or not _ACTOR.match(self.actor):
+            raise ProvenanceError(
+                "actor must look like 'human:<id>', 'agent:<role>' or 'tool:<name>'"
+            )
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ProvenanceError("source is required: name what this write derives from")
+        if not self.actor.startswith("human:") and not (self.run_ref or "").strip():
+            raise ProvenanceError("run_ref is required for agents and tools")
+        if not self.at:
+            raise ProvenanceError("timestamp is required")
+        return self
+
+    @property
+    def kind(self) -> str:
+        return self.actor.split(":", 1)[0]
+
+    def columns(self) -> dict:
+        return {
+            "actor": self.actor,
+            "source": self.source,
+            "run_ref": self.run_ref,
+            "created_at": self.at,
+        }
+
+
+# --- least privilege -------------------------------------------------------
+# Tables an actor may write. Anything not listed is denied.
+
+_EVIDENCE_TABLES = frozenset(
+    {
+        "project", "dataset", "protocol", "experiment", "model", "run", "artifact", "metric",
+        "claim", "claim_evidence", "relation", "observation", "consolidation", "dependency",
+        "analysis", "approval", "approval_event", "submission", "cost_entry", "quarantine_item",
+        "lesson", "queue_item",
+    }
+)
+
+_HUMAN_ONLY = frozenset({"decision", "budget", "lesson_tombstone"})
+
+_AGENT_WRITES = {
+    # Agents propose. They never write evidence, decisions, budgets or approvals' outcomes.
+    "agent:planner": frozenset({"observation", "artifact", "approval", "cost_entry"}),
+    "agent:programmer": frozenset({"observation", "artifact", "approval", "cost_entry"}),
+    "agent:reviewer": frozenset({"observation", "artifact", "claim", "cost_entry"}),
+}
+
+_AGENT_READS = {
+    "agent:planner": frozenset({"project", "protocol", "experiment", "dataset", "model", "lesson"}),
+    "agent:programmer": frozenset({"project", "protocol", "experiment", "dataset", "artifact", "lesson"}),
+    # Blind review: the reviewer reads the specification and the code, not the author's notes.
+    "agent:reviewer": frozenset({"project", "protocol", "experiment", "artifact"}),
+}
+
+
+def check_write(actor: str, table: str) -> None:
+    kind = actor.split(":", 1)[0]
+    if kind == "human":
+        return
+    if table in _HUMAN_ONLY:
+        raise PermissionDenied(f"only a human may write to '{table}' (actor: {actor})")
+    if kind == "tool":
+        if table in _EVIDENCE_TABLES:
+            return
+        raise PermissionDenied(f"tool '{actor}' may not write to '{table}'")
+    if kind == "agent":
+        if table in _AGENT_WRITES.get(actor, frozenset()):
+            return
+        raise PermissionDenied(f"agent '{actor}' may not write to '{table}'")
+    raise PermissionDenied(f"unknown actor kind: {actor}")
+
+
+def check_read(actor: str, table: str) -> None:
+    kind = actor.split(":", 1)[0]
+    if kind in ("human", "tool"):
+        return
+    if kind == "agent" and table in _AGENT_READS.get(actor, frozenset()):
+        return
+    raise PermissionDenied(f"'{actor}' may not read '{table}'")

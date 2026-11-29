@@ -1,0 +1,27 @@
+"""Build the long-format prediction table saved for every run."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+
+def predictions_frame(
+    run_id: str, model: str, origins: np.ndarray, y_true: np.ndarray, y_pred: np.ndarray, channels: list[str]
+) -> pd.DataFrame:
+    """One row per (forecast origin, horizon step, channel)."""
+    n, horizon, n_channels = y_true.shape
+    if y_pred.shape != y_true.shape or len(origins) != n or len(channels) != n_channels:
+        raise ValueError("inconsistent shapes for the prediction table")
+    return pd.DataFrame(
+        {
+            "run_id": run_id,
+            "model": model,
+            "window_id": np.repeat(np.arange(n, dtype=np.int64), horizon * n_channels),
+            "t0": np.repeat(np.asarray(origins, dtype=np.int64), horizon * n_channels),
+            "step": np.tile(np.repeat(np.arange(1, horizon + 1, dtype=np.int64), n_channels), n),
+            "channel": np.tile(np.asarray(channels, dtype=object), n * horizon),
+            "y_true": y_true.reshape(-1).astype(np.float64),
+            "y_pred": y_pred.reshape(-1).astype(np.float64),
+        }
+    )

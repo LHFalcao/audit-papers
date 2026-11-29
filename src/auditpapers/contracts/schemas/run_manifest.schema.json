@@ -1,0 +1,110 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "run_manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "model",
+    "seed",
+    "config",
+    "config_sha256",
+    "dataset_sha256",
+    "protocol_sha256",
+    "code",
+    "environment",
+    "scaler",
+    "split",
+    "predictions",
+    "leak_variant"
+  ],
+  "properties": {
+    "run_id": {
+      "type": "string"
+    },
+    "model": {
+      "type": "string"
+    },
+    "seed": {
+      "type": "integer"
+    },
+    "config": {
+      "type": "object"
+    },
+    "config_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "dataset_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "protocol_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "code": {
+      "type": "object",
+      "required": [
+        "commit",
+        "tree_sha256",
+        "dirty"
+      ],
+      "properties": {
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tree_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "dirty": {
+          "type": "boolean"
+        }
+      }
+    },
+    "environment": {
+      "type": "object"
+    },
+    "scaler": {
+      "type": "object",
+      "required": [
+        "mean",
+        "std",
+        "fit_range"
+      ]
+    },
+    "split": {
+      "type": "object",
+      "required": [
+        "train",
+        "val",
+        "test"
+      ]
+    },
+    "predictions": {
+      "type": "object",
+      "required": [
+        "uri",
+        "sha256",
+        "format",
+        "rows"
+      ]
+    },
+    "training": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "leak_variant": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

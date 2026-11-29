@@ -1,0 +1,56 @@
+# NOT VERIFIED: written without Docker available; never started.
+# Only PostgreSQL is needed by the code today. MinIO, MLflow and Phoenix are declared
+# under the "later" profile because nothing in the repository talks to them yet.
+#
+#   docker compose up -d postgres
+#   docker compose --profile later up -d
+#
+# Passwords come from .env (git-ignored). There are no defaults on purpose.
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: auditpapers
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: auditpapers
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auditpapers"]
+      interval: 5s
+      retries: 10
+
+  minio:
+    profiles: ["later"]
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - miniodata:/data
+
+  mlflow:
+    profiles: ["later"]
+    image: ghcr.io/mlflow/mlflow
+    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --artifacts-destination /mlflow/artifacts
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - mlflowdata:/mlflow
+
+  phoenix:
+    profiles: ["later"]
+    image: arizephoenix/phoenix
+    ports:
+      - "127.0.0.1:6006:6006"
+
+volumes:
+  pgdata:
+  miniodata:
+  mlflowdata:

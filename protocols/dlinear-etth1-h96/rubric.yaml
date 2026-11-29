@@ -1,0 +1,26 @@
+# Reproduction rubric for the pilot. Written before running (E6-01).
+# Section weights are a local choice. Central cells are never compensated.
+id: dlinear-etth1-h96
+weights: {implementation: 0.4, execution: 0.2, results: 0.4}
+
+implementation:
+  - {id: impl-decomposition, weight: 2, description: "Input split into a moving-average trend (kernel 25, edge replication) and a remainder"}
+  - {id: impl-two-linear-layers, weight: 2, description: "One linear layer per component, 336 to 96, outputs summed"}
+  - {id: impl-shared-channels, weight: 1, description: "Same weights for the seven series"}
+  - {id: impl-split, weight: 2, description: "Chronological 8640 / 2880 / 2880 split; validation and test windows may start in earlier rows"}
+  - {id: impl-train-only-scaling, weight: 2, description: "Standardization fitted on the training rows only"}
+  - {id: impl-training-loop, weight: 1, description: "Adam, learning rate 0.005 halved each epoch, batch 32, MSE, early stopping with patience 3"}
+  - {id: impl-repeat-baseline, weight: 1, description: "Repeat baseline: last observed value across the horizon"}
+
+execution:
+  - {id: exec-runs-complete, weight: 2, description: "Baseline and every seed ran to completion from one command"}
+  - {id: exec-predictions-saved, weight: 2, description: "Predictions saved with a run id and validated against their contract"}
+  - {id: exec-metrics-recomputed, weight: 2, description: "Metrics recomputed from the saved predictions by tested code"}
+  - {id: exec-leakage-clean, weight: 2, description: "Temporal-leakage detector ran and found nothing"}
+  - {id: exec-lineage-intact, weight: 1, description: "Every claim re-verifies against files, formula, configuration, dataset hash and code"}
+
+results:
+  - {id: T2-ETTh1-96-DLinear-MSE, weight: 3, central: true, description: "DLinear MSE within tolerance (mean over seeds)"}
+  - {id: T2-ETTh1-96-DLinear-MAE, weight: 3, central: true, description: "DLinear MAE within tolerance (mean over seeds)"}
+  - {id: T2-ETTh1-96-Repeat-MSE, weight: 1, description: "Repeat MSE within tolerance"}
+  - {id: T2-ETTh1-96-Repeat-MAE, weight: 1, description: "Repeat MAE within tolerance"}
