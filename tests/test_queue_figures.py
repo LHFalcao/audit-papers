@@ -34,6 +34,15 @@ class Queue(unittest.TestCase):
             queue.enqueue(self.db, ok, agent("agent:planner"), priority=99)
         self.assertEqual(queue.enqueue(self.db, ok, HUMAN), queue.enqueue(self.db, ok, HUMAN))
 
+    def test_stale_candidate_is_not_handed_out_twice(self):
+        from unittest.mock import patch
+
+        queue.enqueue(self.db, approved(self.db, self.alpha, config="1"), HUMAN)
+        candidates = queue.waiting(self.db)
+        self.assertIsNotNone(queue.next_item(self.db, RUNNER))
+        with patch.object(queue, "waiting", return_value=candidates):
+            self.assertIsNone(queue.next_item(self.db, RUNNER))
+
     def test_higher_priority_first_then_oldest(self):
         a = queue.enqueue(self.db, approved(self.db, self.alpha, config="1"), HUMAN, priority=0)
         b = queue.enqueue(self.db, approved(self.db, self.alpha, config="2"), HUMAN, priority=5)
