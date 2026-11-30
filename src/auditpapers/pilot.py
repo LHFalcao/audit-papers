@@ -379,8 +379,9 @@ def run_pilot(
                 if entry["comparable"]:
                     where = "within" if entry["within"] else "outside"
                     text += (
-                        f"Published: {entry['published']}. Tolerance: ±{entry['tolerance']['value']} "
-                        f"({entry['tolerance']['kind']}). Result {where} the tolerance."
+                        f"Published: {entry['published']}. Tolerance: "
+                        f"{metrics.describe_tolerance(entry['published'], entry['tolerance'])}. "
+                        f"Result {where} the tolerance."
                     )
                 elif baseline_failed:
                     text += "Repeat missed its registered tolerance; this target cannot be interpreted."

@@ -149,6 +149,32 @@ class ScientificDecision(unittest.TestCase):
         self.assertTrue(pilot.metrics.within_tolerance(0.385, 0.375, tolerance))
         self.assertFalse(pilot.metrics.within_tolerance(math.nextafter(0.385, math.inf), 0.375, tolerance))
 
+    def test_relative_tolerance_is_a_share_of_the_published_value(self):
+        import math
+        four_percent = {"kind": "relative", "value": 0.04}
+        within = pilot.metrics.within_tolerance
+        self.assertTrue(within(0.390, 0.375, four_percent))          # 0.375 * 1.04, on the boundary
+        self.assertTrue(within(0.360, 0.375, four_percent))          # 0.375 * 0.96, on the boundary
+        self.assertFalse(within(math.nextafter(0.390, math.inf), 0.375, four_percent))
+        self.assertFalse(within(math.nextafter(0.360, -math.inf), 0.375, four_percent))
+        self.assertTrue(within(0.41496, 0.399, four_percent))
+        self.assertFalse(within(0.41497, 0.399, four_percent))
+
+    def test_tolerance_is_described_with_the_interval_it_accepts(self):
+        describe = pilot.metrics.describe_tolerance
+        self.assertEqual(describe(0.375, {"kind": "relative", "value": 0.04}), "±4% (0.36 to 0.39)")
+        self.assertEqual(describe(0.399, {"kind": "relative", "value": 0.04}), "±4% (0.38304 to 0.41496)")
+        self.assertEqual(describe(1.295, {"kind": "absolute", "value": 0.005}), "±0.005 (1.29 to 1.3)")
+
+    def test_registered_tolerances_are_the_ones_the_owner_set(self):
+        import yaml
+        body = yaml.safe_load((PROTOCOL_DIR / "protocol.yaml").read_text(encoding="utf-8"))
+        tolerances = {t["cell_id"]: t["tolerance"] for t in body["targets"]}
+        for cell in ("T2-ETTh1-96-DLinear-MSE", "T2-ETTh1-96-DLinear-MAE"):
+            self.assertEqual(tolerances[cell], {"kind": "relative", "value": 0.04})
+        for cell in ("T2-ETTh1-96-Repeat-MSE", "T2-ETTh1-96-Repeat-MAE"):
+            self.assertEqual(tolerances[cell], {"kind": "absolute", "value": 0.005})
+
     def test_failed_repeat_or_failed_integrity_prevents_reproduction(self):
         from types import SimpleNamespace
 

@@ -36,6 +36,7 @@ from .db import connect, database_url
 from .executors import apuana
 from .executors.base import JobSpec
 from .hashing import sha256_tree
+from .metrics import describe_tolerance
 from .ids import month_of, new_id, utcnow
 from .notify import notify
 from .provenance import Provenance
@@ -109,7 +110,8 @@ def protocol_show(directory: str) -> None:
     click.echo(f"signed   {'yes, by ' + str(proto.signed_by) if proto.signed else 'NO (draft)'}")
     click.echo(f"task     lookback {proto.lookback}, horizon {proto.horizon}, split {proto.split.to_dict()}")
     for target in proto.body["targets"]:
-        click.echo(f"target   {target['cell_id']}: {target['published']} ± {target['tolerance']['value']}"
+        click.echo(f"target   {target['cell_id']}: {target['published']} "
+                   f"{describe_tolerance(target['published'], target['tolerance'])}"
                    f"{' (central)' if target['central'] else ''}")
 
 

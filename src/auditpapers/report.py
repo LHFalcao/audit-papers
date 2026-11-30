@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .metrics import describe_tolerance
+
 _CLASS_TEXT = {
     "reproduced": "every central cell fell within the pre-registered tolerance.",
     "partial": "some of the central cells fell within the pre-registered tolerance.",
@@ -35,9 +37,7 @@ def pilot_report(outcome, protocol: dict, dataset_name: str, lookback: int, hori
         "|---|---:|---:|---:|---:|---:|:---:|---|",
     ]
     for t in outcome.targets:
-        tolerance = f"±{t['tolerance']['value']}"
-        if t["tolerance"]["kind"] == "relative":
-            tolerance += " (rel.)"
+        tolerance = describe_tolerance(t["published"], t["tolerance"])
         central = " (central)" if t["central"] else ""
         lines.append(
             f"| {t['cell_id']}{central} | {_fmt(t['published'])} | {_fmt(t['obtained'])} | "

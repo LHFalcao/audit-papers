@@ -121,6 +121,25 @@ def within_tolerance(obtained: float, published: float, tolerance: dict) -> bool
     return abs(Decimal(str(obtained)) - target) <= limit
 
 
+def tolerance_bounds(published: float, tolerance: dict) -> tuple[Decimal, Decimal]:
+    """The inclusive decimal interval that `within_tolerance` accepts."""
+    target = Decimal(str(published))
+    limit = Decimal(str(tolerance["value"]))
+    if tolerance["kind"] == "relative":
+        limit *= abs(target)
+    return target - limit, target + limit
+
+
+def describe_tolerance(published: float, tolerance: dict) -> str:
+    """Human-readable tolerance with the interval it accepts, e.g. '±4% (0.36 to 0.39)'."""
+    low, high = tolerance_bounds(published, tolerance)
+    if tolerance["kind"] == "relative":
+        size = f"±{(Decimal(str(tolerance['value'])) * 100).normalize():f}%"
+    else:
+        size = f"±{tolerance['value']}"
+    return f"{size} ({low.normalize():f} to {high.normalize():f})"
+
+
 def origin_losses(frame: pd.DataFrame, loss: str = "squared_error") -> pd.Series:
     """One loss per forecast origin (mean over horizon steps and channels), ordered by origin."""
     actual, forecast = _check(frame["y_true"], frame["y_pred"])

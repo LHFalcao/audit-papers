@@ -53,13 +53,14 @@ took from prior knowledge of the public code.
 runs; its five-run experiment is about shuffling. A single seed, or a different rule, is
 also defensible. The report shows the minimum and maximum across seeds either way.
 
-**d. The tolerances.** ±0.010 on DLinear (the two central cells) and ±0.005 on Repeat,
-both absolute, both proposed by the assistant. Repeat is deterministic, so its tolerance
-only has to absorb differences in the evaluation windows. If Repeat misses, the verdict
-is `inconclusive`, whatever DLinear does.
+**d. The tolerances. Decided on 2026-11-30 (ADR-011).** 4% of the published value on
+DLinear, the two central cells: MSE 0.360 to 0.390 and MAE 0.38304 to 0.41496. ±0.005 in
+absolute terms on Repeat, which is deterministic, so its tolerance only has to absorb
+differences in the evaluation windows. If Repeat misses, the verdict is `inconclusive`,
+whatever DLinear does.
 
-To change b, c or d, edit `protocols/dlinear-etth1-h96/protocol.yaml` (and `spec.md` to
-match) before signing.
+To change b or c, or to revise d, edit `protocols/dlinear-etth1-h96/protocol.yaml` (and
+`spec.md` to match) before signing.
 
 ## 2. Read and sign the protocol
 

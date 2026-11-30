@@ -57,9 +57,14 @@ best epoch restored.
 MSE and MAE over every element (window, step and series) of the test predictions, on the
 standardized scale. Metrics are recomputed from the saved predictions by tested code.
 
-Five seeds for DLinear. The goal is the mean over seeds within the tolerance: ±0.010 for
-DLinear and ±0.005 for Repeat. The tolerances were proposed by the assistant and are one
-of the things to confirm.
+Five seeds for DLinear. The goal is the mean over seeds within the tolerance.
+
+For DLinear the tolerance is 4% of the published value, set by the project owner: MSE
+between 0.360 and 0.390, MAE between 0.38304 and 0.41496, limits included. For Repeat it
+is ±0.005 in absolute terms (1.290 to 1.300 and 0.708 to 0.718). Repeat has no training
+and no randomness, so its tolerance only absorbs differences in how the test windows are
+counted; a larger miss means the data handling differs from the paper's, and then the
+DLinear numbers cannot be interpreted.
 
 ## Confirmatory analysis
 

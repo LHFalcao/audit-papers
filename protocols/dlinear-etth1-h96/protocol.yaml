@@ -56,14 +56,14 @@ targets:
     model: DLinear
     metric: mse
     published: 0.375
-    tolerance: {kind: absolute, value: 0.010}
+    tolerance: {kind: relative, value: 0.04}     # 4% of the published value, set by the owner
     central: true
     aggregate: mean_over_seeds
   - cell_id: T2-ETTh1-96-DLinear-MAE
     model: DLinear
     metric: mae
     published: 0.399
-    tolerance: {kind: absolute, value: 0.010}
+    tolerance: {kind: relative, value: 0.04}     # 4% of the published value, set by the owner
     central: true
     aggregate: mean_over_seeds
   - cell_id: T2-ETTh1-96-Repeat-MSE

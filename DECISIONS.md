@@ -61,6 +61,19 @@ the hand-written gradient is checked against finite differences. Consequence: it
 the authors' implementation, and the protocol lists that as a deviation. A model that
 needs a GPU goes back to the planned stack.
 
+### ADR-011 — Tolerance of the pilot: 4% on the model, ±0.005 on the baseline
+**Decided by the owner** before the protocol was signed and before any run on real data.
+A DLinear cell counts as reproduced when the mean over the five seeds is within 4% of
+the published value (MSE 0.360 to 0.390, MAE 0.38304 to 0.41496, limits included). The
+draft had ±0.010, about 2.7%. The owner's general position is that a deviation of 5 to
+10% from a published value is acceptable in a reproduction; 4% was chosen for this pilot
+because the result is a single cell of a simple model.
+The Repeat baseline keeps ±0.005 in absolute terms. It has no training and no
+randomness, so a larger miss would mean the data handling differs from the paper's, and
+then the verdict is `inconclusive` (P-22).
+The split (first 14,400 rows: 8,640 / 2,880 / 2,880) and the comparison of the mean of
+five seeds stay as drafted; signing the protocol confirms them.
+
 ## Proposals (awaiting confirmation)
 
 ### P-01 — SQLite for development, tests and CI; PostgreSQL as the production target
