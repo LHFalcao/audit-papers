@@ -69,4 +69,4 @@ References: OWASP Top 10 for LLM Applications 2025 (LLMxx), OWASP Agentic AI Thr
 - **Abuse of Kaggle credentials:** the adapter was not executed.
 - **Behaviour of real models under injection:** only deterministic stand-ins were
   tested. The success rate against real models is unknown.
-- **Postgres:** the immutability guards were not executed on that database.
+- **PostgreSQL.** Migrations and selected evidence and audit immutability guards ran on PostgreSQL 17 in a disposable schema. Production roles and deployment permissions remain unverified.

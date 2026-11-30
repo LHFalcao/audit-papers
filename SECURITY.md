@@ -9,9 +9,9 @@ vulnerability). Do not open a public issue with exploitation details.
 
 | Layer | Where | Verified here? |
 |---|---|---|
-| Secrets out of git | `.gitignore`, `.env.example` with no values, gitleaks in pre-commit and CI | gitleaks runs in CI and found no leaks. ruff and bandit run in CI without blocking yet |
+| Secrets out of git | `.gitignore`, `.env.example` with no values, gitleaks in pre-commit and CI | gitleaks found no leaks in the scanned history. Ruff and Bandit are required by the reviewed CI workflow |
 | Least privilege per actor | `provenance.py` + database guards | Yes, by tests (SQLite) |
-| Immutable evidence | Triggers in `sql/sqlite/002_guards.sql` | Yes (SQLite). Postgres: **no** |
+| Immutable evidence | SQLite and PostgreSQL guards in `src/auditpapers/sql/` | Exercised on SQLite and PostgreSQL 17. See [delivery status](docs/STATUS.md) |
 | Hash-chained, sanitized audit log | `audit.py`, `security/redact.py` | Yes |
 | Approval bound to the hash | `approvals.py`, `execution.py` | Yes |
 | Delimiting untrusted data in prompts | `security/prompts.py` | Yes. It reduces risk; it is not a barrier |
