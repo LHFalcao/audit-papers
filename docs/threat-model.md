@@ -47,7 +47,7 @@ References: OWASP Top 10 for LLM Applications 2025 (LLMxx), OWASP Agentic AI Thr
 | Memory write without provenance | LLM04; T1; ATLAS AML.T0020 | Refused in code and by a database constraint | Tested |
 | Poisoned lesson approved by the agent itself | LLM04; T1 | Only a human approves; a lesson needs existing evidence | Tested |
 | Rejected lesson comes back reworded or through another scope | LLM04 | Tombstones with word comparison | Tested; threshold not calibrated |
-| Generated code opens the network, reads the environment or calls a shell | LLM05; T11; ATLAS AML.T0050 | Static check before the gate **and** a sandbox with no network or credentials | Static check tested; **sandbox not executed** |
+| Generated code opens the network, reads the environment or calls a shell | LLM05; T11; ATLAS AML.T0050 | Static check before the gate **and** a sandbox with no network or credentials | Static check tested; sandbox tested in CI only |
 | Malformed model output accepted as valid | LLM05 | Schema validation, bounded retries, refusal | Tested |
 | Agent approves its own work or writes a decision | LLM06; T3 | Human-only tables; the requester never approves | Tested |
 | Old approval reused after a change | LLM06; T7 | Bundle hash, protocol and ceiling checked at execution; approval cancelled | Tested |
@@ -61,8 +61,9 @@ References: OWASP Top 10 for LLM Applications 2025 (LLMxx), OWASP Agentic AI Thr
 
 ## Not covered today
 
-- **Sandbox escape** (files out of scope, forbidden network, resource excess): the tests
-  exist and are skipped where there is no Docker. They have never run.
+- **Sandbox escape beyond the seven tests:** network, writes to the code and to the root
+  filesystem, host secrets, user, time and memory are tested in CI. Kernel-level escapes,
+  GPU passthrough and the behaviour on the owner's machine are not.
 - **Dependency supply chain:** no `uv.lock` generated and no hash pinning of Docker images.
 - **MCP bridges:** not implemented; each one will open a new boundary.
 - **Abuse of Kaggle credentials:** the adapter was not executed.

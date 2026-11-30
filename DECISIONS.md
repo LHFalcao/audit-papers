@@ -160,7 +160,7 @@ devil's advocate.
 | No. | Decision | State in the code |
 |---|---|---|
 | 3 | API gateway and default models per role | Gateway adapter written, no model fixed, **not executed** |
-| 4 | Sandbox technology | Restricted `docker run` command written and tested as text; **container never run** |
+| 4 | Sandbox technology | Restricted `docker run` command, with seven escape tests that run in CI |
 | 5 | First remote executor (default: Kaggle) | Kaggle skeleton marked as not verified |
 | 6 | Embedding model | Nothing implemented; depends on the retrieval benchmark |
 | 7 | Monthly budget ceiling | `budget.yaml` at zero, `decided_by: null` |

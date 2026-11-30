@@ -13,6 +13,11 @@ The tests ran with `unittest`: 267 tests, 258 passed and 9 were skipped (7 Docke
 1 Parquet, 1 comparison with SciPy). In a clone of the public repository, without the
 reserved benchmark split, 10 are skipped.
 
+Since the first push, CI on GitHub-hosted runners (Ubuntu, Python 3.10 and 3.12, with
+Docker and `pyarrow`) runs the same suite: there the Docker sandbox, Parquet and figure
+tests execute, and 3 tests are skipped (reserved split, CSV opt-in, SciPy comparison).
+Items below marked "Tested in CI" were executed there and not on the owner's machine.
+
 **No stage has been accepted.** Acceptance belongs to the project owner.
 
 ## What was not executed (read this before trusting anything)
@@ -25,12 +30,15 @@ reserved benchmark split, 10 are skipped.
    PDF hash are still empty and `human_verified` is still `false`.
 3. **The ETTh1 license** was read in the `LICENSE` file of the source: CC BY-ND 4.0. The
    file is used as published and never redistributed.
-4. **The Docker sandbox** never ran. Only the command arguments were tested.
+4. **The Docker sandbox** runs in CI only. It has not run on the owner's machine, and
+   never with code written by an agent.
 5. **Postgres**: portable schema, guards written, nothing executed.
-6. **Parquet**: the path is written; the tests ran on the CSV fallback.
+6. **Parquet**: exercised in CI, where `pyarrow` is installed. Local development runs
+   used the CSV fallback.
 7. **Claude Code, Codex, gateway and Kaggle adapters**: written from documentation, never executed.
-8. **`uv.lock`, gitleaks, ruff, bandit, semgrep, pytest, the CI workflow, `Dockerfile`
-   and `docker-compose.yml`**: files written, never executed. The skill in `skills/` was
+8. **`uv.lock` (not committed), semgrep, pytest, `Dockerfile` and `docker-compose.yml`**:
+   never executed. gitleaks runs in CI and found no leaks. ruff and bandit run in CI
+   without blocking, and their output has not been reviewed. The skill in `skills/` was
    never loaded by a client.
 9. **Windows notification**: written, never executed.
 
@@ -45,7 +53,7 @@ reserved benchmark split, 10 are skipped.
 | E1-05 | Versioned dataset | Partial | Manifest and hash pinning tested offline; license checked; **download not done** |
 | E1-06 | Budget | Pending owner | `budget.yaml` at zero blocks all spending until decided |
 | E1-07 | Threat model v0 | Written | `docs/threat-model.md` |
-| E1-08 | Secrets out of git | Written, not verified | gitleaks configuration for pre-commit and CI |
+| E1-08 | Secrets out of git | Tested in CI | gitleaks in CI found no leaks; the pre-commit hook is not installed yet |
 | E1-09 | Data rules as acceptance | Partly tested | `docs/data-rules.md` lists the test behind each rule |
 
 ## Stage 2 — Scientific cycle without agents
@@ -70,8 +78,8 @@ reserved benchmark split, 10 are skipped.
 | E3-01 | Three provider interfaces | Tested with fake providers | |
 | E3-02 | Backends tested one by one | **Written, not verified** | Quota and invalid output tested with a fake provider only; real timeout and cancellation, no |
 | E3-03 | Shared instructions | Written, not verified | `AGENTS.md`, `CLAUDE.md` and one skill with origin and version; never loaded by a client |
-| E3-04 | Sandbox | **Written, not verified** | |
-| E3-05 | Sandbox escape tests | **Written, never executed** | Seven tests (network, files, credentials, user, time and memory), skipped without Docker |
+| E3-04 | Sandbox | Tested in CI | Restricted container runs on the CI runner; not yet on the owner's machine, never with agent-written code |
+| E3-05 | Sandbox escape tests | Tested in CI | Seven tests (network, files, credentials, user, time and memory); skipped where there is no Docker |
 | E3-06 | Planner | Tested with a fake provider | |
 | E3-07 | Programmer | Tested with a fake code agent | |
 | E3-08 | Blind reviewer | Tested | Deterministic part; model part with a fake provider only |
@@ -80,7 +88,7 @@ reserved benchmark split, 10 are skipped.
 | E3-11 | Approval inbox | Tested, except the notification | Minutes per gate and per experiment |
 | E3-12 | Reviewer benchmark v0 | Tested | 14 buggy scripts and 6 correct ones. Only the development split (9 scripts) is in the repository; the reserved split (11) is kept outside, in a git-ignored folder |
 | E3-13 | Cross-family hypothesis | **Pending** | Only the harness exists; no comparison with models was made |
-| E3-14 | Extra layers | Partial | Delimiting and the README with a hidden instruction tested; bandit and semgrep rules written, **not executed** |
+| E3-14 | Extra layers | Partial | Delimiting and the README with a hidden instruction tested; bandit runs in CI without blocking (output not reviewed); semgrep rules written, **not executed** |
 | E3-15 | Audit log | Tested | |
 
 ### Reviewer benchmark result (deterministic checklist only)

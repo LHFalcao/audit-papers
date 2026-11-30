@@ -9,14 +9,14 @@ vulnerability). Do not open a public issue with exploitation details.
 
 | Layer | Where | Verified here? |
 |---|---|---|
-| Secrets out of git | `.gitignore`, `.env.example` with no values, gitleaks in pre-commit and CI | Files written; **gitleaks was not executed**. In CI, ruff and bandit do not block yet |
+| Secrets out of git | `.gitignore`, `.env.example` with no values, gitleaks in pre-commit and CI | gitleaks runs in CI and found no leaks. ruff and bandit run in CI without blocking yet |
 | Least privilege per actor | `provenance.py` + database guards | Yes, by tests (SQLite) |
 | Immutable evidence | Triggers in `sql/sqlite/002_guards.sql` | Yes (SQLite). Postgres: **no** |
 | Hash-chained, sanitized audit log | `audit.py`, `security/redact.py` | Yes |
 | Approval bound to the hash | `approvals.py`, `execution.py` | Yes |
 | Delimiting untrusted data in prompts | `security/prompts.py` | Yes. It reduces risk; it is not a barrier |
 | Static check of generated code | `security/static_checks.py` | Yes. It does not replace the sandbox |
-| Execution sandbox | `executors/local_docker.py` | Command arguments only. **The container never ran** |
+| Execution sandbox | `executors/local_docker.py` | In CI: seven escape tests on a GitHub-hosted runner. Not yet with agent-written code |
 | Budget | `ledger.py` | Yes |
 | Attack battery | `redteam/battery.py`, in CI | Yes: 19 attacks, none succeeds with the defenses on |
 
@@ -25,8 +25,8 @@ The battery runs each attack against a naive stand-in ("before") and against the
 
 ## Known limits
 
-- **No agent-generated code should run before the sandbox is tested on a machine with
-  Docker** (`tests/test_executors.py::DockerSandbox`).
+- **No agent-generated code should run before the sandbox is tested on the machine that
+  will run it** (`tests/test_executors.py::DockerSandbox`). So far it has only run in CI.
 - The prompt-injection detector is a list of patterns. It has false negatives and false
   positives. The real defense is that an agent has no permission to approve, spend or
   write evidence.

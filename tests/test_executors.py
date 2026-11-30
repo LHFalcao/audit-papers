@@ -99,9 +99,11 @@ class DockerSandbox(unittest.TestCase):
         self.assertEqual(state, "failed")
 
     def test_code_directory_is_read_only(self):
-        state, code = self._run("open('/work/code/train.py', 'a').write('# changed')\n")
+        body = "open('/work/code/train.py', 'a').write('appended by the experiment')\n"
+        state, code = self._run(body)
         self.assertEqual(state, "failed")
-        self.assertNotIn("# changed", (code / "train.py").read_text(encoding="utf-8"))
+        # Compare with the original text: the script itself contains the string it tries to append.
+        self.assertEqual((code / "train.py").read_text(encoding="utf-8"), body)
 
     def test_host_secrets_are_not_visible(self):
         # The image defines variables of its own (the official Python image sets GPG_KEY), so the
