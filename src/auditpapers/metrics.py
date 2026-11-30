@@ -9,6 +9,8 @@ can be traced to the exact formula that produced it.
 from __future__ import annotations
 
 import inspect
+import math
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -28,16 +30,30 @@ def _check(y_true, y_pred) -> tuple[np.ndarray, np.ndarray]:
     return y_true, y_pred
 
 
+def _mean(values: np.ndarray) -> float:
+    """Sum binary64 contributions in logical row order for replay of saved evidence."""
+    terms = values.ravel(order="C")
+    if not np.isfinite(terms).all():
+        raise FloatingPointError("metric contribution exceeds the binary64 range")
+    try:
+        return math.fsum(terms) / terms.size
+    except OverflowError:
+        shift = (int(terms.size) - 1).bit_length()
+        return math.fsum(np.ldexp(terms, -shift)) * ((2**shift) / terms.size)
+
+
 def mse(y_true, y_pred) -> float:
     """Mean squared error over every element."""
     y_true, y_pred = _check(y_true, y_pred)
-    return float(np.mean((y_true - y_pred) ** 2))
+    with np.errstate(over="raise"):
+        return _mean((y_true - y_pred) ** 2)
 
 
 def mae(y_true, y_pred) -> float:
     """Mean absolute error over every element."""
     y_true, y_pred = _check(y_true, y_pred)
-    return float(np.mean(np.abs(y_true - y_pred)))
+    with np.errstate(over="raise"):
+        return _mean(np.abs(y_true - y_pred))
 
 
 def rmse(y_true, y_pred) -> float:
@@ -48,15 +64,19 @@ def rmse(y_true, y_pred) -> float:
 def smape(y_true, y_pred) -> float:
     """Symmetric MAPE in percent. Elements where both values are zero contribute zero."""
     y_true, y_pred = _check(y_true, y_pred)
-    denominator = np.abs(y_true) + np.abs(y_pred)
-    ratio = np.where(denominator == 0, 0.0, 2.0 * np.abs(y_true - y_pred) / np.where(denominator == 0, 1.0, denominator))
-    return float(100.0 * np.mean(ratio))
+    scale = np.maximum(np.abs(y_true), np.abs(y_pred))
+    scale = np.where(scale == 0, 1.0, scale)
+    actual, forecast = y_true / scale, y_pred / scale
+    denominator = np.abs(actual) + np.abs(forecast)
+    return 100.0 * _mean(2.0 * np.abs(actual - forecast) / np.where(denominator == 0, 1., denominator))
 
 
 def mase(y_true, y_pred, insample, period: int = 1) -> float:
     """Mean absolute scaled error: MAE divided by the in-sample seasonal-naive MAE."""
     y_true, y_pred = _check(y_true, y_pred)
     insample = np.asarray(insample, dtype=np.float64)
+    if not isinstance(period, (int, np.integer)) or period < 1 or not np.isfinite(insample).all():
+        raise ValueError("MASE requires finite training data and a positive integer period")
     if len(insample) <= period:
         raise ValueError("in-sample series shorter than the seasonal period")
     scale = float(np.mean(np.abs(insample[period:] - insample[:-period])))
@@ -71,7 +91,8 @@ METRICS = {"mse": mse, "mae": mae, "rmse": rmse, "smape": smape}
 def formula_ref(name: str) -> tuple[str, str]:
     """(qualified name, sha256 of the function source) for a metric."""
     function = METRICS[name]
-    source = inspect.getsource(function)
+    dependencies = (_check, _mean, mse, function) if name == "rmse" else (_check, _mean, function)
+    source = "\n".join(inspect.getsource(item) for item in dependencies)
     return f"{function.__module__}.{function.__qualname__}", sha256_text_normalized(source)
 
 
@@ -91,9 +112,19 @@ def from_predictions(frame: pd.DataFrame, names=("mse", "mae")) -> dict[str, dic
     return out
 
 
+def within_tolerance(obtained: float, published: float, tolerance: dict) -> bool:
+    """Compare the reported binary64 value to the protocol's inclusive decimal bounds."""
+    target = Decimal(str(published))
+    limit = Decimal(str(tolerance["value"]))
+    if tolerance["kind"] == "relative":
+        limit *= abs(target)
+    return abs(Decimal(str(obtained)) - target) <= limit
+
+
 def origin_losses(frame: pd.DataFrame, loss: str = "squared_error") -> pd.Series:
     """One loss per forecast origin (mean over horizon steps and channels), ordered by origin."""
-    error = frame["y_true"].to_numpy() - frame["y_pred"].to_numpy()
+    actual, forecast = _check(frame["y_true"], frame["y_pred"])
+    error = actual - forecast
     if loss == "squared_error":
         values = error ** 2
     elif loss == "absolute_error":

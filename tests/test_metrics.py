@@ -19,14 +19,34 @@ class KnownValues(unittest.TestCase):
         self.assertEqual(metrics.mse(y, y), 0.0)
         self.assertEqual(metrics.mae(y, y), 0.0)
 
+    def test_large_finite_smape_and_unrepresentable_mse(self):
+        limit = np.finfo(np.float64).max
+        self.assertEqual(metrics.smape([limit], [-limit]), 200.)
+        with self.assertRaises((ValueError, FloatingPointError, OverflowError)):
+            metrics.mse([limit], [-limit])
+
     def test_smape(self):
         self.assertAlmostEqual(metrics.smape([100.0, 100.0], [110.0, 90.0]),
                                100 * (2 * 10 / 210 + 2 * 10 / 190) / 2)
         self.assertEqual(metrics.smape([0.0], [0.0]), 0.0)
 
+    def test_mase_rejects_invalid_scale(self):
+        for series, period in (([2., 1., 3.], -1), ([1., np.nan, 3.], 1)):
+            with self.subTest(period=period), self.assertRaises(ValueError):
+                metrics.mase([1.], [0.], series, period)
+
     def test_mase_equals_one_for_the_naive_forecast(self):
         series = np.array([1.0, 3.0, 2.0, 5.0, 4.0, 6.0])
         self.assertAlmostEqual(metrics.mase(series[1:], series[:-1], series, period=1), 1.0)
+
+    def test_metric_reduction_is_independent_of_array_layout(self):
+        values = np.random.default_rng(12).normal(size=(97, 83))
+        values[::7] *= 1e5
+        for metric in (metrics.mse, metrics.mae, metrics.rmse, metrics.smape):
+            with self.subTest(metric=metric.__name__):
+                first = metric(values, np.ones_like(values))
+                other = np.asfortranarray(values)
+                self.assertEqual(first, metric(other, np.ones_like(other)))
 
     def test_multidimensional_mean_is_over_every_element(self):
         y = np.zeros((2, 3, 4))
@@ -43,6 +63,11 @@ class KnownValues(unittest.TestCase):
 
 
 class FromPredictions(unittest.TestCase):
+    def test_large_integer_origin_losses_use_float64(self):
+        frame = pd.DataFrame({"t0": [1], "y_true": [4_000_000_000], "y_pred": [0]})
+        self.assertEqual(metrics.origin_losses(frame).iloc[0], metrics.mse(frame.y_true, frame.y_pred))
+
+
     def setUp(self):
         self.frame = pd.DataFrame({"t0": [10, 10, 11, 11], "y_true": [1.0, 2.0, 3.0, 4.0],
                                    "y_pred": [1.0, 1.0, 5.0, 2.0]})

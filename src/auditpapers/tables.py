@@ -46,6 +46,7 @@ def read_table(path: str | Path) -> pd.DataFrame:
     if path.suffix == ".csv":
         # round_trip: the default parser is off by one ulp on some values, which would
         # make a recomputed metric differ from the stored one.
-        return pd.read_csv(path, dtype={"run_id": str, "model": str, "channel": str},
-                           float_precision="round_trip")
+        return pd.read_csv(path, dtype={"run_id": str, "model": str, "channel": str,
+                                        "y_true": "float64", "y_pred": "float64"},
+                           keep_default_na=False, float_precision="round_trip")
     raise ValueError(f"unsupported table format: {path.suffix}")

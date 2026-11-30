@@ -97,6 +97,31 @@ class PredictionContract(unittest.TestCase):
 
 
 class Tables(unittest.TestCase):
+    def test_csv_keeps_labels_and_signed_zero(self):
+        from unittest.mock import patch
+
+        frame = _good_frame()
+        frame["channel"] = "NA"
+        frame["y_true"] = -0.0
+        with temp_home() as tmp, patch.object(tables, "parquet_available", return_value=False):
+            path, _ = tables.write_table(frame, Path(tmp) / "predictions")
+            back = tables.read_table(path)
+        self.assertEqual(back.channel.tolist(), frame.channel.tolist())
+        self.assertTrue(np.signbit(back.y_true).all())
+
+
+    def test_prediction_grid_requires_all_steps_and_unique_origins(self):
+        frame = _good_frame()
+        incomplete = frame.iloc[1:]
+        self.assertTrue(contracts.prediction_errors(incomplete, horizon=3))
+        duplicated_origin = frame.assign(t0=100)
+        self.assertTrue(contracts.prediction_errors(duplicated_origin, horizon=3))
+
+    def test_fractional_forecast_origins_are_refused(self):
+        y = np.zeros((1, 1, 1))
+        with self.assertRaises(ValueError):
+            predictions_frame("run", "model", np.array([3.5]), y, y, ["series"])
+
     def test_round_trip_preserves_values_exactly(self):
         with temp_home() as tmp:
             frame = _good_frame()

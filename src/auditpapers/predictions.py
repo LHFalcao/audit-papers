@@ -10,6 +10,9 @@ def predictions_frame(
     run_id: str, model: str, origins: np.ndarray, y_true: np.ndarray, y_pred: np.ndarray, channels: list[str]
 ) -> pd.DataFrame:
     """One row per (forecast origin, horizon step, channel)."""
+    origins = np.asarray(origins)
+    if origins.ndim != 1 or not np.issubdtype(origins.dtype, np.integer):
+        raise ValueError("forecast origins must be integer row indices")
     n, horizon, n_channels = y_true.shape
     if y_pred.shape != y_true.shape or len(origins) != n or len(channels) != n_channels:
         raise ValueError("inconsistent shapes for the prediction table")

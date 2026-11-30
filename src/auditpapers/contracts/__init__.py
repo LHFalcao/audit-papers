@@ -99,6 +99,12 @@ def prediction_errors(frame: pd.DataFrame, *, horizon: int | None = None) -> lis
     per_window = frame.groupby("window_id")["t0"].nunique()
     if (per_window != 1).any():
         found.append("t0: a window has more than one forecast origin")
+    if frame.groupby("t0")["window_id"].nunique().gt(1).any():
+        found.append("more than one window for the same origin")
+    if horizon is not None:
+        expected = horizon * frame["channel"].nunique()
+        if frame.groupby("window_id").size().ne(expected).any():
+            found.append("incomplete horizon or channel grid")
     return found
 
 
