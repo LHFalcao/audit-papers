@@ -30,6 +30,15 @@ class KnownValues(unittest.TestCase):
                                100 * (2 * 10 / 210 + 2 * 10 / 190) / 2)
         self.assertEqual(metrics.smape([0.0], [0.0]), 0.0)
 
+    def test_mase_is_independent_of_training_and_forecast_layout(self):
+        rng = np.random.default_rng(123)
+        for _ in range(20):
+            train = rng.normal(size=(57, 7))
+            forecasts = rng.normal(size=(49, 7))
+            truth = np.zeros_like(forecasts)
+            self.assertEqual(metrics.mase(truth, forecasts, train),
+                             metrics.mase(truth.T.copy().T, forecasts.T.copy().T, train.T.copy().T))
+
     def test_mase_rejects_invalid_scale(self):
         for series, period in (([2., 1., 3.], -1), ([1., np.nan, 3.], 1)):
             with self.subTest(period=period), self.assertRaises(ValueError):

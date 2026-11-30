@@ -79,10 +79,10 @@ def mase(y_true, y_pred, insample, period: int = 1) -> float:
         raise ValueError("MASE requires finite training data and a positive integer period")
     if len(insample) <= period:
         raise ValueError("in-sample series shorter than the seasonal period")
-    scale = float(np.mean(np.abs(insample[period:] - insample[:-period])))
+    scale = mae(insample[period:], insample[:-period])
     if scale == 0:
         raise ValueError("in-sample naive error is zero; MASE is undefined")
-    return float(np.mean(np.abs(y_true - y_pred)) / scale)
+    return mae(y_true, y_pred) / scale
 
 
 METRICS = {"mse": mse, "mae": mae, "rmse": rmse, "smape": smape}
