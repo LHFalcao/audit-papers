@@ -8,6 +8,7 @@ any of it. Nothing here opens a connection to the cluster.
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 from pathlib import Path
 
@@ -83,7 +84,7 @@ def build_package(destination: str | Path, spec: JobSpec, *, idempotency_key: st
     slurm = _SLURM.format(
         job_name=f"ap-{spec.run_id[-10:]}", time=_hms(spec.timeout_s), cpus=max(1, int(spec.cpus)),
         memory_mb=spec.memory_mb, gres_line="#SBATCH --gres=gpu:1" if spec.gpu else "",
-        package_sha256=package_sha, entrypoint=spec.entrypoint, args=" ".join(spec.args),
+        package_sha256=package_sha, entrypoint=shlex.quote(spec.entrypoint), args=shlex.join(spec.args),
     )
     (destination / "submit.slurm").write_text(slurm, encoding="utf-8", newline="\n")
     manifest = {
@@ -112,6 +113,8 @@ def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[d
     returned = json.loads(echoed.read_text(encoding="utf-8"))
     if returned.get("package_sha256") != manifest["package_sha256"] or returned.get("idempotency_key") != manifest["idempotency_key"]:
         raise ExecutorError("the return belongs to a different package")
+    if sha256_file(package_dir / "submit.slurm") != manifest["submit_sha256"]:
+        raise ExecutorError("submission script changed since the package was built")
     for name, digest in manifest["files"].items():
         local = package_dir / name
         if not local.exists() or sha256_file(local) != digest:

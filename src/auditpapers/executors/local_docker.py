@@ -25,6 +25,12 @@ DEFAULT_IMAGE = "python:3.12-slim"
 _LABEL = "auditpapers.key"
 
 
+def _bounded_stderr(text: str) -> str:
+    if len(text) <= 20000:
+        return text
+    return text[:10000] + "\n[stderr truncated]\n" + text[-10000:]
+
+
 def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *, image: str = DEFAULT_IMAGE) -> list[str]:
     """The exact `docker run` argv. Pure function, so the isolation flags can be tested."""
     command = [
@@ -40,7 +46,7 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
         "--memory", f"{spec.memory_mb}m",
         "--memory-swap", f"{spec.memory_mb}m",
         "--cpus", str(spec.cpus),
-        "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",  # nosec B108 (container-only mount)
         "--env", "PYTHONDONTWRITEBYTECODE=1",
         "--env", "HOME=/tmp",
         "--volume", f"{Path(spec.code_dir).resolve().as_posix()}:/work/code:ro",
@@ -77,18 +83,18 @@ class LocalDockerExecutor:
         try:
             done = subprocess.run(  # nosec B603
                 build_command(spec, out, idempotency_key, image=self.image),
-                capture_output=True, text=True, timeout=spec.timeout_s, check=False, env={},
+                capture_output=True, text=True, timeout=spec.timeout_s, check=False,
             )
             if done.returncode != 0:
                 state = "failed"
-            (self._dir(idempotency_key) / "stderr.txt").write_text(done.stderr[-20000:], encoding="utf-8")
+            (self._dir(idempotency_key) / "stderr.txt").write_text(_bounded_stderr(done.stderr), encoding="utf-8")
         except subprocess.TimeoutExpired as expired:
             subprocess.run(["docker", "kill", f"ap-{idempotency_key[:24]}"], capture_output=True, check=False)  # nosec B603 B607
             captured = expired.stderr or ""
             if isinstance(captured, bytes):
                 captured = captured.decode("utf-8", "replace")
             (self._dir(idempotency_key) / "stderr.txt").write_text(
-                captured[-20000:] + f"\n[stopped after the {spec.timeout_s} s limit]\n", encoding="utf-8")
+                _bounded_stderr(captured) + f"\n[stopped after the {spec.timeout_s} s limit]\n", encoding="utf-8")
             state = "failed"
         (self._dir(idempotency_key) / "STATE").write_text(state, encoding="utf-8")
         return idempotency_key

@@ -50,6 +50,25 @@ class DockerCommand(unittest.TestCase):
         self.assertIn("--read-only", self.command)
         self.assertNotIn("--privileged", self.command)
 
+    def test_docker_client_can_launch_on_the_host(self):
+        with mock.patch("subprocess.run") as launch:
+            launch.return_value.stderr = ""
+            launch.return_value.returncode = 0
+            with mock.patch("shutil.which", return_value="docker"):
+                executor = local_docker.LocalDockerExecutor(self.tmp)
+            executor.submit(_spec(self.tmp / "code"), "launch-test")
+            self.assertNotEqual(launch.call_args.kwargs.get("env"), {})
+
+    def test_stderr_keeps_both_the_start_marker_and_the_diagnostic(self):
+        with mock.patch("shutil.which", return_value="docker"), mock.patch("subprocess.run") as launch:
+            launch.return_value.stderr = "started\n" + "x" * 25000 + "\nend"
+            launch.return_value.returncode = 1
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+            key = executor.submit(_spec(self.tmp / "code"), "log-test")
+            log = (executor._dir(key) / "stderr.txt").read_text(encoding="utf-8")
+        self.assertTrue(log.startswith("started\n"))
+        self.assertTrue(log.endswith("end"))
+
     def test_resource_limits(self):
         self.assertEqual(self._value("--memory"), ["2048m"])
         self.assertEqual(self._value("--memory-swap"), ["2048m"])
@@ -146,8 +165,8 @@ class DockerSandbox(unittest.TestCase):
 
     def test_runaway_time_is_interrupted(self):
         started = time.monotonic()
-        state, _ = self._run("import time\ntime.sleep(600)\n", timeout_s=5)
-        self.assertEqual(state, "failed", self._detail())
+        state, _ = self._run(MARK + "import time\ntime.sleep(600)\n", timeout_s=5)
+        self._assert_stopped(state)
         # An instant failure would mean the container never ran; an interrupted one lasts the timeout.
         self.assertGreaterEqual(time.monotonic() - started, 4.5)
 
@@ -203,6 +222,17 @@ class ApuanaPackage(unittest.TestCase):
         empty.mkdir()
         with self.assertRaises(ExecutorError):
             apuana.build_package(self.tmp / "p2", _spec(empty), idempotency_key="k", environment=[])
+
+    def test_generated_shell_preserves_arguments_with_spaces(self):
+        dest = self.tmp / "quoted"
+        apuana.build_package(dest, _spec(self.tmp / "code", args=("two words",)),
+                             idempotency_key="quoted", environment=[])
+        self.assertIn("python train.py 'two words'", (dest / "submit.slurm").read_text(encoding="utf-8"))
+
+    def test_changed_submission_script_is_refused(self):
+        (self.package / "submit.slurm").write_text("# changed\n", encoding="utf-8")
+        with self.assertRaisesRegex(ExecutorError, "changed"):
+            apuana.validate_return(self.package, self._return())
 
     def test_valid_return_is_accepted(self):
         accepted = apuana.validate_return(self.package, self._return())
