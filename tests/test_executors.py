@@ -103,9 +103,8 @@ class DockerCommand(unittest.TestCase):
         output = executor._dir("collection") / "out"
         output.mkdir(parents=True)
         (output / "sample.txt").write_text("fixture", encoding="utf-8")
-        with mock.patch.object(Path, "is_symlink", return_value=True):
-            with self.assertRaises(ExecutorError):
-                executor.collect("collection", self.tmp / "collected")
+        with mock.patch.object(Path, "is_symlink", return_value=True), self.assertRaises(ExecutorError):
+            executor.collect("collection", self.tmp / "collected")
         self.assertFalse((self.tmp / "collected" / "sample.txt").exists())
 
     def test_resource_limits(self):

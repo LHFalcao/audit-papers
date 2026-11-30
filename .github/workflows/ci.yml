@@ -35,11 +35,8 @@ jobs:
         run: |
           docker build -t auditpapers-smoke .
           docker run --rm --network none auditpapers-smoke pilot run --smoke
-      # Lint and static analysis: reported, not blocking, until their first clean run is confirmed.
       - run: uv run ruff check src tests
-        continue-on-error: true
       - run: uv run bandit -c pyproject.toml -r src -q
-        continue-on-error: true
       # Red-team battery: the build breaks if any defense regresses.
       - run: uv run auditpapers redteam run --fail-on-regression
       # Reviewer benchmark: a bug that the stored baseline caught and is now missed fails the build.
