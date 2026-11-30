@@ -31,6 +31,6 @@ def load_ett(path: str | Path) -> tuple[pd.DatetimeIndex, np.ndarray]:
     if not np.isfinite(values).all():
         raise ValueError("ETT file contains NaN or infinity")
     dates = pd.DatetimeIndex(pd.to_datetime(frame["date"]))
-    if dates.hasnans or not ((dates[1:] - dates[:-1]) == pd.Timedelta(hours=1)).all():
+    if dates.hasnans or not np.all(np.diff(dates.to_numpy(dtype="datetime64[ns]")) == np.timedelta64(1, "h")):
         raise ValueError("ETT rows must have consecutive hourly timestamps")
     return dates, values
