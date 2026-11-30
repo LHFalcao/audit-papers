@@ -7,7 +7,11 @@ from auditpapers.stats import dist
 from auditpapers.stats.contract import Design, DesignError, Unit, choose_test, run
 from auditpapers.stats.dm import diebold_mariano
 from auditpapers.stats.friedman import (
-    friedman, friedman_from_mean_ranks, nemenyi, nemenyi_critical_difference, rank_rows,
+    friedman,
+    friedman_from_mean_ranks,
+    nemenyi,
+    nemenyi_critical_difference,
+    rank_rows,
 )
 
 
@@ -98,6 +102,11 @@ class DieboldMariano(unittest.TestCase):
 
 
 class FriedmanNemenyi(unittest.TestCase):
+    def test_friedman_corrects_for_tied_observations(self):
+        result = friedman([[1, 1, 2], [1, 2, 3], [1, 1, 3]])
+        self.assertAlmostEqual(result.chi2, 5.6)
+
+
     def test_demsar_2006_worked_example(self):
         """Four classifiers on 14 datasets: chi2_F = 9.28, F_F = 3.69, CD = 1.25."""
         result = friedman_from_mean_ranks([3.143, 2.000, 2.893, 1.964], 14)

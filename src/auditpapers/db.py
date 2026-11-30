@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any
 
 from .hashing import sha256_text_normalized
 from .ids import utcnow
@@ -64,7 +65,7 @@ class Database:
 
     # -- transactions -------------------------------------------------------
     @contextmanager
-    def tx(self) -> Iterator["Database"]:
+    def tx(self) -> Iterator[Database]:
         """Transaction; nested calls become savepoints."""
         if self._depth == 0:
             self._conn.execute("BEGIN IMMEDIATE" if self.dialect == "sqlite" else "BEGIN")

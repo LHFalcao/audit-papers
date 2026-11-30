@@ -14,8 +14,9 @@ itself:
 
 from __future__ import annotations
 
+import itertools
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -56,7 +57,7 @@ def check_split(split: Split, n_rows: int, lookback: int, horizon: int) -> list[
         if not (0 <= start < end <= n_rows):
             found.append(LeakFinding("split", f"{name} range is outside the dataset",
                                      {"segment": name, "range": [start, end], "rows": n_rows}))
-    for (name_a, a), (name_b, b) in zip(segments, segments[1:]):
+    for (name_a, a), (name_b, b) in itertools.pairwise(segments):
         if a[1] > b[0]:
             found.append(LeakFinding(
                 "split",
@@ -71,7 +72,7 @@ def check_split(split: Split, n_rows: int, lookback: int, horizon: int) -> list[
 
 def check_scaler(values: np.ndarray, split: Split, scaler: StandardScaler) -> list[LeakFinding]:
     expected = StandardScaler.fit(values, split.train)
-    if np.allclose(scaler.mean, expected.mean, rtol=1e-9, atol=1e-12) and np.allclose(
+    if scaler.fit_range == split.train and np.allclose(scaler.mean, expected.mean, rtol=1e-9, atol=1e-12) and np.allclose(
         scaler.std, expected.std, rtol=1e-9, atol=1e-12
     ):
         return []
@@ -93,6 +94,9 @@ def check_future_invariance(
     prepare_fn: Callable[[np.ndarray], Prepared], values: np.ndarray, *, n_probes: int = 6, seed: int = 0
 ) -> list[LeakFinding]:
     """Inputs of an origin after the training range must ignore rows at or after that origin."""
+    if n_probes < 1:
+        raise ValueError("at least one forecast origin must be probed")
+    values = np.asarray(values, dtype=np.float64)
     baseline = prepare_fn(values)
     candidates = np.concatenate([baseline.origins("val"), baseline.origins("test")])
     candidates = candidates[candidates >= baseline.split.train[1]]
@@ -132,6 +136,8 @@ def check_predictions(
 ) -> list[LeakFinding]:
     """``split`` is the protocol's split, not the one the run claims to have used."""
     found = []
+    if sample < 1:
+        raise ValueError("at least one saved target must be checked")
     t0 = frame["t0"].to_numpy()
     last_target = t0 + frame["step"].to_numpy() - 1
     outside = (t0 < split.test[0]) | (last_target >= split.test[1])
@@ -143,6 +149,12 @@ def check_predictions(
             {"rows_outside": int(outside.sum()), "rows_inside_train_range": in_train,
              "test_range": list(split.test), "t0_min": int(t0.min()), "t0_max": int(t0.max())},
         ))
+    first_origin = max(lookback, split.test[0])
+    expected_origins = np.arange(first_origin, split.test[1] - horizon + 1)
+    if (not np.array_equal(np.unique(t0), expected_origins)
+            or len(frame) != len(expected_origins) * horizon * len(channels)
+            or set(frame["channel"]) != set(channels)):
+        found.append(LeakFinding("predictions", "prediction table omits or changes the protocol grid", {}))
     if (t0 - lookback < 0).any():
         found.append(LeakFinding("predictions", "a forecast origin has no full lookback window", {}))
     scaler = StandardScaler.fit(values, split.train)
@@ -155,7 +167,7 @@ def check_predictions(
         return found
     channel_index = channel_index.astype(int)
     target_rows = rows["t0"].to_numpy() + rows["step"].to_numpy() - 1
-    valid = target_rows < len(values)
+    valid = (target_rows >= 0) & (target_rows < len(values))
     expected = (values[target_rows[valid], channel_index[valid]] - scaler.mean[channel_index[valid]]) / scaler.std[
         channel_index[valid]
     ]

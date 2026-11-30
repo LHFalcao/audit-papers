@@ -37,8 +37,8 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
         arguments: list[dict] = []
         refuted = False
 
-        def add(level: str, text: str) -> None:
-            arguments.append({"level": level, "text": text})
+        def add(level: str, text: str, bucket=arguments) -> None:
+            bucket.append({"level": level, "text": text})
 
         if not rows:
             add("refutes", "no current metric supports this claim")

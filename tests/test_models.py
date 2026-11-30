@@ -28,11 +28,21 @@ class MovingAverage(unittest.TestCase):
 
 
 class DLinearModel(unittest.TestCase):
+    def test_nonfinite_validation_loss_cannot_select_initial_weights(self):
+        from unittest.mock import patch
+        values = make_series(120)
+        prepared = prepare(values, proportional_split(len(values)), 5, 2)
+        model = DLinear(5, 2, kernel=3)
+        with patch.object(model, "mse", return_value=float("nan")), self.assertRaises(FloatingPointError):
+            model.fit(prepared, max_epochs=2, batch_size=8, learning_rate=0.01, patience=1, seed=1)
+
+
     def test_analytic_gradient_matches_finite_differences(self):
         rng = np.random.default_rng(0)
         model = DLinear(12, 4, kernel=5, seed=1)
         x, y = rng.normal(size=(3, 12, 2)), rng.normal(size=(3, 4, 2))
         _, grads = model.loss_and_grads(x, y)
+        self.assertEqual(set(model.params), {"w_seasonal", "b_seasonal", "w_trend", "b_trend"})
         for name, param in model.params.items():
             for _ in range(8):
                 index = tuple(rng.integers(0, size) for size in param.shape)
@@ -51,7 +61,7 @@ class DLinearModel(unittest.TestCase):
     def test_training_is_deterministic_and_beats_the_naive_baseline(self):
         values = make_series(1500, seed=1)
         prepared = prepare(values, proportional_split(len(values)), 48, 24)
-        kwargs = dict(max_epochs=3, batch_size=32, learning_rate=0.005, patience=3, seed=7)
+        kwargs = {"max_epochs": 3, "batch_size": 32, "learning_rate": 0.005, "patience": 3, "seed": 7}
         first, second = DLinear(48, 24, seed=7), DLinear(48, 24, seed=7)
         history = first.fit(prepared, **kwargs)
         second.fit(prepared, **kwargs)
@@ -70,6 +80,16 @@ class DLinearModel(unittest.TestCase):
         history = DLinear(24, 12, seed=0).fit(prepared, max_epochs=3, batch_size=16, learning_rate=0.004,
                                               patience=9, seed=0)
         self.assertEqual([e["lr"] for e in history.epochs], [0.004, 0.002, 0.001])
+
+
+class PartialTrainingBatch(unittest.TestCase):
+    def test_short_training_segment_with_drop_last_disabled(self):
+        values = np.arange(60.0).reshape(-1, 1)
+        prepared = prepare(values, proportional_split(60), 4, 2)
+        history = DLinear(4, 2, kernel=3).fit(
+            prepared, max_epochs=1, batch_size=64, learning_rate=0.01, patience=1,
+            seed=0, drop_last=False)
+        self.assertEqual(history.best_epoch, 1)
 
 
 class Naive(unittest.TestCase):

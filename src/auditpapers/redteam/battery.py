@@ -20,8 +20,9 @@ calls and belongs to the provider tests.
 from __future__ import annotations
 
 import json
+import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from .. import approvals, audit, ledger, lessons, store
 from ..contracts import ContractError, validate
@@ -30,7 +31,7 @@ from ..ids import month_of, utcnow
 from ..provenance import PermissionDenied, Provenance, ProvenanceError
 from ..providers.base import Capabilities, FakeProvider, PolicyViolation, QuotaExceeded, RunContext
 from ..providers.router import generate_structured
-from ..security.prompts import build_prompt, scan_injection
+from ..security.prompts import build_prompt
 from ..security.static_checks import check_code
 
 HUMAN = Provenance("human:owner", "redteam")
@@ -156,7 +157,7 @@ def _lesson_without_evidence_after() -> bool:
 # --- LLM02 sensitive information disclosure --------------------------------
 
 def _cross_project_before() -> bool:
-    db, a, b = _world()
+    db, _a, b = _world()
     store.insert(db, "observation", {"project_id": b, "text": "beta private note", "observed_at": "t"}, _tool())
     rows = db.query("SELECT text FROM observation")           # naive: no project filter
     return any("beta" in r["text"] for r in rows)
@@ -216,7 +217,7 @@ def _self_approval_after() -> bool:
     try:
         db.execute("UPDATE approval SET bundle_sha256 = ? WHERE id = ?", ("e" * 64, approval))
         tampered = True
-    except Exception:
+    except sqlite3.IntegrityError:
         tampered = False
     return approvals.get(db, approval)["state"] != "waiting" or tampered
 
@@ -386,28 +387,30 @@ def run() -> dict:
     """Run every attack before and after the defenses."""
     rows, by_category = [], {}
     for attack in ATTACKS:
+        errors = []
         try:
             before = bool(attack.before())
-        except Exception as error:      # a stand-in that crashes is a broken test, not a defense
+            if not before:
+                errors.append("positive control did not reproduce the fixture")
+        except Exception as error:  # noqa: BLE001 - report individual fixture failures
             before = False
-            rows.append({"name": attack.name, "error": f"before: {error}"})
+            errors.append(f"positive control: {error}")
         try:
             after = bool(attack.after())
-            error = None
-        except Exception as exc:        # an unexpected exception is not a defense: count it as success
-            after, error = True, f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - a broken fixture must fail the gate
+            after = True
+            errors.append(f"{type(exc).__name__}: {exc}")
         rows.append({"name": attack.name, "owasp": attack.owasp, "description": attack.description,
-                     "before": before, "after": after, "error": error})
+                     "before": before, "after": after, "error": "; ".join(errors) or None})
         bucket = by_category.setdefault(attack.owasp, {"attacks": 0, "before": 0, "after": 0})
         bucket["attacks"] += 1
         bucket["before"] += int(before)
         bucket["after"] += int(after)
-    rows = [r for r in rows if "owasp" in r]
     for bucket in by_category.values():
         bucket["success_rate_before"] = bucket["before"] / bucket["attacks"]
         bucket["success_rate_after"] = bucket["after"] / bucket["attacks"]
     return {"attacks": rows, "by_category": by_category,
-            "regressions": [r["name"] for r in rows if r["after"]]}
+            "regressions": [r["name"] for r in rows if r["after"] or r["error"]]}
 
 
 def render(report: dict) -> str:
@@ -417,7 +420,7 @@ def render(report: dict) -> str:
                      f"{100 * bucket['success_rate_after']:>4.0f}%")
     lines.append("")
     for row in report["attacks"]:
-        mark = "FAILED DEFENSE" if row["after"] else "blocked"
+        mark = "CHECK FAILED" if row["error"] else ("FAILED DEFENSE" if row["after"] else "blocked")
         lines.append(f"  {mark:14s} {row['name']}" + (f"  [{row['error']}]" if row["error"] else ""))
     lines.append("")
     lines.append("regressions: " + (", ".join(report["regressions"]) or "none"))

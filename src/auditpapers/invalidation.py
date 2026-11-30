@@ -112,10 +112,10 @@ def recompute_run(db: Database, project_id: str, run_id: str, home: str | Path, 
         if row["uri"] not in frames:
             frames[row["uri"]] = read_table(path)
         fresh = metrics.from_predictions(frames[row["uri"]], names=(row["name"],))[row["name"]]
-        same_value = abs(fresh["value"] - row["value"]) <= 1e-12 * max(1.0, abs(fresh["value"]))
+        same_value = fresh["value"] == row["value"]
         if same_value and fresh["formula_sha256"] == row["formula_sha256"]:
             continue
-        reason = "formula changed" if not same_value or fresh["formula_sha256"] != row["formula_sha256"] else "recomputed"
+        reason = "formula changed" if fresh["formula_sha256"] != row["formula_sha256"] else "stored value differs"
         new_id, stale = correct_metric(
             db, project_id, row["id"], fresh["value"], reason, prov,
             formula_ref=fresh["formula_ref"], formula_sha256=fresh["formula_sha256"],

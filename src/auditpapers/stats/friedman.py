@@ -58,12 +58,13 @@ def rank_rows(scores: np.ndarray, *, higher_is_better: bool = False) -> np.ndarr
     return ranks
 
 
-def friedman_from_mean_ranks(mean_ranks, n_datasets: int) -> FriedmanResult:
+def friedman_from_mean_ranks(mean_ranks, n_datasets: int, *, tie_factor: float = 1.0) -> FriedmanResult:
     ranks = [float(r) for r in mean_ranks]
     k, n = len(ranks), int(n_datasets)
     if k < 2 or n < 2:
         raise ValueError("need at least 2 models and 2 datasets")
     chi2 = 12.0 * n / (k * (k + 1)) * (sum(r * r for r in ranks) - k * (k + 1) ** 2 / 4.0)
+    chi2 = max(0.0, chi2 / tie_factor) if tie_factor else 0.0
     denominator = n * (k - 1) - chi2
     f_statistic = math.inf if denominator <= 0 else (n - 1) * chi2 / denominator
     p_f = 0.0 if math.isinf(f_statistic) else f_sf(f_statistic, k - 1, (k - 1) * (n - 1))
@@ -72,7 +73,15 @@ def friedman_from_mean_ranks(mean_ranks, n_datasets: int) -> FriedmanResult:
 
 def friedman(scores, *, higher_is_better: bool = False) -> FriedmanResult:
     ranks = rank_rows(np.asarray(scores), higher_is_better=higher_is_better)
-    return friedman_from_mean_ranks(ranks.mean(axis=0), ranks.shape[0])
+    n, k = ranks.shape
+    if n < 2 or k < 2:
+        raise ValueError("need at least 2 models and 2 datasets")
+    tie_sum = 0
+    for row in ranks:
+        _, counts = np.unique(row, return_counts=True)
+        tie_sum += int(np.sum(counts**3 - counts))
+    factor = 1.0 - tie_sum / (n * (k**3 - k))
+    return friedman_from_mean_ranks(ranks.mean(axis=0), n, tie_factor=factor)
 
 
 def nemenyi_critical_difference(n_models: int, n_datasets: int, alpha: float = 0.05) -> float:

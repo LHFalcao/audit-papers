@@ -20,8 +20,7 @@ from .provenance import Provenance, check_read
 
 _WORD = re.compile(r"[a-z0-9áàâãéêíóôõúüç]+")
 _STOP = frozenset(
-    "a o os as um uma de do da dos das e em no na nos nas para por com que se ao aos "
-    "the an of and in on to for with that is are be it this as at by or".split()
+    ["a", "o", "os", "as", "um", "uma", "de", "do", "da", "dos", "das", "e", "em", "no", "na", "nos", "nas", "para", "por", "com", "que", "se", "ao", "aos", "the", "an", "of", "and", "in", "on", "to", "for", "with", "that", "is", "are", "be", "it", "this", "as", "at", "by", "or"]
 )
 RESEMBLANCE_THRESHOLD = 0.6
 

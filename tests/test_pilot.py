@@ -1,5 +1,6 @@
 """End-to-end pilot on synthetic data: the system part of stage 2."""
 
+import sqlite3
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -7,7 +8,6 @@ from unittest import mock
 from _util import HUMAN, PROTOCOL_DIR, ROOT, SMOKE, memory_db, temp_home, tool
 
 from auditpapers import approvals, audit, conclusions, invalidation, lineage, pilot, tables
-
 
 _CODE_STATE = None
 
@@ -55,6 +55,8 @@ class SmokePilot(unittest.TestCase):
         self.assertLess(max(dlinear), self.outcome.runs[0]["metrics"]["mse"])   # beats the naive baseline
 
     def test_every_claim_traces_back_to_predictions_config_data_and_code(self):
+        self.assertEqual(len(self.outcome.claims), len({t["cell_id"] for t in self.outcome.targets}))
+        self.assertEqual(len(self.outcome.claims), 4)
         for claim_id in self.outcome.claims:
             rows = lineage.trace(self.db, claim_id, project_id=self.outcome.project_id)
             self.assertTrue(rows)
@@ -71,6 +73,12 @@ class SmokePilot(unittest.TestCase):
     def test_statistical_analysis_is_exploratory_without_a_signed_protocol(self):
         self.assertEqual(self.outcome.analysis["test"], "diebold_mariano")
         self.assertEqual(self.outcome.analysis["kind"], "exploratory")
+
+    def test_report_includes_registered_seed_range(self):
+        text = Path(self.outcome.report_path).read_text(encoding="utf-8")
+        for target in self.outcome.targets:
+            row = next(line for line in text.splitlines() if line.startswith("| " + target["cell_id"]))
+            self.assertIn(f"{target['min']:.4f} to {target['max']:.4f}", row)
 
     def test_report_is_written_and_says_it_is_not_a_reproduction(self):
         text = Path(self.outcome.report_path).read_text(encoding="utf-8")
@@ -134,7 +142,52 @@ class Extras(unittest.TestCase):
         self.assertNotIn("no ablation was recorded", texts)
 
 
+class ScientificDecision(unittest.TestCase):
+    def test_decimal_boundary_is_inclusive_without_widening_it(self):
+        import math
+        tolerance = {"kind": "absolute", "value": 0.010}
+        self.assertTrue(pilot.metrics.within_tolerance(0.385, 0.375, tolerance))
+        self.assertFalse(pilot.metrics.within_tolerance(math.nextafter(0.385, math.inf), 0.375, tolerance))
+
+    def test_failed_repeat_or_failed_integrity_prevents_reproduction(self):
+        from types import SimpleNamespace
+
+        targets = [{"central": True, "within": True, "model": "DLinear"},
+                   {"central": False, "within": False, "model": "Repeat"}]
+        outcome = SimpleNamespace(targets=targets, system_ok=True)
+        self.assertEqual(pilot._classification(outcome, True, []), "inconclusive")
+        targets[1]["within"] = True
+        outcome.system_ok = False
+        self.assertEqual(pilot._classification(outcome, True, []), "inconclusive")
+
+
+class ProtocolSnapshot(unittest.TestCase):
+    def test_each_experiment_keeps_its_protocol_state_at_run_time(self):
+        from dataclasses import replace
+        proto = pilot.protocol_mod.load(PROTOCOL_DIR)
+        with temp_home() as tmp:
+            db, first = _run(tmp)
+            with mock.patch.object(pilot.protocol_mod, "load", return_value=replace(proto, signed=True)):
+                _, second = _run(tmp, db=db)
+            for expected, outcome in ((False, first), (True, second)):
+                rows = lineage.trace(db, outcome.claims[0], project_id=outcome.project_id)
+                self.assertEqual({bool(r["protocol_signed"]) for r in rows}, {expected})
+
+
 class Tampering(unittest.TestCase):
+    def test_lineage_checks_recorded_identity_count_and_exact_value(self):
+        import math
+        with temp_home() as tmp:
+            db, outcome = _run(tmp)
+            claim = outcome.targets[0]["claim_id"]
+            rows = lineage.trace(db, claim, project_id=outcome.project_id)
+            for field, value in (("metric_value", math.nextafter(rows[0]["metric_value"], math.inf)),
+                                 ("config_sha256", "0" * 64), ("formula_ref", "wrong"),
+                                 ("n_obs", 1), ("run_id", "wrong")):
+                with self.subTest(field=field), mock.patch.object(
+                        lineage, "trace", return_value=[{**rows[0], field: value}]):
+                    self.assertTrue(lineage.verify(db, claim, project_id=outcome.project_id, home=tmp))
+
     def test_edited_prediction_table_is_detected(self):
         with temp_home() as tmp:
             db, o = _run(tmp)
@@ -152,14 +205,39 @@ class Tampering(unittest.TestCase):
             problems = lineage.verify(db, o.targets[0]["claim_id"], project_id=o.project_id, home=tmp)
             self.assertTrue(any("missing" in p for p in problems))
 
+    def test_claim_cannot_cite_another_projects_metric(self):
+        import sqlite3
+
+        from auditpapers import store
+        with temp_home() as tmp:
+            db, outcome = _run(tmp)
+            other = store.ensure_project(db, "other", HUMAN)
+            claim = store.insert(db, "claim", {"project_id": other, "text": "other result"}, tool())
+            with self.assertRaises((ValueError, sqlite3.IntegrityError)):
+                store.insert(db, "claim_evidence", {"project_id": other, "claim_id": claim,
+                             "metric_id": outcome.runs[0]["metric_ids"]["mse"], "relation": "supports"}, tool())
+            self.assertEqual(lineage.trace(db, claim, project_id=other), [])
+
     def test_stored_metric_cannot_be_edited_in_place(self):
         with temp_home() as tmp:
             db, o = _run(tmp)
-            with self.assertRaises(Exception):
+            with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("UPDATE metric SET value = 0.1 WHERE id = ?", (o.runs[1]["metric_ids"]["mse"],))
 
 
 class Correction(unittest.TestCase):
+    def test_one_ulp_correction_is_recomputed(self):
+        import math
+        with temp_home() as tmp:
+            db, outcome = _run(tmp)
+            run = outcome.runs[0]
+            value = run["metrics"]["mse"]
+            invalidation.correct_metric(db, outcome.project_id, run["metric_ids"]["mse"],
+                                        math.nextafter(value, math.inf), "round trip", tool())
+            fixes = invalidation.recompute_run(db, outcome.project_id, run["run_id"], tmp, tool())
+            self.assertEqual([fix["new_value"] for fix in fixes], [value])
+
+
     def test_correcting_a_metric_invalidates_what_depends_on_it(self):
         with temp_home() as tmp:
             db, o = _run(tmp)
@@ -215,7 +293,7 @@ class Guards(unittest.TestCase):
 
     def test_planted_leak_is_caught_and_the_result_is_inconclusive(self):
         with temp_home() as tmp:
-            db, o = _run(tmp, leak="scaler_full")
+            _db, o = _run(tmp, leak="scaler_full")
             self.assertFalse(o.leak["passed"])
             self.assertEqual(o.leak_variant, "scaler_full")
             self.assertEqual(o.classification, "inconclusive")

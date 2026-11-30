@@ -8,13 +8,20 @@ import json
 import unittest
 from pathlib import Path
 
-from _util import HUMAN, PROTOCOL_SHA, memory_db, temp_home, tool, world
+from _util import HUMAN, PROTOCOL_SHA, temp_home, world
 
 from auditpapers import approvals, audit, ledger, store
 from auditpapers.agents import planner, programmer, reviewer
 from auditpapers.providers.base import (
-    Capabilities, CodeResult, FakeProvider, InvalidOutput, PolicyViolation, ProviderError, QuotaExceeded,
-    RunContext, Usage,
+    Capabilities,
+    CodeResult,
+    FakeProvider,
+    InvalidOutput,
+    PolicyViolation,
+    ProviderError,
+    QuotaExceeded,
+    RunContext,
+    Usage,
 )
 from auditpapers.providers.router import generate_structured
 

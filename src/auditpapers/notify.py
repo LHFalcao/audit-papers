@@ -7,6 +7,7 @@ session that created it. If it does not show, the inbox still works: run
 
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 import subprocess  # nosec B404 - fixed argv, no shell
@@ -16,7 +17,7 @@ _POWERSHELL = (
     "$n = New-Object System.Windows.Forms.NotifyIcon;"
     "$n.Icon = [System.Drawing.SystemIcons]::Information;"
     "$n.Visible = $true;"
-    "$n.ShowBalloonTip(8000, 'audit.papers', $args[0], [System.Windows.Forms.ToolTipIcon]::Info);"
+    "$n.ShowBalloonTip(8000, 'audit.papers', $env:AUDITPAPERS_NOTIFICATION, [System.Windows.Forms.ToolTipIcon]::Info);"
     "Start-Sleep -Seconds 9; $n.Dispose()"
 )
 
@@ -27,7 +28,9 @@ def notify(message: str) -> bool:
     try:
         system = platform.system()
         if system == "Windows" and shutil.which("powershell"):
-            subprocess.Popen(["powershell", "-NoProfile", "-Command", _POWERSHELL, message],  # nosec B603 B607
+            subprocess.Popen(["powershell", "-NoProfile", "-Command", _POWERSHELL],  # nosec B603 B607
+                             env={**os.environ, "AUDITPAPERS_NOTIFICATION": message},
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True
         if system == "Linux" and shutil.which("notify-send"):

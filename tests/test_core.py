@@ -118,7 +118,29 @@ class LeastPrivilege(unittest.TestCase):
             store.select(db, "observation", project_id="", actor="human:owner")
 
 
+class WindowsNotification(unittest.TestCase):
+    def test_message_reaches_child_as_data(self):
+        from unittest.mock import patch
+
+        from auditpapers import notify
+
+        message = "Approval ready (synthetic check)"
+        with patch("platform.system", return_value="Windows"), patch("shutil.which", return_value="powershell"), patch("subprocess.Popen") as launch:
+            self.assertTrue(notify.notify(message))
+        self.assertNotIn(message, launch.call_args.args[0])
+        self.assertIn(message, launch.call_args.kwargs["env"].values())
+
+
 class AuditLog(unittest.TestCase):
+    def test_structured_credentials_are_removed_and_counts_preserved(self):
+        db, _, _ = world()
+        details = {"config": {"api_key": "fixture value", "tokens_in": 12}}
+        audit.append(db, actor="tool:pilot", action="test", subject_type="run", subject_id="r", details=details)
+        config = audit.tail(db, 1)[0]["details"]["config"]
+        self.assertNotEqual(config["api_key"], details["config"]["api_key"])
+        self.assertEqual(config["tokens_in"], 12)
+
+
     def test_every_insert_is_logged_and_chain_verifies(self):
         db, a, _ = world()
         before = db.one("SELECT COUNT(*) AS n FROM audit_log")["n"]

@@ -85,7 +85,7 @@ def _pin(path: Path, manifest: dict, values: dict) -> None:
         if len(pattern.findall(text)) != 1:
             return _dump(path, manifest)
         rendered = json.dumps(value) if isinstance(value, str) else str(value)
-        text = pattern.sub(lambda match: match.group(1) + rendered, text, count=1)
+        text = pattern.sub(lambda match, replacement=rendered: match.group(1) + replacement, text, count=1)
     if yaml.safe_load(text) != manifest:
         return _dump(path, manifest)
     path.write_text(text, encoding="utf-8")

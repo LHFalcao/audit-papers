@@ -29,7 +29,7 @@ class Provenance:
     run_ref: str | None = None
     at: str = field(default_factory=utcnow)
 
-    def validate(self) -> "Provenance":
+    def validate(self) -> Provenance:
         if not isinstance(self.actor, str) or not _ACTOR.match(self.actor):
             raise ProvenanceError(
                 "actor must look like 'human:<id>', 'agent:<role>' or 'tool:<name>'"

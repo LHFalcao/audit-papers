@@ -9,7 +9,7 @@ goes to quarantine instead of into the evidence tables.
 from __future__ import annotations
 
 import json
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,7 @@ class ContractError(ValueError):
         super().__init__(f"{contract}: " + "; ".join(errors[:5]) + ("" if len(errors) <= 5 else " ..."))
 
 
-@lru_cache(maxsize=None)
+@cache
 def schema(name: str) -> dict:
     path = SCHEMA_DIR / f"{name}.schema.json"
     if not path.exists():
@@ -99,6 +99,12 @@ def prediction_errors(frame: pd.DataFrame, *, horizon: int | None = None) -> lis
     per_window = frame.groupby("window_id")["t0"].nunique()
     if (per_window != 1).any():
         found.append("t0: a window has more than one forecast origin")
+    if frame.groupby("t0")["window_id"].nunique().gt(1).any():
+        found.append("more than one window for the same origin")
+    if horizon is not None:
+        expected = horizon * frame["channel"].nunique()
+        if frame.groupby("window_id").size().ne(expected).any():
+            found.append("incomplete horizon or channel grid")
     return found
 
 

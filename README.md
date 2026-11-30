@@ -125,8 +125,8 @@ recomputes the metric.
 uv run python -m unittest discover -s tests -t tests
 ```
 
-The tests use `unittest` and were written to run under `pytest` as well, but that second
-path has not been executed yet.
+Both `unittest` and `pytest` have run on Windows. The version matrix, Linux results and
+environment-specific skips are recorded in [delivery status](docs/STATUS.md).
 
 ## Layout
 

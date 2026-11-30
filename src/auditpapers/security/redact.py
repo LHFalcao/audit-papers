@@ -25,6 +25,12 @@ _PATTERNS = [
 ]
 
 
+def sensitive_field(name: str) -> bool:
+    """Recognize credential fields without matching usage counters."""
+    return bool(re.search(r"(?:api[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key|"
+                          r"secret|token|passwd|password)$", name, re.IGNORECASE))
+
+
 def redact(text: str) -> tuple[str, list[str]]:
     """Return the text with secrets replaced and the list of pattern names that fired."""
     fired: list[str] = []

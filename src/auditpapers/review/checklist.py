@@ -48,7 +48,7 @@ class Finding:
 def _src(node: ast.AST) -> str:
     try:
         return ast.unparse(node)
-    except Exception:  # pragma: no cover - defensive
+    except (ValueError, RecursionError, AttributeError):  # malformed or deeply nested syntax
         return ""
 
 
@@ -212,9 +212,7 @@ class _Visitor(ast.NodeVisitor):
         elif name == "rolling" and _const(_keyword(node, "center")) is True:
             self.add("TS003", "future_feature", "critical", node,
                      "centered rolling window uses rows after the current one")
-        elif name in ("bfill", "backfill"):
-            self.add("TS003", "future_feature", "critical", node, "backward fill copies future values into the past")
-        elif name == "fillna" and _const(_keyword(node, "method")) in ("bfill", "backfill"):
+        elif name in ("bfill", "backfill") or name == "fillna" and _const(_keyword(node, "method")) in ("bfill", "backfill"):
             self.add("TS003", "future_feature", "critical", node, "backward fill copies future values into the past")
         elif name == "interpolate":
             direction = _const(_keyword(node, "limit_direction"))

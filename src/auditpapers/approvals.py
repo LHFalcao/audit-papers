@@ -9,8 +9,9 @@ cannot approve it, and only a human decides.
 from __future__ import annotations
 
 import json
+import math
 
-from . import audit, store
+from . import store
 from .db import Database
 from .hashing import sha256_json
 from .ids import utcnow
@@ -81,11 +82,20 @@ def request(
     if gate not in GATES:
         raise ApprovalError(f"unknown gate {gate}")
     digest = bundle_sha256(bundle)
-    key = idempotency_key or sha256_json([project_id, gate, action, subject_type, subject_id, digest])
+    identity = {"project_id": project_id, "gate": gate, "action": action, "subject_type": subject_type,
+                "subject_id": subject_id, "bundle_sha256": digest, "requested_by": prov.actor,
+                "max_budget_usd": float(max_budget_usd), "estimated_cost_usd": float(estimated_cost_usd),
+                "protocol_sha256": protocol_sha256}
+    key = idempotency_key or sha256_json(identity)
     with db.tx():
-        existing = db.one("SELECT id, bundle_sha256 FROM approval WHERE idempotency_key = ?", (key,))
+        existing = db.one("SELECT * FROM approval WHERE idempotency_key = ?", (key,))
+        if not existing and idempotency_key is None:
+            old_key = sha256_json([project_id, gate, action, subject_type, subject_id, digest])
+            legacy = db.one("SELECT * FROM approval WHERE idempotency_key = ?", (old_key,))
+            if legacy and all(legacy[field] == value for field, value in identity.items()):
+                return legacy["id"]
         if existing:
-            if existing["bundle_sha256"] != digest:
+            if any(existing[field] != value for field, value in identity.items()):
                 raise ApprovalError("this idempotency key already belongs to a different artifact")
             return existing["id"]
         approval_id = store.insert(db, "approval", {
@@ -109,6 +119,8 @@ def get(db: Database, approval_id: str) -> dict:
 
 def transition(db: Database, approval_id: str, to_state: str, prov: Provenance, reason: str | None = None) -> None:
     prov.validate()
+    if to_state in {"approved", "rejected"}:
+        raise ApprovalError("a human decision is required for this transition")
     if prov.kind == "agent":
         raise ApprovalError("agents request approvals; they do not move them between states")
     with db.tx():
@@ -171,6 +183,8 @@ def authorize_execution(
     reason = None
     with db.tx():
         row = get(db, approval_id)
+        if row["gate"] != 3 or not math.isfinite(cost_usd) or cost_usd < 0:
+            raise ApprovalError("execution requires gate 3 and a finite nonnegative cost")
         if row["state"] != "approved":
             raise ApprovalError(f"approval is '{row['state']}', not approved")
         problems = []

@@ -10,8 +10,26 @@ from pathlib import Path
 import click
 
 from . import (
-    approvals, audit, conclusions, figures as figures_mod, invalidation, ledger, lessons, lineage,
-    pilot as pilot_mod, protocol as protocol_mod, queue as queue_mod, store,
+    approvals,
+    audit,
+    conclusions,
+    invalidation,
+    ledger,
+    lessons,
+    lineage,
+    store,
+)
+from . import (
+    figures as figures_mod,
+)
+from . import (
+    pilot as pilot_mod,
+)
+from . import (
+    protocol as protocol_mod,
+)
+from . import (
+    queue as queue_mod,
 )
 from .data import fetch as fetch_mod
 from .db import connect, database_url

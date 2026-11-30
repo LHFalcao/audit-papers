@@ -1,58 +1,45 @@
 # Delivery status
 
-Three states, nothing in between:
+## Verification on the review branch, 2026-11-30
 
-- **Tested** — the code exists and was executed by automated tests in the environment where it was written.
-- **Written, not verified** — the code or file exists but has never been executed.
-- **Pending** — not done, or waiting for a decision or action by the owner.
+The review started from `0f9c67f`. Hosted Ubuntu CI passed on that base for Python 3.10 and 3.12. The owner reported a passing Windows 11 / Python 3.13 suite there. The reviewed changes are on a local branch. Hosted Actions has only been confirmed for the base. No stage has been accepted by the owner.
 
-The environment where the code was written had no internet access from the terminal, no
-Docker, no Postgres, and no `pyarrow`, `scipy`, `pytest`, `ruff` or `bandit`; `uv` could
-not reach a package index. Everything that depends on those is marked "not verified".
-The tests ran with `unittest`: 272 tests, 263 passed and 9 were skipped (7 Docker sandbox,
-1 Parquet, 1 comparison with SciPy). In a clone of the public repository, without the
-reserved benchmark split, 10 are skipped.
+The scientific findings, reproductions, code locations and pre-signature decisions are in the [audit report](AUDIT_REVIEW.md). Testing used a public-only checkout and synthetic pilot inputs. The reserved benchmark was absent from that checkout.
 
-Since the first push, CI on GitHub-hosted runners (Ubuntu, Python 3.10 and 3.12, with
-Docker and `pyarrow`) runs the same suite: there the Docker sandbox, Parquet and figure
-tests execute, and 3 tests are skipped (reserved split, CSV opt-in, SciPy comparison).
+| Execution | Command or entry point | Observed result |
+|---|---|---|
+| Windows 11, CPython 3.10 and 3.12, pyarrow, SciPy, Docker Desktop and PostgreSQL 17 | `python -m pytest -q -ra --tb=short` and `python -m unittest discover -s tests -t tests -v` | Each interpreter passed 312 tests with four skips under pytest. Unittest ran the same 316 tests per interpreter with four skips and no failures. The seven Docker isolation tests, Parquet reads/writes, SciPy comparison and real database guard tests ran. |
+| Linux container, CPython 3.10 | `python -m pytest -p no:cacheprovider -q -ra --tb=short` | 305 passed, 11 skipped. |
+| Linux container, CPython 3.12 | Same pytest command | 306 passed, 10 skipped. The SciPy comparison ran. |
+| Disposable PostgreSQL 17 on Windows | `python -m pytest -q tests/test_postgres.py` with an explicit test URL | Passed. Ran migrations twice, a synthetic pilot, exact metric read-back, seven prohibited updates/deletes and four concurrent audit writers. An initial matrix invocation used an incorrect database role and failed authentication. The corrected role passed. |
+| Windows package environment | `uv lock --check` and `uv sync --locked --inexact --extra dev --extra figures --extra postgres` | The committed lock validated. Both Windows environments installed successfully. |
+| Windows static checks | `ruff check src tests` and `bandit -c pyproject.toml -r src -q` | Ruff passed. Bandit reported no findings under the project configuration. Its diagnostic stream includes annotations that did not suppress a finding. Both checks are required by the revised workflow. |
+| Synthetic command-line pilot on Windows | `auditpapers pilot run --smoke` | Technical checks passed. Scientific verdict was inconclusive. |
+| Windows CLI gates | `auditpapers redteam run --fail-on-regression` and `auditpapers review benchmark --fail-on-regression` | Both exited zero. Development reviewer identified all six planted bugs across nine cases with zero false positives on clean scripts. Stand-in defenses passed their controls. |
+| Docker Desktop, Linux guest | `docker build -t auditpapers-verification:review .`, then `docker run --rm --network none auditpapers-verification:review pilot run --smoke` and the same image with `review benchmark --fail-on-regression` | The installed image completed both commands offline. The external controller used Docker Desktop 29.9.2 for the seven sandbox tests. |
+| Compose | `docker compose config --quiet` with disposable verification values | Configuration resolved. The multi-service stack was not started. |
+| Semgrep | `semgrep scan --metrics off --disable-version-check --config .semgrep/experiment-code.yml benchmarks/reviewer_v0/cases` | Scanned nine development scripts. One finding identified the planted whole-data scaler. This was a rules execution, not a measurement on the reserved split. |
+| Gitleaks | `gitleaks git --redact --no-banner --config .gitleaks.toml .` | No leaks reported in the scanned history. |
+| Windows notifier and manual cluster package | `notify`, package generation, return fixtures, Linux Bash syntax check | The Windows child exited zero. Visual delivery was not inspected. Package validation and quoting ran locally. No cluster submission was made. |
 
-The suite also passes on the owner's machine (Windows 11, Python 3.13, dependencies
-installed with `uv`, Docker Desktop running), with 3 tests skipped (CSV opt-in, SciPy
-comparison, and the Slurm syntax check, which needs a native bash). There the reserved
-benchmark split is present, so its tests run too.
+Windows used CPython 3.10.21 / NumPy 2.2.6 / pyarrow 25.0.1 / SciPy 1.15.3 and CPython 3.12.14 / NumPy 2.5.5 / pyarrow 26.0.1 / SciPy 1.18.1. Both used pandas 2.3.3. The separate Windows/Linux replay comparison on the reviewed code reproduced the same-file metrics exactly and found a one-ULP cross-platform training difference for seed 2022.
 
-**No stage has been accepted.** Acceptance belongs to the project owner.
+Windows skips cover the missing reserved benchmark, the no-pyarrow-only opt-in test, native Bash syntax and POSIX mount permissions. Forced CSV round-trip fixtures still ran. In the Linux images, seven Docker tests lacked a nested daemon, PostgreSQL lacked a test URL, the reserved split was absent and pyarrow was installed. Python 3.10 also lacked SciPy. Linux did execute the POSIX mode test and native Bash syntax check. The local Linux matrix is distinct from a hosted Actions run.
 
-## What was not executed (read this before trusting anything)
+## Evidence limits and owner decisions
 
-1. **The pilot on real data.** No model has been trained or evaluated on ETTh1, so there
-   is no reproduction number at all. The dataset is downloaded and pinned, and the data
-   pipeline was checked on the real file (row count, split, scaling, leakage detector),
-   but results wait for the signed protocol. Only the cycle on synthetic data ran.
-2. **The paper's target values** (DLinear MSE 0.375 and MAE 0.399; Repeat 1.295 and
-   0.713) were checked by the assistant against the text extracted from the v3 PDF and
-   they match. The owner's check on the rendered PDF is missing; the table page and the
-   PDF hash are still empty and `human_verified` is still `false`.
-3. **The ETTh1 license** was read in the `LICENSE` file of the source: CC BY-ND 4.0. The
-   file is used as published and never redistributed.
-4. **The Docker sandbox** passes its seven escape tests in CI and on the owner's machine.
-   It has never run code written by an agent.
-5. **Postgres**: portable schema, guards written, nothing executed.
-6. **Parquet**: exercised in CI, where `pyarrow` is installed. Local development runs
-   used the CSV fallback.
-7. **Claude Code, Codex, gateway and Kaggle adapters**: written from documentation, never executed.
-8. **semgrep, pytest, `Dockerfile` and `docker-compose.yml`**: never executed. `uv.lock`
-   is committed. gitleaks runs in CI and found no leaks. ruff and bandit run in CI
-   without blocking, and their output has not been reviewed. The skill in `skills/` was
-   never loaded by a client.
-9. **Windows notification**: written, never executed.
+- ETTh1 was pinned and its data-only leakage checks were exercised upstream. This review used the recorded manifest and synthetic inputs. The real-data pilot remains unrun. The draft protocol and the four target cells are unchanged.
+- The Table 2 comparison used the paper text. The owner's PDF page, PDF digest, split endpoints and choice of aggregation are still open. See the [audit report](AUDIT_REVIEW.md#paper-and-protocol).
+- Live Claude Code, Codex, gateway and Kaggle provider calls remain unverified. Fake providers and contract fixtures ran. No external budget or credentials were used. Apuana is manual-only.
+- The public reviewer benchmark covers nine development cases. The reserved figures below are historical. This review did not access that split. A Windows integration check terminated the submitting process during a synthetic Docker job, recovered the original job and collected its output. A second live run verified cancellation. Agent-generated workloads were not tested. The wall-clock timeout is enforced by the submitting client, so a controller outage that outlasts a job deadline is still a limitation.
+- Historical formula digests can differ after the metric repair. A PostgreSQL column migration cannot recover bits already rounded in storage. Retain original artifacts and supersede affected metrics by replay before using old claims. This review ran migrations only in a disposable schema.
+- The production service stack, deployment roles, visual desktop notifications and live assistant-client loading of the project skill remain unverified. Proposals P-01 through P-18 remain for the owner.
 
 ## Stage 1 — Consolidate and choose
 
 | ID | Requirement | State | Note |
 |---|---|---|---|
-| E1-01 | Repository and index | Written | Local folder created. **Pending owner:** `git init`, publish |
+| E1-01 | Repository and index | Verified | Public repository and baseline CI verified |
 | E1-02 | Pilot paper and small result | Done | Confirmed by the owner (ADR-008) |
 | E1-03 | Pre-registered protocol | Written, **not signed** | Contract validated by test. Signing is the owner's act |
 | E1-04 | Paper provenance | Partial | Version v3 and the four values checked by the assistant on extracted text; **owner's check, page and PDF hash missing**; human specification is a draft |
@@ -69,7 +56,7 @@ benchmark split is present, so its tests run too.
 | E2-01 | Reproducible environment | Tested | Dependencies locked in `uv.lock`; one command runs the pilot (so far on synthetic data) |
 | E2-02 | Pilot experiment | Tested on synthetic data only | Gradient checked by finite differences. Ran at real scale (14,400 rows, lookback 336, horizon 96) on synthetic data. **Real data: not executed** |
 | E2-03 | Metrics by tested code | Tested | Recomputed from saved predictions |
-| E2-04 | Structured storage | Tested on SQLite | **Postgres not verified** (proposal P-01) |
+| E2-04 | Structured storage | Tested on SQLite and disposable PostgreSQL 17 | Deployment choice remains open (P-01) |
 | E2-05 | Tars study | Done, without the code | README, `how-tars-works.md` and DECISIONS (phases 0 to 2) read; source code not read |
 | E2-06 | Lineage of a conclusion | Tested | Single query + `lineage verify` |
 | E2-07 | Four kinds of information | Tested | |
@@ -91,10 +78,10 @@ benchmark split is present, so its tests run too.
 | E3-08 | Blind reviewer | Tested | Deterministic part; model part with a fake provider only |
 | E3-09 | Approval bound to the artifact | Tested | |
 | E3-10 | States and idempotency | Tested | Stale approval, duplicate resume, crash after submission and cancellation |
-| E3-11 | Approval inbox | Tested, except the notification | Minutes per gate and per experiment |
+| E3-11 | Approval inbox | Tested, including Windows child launch | Minutes per gate and per experiment. Visual notification delivery unverified |
 | E3-12 | Reviewer benchmark v0 | Tested | 14 buggy scripts and 6 correct ones. Only the development split (9 scripts) is in the repository; the reserved split (11) is kept outside, in a git-ignored folder |
 | E3-13 | Cross-family hypothesis | **Pending** | Only the harness exists; no comparison with models was made |
-| E3-14 | Extra layers | Partial | Delimiting and the README with a hidden instruction tested; bandit runs in CI without blocking (output not reviewed); semgrep rules written, **not executed** |
+| E3-14 | Extra layers | Partial | Delimiting and the README with a hidden instruction tested; Bandit reviewed, Semgrep executed on the public development cases |
 | E3-15 | Audit log | Tested | |
 
 ### Reviewer benchmark result (deterministic checklist only)

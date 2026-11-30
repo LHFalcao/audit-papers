@@ -2,9 +2,21 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import BUNDLE, HUMAN, PROTOCOL_DIR, PROTOCOL_SHA, ROOT, SMOKE, agent, memory_db, temp_home, tool, world
+from _util import (
+    BUNDLE,
+    HUMAN,
+    PROTOCOL_DIR,
+    PROTOCOL_SHA,
+    ROOT,
+    SMOKE,
+    agent,
+    memory_db,
+    temp_home,
+    tool,
+    world,
+)
 
-from auditpapers import approvals, figures, invalidation, ledger, pilot, queue, store
+from auditpapers import approvals, figures, invalidation, ledger, pilot, queue
 
 RUNNER = tool(name="tool:executor")
 
@@ -33,6 +45,15 @@ class Queue(unittest.TestCase):
         with self.assertRaises(queue.QueueError):
             queue.enqueue(self.db, ok, agent("agent:planner"), priority=99)
         self.assertEqual(queue.enqueue(self.db, ok, HUMAN), queue.enqueue(self.db, ok, HUMAN))
+
+    def test_stale_candidate_is_not_handed_out_twice(self):
+        from unittest.mock import patch
+
+        queue.enqueue(self.db, approved(self.db, self.alpha, config="1"), HUMAN)
+        candidates = queue.waiting(self.db)
+        self.assertIsNotNone(queue.next_item(self.db, RUNNER))
+        with patch.object(queue, "waiting", return_value=candidates):
+            self.assertIsNone(queue.next_item(self.db, RUNNER))
 
     def test_higher_priority_first_then_oldest(self):
         a = queue.enqueue(self.db, approved(self.db, self.alpha, config="1"), HUMAN, priority=0)

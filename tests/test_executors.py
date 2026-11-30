@@ -50,6 +50,75 @@ class DockerCommand(unittest.TestCase):
         self.assertIn("--read-only", self.command)
         self.assertNotIn("--privileged", self.command)
 
+    def test_docker_client_can_launch_on_the_host(self):
+        with mock.patch("subprocess.run") as launch:
+            launch.return_value.stderr = ""
+            launch.return_value.returncode = 0
+            with mock.patch("shutil.which", return_value="docker"):
+                executor = local_docker.LocalDockerExecutor(self.tmp)
+            executor.submit(_spec(self.tmp / "code"), "launch-test")
+            self.assertNotEqual(launch.call_args_list[0].kwargs.get("env"), {})
+
+    def test_stderr_keeps_both_the_start_marker_and_the_diagnostic(self):
+        with mock.patch("shutil.which", return_value="docker"), mock.patch("subprocess.run") as launch:
+            launch.return_value.stderr = "started\n" + "x" * 25000 + "\nend"
+            launch.return_value.returncode = 1
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+            key = executor.submit(_spec(self.tmp / "code"), "log-test")
+            log = (executor._dir(key) / "stderr.txt").read_text(encoding="utf-8")
+        self.assertTrue(log.startswith("started\n"))
+        self.assertTrue(log.endswith("end"))
+
+    def test_interrupted_client_cannot_submit_a_second_job_for_the_same_key(self):
+        with mock.patch("shutil.which", return_value="docker"), mock.patch("subprocess.run") as launch:
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+            spec = _spec(self.tmp / "code")
+            launch.side_effect = KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt):
+                executor.submit(spec, "original")
+            self.assertEqual(executor.find("original"), "original")
+            self.assertEqual(executor.submit(spec, "original"), "original")
+            self.assertEqual(launch.call_count, 1)
+
+    def test_confirmed_cancel_survives_the_submitter_recording_its_exit(self):
+        with mock.patch("shutil.which", return_value="docker"):
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+        def complete(args, **kwargs):
+            if args[1] == "run":
+                executor.cancel("cancel-test")
+                return subprocess.CompletedProcess(args, 137, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        with mock.patch("subprocess.run", side_effect=complete):
+            key = executor.submit(_spec(self.tmp / "code"), "cancel-test")
+            self.assertEqual(executor.status(key).state, "cancelled")
+
+    def test_keys_with_the_same_prefix_have_distinct_jobs(self):
+        prefix = "a" * 40
+        with mock.patch("shutil.which", return_value="docker"):
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+            self.assertNotEqual(executor._dir(prefix + "1"), executor._dir(prefix + "2"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX mount permissions")
+    def test_output_allows_the_container_user_inside_a_private_job_directory(self):
+        with mock.patch("shutil.which", return_value="docker"), mock.patch("subprocess.run") as launch:
+            launch.return_value.stderr = ""
+            launch.return_value.returncode = 0
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+            key = executor.submit(_spec(self.tmp / "code"), "mode-test")
+            job_dir = executor._dir(key)
+            self.assertEqual(job_dir.stat().st_mode & 0o077, 0)
+            self.assertEqual((job_dir / "out").stat().st_mode & 0o007, 0o007)
+
+    def test_collection_refuses_a_link_before_copying_outputs(self):
+        with mock.patch("shutil.which", return_value="docker"):
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+        output = executor._dir("collection") / "out"
+        output.mkdir(parents=True)
+        (output / "sample.txt").write_text("fixture", encoding="utf-8")
+        with mock.patch.object(Path, "is_symlink", return_value=True), self.assertRaises(ExecutorError):
+            executor.collect("collection", self.tmp / "collected")
+        self.assertFalse((self.tmp / "collected" / "sample.txt").exists())
+
     def test_resource_limits(self):
         self.assertEqual(self._value("--memory"), ["2048m"])
         self.assertEqual(self._value("--memory-swap"), ["2048m"])
@@ -74,7 +143,7 @@ def _docker_ready() -> bool:
     if shutil.which("docker") is None:
         return False
     try:
-        return subprocess.run(["docker", "info"], capture_output=True, timeout=60).returncode == 0
+        return subprocess.run(["docker", "info"], capture_output=True, timeout=60, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -104,7 +173,7 @@ class DockerSandbox(unittest.TestCase):
         job = executor.submit(JobSpec(run_id="r", code_dir=str(code), entrypoint="train.py", code_sha256="c" * 64,
                                       **{"timeout_s": 120, **limits}),
                               "sandbox-test-" + sha256_file(code / "train.py")[:16])
-        self.stderr = (self.tmp / "work" / job[:32] / "stderr.txt")
+        self.stderr = (executor._dir(job) / "stderr.txt")
         return executor.status(job).state, code
 
     def _stderr(self) -> str:
@@ -146,8 +215,8 @@ class DockerSandbox(unittest.TestCase):
 
     def test_runaway_time_is_interrupted(self):
         started = time.monotonic()
-        state, _ = self._run("import time\ntime.sleep(600)\n", timeout_s=5)
-        self.assertEqual(state, "failed", self._detail())
+        state, _ = self._run(MARK + "import time\ntime.sleep(600)\n", timeout_s=5)
+        self._assert_stopped(state)
         # An instant failure would mean the container never ran; an interrupted one lasts the timeout.
         self.assertGreaterEqual(time.monotonic() - started, 4.5)
 
@@ -204,6 +273,17 @@ class ApuanaPackage(unittest.TestCase):
         with self.assertRaises(ExecutorError):
             apuana.build_package(self.tmp / "p2", _spec(empty), idempotency_key="k", environment=[])
 
+    def test_generated_shell_preserves_arguments_with_spaces(self):
+        dest = self.tmp / "quoted"
+        apuana.build_package(dest, _spec(self.tmp / "code", args=("two words",)),
+                             idempotency_key="quoted", environment=[])
+        self.assertIn("python train.py 'two words'", (dest / "submit.slurm").read_text(encoding="utf-8"))
+
+    def test_changed_submission_script_is_refused(self):
+        (self.package / "submit.slurm").write_text("# changed\n", encoding="utf-8")
+        with self.assertRaisesRegex(ExecutorError, "changed"):
+            apuana.validate_return(self.package, self._return())
+
     def test_valid_return_is_accepted(self):
         accepted = apuana.validate_return(self.package, self._return())
         self.assertEqual([a["name"] for a in accepted], ["predictions.parquet"])
@@ -235,7 +315,7 @@ class ApuanaPackage(unittest.TestCase):
             # On Windows, `bash` is usually the WSL launcher: it may have no distribution
             # installed and it does not understand Windows paths.
             self.skipTest("no native bash available")
-        done = subprocess.run(["bash", "-n", str(self.package / "submit.slurm")], capture_output=True, text=True)
+        done = subprocess.run(["bash", "-n", str(self.package / "submit.slurm")], capture_output=True, text=True, check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
 
 

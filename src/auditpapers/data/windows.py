@@ -23,7 +23,7 @@ class Split:
         return {"train": list(self.train), "val": list(self.val), "test": list(self.test)}
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Split":
+    def from_dict(cls, data: dict) -> Split:
         return cls(tuple(data["train"]), tuple(data["val"]), tuple(data["test"]))
 
 
@@ -40,7 +40,7 @@ class StandardScaler:
     fit_range: tuple[int, int]
 
     @classmethod
-    def fit(cls, values: np.ndarray, fit_range: tuple[int, int]) -> "StandardScaler":
+    def fit(cls, values: np.ndarray, fit_range: tuple[int, int]) -> StandardScaler:
         # Same memory layout whatever the caller passed: the sums below depend on it bit for bit.
         segment = np.ascontiguousarray(values[fit_range[0]:fit_range[1]], dtype=np.float64)
         mean = segment.mean(axis=0)

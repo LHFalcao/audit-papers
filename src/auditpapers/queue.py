@@ -76,6 +76,15 @@ def next_item(db: Database, prov: Provenance, *, active_projects_limit: int = 1,
     ledger.check_active_limit(db, active_projects_limit)
     for item in waiting(db):
         with db.tx():
+            lock = " FOR UPDATE OF q, a, p" if db.dialect == "postgres" else ""
+            current = db.one(
+                "SELECT q.state, a.state AS approval_state, p.status AS project_status "  # nosec B608 (fixed lock clause)
+                "FROM queue_item q JOIN approval a ON a.id = q.approval_id "
+                "JOIN project p ON p.id = q.project_id WHERE q.id = ?" + lock, (item["id"],)
+            )
+            if current is None or current["state"] != "queued":
+                continue
+            item.update(current)
             if item["approval_state"] != "approved":
                 _set(db, item["id"], "cancelled", f"approval is '{item['approval_state']}'", prov)
                 continue
