@@ -107,13 +107,18 @@ class DockerSandbox(unittest.TestCase):
         self.stderr = (self.tmp / "work" / job[:32] / "stderr.txt")
         return executor.status(job).state, code
 
+    def _stderr(self) -> str:
+        return self.stderr.read_text(encoding="utf-8") if self.stderr.exists() else ""
+
     def _detail(self) -> str:
-        """Container stderr, so a failure in CI says why."""
-        return self.stderr.read_text(encoding="utf-8")[-2000:] if self.stderr.exists() else "(no stderr captured)"
+        """End of the container's stderr, so a failure in CI says why."""
+        return self._stderr()[-2000:] or "(no stderr captured)"
 
     def _assert_stopped(self, state: str) -> None:
         self.assertEqual(state, "failed", self._detail())
-        self.assertIn(STARTED, self._detail(), "the script never started: the failure is not the sandbox's doing")
+        # Search the whole stderr: the marker is its first line and a traceback can be long.
+        self.assertIn(STARTED, self._stderr(),
+                      "the script never started: the failure is not the sandbox's doing\n" + self._detail())
 
     def test_network_is_unreachable(self):
         state, _ = self._run(MARK + "import urllib.request\nurllib.request.urlopen('https://example.org', timeout=5)\n")
