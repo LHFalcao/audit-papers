@@ -166,6 +166,8 @@ class LocalDockerExecutor:
         destination.mkdir(parents=True, exist_ok=True)
         collected = []
         for path in sorted((self._dir(job_id) / "out").glob("*")):
+            if path.is_symlink():
+                raise ExecutorError("refusing a symbolic link in job output")
             if path.is_file():
                 target = destination / path.name
                 shutil.copyfile(path, target)

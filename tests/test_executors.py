@@ -97,6 +97,17 @@ class DockerCommand(unittest.TestCase):
             self.assertEqual(job_dir.stat().st_mode & 0o077, 0)
             self.assertEqual((job_dir / "out").stat().st_mode & 0o007, 0o007)
 
+    def test_collection_refuses_a_link_before_copying_outputs(self):
+        with mock.patch("shutil.which", return_value="docker"):
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+        output = executor._dir("collection") / "out"
+        output.mkdir(parents=True)
+        (output / "sample.txt").write_text("fixture", encoding="utf-8")
+        with mock.patch.object(Path, "is_symlink", return_value=True):
+            with self.assertRaises(ExecutorError):
+                executor.collect("collection", self.tmp / "collected")
+        self.assertFalse((self.tmp / "collected" / "sample.txt").exists())
+
     def test_resource_limits(self):
         self.assertEqual(self._value("--memory"), ["2048m"])
         self.assertEqual(self._value("--memory-swap"), ["2048m"])
