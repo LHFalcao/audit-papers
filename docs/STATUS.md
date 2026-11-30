@@ -1,8 +1,8 @@
 # Delivery status
 
-## Verification on the review branch, 2026-11-30
+## Verification of the independent review, 2026-11-30
 
-The review started from `0f9c67f`. Hosted Ubuntu CI passed on that base for Python 3.10 and 3.12. The owner reported a passing Windows 11 / Python 3.13 suite there. The reviewed changes are on a local branch. Hosted Actions has only been confirmed for the base. No stage has been accepted by the owner.
+The review started from `0f9c67f` and was merged into `main` as `05466d0` through pull request #1. The owner reported that hosted Ubuntu CI passed on the review branch before the merge, and that the merged suite passes on Windows 11 / Python 3.13 with Docker Desktop running (316 tests, 5 skipped). The table below records what the reviewer executed on its own machines before the merge. No stage has been accepted by the owner.
 
 The scientific findings, reproductions, code locations and pre-signature decisions are in the [audit report](AUDIT_REVIEW.md). Testing used a public-only checkout and synthetic pilot inputs. The reserved benchmark was absent from that checkout.
 

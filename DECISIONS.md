@@ -66,8 +66,11 @@ needs a GPU goes back to the planned stack.
 ### P-01 — SQLite for development, tests and CI; PostgreSQL as the production target
 The plan asks for Postgres. The schema (`sql/core/001_core.sql`) is portable DDL and the
 immutability guards live in one file per database. Reason: tests with no external
-service. **Limit:** the Postgres guards (`sql/postgres/002_guards.sql`) were written and
-**never executed**. Until they are tested, only the SQLite path is verified.
+service. The independent review ran the migrations and the immutability guards on a
+disposable PostgreSQL 17 and found that metric values were stored in single precision
+there, a loss the SQLite tests could not show; the column is now double precision.
+**Limit:** the PostgreSQL tests run only where `AUDITPAPERS_TEST_DB_URL` is set, which
+hosted CI does not do, and production roles and permissions are unverified.
 
 ### P-02 — JSON Schema as the single contract format
 Instead of Pydantic, Pandera and instructor. One format serves the manifests, the
@@ -155,16 +158,60 @@ they never feed a target cell or back a claim, and they are recorded as an explo
 analysis with the reason. The seasonal baseline counts as a "naive baseline" for the
 devil's advocate.
 
+### P-19 — A stored metric is re-checked by exact equality, against the saved file
+Introduced by the independent review (`docs/AUDIT_REVIEW.md`). `lineage verify` and
+`metrics recompute` compare the recomputed value with the stored one bit for bit, and
+also check the run identity, the row count, the configuration hash and the formula
+reference. The earlier relative tolerance accepted a one-ULP change. Consequence: the
+evidence of record is the saved prediction file. Replaying that file gives the same
+metric on Windows and on Linux; training again on another machine does not give the same
+predictions in the last bit, and nothing in the system claims it does.
+
+### P-20 — Metrics are summed in row order with exactly rounded sums
+MSE, MAE and the scale of MASE convert inputs to binary64 and add the terms with
+`math.fsum`, so the result no longer depends on the memory layout of the array. The
+formula digest stored with each metric now covers the helper functions too. Consequence:
+digests recorded before this change differ; no real-data metric existed at that point.
+
+### P-21 — Tolerances are inclusive decimal bounds on the reported value
+A target is within tolerance when the decimal value of the result differs from the
+published decimal by at most the registered decimal limit. This removes the case where a
+value exactly on the boundary failed because of binary rounding.
+
+### P-22 — Repeat gates the verdict
+The protocol notes already said that, if Repeat misses its target, the DLinear numbers
+cannot be interpreted. The code now applies it: the verdict is `inconclusive`, and it is
+also `inconclusive` whenever a system check fails. Before, a run could be classified as
+reproduced with a failed baseline or a failed integrity check.
+
+### P-23 — Execution is authorized only by gate 3 and is bound to the original job
+`authorize_execution` accepts only an approved gate-3 request with a finite, non-negative
+cost. A submission stores the digest of its job specification; a retry or a recovery with
+a different specification, executor, bundle, protocol or cost is refused. An intent
+recorded before this change can adopt its existing remote job but cannot be resent.
+
+### P-24 — Life cycle of a local Docker job
+The container and its directory are named after the digest of the whole idempotency key
+(the first 24 characters used before could collide). The job is reserved before launch,
+the container is kept until its final state is recorded, a confirmed cancellation is
+recorded separately so a late exit code cannot overwrite it, and symbolic links in the
+output are refused. The docker client now inherits the host environment, because an empty
+one could fail to start Docker on Windows; the container still receives only the two
+variables listed in the command. **Known limit:** the time limit is enforced by the
+submitting process, so a job outlives its deadline if that process dies.
+
 ## Open (owner's decision)
 
 | No. | Decision | State in the code |
 |---|---|---|
 | 3 | API gateway and default models per role | Gateway adapter written, no model fixed, **not executed** |
-| 4 | Sandbox technology | Restricted `docker run` command, with seven escape tests that run in CI |
+| 4 | Sandbox technology | Restricted `docker run` command; escape tests pass in CI and on the owner's machine (P-24) |
 | 5 | First remote executor (default: Kaggle) | Kaggle skeleton marked as not verified |
 | 6 | Embedding model | Nothing implemented; depends on the retrieval benchmark |
 | 7 | Monthly budget ceiling | `budget.yaml` at zero, `decided_by: null` |
 | 8 | Monetization | Out of scope until v1.0 |
 
-Also up to the owner: the final check of the target values on the PDF and the protocol
-signature. The ETTh1 license (CC BY-ND 4.0) was checked at the source.
+Also up to the owner, before signing the protocol (`docs/OWNER_STEPS.md`): the check of
+the target values on the rendered PDF, with its page and digest; the aggregation over
+five seeds; the tolerances; and the split that ends at row 14,400 of 17,420. The ETTh1
+license (CC BY-ND 4.0) was checked at the source.

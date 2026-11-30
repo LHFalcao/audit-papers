@@ -11,8 +11,10 @@ It **produces** research. It is not a paper grader. Apache-2.0.
 > and awaiting acceptance. The deterministic core of the agent stages (3 to 5) is written
 > and tested: approval gates, lineage, audit log, executors, statistics, red team. The
 > three agents have only run against scripted fake providers, not against real models.
-> The pilot has **not yet been run on real data**: the owner still has to confirm the
-> target values against the PDF and sign the protocol.
+> An independent review of the scientific core was merged before any run on real data
+> ([docs/AUDIT_REVIEW.md](docs/AUDIT_REVIEW.md)).
+> The pilot has **not yet been run on real data**: the dataset is pinned, and the owner
+> still has to confirm the target values against the PDF and sign the protocol.
 > What was executed, what was only written and what awaits a decision is in
 > [docs/STATUS.md](docs/STATUS.md).
 
@@ -24,6 +26,7 @@ It **produces** research. It is not a paper grader. Apache-2.0.
 | [docs/STATUS.md](docs/STATUS.md) | State of every roadmap requirement (E1-01 to E5-09) |
 | [DECISIONS.md](DECISIONS.md) | Decisions in force, proposals awaiting confirmation and open decisions |
 | [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md) | What was done differently from the original plan, and why |
+| [docs/AUDIT_REVIEW.md](docs/AUDIT_REVIEW.md) | Independent review before the first run on real data: findings and fixes |
 | [protocols/dlinear-etth1-h96/](protocols/dlinear-etth1-h96/) | Pre-registered protocol, paper and dataset manifests, human specification and rubric |
 | [SECURITY.md](SECURITY.md) · [docs/threat-model.md](docs/threat-model.md) | Security policy and threat model |
 | [docs/data-rules.md](docs/data-rules.md) | Data rules that count as acceptance criteria |

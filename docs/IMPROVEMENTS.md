@@ -42,6 +42,28 @@ See `docs/STATUS.md`. The main ones: MLflow, Phoenix, MinIO, DuckDB, MCP bridges
 cross-family comparison were not done; the external adapters, the sandbox, the semgrep
 rules and the skill were written and not executed.
 
+## Defects found by an independent review
+
+Before the first run on real data, a second model reviewed the code on a branch, with
+this repository's rules, and its changes were merged after hosted CI passed. The full
+list, with file and line, is in [AUDIT_REVIEW.md](AUDIT_REVIEW.md). The ones that could
+have corrupted a result or a guarantee:
+
+- The verdict could come out as reproduced after the Repeat baseline or an integrity check failed.
+- Lineage accepted a metric that differed in the last bit, and did not check run identity,
+  row count or configuration hash.
+- PostgreSQL stored metric values in single precision. The SQLite tests hid it.
+- MSE and MASE depended on the memory layout of the array; integer inputs could overflow.
+- A prediction table with missing steps or an incomplete test period passed validation.
+- Execution could be authorized by the wrong gate, and a recovery could use a changed job.
+- An interrupted Docker submission could start a second job.
+- Friedman's statistic ignored ties; DLinear could return its initial weights after a
+  non-finite validation loss.
+- Several tests could pass without testing anything (zero probes, empty loops, a red-team
+  control that did not show the behaviour it was meant to catch).
+
+The decisions that came out of it are P-19 to P-24 in `DECISIONS.md`.
+
 ## Defects found by the project's own tests
 
 Recorded because they show where the code has already been wrong:

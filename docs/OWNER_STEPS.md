@@ -2,33 +2,29 @@
 
 In order. The commands are for PowerShell, inside the project folder.
 
-## 1. Install and run the tests on your machine
+## Done
+
+- **Tests on the owner's machine.** Windows 11, Python 3.13, Docker Desktop running: the
+  suite passes (316 tests, 5 skipped) on the merged review.
+- **Dataset.** ETTh1 downloaded from the official source on 2026-11-30 and pinned by
+  SHA-256 in `dataset_manifest.yaml`. On another machine `uv run auditpapers data fetch`
+  downloads it again and refuses a file with a different hash.
+- **Independent review.** Merged before any run on real data. See `docs/AUDIT_REVIEW.md`.
+
+After pulling new code, refresh the environment and re-run the suite:
 
 ```
-uv sync --extra dev --extra figures
-uv lock
+uv sync --locked --extra dev --extra figures
 uv run python -m unittest discover -s tests -t tests
-uv run auditpapers init
-uv run auditpapers pilot run --smoke --extras
 ```
 
-If a test fails here, stop and record it: the code has only been executed in an
-environment without `pyarrow`, without Docker and without Postgres.
+## 1. Decide four things before signing
 
-## 2. Download the dataset
+Signing freezes these. Changing any of them afterwards un-signs the protocol, and after
+a result has been seen it also turns the run into an exploratory one.
 
-```
-uv run auditpapers data fetch
-```
-
-It writes the SHA-256 to the manifest. The license (CC BY-ND 4.0) was already checked in
-the `LICENSE` file of the source. **Done on 2026-11-30**: the hash is pinned in
-`dataset_manifest.yaml`. On another machine the same command downloads the file again and
-refuses it if the hash differs.
-
-## 3. Check the target values
-
-Open the PDF `https://arxiv.org/pdf/2205.13504v3`, Table 2, row ETTh1, horizon 96:
+**a. The target values, their page and the PDF digest.** Open
+`https://arxiv.org/pdf/2205.13504v3`, Table 2, row ETTh1, horizon 96:
 
 | Cell | Value in the manifest |
 |---|---|
@@ -37,12 +33,35 @@ Open the PDF `https://arxiv.org/pdf/2205.13504v3`, Table 2, row ETTh1, horizon 9
 | Repeat MSE | 1.295 |
 | Repeat MAE | 0.713 |
 
-The values already match the text extracted from the PDF. Your own check on the rendered
-PDF is missing. Then, in `protocols/dlinear-etth1-h96/paper_manifest.yaml`: fill in
-`page` and change `human_verified` to `true`. Optional: `uv run auditpapers paper fetch`
-pins the PDF hash.
+Two assistants read these from extracted text and they match. Your check on the rendered
+PDF is what counts. Then, in `protocols/dlinear-etth1-h96/paper_manifest.yaml`, fill in
+`page` and set `human_verified: true`, and pin the PDF:
 
-## 4. Read and sign the protocol
+```
+uv run auditpapers paper fetch
+```
+
+**b. The split.** The protocol uses the first 14,400 of the 17,420 rows: 8,640 for
+training, 2,880 for validation and 2,880 for test, in order. The last 3,020 rows are not
+used. With lookback 336 and horizon 96 this gives 8,209 training windows and 2,785
+validation and test windows each. The paper defers to "the experimental setting of
+previous work" and does not restate the split; this is the 12/4/4-month split the draft
+took from prior knowledge of the public code.
+
+**c. The aggregation over seeds.** The protocol compares the **mean of five seeds**
+(2021 to 2025) with the published value. The paper does not say how Table 2 aggregated
+runs; its five-run experiment is about shuffling. A single seed, or a different rule, is
+also defensible. The report shows the minimum and maximum across seeds either way.
+
+**d. The tolerances.** ±0.010 on DLinear (the two central cells) and ±0.005 on Repeat,
+both absolute, both proposed by the assistant. Repeat is deterministic, so its tolerance
+only has to absorb differences in the evaluation windows. If Repeat misses, the verdict
+is `inconclusive`, whatever DLinear does.
+
+To change b, c or d, edit `protocols/dlinear-etth1-h96/protocol.yaml` (and `spec.md` to
+match) before signing.
+
+## 2. Read and sign the protocol
 
 Read `protocols/dlinear-etth1-h96/protocol.yaml` and `spec.md`. If you agree:
 
@@ -50,50 +69,37 @@ Read `protocols/dlinear-etth1-h96/protocol.yaml` and `spec.md`. If you agree:
 uv run auditpapers protocol sign
 ```
 
-Editing the protocol after that un-signs it.
+## 3. Run the pilot
 
-## 5. Run the pilot
+Commit and push the signature first. The signed protocol then has a public timestamp
+that precedes the result, and the run is tied to a clean commit:
 
 ```
+git add .
+git commit -m "Sign the pilot protocol"
+git push
+git status
 uv run auditpapers pilot run --extras
 ```
 
-Estimate: in a test on synthetic data of the real size (14,400 rows, lookback 336,
-horizon 96), each run took about 35 s with 2 epochs, most of it writing CSV. With five
-seeds and up to 10 epochs, expect a few minutes on CPU. With `pyarrow` installed the
-predictions are written as Parquet; as CSV each prediction table is about 170 MB.
+`git status` should report a clean tree before the run.
 
-The report is written to `var/reports/`. The result may be "not reproduced": that is a
-scientific result, not a system failure.
+It trains the baseline, the five seeds, the ablation without decomposition and the
+seasonal baseline. Expect a few minutes on CPU. The report is written to `var/reports/`.
+The result may be "not reproduced" or "inconclusive": that is a scientific result, not a
+system failure. Run it once; a second run after seeing the first is exploratory.
 
-## 6. Decide
+## 4. Decide
 
-- Proposals P-01 to P-18 and the open decisions in `DECISIONS.md`.
+- Proposals P-01 to P-24 and the open decisions in `DECISIONS.md`.
 - The budget ceiling in `budget.yaml` (fill in `decided_by`), then `uv run auditpapers budget apply`.
 - Whether stages 1 and 2 are accepted.
 
-## 7. Publish
+## 5. Before using agents
 
-```
-git init -b main
-git config user.name  "<the public name you choose>"
-git config user.email "<your GitHub noreply address>"
-git add .
-git commit -m "audit.papers: stages 1 and 2, core of stages 3 to 5"
-```
-
-Create the empty repository on GitHub and `git push`. Then: `pre-commit install`.
-
-The `private/` folder (reserved split of the reviewer benchmark) does not go to GitHub.
-Keep a copy of it outside the project: if it is lost, the reserved split is lost.
-
-## 8. Before using agents
-
-On a machine with Docker:
-
-```
-uv run python -m unittest discover -s tests -t tests -p "test_executors.py"
-```
-
-The sandbox escape tests must pass before any agent-generated code runs. The Claude
-Code, Codex and gateway adapters also need their first real test, with your credentials.
+- The sandbox escape tests pass on this machine. They have never run code written by an
+  agent, and the time limit of a job depends on the submitting process staying alive.
+- The Claude Code, Codex and gateway adapters need their first real test, with your
+  credentials and a budget.
+- Keep a copy of the `private/` folder (reserved split of the reviewer benchmark) outside
+  the project. It is not in the repository; if it is lost, the reserved split is lost.
