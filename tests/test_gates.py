@@ -22,7 +22,7 @@ def month_now() -> str:
     return utcnow()[:7]
 
 
-def ask(db, project, *, requester=None, bundle=BUNDLE, budget=5.0, gate=2):
+def ask(db, project, *, requester=None, bundle=BUNDLE, budget=5.0, gate=3):
     return approvals.request(db, project_id=project, gate=gate, action="run_experiment", subject_type="experiment",
                              subject_id="exp_x", bundle=bundle, max_budget_usd=budget,
                              protocol_sha256=PROTOCOL_SHA, prov=requester or agent("agent:planner"))
@@ -38,6 +38,31 @@ def run(db, executor, approval_id, *, bundle=BUNDLE, cost=1.0, protocol=PROTOCOL
 
 
 class Approvals(unittest.TestCase):
+    def test_decision_states_require_the_decision_path(self):
+        approval_id = ask(self.db, self.alpha)
+        with self.assertRaises(approvals.ApprovalError):
+            approvals.transition(self.db, approval_id, "approved", EXEC)
+        self.assertEqual(approvals.get(self.db, approval_id)["state"], "waiting")
+
+    def test_only_execution_gate_can_start_a_job(self):
+        request = ask(self.db, self.alpha, gate=2)
+        approve(self.db, request)
+        with self.assertRaises(approvals.ApprovalError):
+            run(self.db, FakeExecutor(), request)
+
+    def test_nonfinite_or_negative_execution_cost_is_refused(self):
+        for cost in (-1., float("nan")):
+            with self.subTest(cost=cost):
+                db, project, _ = world()
+                request = ask(db, project, gate=3)
+                approve(db, request)
+                with self.assertRaises(approvals.ApprovalError):
+                    run(db, FakeExecutor(), request, cost=cost)
+
+    def test_new_budget_needs_a_new_request(self):
+        self.assertNotEqual(ask(self.db, self.alpha, budget=1), ask(self.db, self.alpha, budget=2))
+
+
     def setUp(self):
         self.db, self.alpha, self.beta = world()
 
@@ -83,8 +108,8 @@ class Approvals(unittest.TestCase):
         self.assertEqual(decision["actor"], "human:owner")
 
     def test_review_time_is_reported_per_project_and_gate(self):
-        approve(self.db, ask(self.db, self.alpha), seconds=120)
-        approve(self.db, ask(self.db, self.alpha, bundle={**BUNDLE, "config": "0" * 64}), seconds=60)
+        approve(self.db, ask(self.db, self.alpha, gate=2), seconds=120)
+        approve(self.db, ask(self.db, self.alpha, gate=2, bundle={**BUNDLE, "config": "0" * 64}), seconds=60)
         approve(self.db, ask(self.db, self.beta, gate=3), seconds=30)
         rows = {(r["project"], r["gate"]): r for r in approvals.review_minutes(self.db)}
         self.assertEqual(rows[("alpha", 2)]["decisions"], 2)
@@ -138,6 +163,26 @@ class Execution(unittest.TestCase):
         self.db, self.alpha, _ = world()
         self.approval_id = ask(self.db, self.alpha)
         approve(self.db, self.approval_id)
+
+    def test_cancel_reconciles_an_accepted_intent(self):
+        executor = FakeExecutor(crash_after_submit=True)
+        with self.assertRaises(ConnectionError):
+            run(self.db, executor, self.approval_id)
+        row = self.db.one("SELECT id FROM submission")
+        execution.cancel(self.db, executor, row["id"], EXEC)
+        self.assertEqual(executor.status("job-1").state, "cancelled")
+
+    def test_recovery_refuses_a_changed_spec(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        executor = FakeExecutor()
+        with patch.object(executor, "submit", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            run(self.db, executor, self.approval_id)
+        row = self.db.one("SELECT id FROM submission")
+        with self.assertRaises(approvals.ApprovalError):
+            execution.resume(self.db, executor, row["id"], replace(SPEC, args=("changed",)), EXEC)
+        self.assertEqual(executor.submit_calls, 0)
 
     def test_happy_path(self):
         executor = FakeExecutor(outputs={"predictions.csv": b"a,b\n1,2\n"})

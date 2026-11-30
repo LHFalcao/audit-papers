@@ -13,11 +13,13 @@ no trace of it.
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 from . import approvals, audit, store
 from .db import Database
 from .executors.base import Executor, JobSpec
+from .hashing import sha256_json
 from .ids import utcnow
 from .provenance import Provenance
 
@@ -43,10 +45,16 @@ def submit(
 ) -> dict:
     """Send approved work to an executor. Calling it again returns the same submission."""
     approval = approvals.get(db, approval_id)
+    if bundle == approval["bundle"] and spec.code_sha256 != bundle["code"]:
+        bundle = {**bundle, "code": spec.code_sha256}
     key = f"{approval['idempotency_key']}:submit"
     try:
         with db.tx():
             existing = db.one("SELECT * FROM submission WHERE idempotency_key = ?", (key,))
+            if existing is not None and (bundle != approval["bundle"] or
+                                         protocol_sha256 != approval["protocol_sha256"] or
+                                         not 0 <= cost_usd <= approval["max_budget_usd"]):
+                raise approvals.ApprovalError("retry differs from the original approval")
             if existing is None:
                 approvals.authorize_execution(db, approval_id, bundle=bundle, cost_usd=cost_usd,
                                               protocol_sha256=protocol_sha256, prov=prov,
@@ -54,7 +62,7 @@ def submit(
                 submission_id = store.insert(db, "submission", {
                     "project_id": approval["project_id"], "approval_id": approval_id,
                     "idempotency_key": key, "executor": executor.name, "remote_job_id": None,
-                    "state": "intent", "updated_at": utcnow(),
+                    "state": "intent", "updated_at": utcnow(), "spec_sha256": sha256_json(asdict(spec)),
                 }, prov, audit_action="submission:intent")
     except approvals.StaleApproval as error:
         # The transaction above rolled back. Record the invalidation on its own.
@@ -73,6 +81,10 @@ def submit(
 def resume(db: Database, executor: Executor, submission_id: str, spec: JobSpec | None, prov: Provenance) -> dict:
     """Reconcile a submission with the remote side. Never sends a job that already exists there."""
     row = get(db, submission_id)
+    if executor.name != row["executor"]:
+        raise approvals.ApprovalError("executor differs from the recorded intent")
+    if spec is not None and row["spec_sha256"] and sha256_json(asdict(spec)) != row["spec_sha256"]:
+        raise approvals.ApprovalError("job specification differs from the recorded intent")
     if row["state"] in _TERMINAL:
         return row
     if row["remote_job_id"] is None:
@@ -81,6 +93,8 @@ def resume(db: Database, executor: Executor, submission_id: str, spec: JobSpec |
         if job_id is None:
             if spec is None:
                 raise RuntimeError("the job was never accepted remotely and no spec was given to resend it")
+            if not row["spec_sha256"]:
+                raise approvals.ApprovalError("legacy intent has no recorded specification for a resend")
             job_id = executor.submit(spec, row["idempotency_key"])
             action = "submission:resent"
         _update(db, submission_id, remote_job_id=job_id, state="submitted")
@@ -97,13 +111,19 @@ def resume(db: Database, executor: Executor, submission_id: str, spec: JobSpec |
 
 
 def cancel(db: Database, executor: Executor, submission_id: str, prov: Provenance) -> dict:
-    row = resume(db, executor, submission_id, None, prov) if get(db, submission_id)["remote_job_id"] else get(db, submission_id)
+    row = get(db, submission_id)
+    if executor.name != row["executor"]:
+        raise approvals.ApprovalError("executor differs from the recorded intent")
+    if row["remote_job_id"]:
+        row = resume(db, executor, submission_id, None, prov)
     if row["state"] in _TERMINAL:
         return row
-    if row["remote_job_id"]:
-        executor.cancel(row["remote_job_id"])
-    _update(db, submission_id, state="cancelled")
-    approvals.transition(db, row["approval_id"], "cancelled", prov, "cancelled by request")
+    job_id = row["remote_job_id"] or executor.find(row["idempotency_key"])
+    if job_id:
+        executor.cancel(job_id)
+    with db.tx():
+        _update(db, submission_id, state="cancelled", remote_job_id=job_id)
+        approvals.transition(db, row["approval_id"], "cancelled", prov, "cancelled by request")
     return get(db, submission_id)
 
 
