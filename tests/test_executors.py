@@ -57,7 +57,7 @@ class DockerCommand(unittest.TestCase):
             with mock.patch("shutil.which", return_value="docker"):
                 executor = local_docker.LocalDockerExecutor(self.tmp)
             executor.submit(_spec(self.tmp / "code"), "launch-test")
-            self.assertNotEqual(launch.call_args.kwargs.get("env"), {})
+            self.assertNotEqual(launch.call_args_list[0].kwargs.get("env"), {})
 
     def test_stderr_keeps_both_the_start_marker_and_the_diagnostic(self):
         with mock.patch("shutil.which", return_value="docker"), mock.patch("subprocess.run") as launch:
@@ -68,6 +68,34 @@ class DockerCommand(unittest.TestCase):
             log = (executor._dir(key) / "stderr.txt").read_text(encoding="utf-8")
         self.assertTrue(log.startswith("started\n"))
         self.assertTrue(log.endswith("end"))
+
+    def test_interrupted_client_cannot_submit_a_second_job_for_the_same_key(self):
+        with mock.patch("shutil.which", return_value="docker"), mock.patch("subprocess.run") as launch:
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+            spec = _spec(self.tmp / "code")
+            launch.side_effect = KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt):
+                executor.submit(spec, "original")
+            self.assertEqual(executor.find("original"), "original")
+            self.assertEqual(executor.submit(spec, "original"), "original")
+            self.assertEqual(launch.call_count, 1)
+
+    def test_keys_with_the_same_prefix_have_distinct_jobs(self):
+        prefix = "a" * 40
+        with mock.patch("shutil.which", return_value="docker"):
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+            self.assertNotEqual(executor._dir(prefix + "1"), executor._dir(prefix + "2"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX mount permissions")
+    def test_output_allows_the_container_user_inside_a_private_job_directory(self):
+        with mock.patch("shutil.which", return_value="docker"), mock.patch("subprocess.run") as launch:
+            launch.return_value.stderr = ""
+            launch.return_value.returncode = 0
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+            key = executor.submit(_spec(self.tmp / "code"), "mode-test")
+            job_dir = executor._dir(key)
+            self.assertEqual(job_dir.stat().st_mode & 0o077, 0)
+            self.assertEqual((job_dir / "out").stat().st_mode & 0o007, 0o007)
 
     def test_resource_limits(self):
         self.assertEqual(self._value("--memory"), ["2048m"])
@@ -123,7 +151,7 @@ class DockerSandbox(unittest.TestCase):
         job = executor.submit(JobSpec(run_id="r", code_dir=str(code), entrypoint="train.py", code_sha256="c" * 64,
                                       **{"timeout_s": 120, **limits}),
                               "sandbox-test-" + sha256_file(code / "train.py")[:16])
-        self.stderr = (self.tmp / "work" / job[:32] / "stderr.txt")
+        self.stderr = (executor._dir(job) / "stderr.txt")
         return executor.status(job).state, code
 
     def _stderr(self) -> str:

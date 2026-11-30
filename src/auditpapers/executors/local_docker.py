@@ -13,11 +13,15 @@ tests/test_sandbox_docker.py run only where Docker is available.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import shutil
 import subprocess  # nosec B404 - fixed argv, no shell
+import tempfile
 from pathlib import Path
 
-from ..hashing import sha256_file
+from ..hashing import sha256_bytes, sha256_file
 from .base import Capabilities, Collected, ExecutorError, JobSpec, JobStatus
 
 NAME = "local-docker"
@@ -31,11 +35,21 @@ def _bounded_stderr(text: str) -> str:
     return text[:10000] + "\n[stderr truncated]\n" + text[-10000:]
 
 
+def _name(key: str) -> str:
+    return "ap-" + sha256_bytes(key.encode("utf-8"))
+
+
+def _record_state(directory: Path, state: str) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False, encoding="utf-8") as handle:
+        handle.write(state)
+    os.replace(handle.name, directory / "STATE")
+
+
 def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *, image: str = DEFAULT_IMAGE) -> list[str]:
     """The exact `docker run` argv. Pure function, so the isolation flags can be tested."""
     command = [
-        "docker", "run", "--rm",
-        "--name", f"ap-{idempotency_key[:24]}",
+        "docker", "run",
+        "--name", _name(idempotency_key),
         "--label", f"{_LABEL}={idempotency_key}",
         "--network", "none",
         "--read-only",
@@ -70,15 +84,31 @@ class LocalDockerExecutor:
             raise ExecutorError("docker is not installed or not on PATH")
 
     def _dir(self, key: str) -> Path:
-        return self.work_root / key[:32]
+        directory = self.work_root / _name(key)
+        # Pre-migration jobs used the first 32 characters of their key.
+        prefix = key[:32]
+        if not directory.exists() and re.fullmatch(r"[a-zA-Z0-9_-]+", prefix):
+            legacy = self.work_root / prefix
+            if (legacy / "STATE").is_file():
+                return legacy
+        return directory
 
     def submit(self, spec: JobSpec, idempotency_key: str) -> str:
         """Runs synchronously with a hard timeout. The job id is the idempotency key."""
         existing = self.find(idempotency_key)
         if existing:
             return existing
-        out = self._dir(idempotency_key) / "out"
-        out.mkdir(parents=True, exist_ok=True)
+        directory = self._dir(idempotency_key)
+        self.work_root.mkdir(parents=True, exist_ok=True)
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            return idempotency_key
+        out = directory / "out"
+        out.mkdir()
+        if os.name == "posix":
+            # Only the isolated output mount is shared with the container UID. Its parent is private.
+            out.chmod(0o777)  # nosec B103
         state = "completed"
         try:
             done = subprocess.run(  # nosec B603
@@ -89,26 +119,48 @@ class LocalDockerExecutor:
                 state = "failed"
             (self._dir(idempotency_key) / "stderr.txt").write_text(_bounded_stderr(done.stderr), encoding="utf-8")
         except subprocess.TimeoutExpired as expired:
-            subprocess.run(["docker", "kill", f"ap-{idempotency_key[:24]}"], capture_output=True, check=False)  # nosec B603 B607
+            subprocess.run(["docker", "kill", _name(idempotency_key)], capture_output=True, check=False)  # nosec B603 B607
             captured = expired.stderr or ""
             if isinstance(captured, bytes):
                 captured = captured.decode("utf-8", "replace")
             (self._dir(idempotency_key) / "stderr.txt").write_text(
                 _bounded_stderr(captured) + f"\n[stopped after the {spec.timeout_s} s limit]\n", encoding="utf-8")
             state = "failed"
-        (self._dir(idempotency_key) / "STATE").write_text(state, encoding="utf-8")
+        _record_state(directory, state)
+        self._remove_container(idempotency_key)
         return idempotency_key
 
+    @staticmethod
+    def _remove_container(key: str) -> None:
+        subprocess.run(["docker", "rm", _name(key)], capture_output=True, check=False)  # nosec B603 B607
+
     def find(self, idempotency_key: str) -> str | None:
-        return idempotency_key if (self._dir(idempotency_key) / "STATE").exists() else None
+        return idempotency_key if self._dir(idempotency_key).is_dir() else None
 
     def status(self, job_id: str) -> JobStatus:
         marker = self._dir(job_id) / "STATE"
-        return JobStatus(job_id, marker.read_text(encoding="utf-8").strip() if marker.exists() else "running")
+        if marker.exists():
+            return JobStatus(job_id, marker.read_text(encoding="utf-8").strip())
+        inspected = subprocess.run(  # nosec B603 B607
+            ["docker", "inspect", "--type", "container", "--format", "{{json .State}}", _name(job_id)],
+            capture_output=True, text=True, check=False,
+        )
+        if inspected.returncode:
+            raise ExecutorError("cannot establish Docker job state; automatic resubmission is blocked")
+        info = json.loads(inspected.stdout)
+        if info["Status"] in {"exited", "dead"}:
+            state = "completed" if info["Status"] == "exited" and info["ExitCode"] == 0 else "failed"
+            _record_state(marker.parent, state)
+            self._remove_container(job_id)
+            return JobStatus(job_id, state)
+        return JobStatus(job_id, "queued" if info["Status"] == "created" else "running")
 
     def cancel(self, job_id: str) -> None:
-        subprocess.run(["docker", "kill", f"ap-{job_id[:24]}"], capture_output=True, check=False)  # nosec B603 B607
-        (self._dir(job_id) / "STATE").write_text("cancelled", encoding="utf-8")
+        stopped = subprocess.run(["docker", "kill", _name(job_id)], capture_output=True, check=False)  # nosec B603 B607
+        if stopped.returncode:
+            raise ExecutorError("could not confirm Docker cancellation")
+        _record_state(self._dir(job_id), "cancelled")
+        self._remove_container(job_id)
 
     def collect(self, job_id: str, destination: Path) -> list[Collected]:
         destination.mkdir(parents=True, exist_ok=True)
