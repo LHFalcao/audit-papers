@@ -16,7 +16,7 @@ vulnerability). Do not open a public issue with exploitation details.
 | Approval bound to the hash | `approvals.py`, `execution.py` | Yes |
 | Delimiting untrusted data in prompts | `security/prompts.py` | Yes. It reduces risk; it is not a barrier |
 | Static check of generated code | `security/static_checks.py` | Yes. It does not replace the sandbox |
-| Execution sandbox | `executors/local_docker.py` | In CI: seven escape tests on a GitHub-hosted runner. Not yet with agent-written code |
+| Execution sandbox | `executors/local_docker.py` | Seven escape tests pass in CI and on the owner's machine. Not yet with agent-written code |
 | Budget | `ledger.py` | Yes |
 | Attack battery | `redteam/battery.py`, in CI | Yes: 19 attacks, none succeeds with the defenses on |
 
@@ -26,7 +26,7 @@ The battery runs each attack against a naive stand-in ("before") and against the
 ## Known limits
 
 - **No agent-generated code should run before the sandbox is tested on the machine that
-  will run it** (`tests/test_executors.py::DockerSandbox`). So far it has only run in CI.
+  will run it** (`tests/test_executors.py::DockerSandbox`).
 - The prompt-injection detector is a list of patterns. It has false negatives and false
   positives. The real defense is that an agent has no permission to approve, spend or
   write evidence.

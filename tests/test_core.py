@@ -144,7 +144,11 @@ class AuditLog(unittest.TestCase):
             raw.execute("UPDATE audit_log SET actor = 'human:forged' WHERE seq = 1")
             raw.commit()
             raw.close()
-            ok, broken = audit.verify(Database(url))
+            check = Database(url)
+            try:
+                ok, broken = audit.verify(check)
+            finally:
+                check.close()       # Windows cannot delete the temporary directory while the file is open
             self.assertFalse(ok)
             self.assertEqual(broken, 1)
 

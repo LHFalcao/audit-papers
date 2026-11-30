@@ -202,8 +202,10 @@ class ApuanaPackage(unittest.TestCase):
             apuana.validate_return(self.package, self._return())
 
     def test_slurm_script_is_valid_shell(self):
-        if shutil.which("bash") is None:
-            self.skipTest("bash not available")
+        if os.name == "nt" or shutil.which("bash") is None:
+            # On Windows, `bash` is usually the WSL launcher: it may have no distribution
+            # installed and it does not understand Windows paths.
+            self.skipTest("no native bash available")
         done = subprocess.run(["bash", "-n", str(self.package / "submit.slurm")], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
 

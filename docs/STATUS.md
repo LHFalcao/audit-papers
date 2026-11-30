@@ -16,7 +16,11 @@ reserved benchmark split, 10 are skipped.
 Since the first push, CI on GitHub-hosted runners (Ubuntu, Python 3.10 and 3.12, with
 Docker and `pyarrow`) runs the same suite: there the Docker sandbox, Parquet and figure
 tests execute, and 3 tests are skipped (reserved split, CSV opt-in, SciPy comparison).
-Items below marked "Tested in CI" were executed there and not on the owner's machine.
+
+The suite also passes on the owner's machine (Windows 11, Python 3.13, dependencies
+installed with `uv`, Docker Desktop running): 267 tests, 3 skipped (CSV opt-in, SciPy
+comparison, and the Slurm syntax check, which needs a native bash). There the reserved
+benchmark split is present, so its tests run too.
 
 **No stage has been accepted.** Acceptance belongs to the project owner.
 
@@ -30,14 +34,14 @@ Items below marked "Tested in CI" were executed there and not on the owner's mac
    PDF hash are still empty and `human_verified` is still `false`.
 3. **The ETTh1 license** was read in the `LICENSE` file of the source: CC BY-ND 4.0. The
    file is used as published and never redistributed.
-4. **The Docker sandbox** runs in CI only. It has not run on the owner's machine, and
-   never with code written by an agent.
+4. **The Docker sandbox** passes its seven escape tests in CI and on the owner's machine.
+   It has never run code written by an agent.
 5. **Postgres**: portable schema, guards written, nothing executed.
 6. **Parquet**: exercised in CI, where `pyarrow` is installed. Local development runs
    used the CSV fallback.
 7. **Claude Code, Codex, gateway and Kaggle adapters**: written from documentation, never executed.
-8. **`uv.lock` (not committed), semgrep, pytest, `Dockerfile` and `docker-compose.yml`**:
-   never executed. gitleaks runs in CI and found no leaks. ruff and bandit run in CI
+8. **semgrep, pytest, `Dockerfile` and `docker-compose.yml`**: never executed. `uv.lock`
+   is committed. gitleaks runs in CI and found no leaks. ruff and bandit run in CI
    without blocking, and their output has not been reviewed. The skill in `skills/` was
    never loaded by a client.
 9. **Windows notification**: written, never executed.
@@ -60,7 +64,7 @@ Items below marked "Tested in CI" were executed there and not on the owner's mac
 
 | ID | Requirement | State | Note |
 |---|---|---|---|
-| E2-01 | Reproducible environment | Partial | One command runs the pilot; **`uv.lock` not generated** |
+| E2-01 | Reproducible environment | Tested | Dependencies locked in `uv.lock`; one command runs the pilot (so far on synthetic data) |
 | E2-02 | Pilot experiment | Tested on synthetic data only | Gradient checked by finite differences. Ran at real scale (14,400 rows, lookback 336, horizon 96) on synthetic data. **Real data: not executed** |
 | E2-03 | Metrics by tested code | Tested | Recomputed from saved predictions |
 | E2-04 | Structured storage | Tested on SQLite | **Postgres not verified** (proposal P-01) |
@@ -78,8 +82,8 @@ Items below marked "Tested in CI" were executed there and not on the owner's mac
 | E3-01 | Three provider interfaces | Tested with fake providers | |
 | E3-02 | Backends tested one by one | **Written, not verified** | Quota and invalid output tested with a fake provider only; real timeout and cancellation, no |
 | E3-03 | Shared instructions | Written, not verified | `AGENTS.md`, `CLAUDE.md` and one skill with origin and version; never loaded by a client |
-| E3-04 | Sandbox | Tested in CI | Restricted container runs on the CI runner; not yet on the owner's machine, never with agent-written code |
-| E3-05 | Sandbox escape tests | Tested in CI | Seven tests (network, files, credentials, user, time and memory); skipped where there is no Docker |
+| E3-04 | Sandbox | Tested | Restricted container runs in CI and on the owner's machine; never yet with agent-written code |
+| E3-05 | Sandbox escape tests | Tested | Seven tests (network, files, credentials, user, time and memory); skipped where there is no Docker |
 | E3-06 | Planner | Tested with a fake provider | |
 | E3-07 | Programmer | Tested with a fake code agent | |
 | E3-08 | Blind reviewer | Tested | Deterministic part; model part with a fake provider only |
