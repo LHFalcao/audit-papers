@@ -138,7 +138,10 @@ class LocalDockerExecutor:
         return idempotency_key if self._dir(idempotency_key).is_dir() else None
 
     def status(self, job_id: str) -> JobStatus:
-        marker = self._dir(job_id) / "STATE"
+        directory = self._dir(job_id)
+        if (directory / "CANCELLED").exists():
+            return JobStatus(job_id, "cancelled")
+        marker = directory / "STATE"
         if marker.exists():
             return JobStatus(job_id, marker.read_text(encoding="utf-8").strip())
         inspected = subprocess.run(  # nosec B603 B607
@@ -159,7 +162,8 @@ class LocalDockerExecutor:
         stopped = subprocess.run(["docker", "kill", _name(job_id)], capture_output=True, check=False)  # nosec B603 B607
         if stopped.returncode:
             raise ExecutorError("could not confirm Docker cancellation")
-        _record_state(self._dir(job_id), "cancelled")
+        # The submitter may still record the exit code from the same successful kill.
+        (self._dir(job_id) / "CANCELLED").touch()
         self._remove_container(job_id)
 
     def collect(self, job_id: str, destination: Path) -> list[Collected]:

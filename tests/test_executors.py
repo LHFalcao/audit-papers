@@ -80,6 +80,18 @@ class DockerCommand(unittest.TestCase):
             self.assertEqual(executor.submit(spec, "original"), "original")
             self.assertEqual(launch.call_count, 1)
 
+    def test_confirmed_cancel_survives_the_submitter_recording_its_exit(self):
+        with mock.patch("shutil.which", return_value="docker"):
+            executor = local_docker.LocalDockerExecutor(self.tmp)
+        def complete(args, **kwargs):
+            if args[1] == "run":
+                executor.cancel("cancel-test")
+                return subprocess.CompletedProcess(args, 137, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        with mock.patch("subprocess.run", side_effect=complete):
+            key = executor.submit(_spec(self.tmp / "code"), "cancel-test")
+            self.assertEqual(executor.status(key).state, "cancelled")
+
     def test_keys_with_the_same_prefix_have_distinct_jobs(self):
         prefix = "a" * 40
         with mock.patch("shutil.which", return_value="docker"):
