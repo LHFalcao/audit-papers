@@ -54,6 +54,8 @@ def append(
 ) -> int:
     """Append one entry. Call inside the same transaction as the change it records."""
     with db.tx():
+        if db.dialect == "postgres":
+            db.execute("LOCK TABLE audit_log IN SHARE ROW EXCLUSIVE MODE")
         last = db.one("SELECT seq, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
         seq = (last["seq"] + 1) if last else 1
         prev_hash = last["entry_hash"] if last else GENESIS
