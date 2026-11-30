@@ -31,8 +31,8 @@ def pilot_report(outcome, protocol: dict, dataset_name: str, lookback: int, hori
         "",
         f"**Classification: {outcome.classification}** — {_CLASS_TEXT[outcome.classification]}",
         "",
-        "| Cell | Published | Obtained | Std across seeds | Tolerance | Within? | Claim |",
-        "|---|---:|---:|---:|---:|:---:|---|",
+        "| Cell | Published | Obtained | Std across seeds | Min to max | Tolerance | Within? | Claim |",
+        "|---|---:|---:|---:|---:|---:|:---:|---|",
     ]
     for t in outcome.targets:
         tolerance = f"±{t['tolerance']['value']}"
@@ -41,7 +41,7 @@ def pilot_report(outcome, protocol: dict, dataset_name: str, lookback: int, hori
         central = " (central)" if t["central"] else ""
         lines.append(
             f"| {t['cell_id']}{central} | {_fmt(t['published'])} | {_fmt(t['obtained'])} | "
-            f"{_fmt(t['std'])} (n={t['n_runs']}) | {tolerance} | "
+            f"{_fmt(t['std'])} (n={t['n_runs']}) | {_fmt(t['min'])} to {_fmt(t['max'])} | {tolerance} | "
             f"{('yes' if t['within'] else 'no') if t['comparable'] else 'not comparable'} | "
             f"`{t['claim_id'] or 'not recorded'}` |"
         )

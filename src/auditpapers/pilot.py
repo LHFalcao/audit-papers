@@ -78,9 +78,19 @@ def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Prove
     return store.insert(db, table, {**match, **row}, prov)
 
 
-def _within(obtained: float, published: float, tolerance: dict) -> bool:
-    limit = tolerance["value"] if tolerance["kind"] == "absolute" else tolerance["value"] * abs(published)
-    return abs(obtained - published) <= limit
+def _classification(outcome: PilotOutcome, leakage_passed: bool, deviations: list[str]) -> str:
+    central = [t for t in outcome.targets if t["central"]]
+    repeat = [t for t in outcome.targets if t["model"] == "Repeat"]
+    if not outcome.system_ok or not leakage_passed or deviations or not central or not repeat:
+        return "inconclusive"
+    if not all(t["within"] for t in repeat):
+        return "inconclusive"
+    elif all(t["within"] for t in central):
+        return "reproduced"
+    elif any(t["within"] for t in central):
+        return "partial"
+    else:
+        return "not reproduced"
 
 
 def run_pilot(
@@ -168,7 +178,7 @@ def run_pilot(
         experiment_id = store.insert(
             db, "experiment",
             {"project_id": project_id, "name": f"pilot-{data}{'-leak-' + leak if leak else ''}",
-             "protocol_id": protocol_id, "branch": None}, prov,
+             "protocol_id": protocol_id, "protocol_signed": proto.signed, "branch": None}, prov,
         )
         model_ids = {
             "DLinear": _get_or_create(db, "model", {"project_id": project_id, "name": "DLinear"},
@@ -345,11 +355,17 @@ def run_pilot(
             "obtained": obtained, "std": float(np.std(values_)) if len(values_) > 1 else 0.0,
             "min": float(np.min(values_)), "max": float(np.max(values_)), "n_runs": len(values_),
             "comparable": data == "real",
-            "within": data == "real" and _within(obtained, target["published"], target["tolerance"]),
+            "within": data == "real" and metrics.within_tolerance(obtained, target["published"], target["tolerance"]),
             "metric_ids": [r["metric_ids"][target["metric"]] for r in runs], "claim_id": None,
         }
         outcome.targets.append(entry)
 
+    baseline_failed = data == "real" and any(t["model"] == "Repeat" and not t["within"] for t in outcome.targets)
+    if baseline_failed:
+        deviations.append("Repeat missed its registered tolerance; DLinear targets cannot be interpreted")
+        for entry in outcome.targets:
+            if entry["model"] == "DLinear":
+                entry["comparable"] = False
     if leak_report.passed:
         with db.tx():
             for entry in outcome.targets:
@@ -364,6 +380,8 @@ def run_pilot(
                         f"Published: {entry['published']}. Tolerance: ±{entry['tolerance']['value']} "
                         f"({entry['tolerance']['kind']}). Result {where} the tolerance."
                     )
+                elif baseline_failed:
+                    text += "Repeat missed its registered tolerance; this target cannot be interpreted."
                 else:
                     text += "Synthetic data: the number is not comparable to the published value."
                 claim_id = store.insert(db, "claim", {"project_id": project_id, "experiment_id": experiment_id,
@@ -427,15 +445,7 @@ def run_pilot(
     outcome.system_notes = notes
     outcome.system_ok = not [n for n in notes if not n.startswith("no clean commit")]
 
-    central = [t for t in outcome.targets if t["central"]]
-    if not leak_report.passed or deviations:
-        outcome.classification = "inconclusive"
-    elif all(t["within"] for t in central):
-        outcome.classification = "reproduced"
-    elif any(t["within"] for t in central):
-        outcome.classification = "partial"
-    else:
-        outcome.classification = "not reproduced"
+    outcome.classification = _classification(outcome, leak_report.passed, deviations)
 
     # -- report -------------------------------------------------------------
     text = report.pilot_report(outcome, body, dataset_row["name"], lookback, horizon)
