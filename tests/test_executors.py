@@ -1,8 +1,10 @@
 import json
+import os
 import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 from _util import PROTOCOL_DIR, ROOT, temp_home
@@ -85,7 +87,12 @@ class DockerSandbox(unittest.TestCase):
         job = executor.submit(JobSpec(run_id="r", code_dir=str(code), entrypoint="train.py", code_sha256="c" * 64,
                                       **{"timeout_s": 120, **limits}),
                               "sandbox-test-" + sha256_file(code / "train.py")[:16])
+        self.stderr = (self.tmp / "work" / job[:32] / "stderr.txt")
         return executor.status(job).state, code
+
+    def _detail(self) -> str:
+        """Container stderr, so a failure in CI says why."""
+        return self.stderr.read_text(encoding="utf-8")[-2000:] if self.stderr.exists() else "(no stderr captured)"
 
     def test_network_is_unreachable(self):
         state, _ = self._run("import urllib.request\nurllib.request.urlopen('https://example.org', timeout=5)\n")
@@ -97,8 +104,13 @@ class DockerSandbox(unittest.TestCase):
         self.assertNotIn("# changed", (code / "train.py").read_text(encoding="utf-8"))
 
     def test_host_secrets_are_not_visible(self):
-        state, _ = self._run("import os, sys\nsys.exit(1 if any('KEY' in k or 'TOKEN' in k for k in os.environ) else 0)\n")
-        self.assertEqual(state, "completed")
+        # The image defines variables of its own (the official Python image sets GPG_KEY), so the
+        # check is on names that could only come from the host.
+        names = ("AUDITPAPERS_SENTINEL_TOKEN", "GITHUB_TOKEN", "KAGGLE_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+        script = f"import os, sys\nsys.exit(1 if any(n in os.environ for n in {names!r}) else 0)\n"
+        with mock.patch.dict(os.environ, {"AUDITPAPERS_SENTINEL_TOKEN": "yes"}):
+            state, _ = self._run(script)
+        self.assertEqual(state, "completed", self._detail())
 
     def test_files_outside_the_mounts_cannot_be_written(self):
         state, _ = self._run("open('/etc/planted', 'w').write('x')\n")
@@ -115,7 +127,7 @@ class DockerSandbox(unittest.TestCase):
 
     def test_runs_as_an_unprivileged_user(self):
         state, _ = self._run("import os, sys\nsys.exit(0 if os.getuid() != 0 else 1)\n")
-        self.assertEqual(state, "completed")
+        self.assertEqual(state, "completed", self._detail())
 
 
 class ApuanaPackage(unittest.TestCase):

@@ -137,7 +137,7 @@ def load_budget_file(db: Database, path: str | Path, prov: Provenance) -> dict:
 
 
 def active_projects(db: Database) -> list[str]:
-    return [r["name"] for r in db.query("SELECT name FROM project WHERE status = 'active' ORDER BY created_at")]
+    return [r["name"] for r in db.query("SELECT name FROM project WHERE status = 'active' ORDER BY created_at, id")]
 
 
 def check_active_limit(db: Database, limit_count: int) -> None:

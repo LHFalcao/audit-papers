@@ -20,15 +20,16 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v3
       - run: uv python install ${{ matrix.python }}
-      - run: uv sync --extra dev --python ${{ matrix.python }}
+      - run: uv sync --extra dev --extra figures --python ${{ matrix.python }}
       # The suite is written with unittest and also runs under pytest. This is the command it was developed with.
-      - run: uv run python -m unittest discover -s tests -t tests
+      - run: uv run python -m unittest discover -s tests -t tests -v
       # Lint and static analysis: reported, not blocking, until their first clean run is confirmed.
       - run: uv run ruff check src tests
         continue-on-error: true

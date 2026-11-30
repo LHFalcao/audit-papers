@@ -9,7 +9,7 @@ Three states, nothing in between:
 The environment where the code was written had no internet access from the terminal, no
 Docker, no Postgres, and no `pyarrow`, `scipy`, `pytest`, `ruff` or `bandit`; `uv` could
 not reach a package index. Everything that depends on those is marked "not verified".
-The tests ran with `unittest`: 265 tests, 256 passed and 9 were skipped (7 Docker sandbox,
+The tests ran with `unittest`: 267 tests, 258 passed and 9 were skipped (7 Docker sandbox,
 1 Parquet, 1 comparison with SciPy). In a clone of the public repository, without the
 reserved benchmark split, 10 are skipped.
 

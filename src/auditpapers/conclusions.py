@@ -29,7 +29,7 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
     confirmatory = [json.loads(a["result_json"]) for a in analyses if a["kind"] == "confirmatory"]
     results = []
     for claim in db.query("SELECT id, text FROM claim WHERE project_id = ? AND experiment_id = ? AND stale = 0 "
-                          "ORDER BY created_at", (project_id, experiment_id)):
+                          "ORDER BY created_at, id", (project_id, experiment_id)):
         rows = db.query(
             "SELECT * FROM v_claim_lineage WHERE claim_id = ? AND project_id = ? AND metric_status = 'current'",
             (claim["id"], project_id),

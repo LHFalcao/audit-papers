@@ -136,7 +136,7 @@ def _set_status(db: Database, lesson_id: str, status: str, prov: Provenance, rea
 
 
 def _any_project(db: Database) -> str:
-    row = db.one("SELECT id FROM project ORDER BY created_at LIMIT 1")
+    row = db.one("SELECT id FROM project ORDER BY created_at, id LIMIT 1")
     if row is None:
         raise LessonError("no project exists to attach the decision to")
     return row["id"]
@@ -188,5 +188,5 @@ def applicable(db: Database, project_id: str, actor: str) -> list[dict]:
     check_read(actor, "lesson")
     return db.query(
         "SELECT id, scope, text, conditions, version FROM lesson WHERE status = 'approved' AND in_conflict = 0 "
-        "AND (scope = 'global' OR project_id = ?) ORDER BY created_at", (project_id,),
+        "AND (scope = 'global' OR project_id = ?) ORDER BY created_at, id", (project_id,),
     )

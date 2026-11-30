@@ -76,7 +76,7 @@ def agent_context(db: Database, project_id: str, actor: str, token_limit: int = 
     parts: list[dict] = []
     used = 0
     protocol = db.one("SELECT name, version, sha256, signed, body_json FROM protocol WHERE project_id = ? "
-                      "ORDER BY created_at DESC LIMIT 1", (project_id,))
+                      "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
     if protocol:
         body = json.loads(protocol["body_json"])
         text = json.dumps({"id": body.get("id"), "task": body.get("task"), "split": body.get("split"),

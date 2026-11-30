@@ -194,7 +194,7 @@ def pending(db: Database) -> list[dict]:
     """Everything waiting for the human, across all projects. The inbox is the human's view."""
     rows = db.query(
         "SELECT a.*, p.name AS project_name FROM approval a JOIN project p ON p.id = a.project_id "
-        "WHERE a.state = 'waiting' ORDER BY a.created_at"
+        "WHERE a.state = 'waiting' ORDER BY a.created_at, a.id"
     )
     for row in rows:
         row["bundle"] = json.loads(row["bundle_json"])

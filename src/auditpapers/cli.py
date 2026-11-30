@@ -69,7 +69,7 @@ def status() -> None:
     """Projects, runs, pending approvals and the state of the audit log."""
     db = _db()
     for row in db.query("SELECT p.name, p.status, (SELECT COUNT(*) FROM run r WHERE r.project_id = p.id) AS runs, "
-                        "(SELECT COUNT(*) FROM claim c WHERE c.project_id = p.id) AS claims FROM project p ORDER BY p.created_at"):
+                        "(SELECT COUNT(*) FROM claim c WHERE c.project_id = p.id) AS claims FROM project p ORDER BY p.created_at, p.id"):
         click.echo(f"project {row['name']:28s} {row['status']:8s} runs={row['runs']} claims={row['claims']}")
     click.echo(f"pending approvals: {len(approvals.pending(db))}")
     ok, broken = audit.verify(db)
@@ -526,7 +526,7 @@ def lessons_list(status: str | None) -> None:
     sql, params = "SELECT id, scope, status, in_conflict, version, text FROM lesson", []
     if status:
         sql, params = sql + " WHERE status = ?", [status]
-    for row in _db().query(sql + " ORDER BY created_at", params):
+    for row in _db().query(sql + " ORDER BY created_at, id", params):
         conflict = " CONFLICT" if row["in_conflict"] else ""
         click.echo(f"{row['id']}  {row['scope']:7s} {row['status']:9s}{conflict} v{row['version']}  {row['text'][:80]}")
 

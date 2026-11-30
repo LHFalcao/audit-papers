@@ -46,6 +46,20 @@ class Ids(unittest.TestCase):
         self.assertEqual(ids.month_of("2026-11-23T10:00:00.000Z"), "2026-11")
 
 
+class IdOrder(unittest.TestCase):
+    def test_ids_made_in_the_same_millisecond_keep_creation_order(self):
+        made = [ids.new_id("tst") for _ in range(5000)]
+        self.assertEqual(made, sorted(made))
+        self.assertEqual(len(set(made)), len(made))
+
+    def test_creation_order_survives_identical_timestamps(self):
+        db, alpha, _ = world()
+        first = store.insert(db, "observation", {"project_id": alpha, "text": "a", "observed_at": "t"}, tool(name="tool:memory"))
+        second = store.insert(db, "observation", {"project_id": alpha, "text": "b", "observed_at": "t"}, tool(name="tool:memory"))
+        rows = db.query("SELECT id FROM observation WHERE project_id = ? ORDER BY created_at, id", (alpha,))
+        self.assertEqual([r["id"] for r in rows], [first, second])
+
+
 class ProvenanceRules(unittest.TestCase):
     def test_write_without_run_reference_is_refused(self):
         db, a, _ = world()

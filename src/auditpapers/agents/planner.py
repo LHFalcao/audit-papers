@@ -33,10 +33,10 @@ def plan(
         raise PermissionError("the planner runs as agent:planner")
     db = ctx.db
     protocol = db.one("SELECT sha256, signed, body_json FROM protocol WHERE project_id = ? "
-                      "ORDER BY created_at DESC LIMIT 1", (ctx.project_id,))
+                      "ORDER BY created_at DESC, id DESC LIMIT 1", (ctx.project_id,))
     if protocol is None:
         raise RuntimeError("the project has no registered protocol to plan against")
-    dataset = db.one("SELECT sha256 FROM dataset WHERE project_id = ? ORDER BY created_at DESC LIMIT 1",
+    dataset = db.one("SELECT sha256 FROM dataset WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
                      (ctx.project_id,))
     context = memory.agent_context(db, ctx.project_id, ROLE)
     trusted = {part["kind"] + str(i): part["text"] for i, part in enumerate(context["parts"])}
