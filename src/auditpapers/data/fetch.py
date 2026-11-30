@@ -10,6 +10,8 @@ and registers the local file (see ``register_manual_paper``).
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import tempfile
 import urllib.request
@@ -71,6 +73,24 @@ def _dump(path: Path, manifest: dict) -> None:
     path.write_text(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
 
+def _pin(path: Path, manifest: dict, values: dict) -> None:
+    """Fill fields that were ``null`` in a manifest, keeping its comments and layout.
+
+    Each key in ``values`` must appear exactly once in the file as ``key: null``. If the
+    edited text does not parse back to ``manifest``, the file is rewritten from scratch.
+    """
+    text = path.read_text(encoding="utf-8")
+    for key, value in values.items():
+        pattern = re.compile(rf"^(\s*{re.escape(key)}:\s*)null\b", re.MULTILINE)
+        if len(pattern.findall(text)) != 1:
+            return _dump(path, manifest)
+        rendered = json.dumps(value) if isinstance(value, str) else str(value)
+        text = pattern.sub(lambda match: match.group(1) + rendered, text, count=1)
+    if yaml.safe_load(text) != manifest:
+        return _dump(path, manifest)
+    path.write_text(text, encoding="utf-8")
+
+
 # --- datasets --------------------------------------------------------------
 
 def locate(home: str | Path, manifest: dict) -> Path | None:
@@ -89,8 +109,9 @@ def fetch(manifest_path: str | Path, home: str | Path, *, timeout: int = 120) ->
     manifest = validate("dataset_manifest", yaml.safe_load(manifest_path.read_text(encoding="utf-8")))
     final, digest, size = _download(manifest["origin"]["url"], home, manifest.get("sha256"), timeout)
     if not manifest.get("sha256"):
-        manifest.update({"sha256": digest, "bytes": size, "fetched_at": utcnow()})
-        _dump(manifest_path, manifest)
+        pinned = {"sha256": digest, "bytes": size, "fetched_at": utcnow()}
+        manifest.update(pinned)
+        _pin(manifest_path, manifest, pinned)
     return final
 
 
@@ -107,7 +128,7 @@ def fetch_paper(manifest_path: str | Path, home: str | Path, *, timeout: int = 1
     final, digest, _ = _download(manifest["pdf"]["url"], home, manifest["pdf"].get("sha256"), timeout)
     if not manifest["pdf"].get("sha256"):
         manifest["pdf"]["sha256"] = digest
-        _dump(manifest_path, manifest)
+        _pin(manifest_path, manifest, {"sha256": digest})
     return final
 
 
@@ -121,5 +142,5 @@ def register_manual_paper(manifest_path: str | Path, pdf_path: str | Path, home:
         raise HashMismatch(f"this PDF ({digest}) is not the pinned version ({pinned})")
     if not pinned:
         manifest["pdf"]["sha256"] = digest
-        _dump(manifest_path, manifest)
+        _pin(manifest_path, manifest, {"sha256": digest})
     return final

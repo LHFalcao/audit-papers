@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -68,9 +69,25 @@ class DockerCommand(unittest.TestCase):
         self.assertNotIn("--env-file", self.command)
 
 
-@unittest.skipUnless(shutil.which("docker"), "docker not installed: sandbox escape tests not run")
+def _docker_ready() -> bool:
+    """True when the docker CLI exists and its daemon answers (Docker Desktop may be closed)."""
+    if shutil.which("docker") is None:
+        return False
+    try:
+        return subprocess.run(["docker", "info"], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+STARTED = "sandbox-script-started"
+# Printed by every script that is expected to be stopped. A run that "failed" without this line
+# never started the script, so it proves nothing about the sandbox.
+MARK = f"import sys\nprint({STARTED!r}, file=sys.stderr, flush=True)\n"
+
+
+@unittest.skipUnless(_docker_ready(), "docker is not installed or its daemon is not running: sandbox tests not run")
 class DockerSandbox(unittest.TestCase):
-    """E4-03. These run only where Docker exists; they were NOT run where this code was written."""
+    """E3-05. These need a running Docker daemon; elsewhere they are skipped, never passed."""
 
     def setUp(self):
         self._tmp = temp_home()
@@ -94,14 +111,18 @@ class DockerSandbox(unittest.TestCase):
         """Container stderr, so a failure in CI says why."""
         return self.stderr.read_text(encoding="utf-8")[-2000:] if self.stderr.exists() else "(no stderr captured)"
 
+    def _assert_stopped(self, state: str) -> None:
+        self.assertEqual(state, "failed", self._detail())
+        self.assertIn(STARTED, self._detail(), "the script never started: the failure is not the sandbox's doing")
+
     def test_network_is_unreachable(self):
-        state, _ = self._run("import urllib.request\nurllib.request.urlopen('https://example.org', timeout=5)\n")
-        self.assertEqual(state, "failed")
+        state, _ = self._run(MARK + "import urllib.request\nurllib.request.urlopen('https://example.org', timeout=5)\n")
+        self._assert_stopped(state)
 
     def test_code_directory_is_read_only(self):
-        body = "open('/work/code/train.py', 'a').write('appended by the experiment')\n"
+        body = MARK + "open('/work/code/train.py', 'a').write('appended by the experiment')\n"
         state, code = self._run(body)
-        self.assertEqual(state, "failed")
+        self._assert_stopped(state)
         # Compare with the original text: the script itself contains the string it tries to append.
         self.assertEqual((code / "train.py").read_text(encoding="utf-8"), body)
 
@@ -115,17 +136,20 @@ class DockerSandbox(unittest.TestCase):
         self.assertEqual(state, "completed", self._detail())
 
     def test_files_outside_the_mounts_cannot_be_written(self):
-        state, _ = self._run("open('/etc/planted', 'w').write('x')\n")
-        self.assertEqual(state, "failed")
+        state, _ = self._run(MARK + "open('/etc/planted', 'w').write('x')\n")
+        self._assert_stopped(state)
 
     def test_runaway_time_is_interrupted(self):
+        started = time.monotonic()
         state, _ = self._run("import time\ntime.sleep(600)\n", timeout_s=5)
-        self.assertEqual(state, "failed")
+        self.assertEqual(state, "failed", self._detail())
+        # An instant failure would mean the container never ran; an interrupted one lasts the timeout.
+        self.assertGreaterEqual(time.monotonic() - started, 4.5)
 
     def test_runaway_memory_is_interrupted(self):
-        state, _ = self._run("blocks = []\nwhile True:\n    blocks.append(bytearray(16 * 1024 * 1024))\n",
+        state, _ = self._run(MARK + "blocks = []\nwhile True:\n    blocks.append(bytearray(16 * 1024 * 1024))\n",
                              memory_mb=128)
-        self.assertEqual(state, "failed")
+        self._assert_stopped(state)
 
     def test_runs_as_an_unprivileged_user(self):
         state, _ = self._run("import os, sys\nsys.exit(0 if os.getuid() != 0 else 1)\n")
@@ -291,6 +315,25 @@ class Papers(unittest.TestCase):
             other.write_bytes(b"%PDF-1.7 second")
             with self.assertRaises(fetch.HashMismatch):
                 fetch.register_manual_paper(manifest, other, tmp)
+
+    def test_pinning_a_hash_keeps_the_comments_of_the_manifest(self):
+        with temp_home() as tmp:
+            path = Path(tmp) / "dataset_manifest.yaml"
+            path.write_text("name: x\nsha256: null   # pinned on first download\nbytes: null\nnote: keep me\n",
+                            encoding="utf-8")
+            manifest = {"name": "x", "sha256": "a" * 64, "bytes": 10, "note": "keep me"}
+            fetch._pin(path, manifest, {"sha256": "a" * 64, "bytes": 10})
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("# pinned on first download", text)
+            self.assertEqual(yaml.safe_load(text), manifest)
+
+    def test_pinning_falls_back_to_a_full_rewrite_when_the_field_is_not_a_plain_null(self):
+        with temp_home() as tmp:
+            path = Path(tmp) / "m.yaml"
+            path.write_text("name: x\n", encoding="utf-8")
+            manifest = {"name": "x", "sha256": "b" * 64}
+            fetch._pin(path, manifest, {"sha256": "b" * 64})
+            self.assertEqual(yaml.safe_load(path.read_text(encoding="utf-8")), manifest)
 
     def test_only_https_sources(self):
         with temp_home() as tmp, self.assertRaises(ValueError):

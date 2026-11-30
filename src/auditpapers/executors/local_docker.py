@@ -82,8 +82,13 @@ class LocalDockerExecutor:
             if done.returncode != 0:
                 state = "failed"
             (self._dir(idempotency_key) / "stderr.txt").write_text(done.stderr[-20000:], encoding="utf-8")
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as expired:
             subprocess.run(["docker", "kill", f"ap-{idempotency_key[:24]}"], capture_output=True, check=False)  # nosec B603 B607
+            captured = expired.stderr or ""
+            if isinstance(captured, bytes):
+                captured = captured.decode("utf-8", "replace")
+            (self._dir(idempotency_key) / "stderr.txt").write_text(
+                captured[-20000:] + f"\n[stopped after the {spec.timeout_s} s limit]\n", encoding="utf-8")
             state = "failed"
         (self._dir(idempotency_key) / "STATE").write_text(state, encoding="utf-8")
         return idempotency_key

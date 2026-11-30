@@ -20,11 +20,14 @@ def etth_split() -> Split:
 
 
 def load_ett(path: str | Path) -> tuple[pd.DatetimeIndex, np.ndarray]:
-    frame = pd.read_csv(path)
+    # round_trip: parse every number to the nearest double, whatever the pandas version or engine.
+    frame = pd.read_csv(path, float_precision="round_trip")
     missing = [c for c in ["date", *ETT_COLUMNS] if c not in frame.columns]
     if missing:
         raise ValueError(f"not an ETT file, missing columns: {missing}")
-    values = frame[ETT_COLUMNS].to_numpy(dtype=np.float64)
+    # C order: pandas hands back column-major memory, and NumPy sums in memory order, so the
+    # layout would otherwise change the scaling statistics in the last bits.
+    values = np.ascontiguousarray(frame[ETT_COLUMNS].to_numpy(dtype=np.float64))
     if not np.isfinite(values).all():
         raise ValueError("ETT file contains NaN or infinity")
     return pd.DatetimeIndex(pd.to_datetime(frame["date"])), values

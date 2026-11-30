@@ -9,7 +9,7 @@ Three states, nothing in between:
 The environment where the code was written had no internet access from the terminal, no
 Docker, no Postgres, and no `pyarrow`, `scipy`, `pytest`, `ruff` or `bandit`; `uv` could
 not reach a package index. Everything that depends on those is marked "not verified".
-The tests ran with `unittest`: 267 tests, 258 passed and 9 were skipped (7 Docker sandbox,
+The tests ran with `unittest`: 272 tests, 263 passed and 9 were skipped (7 Docker sandbox,
 1 Parquet, 1 comparison with SciPy). In a clone of the public repository, without the
 reserved benchmark split, 10 are skipped.
 
@@ -18,7 +18,7 @@ Docker and `pyarrow`) runs the same suite: there the Docker sandbox, Parquet and
 tests execute, and 3 tests are skipped (reserved split, CSV opt-in, SciPy comparison).
 
 The suite also passes on the owner's machine (Windows 11, Python 3.13, dependencies
-installed with `uv`, Docker Desktop running): 267 tests, 3 skipped (CSV opt-in, SciPy
+installed with `uv`, Docker Desktop running), with 3 tests skipped (CSV opt-in, SciPy
 comparison, and the Slurm syntax check, which needs a native bash). There the reserved
 benchmark split is present, so its tests run too.
 
@@ -26,8 +26,10 @@ benchmark split is present, so its tests run too.
 
 ## What was not executed (read this before trusting anything)
 
-1. **The pilot on real data.** ETTh1 was not downloaded. There is no reproduction number
-   at all. Only the cycle on synthetic data ran.
+1. **The pilot on real data.** No model has been trained or evaluated on ETTh1, so there
+   is no reproduction number at all. The dataset is downloaded and pinned, and the data
+   pipeline was checked on the real file (row count, split, scaling, leakage detector),
+   but results wait for the signed protocol. Only the cycle on synthetic data ran.
 2. **The paper's target values** (DLinear MSE 0.375 and MAE 0.399; Repeat 1.295 and
    0.713) were checked by the assistant against the text extracted from the v3 PDF and
    they match. The owner's check on the rendered PDF is missing; the table page and the
@@ -54,7 +56,7 @@ benchmark split is present, so its tests run too.
 | E1-02 | Pilot paper and small result | Done | Confirmed by the owner (ADR-008) |
 | E1-03 | Pre-registered protocol | Written, **not signed** | Contract validated by test. Signing is the owner's act |
 | E1-04 | Paper provenance | Partial | Version v3 and the four values checked by the assistant on extracted text; **owner's check, page and PDF hash missing**; human specification is a draft |
-| E1-05 | Versioned dataset | Partial | Manifest and hash pinning tested offline; license checked; **download not done** |
+| E1-05 | Versioned dataset | Done | Downloaded from the official source and pinned by SHA-256 in the manifest; 17,420 rows and 7 series confirmed; license checked. The file itself stays out of the repository |
 | E1-06 | Budget | Pending owner | `budget.yaml` at zero blocks all spending until decided |
 | E1-07 | Threat model v0 | Written | `docs/threat-model.md` |
 | E1-08 | Secrets out of git | Tested in CI | gitleaks in CI found no leaks; the pre-commit hook is not installed yet |
@@ -71,7 +73,7 @@ benchmark split is present, so its tests run too.
 | E2-05 | Tars study | Done, without the code | README, `how-tars-works.md` and DECISIONS (phases 0 to 2) read; source code not read |
 | E2-06 | Lineage of a conclusion | Tested | Single query + `lineage verify` |
 | E2-07 | Four kinds of information | Tested | |
-| E2-08 | Leakage detector | Tested | Three planted variants detected |
+| E2-08 | Leakage detector | Tested | Three planted variants detected, on synthetic data and on the real ETTh1 pipeline; the clean pipeline passes on both |
 | E2-09 | One-page report | Tested on synthetic data only | |
 | E2-10 | Public demo | Pending | Depends on the real run and on publishing |
 

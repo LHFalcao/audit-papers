@@ -22,7 +22,9 @@ uv run auditpapers data fetch
 ```
 
 It writes the SHA-256 to the manifest. The license (CC BY-ND 4.0) was already checked in
-the `LICENSE` file of the source.
+the `LICENSE` file of the source. **Done on 2026-11-30**: the hash is pinned in
+`dataset_manifest.yaml`. On another machine the same command downloads the file again and
+refuses it if the hash differs.
 
 ## 3. Check the target values
 

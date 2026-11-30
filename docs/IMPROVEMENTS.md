@@ -52,3 +52,10 @@ Recorded because they show where the code has already been wrong:
 - Claims about synthetic data were compared with the published values.
 - The checklist flagged shuffling inside a batching function.
 - The `.gitignore` pattern for the data folder also excluded the `data` package from the repository.
+- The scaling statistics depended on the memory layout of the array in their last bits. On the
+  real ETTh1 file, which pandas returns in column-major order, the leakage detector reported a
+  leak that did not exist. Synthetic data never showed it. The loader and the scaler now fix the
+  layout, and the CSV is parsed to the exact nearest double.
+- Three sandbox tests were wrong, not the sandbox: one tripped on a variable the Python image
+  defines itself, one looked for a string the script already contained, and one database
+  connection was left open, which only Windows refuses.

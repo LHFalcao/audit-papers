@@ -52,6 +52,45 @@ class Detector(unittest.TestCase):
         self.assertTrue({"split", "predictions"} <= checks)
 
 
+class MemoryLayout(unittest.TestCase):
+    """A table read by pandas is column-major. The pipeline must not depend on that."""
+
+    def setUp(self):
+        self.values = make_series(1500, seed=1) * 7.3 + 11.1          # values that do not sum exactly
+        self.split = proportional_split(len(self.values))
+        self.column_major = np.asfortranarray(self.values)
+        self.assertFalse(self.column_major.flags["C_CONTIGUOUS"])
+
+    def test_scaler_is_bit_identical_for_both_layouts(self):
+        a = StandardScaler.fit(self.values, self.split.train)
+        b = StandardScaler.fit(self.column_major, self.split.train)
+        np.testing.assert_array_equal(a.mean, b.mean)
+        np.testing.assert_array_equal(a.std, b.std)
+        np.testing.assert_array_equal(prepare(self.values, self.split, L, H).scaled,
+                                      prepare(self.column_major, self.split, L, H).scaled)
+
+    def test_clean_pipeline_on_column_major_data_is_not_reported_as_a_leak(self):
+        fn = lambda array: prepare(array, self.split, L, H)  # noqa: E731
+        report = leakage.run_all(self.column_major, fn, self.split, ETT_COLUMNS)
+        self.assertTrue(report.passed, report.to_dict())
+
+    def test_ett_loader_returns_row_major_values_parsed_exactly(self):
+        import tempfile
+        from pathlib import Path
+        from auditpapers.data.ett import load_ett
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ETTh1.csv"
+            rows = ["date," + ",".join(ETT_COLUMNS)]
+            numbers = [5.827000141143799, 2.009000062942505, 1.5989999771118164, 0.4620000123977661,
+                       4.203000068664552, 1.3400000333786009, 30.5310001373291]
+            for hour in range(3):
+                rows.append(f"2016-07-01 0{hour}:00:00," + ",".join(repr(n + hour) for n in numbers))
+            path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            _, values = load_ett(path)
+        self.assertTrue(values.flags["C_CONTIGUOUS"])
+        np.testing.assert_array_equal(values[0], np.array(numbers))
+
+
 class IndividualChecks(unittest.TestCase):
     def test_split_overlap_and_order(self):
         self.assertEqual(leakage.check_split(Split((0, 600), (600, 800), (800, 1000)), 1000, L, H), [])

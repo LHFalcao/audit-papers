@@ -41,7 +41,8 @@ class StandardScaler:
 
     @classmethod
     def fit(cls, values: np.ndarray, fit_range: tuple[int, int]) -> "StandardScaler":
-        segment = values[fit_range[0]:fit_range[1]]
+        # Same memory layout whatever the caller passed: the sums below depend on it bit for bit.
+        segment = np.ascontiguousarray(values[fit_range[0]:fit_range[1]], dtype=np.float64)
         mean = segment.mean(axis=0)
         std = segment.std(axis=0)  # population std, as in the usual StandardScaler
         std = np.where(std == 0, 1.0, std)
@@ -97,7 +98,7 @@ def prepare(
     """
     if leak is not None and leak not in LEAK_VARIANTS:
         raise ValueError(f"unknown leak variant: {leak}")
-    values = np.asarray(values, dtype=np.float64)
+    values = np.ascontiguousarray(values, dtype=np.float64)
     fit_range = (0, len(values)) if leak == "scaler_full" else split.train
     scaler = StandardScaler.fit(values, fit_range)
     offset = 4 if leak == "future_input" else 0
