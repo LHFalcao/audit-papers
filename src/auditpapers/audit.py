@@ -13,7 +13,7 @@ from typing import Any
 from .db import Database
 from .hashing import canonical_json, sha256_bytes
 from .ids import utcnow
-from .security.redact import redact
+from .security.redact import redact, sensitive_field
 
 GENESIS = "0" * 64
 _MAX_STRING = 160
@@ -22,7 +22,8 @@ _MAX_STRING = 160
 def _minimize(value: Any) -> Any:
     """Keep the log small and free of raw content and secrets."""
     if isinstance(value, dict):
-        return {str(k): _minimize(v) for k, v in value.items()}
+        return {redact(str(k))[0]: "[REDACTED]" if sensitive_field(str(k)) else _minimize(v)
+                for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         if len(value) > 20:
             return {"items": len(value), "sha256": sha256_bytes(canonical_json(list(value)).encode())}
