@@ -20,6 +20,43 @@ def _frame(prepared):
 
 
 class Detector(unittest.TestCase):
+    def test_prediction_check_requires_at_least_one_sample(self):
+        prepared = prepare(self.values, self.split, L, H)
+        with self.assertRaises(ValueError):
+            leakage.check_predictions(_frame(prepared), self.values, self.split, L, H, ETT_COLUMNS, sample=0)
+
+    def test_future_check_requires_at_least_one_probe(self):
+        values = np.ones((100, 1))
+        with self.assertRaises(ValueError):
+            leakage.check_future_invariance(lambda v: prepare(v, proportional_split(100), 4, 2),
+                                            values, n_probes=0)
+
+    def test_ett_requires_consecutive_hourly_timestamps(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import pandas as pd
+        from auditpapers.data.ett import load_ett
+
+        for dates in (["2020-01-01", "2020-01-01"], ["2020-01-01", "2020-01-02"]):
+            with self.subTest(dates=dates), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "series.csv"
+                pd.DataFrame({"date": dates, **dict.fromkeys(ETT_COLUMNS, [1., 2.])}).to_csv(path, index=False)
+                with self.assertRaises(ValueError):
+                    load_ett(path)
+
+
+    def test_scaler_fit_range_matters_when_statistics_coincide(self):
+        values = np.ones((100, 1))
+        split = proportional_split(100)
+        self.assertTrue(leakage.check_scaler(values, split, StandardScaler.fit(values, (0, 100))))
+
+    def test_integer_inputs_can_be_probed(self):
+        values = np.arange(100).reshape(-1, 1)
+        def pipeline(array):
+            return prepare(array, proportional_split(100), 4, 2)
+        self.assertEqual(leakage.check_future_invariance(pipeline, values), [])
+
+
     def setUp(self):
         self.values = make_series(1500, seed=1)
         self.split = proportional_split(len(self.values))
@@ -27,6 +64,13 @@ class Detector(unittest.TestCase):
     def _report(self, leak):
         fn = lambda array: prepare(array, self.split, L, H, leak=leak)  # noqa: E731
         return leakage.run_all(self.values, fn, self.split, ETT_COLUMNS, _frame(fn(self.values)))
+
+    def test_incomplete_test_period_fails_coverage(self):
+        prepared = prepare(self.values, self.split, L, H)
+        frame = _frame(prepared)
+        only_one_origin = frame[frame.t0 == frame.t0.min()]
+        self.assertTrue(leakage.check_predictions(only_one_origin, self.values, self.split, L, H, ETT_COLUMNS))
+
 
     def test_clean_pipeline_passes_every_check(self):
         report = self._report(None)
