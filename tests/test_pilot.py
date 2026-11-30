@@ -1,5 +1,6 @@
 """End-to-end pilot on synthetic data: the system part of stage 2."""
 
+import sqlite3
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -7,7 +8,6 @@ from unittest import mock
 from _util import HUMAN, PROTOCOL_DIR, ROOT, SMOKE, memory_db, temp_home, tool
 
 from auditpapers import approvals, audit, conclusions, invalidation, lineage, pilot, tables
-
 
 _CODE_STATE = None
 
@@ -207,6 +207,7 @@ class Tampering(unittest.TestCase):
 
     def test_claim_cannot_cite_another_projects_metric(self):
         import sqlite3
+
         from auditpapers import store
         with temp_home() as tmp:
             db, outcome = _run(tmp)
@@ -220,7 +221,7 @@ class Tampering(unittest.TestCase):
     def test_stored_metric_cannot_be_edited_in_place(self):
         with temp_home() as tmp:
             db, o = _run(tmp)
-            with self.assertRaises(Exception):
+            with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("UPDATE metric SET value = 0.1 WHERE id = ?", (o.runs[1]["metric_ids"]["mse"],))
 
 
@@ -292,7 +293,7 @@ class Guards(unittest.TestCase):
 
     def test_planted_leak_is_caught_and_the_result_is_inconclusive(self):
         with temp_home() as tmp:
-            db, o = _run(tmp, leak="scaler_full")
+            _db, o = _run(tmp, leak="scaler_full")
             self.assertFalse(o.leak["passed"])
             self.assertEqual(o.leak_variant, "scaler_full")
             self.assertEqual(o.classification, "inconclusive")

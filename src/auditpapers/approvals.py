@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 
-from . import audit, store
+from . import store
 from .db import Database
 from .hashing import sha256_json
 from .ids import utcnow

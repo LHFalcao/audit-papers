@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Callable, Iterable
 
 import yaml
 
@@ -144,7 +144,7 @@ def render(report: dict, title: str = "checklist") -> str:
         if split == "holdout" and not r["scripts"]:
             lines.append("[holdout] reserved split not present on this machine: only the development split was run")
             continue
-        pct = lambda v: "n/a" if v is None else f"{100 * v:.0f}%"  # noqa: E731
+        pct = lambda v: "n/a" if v is None else f"{100 * v:.0f}%"
         lines.append(
             f"[{split:7s}] scripts={r['scripts']} bugs={r['planted_bugs']} recall={pct(r['recall'])} "
             f"by severity={ {k: pct(v) for k, v in r['recall_by_severity'].items()} } "

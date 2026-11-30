@@ -105,7 +105,7 @@ def from_predictions(frame: pd.DataFrame, names=("mse", "mae")) -> dict[str, dic
         reference, digest = formula_ref(name)
         out[name] = {
             "value": METRICS[name](y_true, y_pred),
-            "n_obs": int(len(frame)),
+            "n_obs": len(frame),
             "formula_ref": reference,
             "formula_sha256": digest,
         }

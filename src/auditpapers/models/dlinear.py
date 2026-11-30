@@ -56,7 +56,7 @@ class DLinear:
         trend = moving_average(x, self.kernel)
         seasonal = x - trend
         batch, lookback, channels = x.shape
-        to_rows = lambda a: a.transpose(0, 2, 1).reshape(batch * channels, lookback)  # noqa: E731
+        to_rows = lambda a: a.transpose(0, 2, 1).reshape(batch * channels, lookback)
         return to_rows(seasonal), to_rows(trend)
 
     def predict(self, x: np.ndarray, batch_size: int = 512) -> np.ndarray:

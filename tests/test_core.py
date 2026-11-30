@@ -121,6 +121,7 @@ class LeastPrivilege(unittest.TestCase):
 class WindowsNotification(unittest.TestCase):
     def test_message_reaches_child_as_data(self):
         from unittest.mock import patch
+
         from auditpapers import notify
 
         message = "Approval ready (synthetic check)"

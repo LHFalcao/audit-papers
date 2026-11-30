@@ -78,7 +78,7 @@ def next_item(db: Database, prov: Provenance, *, active_projects_limit: int = 1,
         with db.tx():
             lock = " FOR UPDATE OF q, a, p" if db.dialect == "postgres" else ""
             current = db.one(
-                "SELECT q.state, a.state AS approval_state, p.status AS project_status "
+                "SELECT q.state, a.state AS approval_state, p.status AS project_status "  # nosec B608 (fixed lock clause)
                 "FROM queue_item q JOIN approval a ON a.id = q.approval_id "
                 "JOIN project p ON p.id = q.project_id WHERE q.id = ?" + lock, (item["id"],)
             )

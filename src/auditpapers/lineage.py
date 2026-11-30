@@ -85,8 +85,8 @@ def render(rows: list[dict]) -> str:
         commit = row["code_commit"] or "no commit"
         dirty = " dirty" if row["code_dirty"] else ""
         lines += [
-            f"- {row['relation']}: {row['metric_name']} = {row['metric_value']:.6f}  "
-            f"({row['metric_status']}, n={row['n_obs']}, scale={row['metric_scale']})",
+            (f"- {row['relation']}: {row['metric_name']} = {row['metric_value']:.6f}  "
+            f"({row['metric_status']}, n={row['n_obs']}, scale={row['metric_scale']})"),
             f"    formula     {row['formula_ref']}  sha256={row['formula_sha256'][:16]}",
             f"    predictions {row['predictions_uri']}  sha256={row['predictions_sha256'][:16]}  [{row['predictions_format']}]",
             f"    run         {row['run_id']}  model={row['model_name']}  seed={row['seed']}  executor={row['executor']}",

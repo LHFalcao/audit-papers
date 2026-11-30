@@ -24,8 +24,8 @@ def pilot_report(outcome, protocol: dict, dataset_name: str, lookback: int, hori
     lines = [
         f"# Pilot report: {protocol['id']}",
         "",
-        f"Run `{outcome.pipeline_id}` · data: **{outcome.data_kind}** ({dataset_name}) · "
-        f"lookback {lookback} · horizon {horizon}",
+        (f"Run `{outcome.pipeline_id}` · data: **{outcome.data_kind}** ({dataset_name}) · "
+        f"lookback {lookback} · horizon {horizon}"),
         "",
         "## Scientific result",
         "",
@@ -58,8 +58,8 @@ def pilot_report(outcome, protocol: dict, dataset_name: str, lookback: int, hori
         )
     if getattr(outcome, "extras", None):
         lines += ["", "## Exploratory analyses (outside the protocol)", "",
-                  "Extra runs, with no claim attached. *Linear* is DLinear without the trend decomposition; "
-                  "*SeasonalNaive* repeats the last day.", "",
+                  ("Extra runs, with no claim attached. *Linear* is DLinear without the trend decomposition; "
+                  "*SeasonalNaive* repeats the last day."), "",
                   "| Model | MSE (mean) | MSE (std) | MAE (mean) | Runs |", "|---|---:|---:|---:|---:|"]
         for name, item in outcome.extras.items():
             lines.append(f"| {name} | {_fmt(item['mse']['mean'])} | {_fmt(item['mse']['std'])} | "
@@ -91,8 +91,8 @@ def pilot_report(outcome, protocol: dict, dataset_name: str, lookback: int, hori
         "",
         f"- Protocol: sha256 `{outcome.protocol_sha256}` (signed: {'yes' if outcome.protocol_signed else 'no'})",
         f"- Dataset: sha256 `{outcome.dataset_sha256}`",
-        f"- Code: {commit}{' (dirty working tree)' if code['dirty'] else ''} · "
-        f"source-tree hash `{code['tree_sha256']}`",
+        (f"- Code: {commit}{' (dirty working tree)' if code['dirty'] else ''} · "
+        f"source-tree hash `{code['tree_sha256']}`"),
         "",
         "| Run | Model | Seed | MSE | MAE | Predictions (sha256) |",
         "|---|---|---:|---:|---:|---|",

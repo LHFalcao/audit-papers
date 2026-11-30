@@ -22,7 +22,13 @@ from .. import audit, contracts, ledger
 from ..ids import new_id
 from ..provenance import Provenance
 from .base import (
-    Generation, InvalidOutput, PolicyViolation, ProviderError, QuotaExceeded, RunContext, StructuredProvider,
+    Generation,
+    InvalidOutput,
+    PolicyViolation,
+    ProviderError,
+    QuotaExceeded,
+    RunContext,
+    StructuredProvider,
 )
 
 
@@ -34,7 +40,7 @@ def _extract_json(raw: str) -> dict:
         text = text.rsplit("```", 1)[0]
     value = json.loads(text)
     if not isinstance(value, dict):
-        raise ValueError("answer is not a JSON object")
+        raise ValueError("answer is not a JSON object")  # noqa: TRY004 - invalid JSON payload content
     return value
 
 

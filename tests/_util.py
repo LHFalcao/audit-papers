@@ -13,9 +13,9 @@ sys.path.insert(0, str(ROOT / "src"))
 # Parquet is the format of record. Where pyarrow is missing, tests run on the CSV fallback.
 os.environ.setdefault("AUDITPAPERS_ALLOW_CSV", "1")
 
-from auditpapers import store  # noqa: E402
-from auditpapers.db import connect  # noqa: E402
-from auditpapers.provenance import Provenance  # noqa: E402
+from auditpapers import store
+from auditpapers.db import connect
+from auditpapers.provenance import Provenance
 
 PROTOCOL_DIR = ROOT / "protocols" / "dlinear-etth1-h96"
 HUMAN = Provenance("human:owner", "tests")

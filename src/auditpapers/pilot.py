@@ -18,12 +18,13 @@ from pathlib import Path
 
 import numpy as np
 
-from . import audit, contracts, leakage, lineage, metrics, protocol as protocol_mod, report, store
+from . import audit, contracts, leakage, lineage, metrics, report, store
+from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data import fetch
 from .data.ett import load_ett
 from .data.synthetic import make_series
-from .data.windows import Split, prepare, proportional_split
+from .data.windows import prepare, proportional_split
 from .db import Database
 from .hashing import sha256_bytes, sha256_file, sha256_json
 from .ids import new_id, utcnow
@@ -31,7 +32,8 @@ from .models.dlinear import DLinear
 from .models.naive import repeat_last, seasonal_naive
 from .predictions import predictions_frame
 from .provenance import Provenance
-from .stats.contract import Design, Unit, run as run_stat
+from .stats.contract import Design, Unit
+from .stats.contract import run as run_stat
 from .tables import read_table, write_table
 
 ACTOR = "tool:pilot"
@@ -249,7 +251,7 @@ def run_pilot(
                 "config_sha256": config_sha, "dataset_sha256": dataset_sha, "protocol_sha256": proto.sha256,
                 "code": code, "environment": env, "scaler": prepared.scaler.to_dict(),
                 "split": prepared.split.to_dict(),
-                "predictions": {"uri": uri, "sha256": table_sha, "format": fmt, "rows": int(len(saved))},
+                "predictions": {"uri": uri, "sha256": table_sha, "format": fmt, "rows": len(saved)},
                 "training": train_info, "leak_variant": leak,
             })
             manifest_path = home / "runs" / run_id / "manifest.json"

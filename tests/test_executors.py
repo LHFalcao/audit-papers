@@ -93,7 +93,7 @@ def _docker_ready() -> bool:
     if shutil.which("docker") is None:
         return False
     try:
-        return subprocess.run(["docker", "info"], capture_output=True, timeout=60).returncode == 0
+        return subprocess.run(["docker", "info"], capture_output=True, timeout=60, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -265,7 +265,7 @@ class ApuanaPackage(unittest.TestCase):
             # On Windows, `bash` is usually the WSL launcher: it may have no distribution
             # installed and it does not understand Windows paths.
             self.skipTest("no native bash available")
-        done = subprocess.run(["bash", "-n", str(self.package / "submit.slurm")], capture_output=True, text=True)
+        done = subprocess.run(["bash", "-n", str(self.package / "submit.slurm")], capture_output=True, text=True, check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
 
 

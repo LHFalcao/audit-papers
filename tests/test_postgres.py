@@ -15,7 +15,7 @@ from auditpapers.db import Database
 class PostgresStorage(unittest.TestCase):
     def test_migrations_guards_and_metric_precision(self):
         from psycopg.errors import RaiseException
-        from psycopg.sql import Identifier, SQL
+        from psycopg.sql import SQL, Identifier
 
         db = Database(os.environ["AUDITPAPERS_TEST_DB_URL"])
         self.addCleanup(db.close)

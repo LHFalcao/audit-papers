@@ -9,7 +9,7 @@ goes to quarantine instead of into the evidence tables.
 from __future__ import annotations
 
 import json
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,7 @@ class ContractError(ValueError):
         super().__init__(f"{contract}: " + "; ".join(errors[:5]) + ("" if len(errors) <= 5 else " ..."))
 
 
-@lru_cache(maxsize=None)
+@cache
 def schema(name: str) -> dict:
     path = SCHEMA_DIR / f"{name}.schema.json"
     if not path.exists():

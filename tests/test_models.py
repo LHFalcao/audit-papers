@@ -61,7 +61,7 @@ class DLinearModel(unittest.TestCase):
     def test_training_is_deterministic_and_beats_the_naive_baseline(self):
         values = make_series(1500, seed=1)
         prepared = prepare(values, proportional_split(len(values)), 48, 24)
-        kwargs = dict(max_epochs=3, batch_size=32, learning_rate=0.005, patience=3, seed=7)
+        kwargs = {"max_epochs": 3, "batch_size": 32, "learning_rate": 0.005, "patience": 3, "seed": 7}
         first, second = DLinear(48, 24, seed=7), DLinear(48, 24, seed=7)
         history = first.fit(prepared, **kwargs)
         second.fit(prepared, **kwargs)

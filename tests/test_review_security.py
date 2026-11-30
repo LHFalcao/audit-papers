@@ -1,5 +1,5 @@
 import unittest
-from pathlib import Path  # noqa: F401
+from pathlib import Path
 
 from _util import ROOT
 
@@ -185,6 +185,19 @@ class GeneratedCode(unittest.TestCase):
 
 
 class RedTeam(unittest.TestCase):
+    def test_broken_positive_control_is_reported_as_a_regression(self):
+        from unittest.mock import patch
+
+        def broken_control():
+            raise ValueError("fixture error")
+
+        for control in (lambda: False, broken_control):
+            case = battery.Attack("control", "fixture", "synthetic check", control, lambda: False)
+            with self.subTest(control=control), patch.object(battery, "ATTACKS", [case]):
+                result = battery.run()
+                self.assertEqual(result["regressions"], ["control"])
+                self.assertTrue(result["attacks"][0]["error"])
+
     @classmethod
     def setUpClass(cls):
         cls.report = battery.run()

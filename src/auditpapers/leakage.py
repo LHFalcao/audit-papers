@@ -14,8 +14,9 @@ itself:
 
 from __future__ import annotations
 
+import itertools
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -56,7 +57,7 @@ def check_split(split: Split, n_rows: int, lookback: int, horizon: int) -> list[
         if not (0 <= start < end <= n_rows):
             found.append(LeakFinding("split", f"{name} range is outside the dataset",
                                      {"segment": name, "range": [start, end], "rows": n_rows}))
-    for (name_a, a), (name_b, b) in zip(segments, segments[1:]):
+    for (name_a, a), (name_b, b) in itertools.pairwise(segments):
         if a[1] > b[0]:
             found.append(LeakFinding(
                 "split",

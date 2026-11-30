@@ -7,7 +7,11 @@ from auditpapers.stats import dist
 from auditpapers.stats.contract import Design, DesignError, Unit, choose_test, run
 from auditpapers.stats.dm import diebold_mariano
 from auditpapers.stats.friedman import (
-    friedman, friedman_from_mean_ranks, nemenyi, nemenyi_critical_difference, rank_rows,
+    friedman,
+    friedman_from_mean_ranks,
+    nemenyi,
+    nemenyi_critical_difference,
+    rank_rows,
 )
 
 

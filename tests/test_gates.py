@@ -1,3 +1,4 @@
+import sqlite3
 import unittest
 from pathlib import Path
 
@@ -314,9 +315,9 @@ class Ledger(unittest.TestCase):
 
     def test_cost_entries_are_append_only(self):
         entry = self._spend(self.alpha, 1.0)
-        with self.assertRaises(Exception):
+        with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE cost_entry SET usd = 0 WHERE id = ?", (entry,))
-        with self.assertRaises(Exception):
+        with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("DELETE FROM cost_entry WHERE id = ?", (entry,))
 
     def test_one_active_project_at_a_time(self):
@@ -434,7 +435,7 @@ class Memory(unittest.TestCase):
 
     def test_observations_are_immutable(self):
         first = memory.observe(self.db, self.alpha, "note", self.prov)
-        with self.assertRaises(Exception):
+        with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE observation SET text = 'rewritten' WHERE id = ?", (first,))
 
     def test_timeline_is_scoped_to_the_project(self):
