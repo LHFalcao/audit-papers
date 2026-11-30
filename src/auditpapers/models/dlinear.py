@@ -113,7 +113,9 @@ class DLinear:
         rng = np.random.default_rng(seed + 10_000)  # shuffling stream, separate from the init stream
         train_origins = prepared.origins("train")
         val_origins = prepared.origins("val")
-        if len(train_origins) < batch_size or len(val_origins) == 0:
+        if batch_size < 1 or max_epochs < 1 or patience < 1:
+            raise ValueError("batch size, epochs and patience must be positive")
+        if len(train_origins) < (batch_size if drop_last else 1) or len(val_origins) == 0:
             raise ValueError("not enough rows for one training batch and one validation window")
         x_val, y_val = prepared.inputs(val_origins), prepared.targets(val_origins)
         moment1 = {k: np.zeros_like(v) for k, v in self.params.items()}
@@ -140,6 +142,8 @@ class DLinear:
                     v_hat = moment2[name] / (1 - beta2 ** step)
                     self.params[name] -= lr * m_hat / (np.sqrt(v_hat) + eps)
             val_loss = self.mse(x_val, y_val)
+            if not np.isfinite(val_loss):
+                raise FloatingPointError("validation loss is not finite")
             record = {"epoch": epoch, "lr": lr, "train_loss": float(np.mean(losses)), "val_loss": val_loss}
             history.epochs.append(record)
             if log:
