@@ -36,8 +36,8 @@ from .db import connect, database_url
 from .executors import apuana
 from .executors.base import JobSpec
 from .hashing import sha256_tree
-from .metrics import describe_tolerance
 from .ids import month_of, new_id, utcnow
+from .metrics import describe_tolerance
 from .notify import notify
 from .provenance import Provenance
 from .redteam import battery
