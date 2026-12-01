@@ -8,7 +8,7 @@ identifier:
   doi: null                  # to fill from the AAAI proceedings page
 pdf:
   url: "https://arxiv.org/pdf/2205.13504v3"
-  sha256: null               # pinned by `auditpapers paper fetch` on first download
+  sha256: "97abddd1821cc72942c8d7ddde7e99466bb91f1bddc37c2b54e0e97be7b5be1b"               # pinned by `auditpapers paper fetch` on first download
   open_access: true
 license: "unverified: read it on the arXiv abstract page before redistributing anything"
 official_code:
