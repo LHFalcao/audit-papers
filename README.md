@@ -111,6 +111,13 @@ Not executed, or not yet shown:
   stand-ins written for the test, not against real models.
 - **Generality.** One paper, one dataset, one cell. A recent, little-known paper has not
   been tried.
+- **Literature review.** Only the data model and its deterministic checks exist
+  (`auditpapers.literature`): a paper enters from a registry response or from a human,
+  never from an agent; a search needs a signed review protocol that planned it; an
+  extracted value and a citation are refused unless the quoted words are in the stored
+  passage, character for character. Nothing searches, downloads, reads a PDF, screens or
+  writes a synthesis yet, and no review has been run. The PostgreSQL guards of this layer
+  were written and not executed.
 
 ## The pilot
 
@@ -200,6 +207,7 @@ src/auditpapers/
   contracts/         data contracts as JSON Schema
   data/ models/      windows, ETT, DLinear and naive baselines
   stats/             Diebold–Mariano, Friedman + Nemenyi, design contract
+  literature.py      sources, screening, extraction and citation checks (data model only)
   executors/         executor contract, local Docker, manual cluster package, Kaggle
   providers/ agents/ provider layer and the three agents
   review/ redteam/ security/

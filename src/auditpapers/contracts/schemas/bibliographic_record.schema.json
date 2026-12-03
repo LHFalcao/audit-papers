@@ -1,0 +1,96 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "bibliographic_record",
+  "type": "object",
+  "additionalProperties": false,
+  "description": "One work as a registry returned it, or as a human typed it in.",
+  "required": [
+    "registry",
+    "title",
+    "authors",
+    "retrieved_at"
+  ],
+  "properties": {
+    "registry": {
+      "enum": [
+        "crossref",
+        "openalex",
+        "arxiv",
+        "semantic_scholar",
+        "manual"
+      ]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "authors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "year": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1500,
+      "maximum": 2200
+    },
+    "venue": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "doi": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "arxiv_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "openalex_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^W[0-9]+$"
+    },
+    "abstract": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "license": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "open_access": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "url": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "retrieved_at": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

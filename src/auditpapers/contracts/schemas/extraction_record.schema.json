@@ -1,0 +1,83 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "extraction_record",
+  "type": "object",
+  "additionalProperties": false,
+  "description": "One field of one paper. A reported value carries the passage and the exact words.",
+  "required": [
+    "paper_id",
+    "field",
+    "reported"
+  ],
+  "properties": {
+    "paper_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "field": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reported": {
+      "type": "boolean"
+    },
+    "value": {},
+    "passage_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "quote": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "if": {
+    "properties": {
+      "reported": {
+        "const": true
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "value",
+      "passage_id",
+      "quote"
+    ],
+    "properties": {
+      "passage_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "quote": {
+        "type": "string",
+        "minLength": 1
+      },
+      "value": {
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "array"
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "value": {
+        "type": "null"
+      },
+      "passage_id": {
+        "type": "null"
+      },
+      "quote": {
+        "type": "null"
+      }
+    }
+  }
+}

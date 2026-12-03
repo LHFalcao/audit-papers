@@ -24,6 +24,10 @@ predictions, the formula, the configuration, the dataset hash and the code.
 9. **Paywalled papers:** never download. The owner registers the PDF by hand.
 10. **No personal data** in code, documentation or commits. The owner is `human:owner`.
 11. **No spending** without a ceiling set and an authorization from the cost ledger.
+12. **Do not cite from memory.** A paper exists only as a row written from a registry
+    response or by a human. A statement about a paper carries the passage id and the exact
+    words, checked by `auditpapers.literature`; no ellipsis, no paraphrase inside a quote.
+    A title, author, number or finding you remember is a lead to search for, not a source.
 
 ## How to work
 

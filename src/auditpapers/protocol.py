@@ -48,9 +48,10 @@ def body_hash(body: dict) -> str:
     return sha256_json({k: v for k, v in body.items() if k != "status"})
 
 
-def load(directory: str | Path) -> Protocol:
+def load(directory: str | Path, contract: str = "protocol") -> Protocol:
+    """Read ``protocol.yaml`` against its contract (``review_protocol`` for a literature review)."""
     directory = Path(directory)
-    body = validate("protocol", yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8")))
+    body = validate(contract, yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8")))
     digest = body_hash(body)
     lock_path = directory / LOCK_NAME
     signed, signed_by = False, None
@@ -61,12 +62,12 @@ def load(directory: str | Path) -> Protocol:
     return Protocol(body, digest, signed, signed_by, directory)
 
 
-def sign(directory: str | Path, signer: str) -> Protocol:
+def sign(directory: str | Path, signer: str, contract: str = "protocol") -> Protocol:
     """Freeze the protocol. Only a human signs."""
     if not signer.startswith("human:"):
         raise PermissionError("a protocol is signed by a human, never by an agent or a tool")
-    protocol = load(directory)
+    protocol = load(directory, contract)
     lock = {"sha256": protocol.sha256, "signed_by": signer, "signed_at": utcnow(),
             "protocol_id": protocol.body["id"], "version": protocol.body["version"]}
     (Path(directory) / LOCK_NAME).write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
-    return load(directory)
+    return load(directory, contract)

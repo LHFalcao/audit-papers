@@ -22,6 +22,9 @@ _PREFIX = {
     "consolidation": "con", "dependency": "dep", "analysis": "ana", "approval": "apr",
     "approval_event": "ape", "submission": "sub", "cost_entry": "cst", "budget": "bud",
     "quarantine_item": "qua", "queue_item": "que",
+    "paper": "pap", "search_run": "sea", "search_hit": "hit", "screening_decision": "scr",
+    "document": "doc", "passage": "psg", "extraction": "ext", "claim_passage": "cps",
+    "citation_check": "chk",
 }
 
 # Tables that are global by design (no project_id column or nullable project).

@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "screening_decision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "paper_id",
+    "stage",
+    "verdict"
+  ],
+  "properties": {
+    "paper_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stage": {
+      "enum": [
+        "title_abstract",
+        "full_text"
+      ]
+    },
+    "verdict": {
+      "enum": [
+        "include",
+        "exclude",
+        "unsure"
+      ]
+    },
+    "criterion": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rationale": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 1000
+    }
+  },
+  "if": {
+    "properties": {
+      "verdict": {
+        "const": "exclude"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "criterion"
+    ],
+    "properties": {
+      "criterion": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

@@ -64,6 +64,10 @@ _EVIDENCE_TABLES = frozenset(
         "claim", "claim_evidence", "relation", "observation", "consolidation", "dependency",
         "analysis", "approval", "approval_event", "submission", "cost_entry", "quarantine_item",
         "lesson", "queue_item",
+        # Literature layer. Papers, documents, passages and citation links are written by tools
+        # (or by a human); the database refuses an agent on those tables as well.
+        "paper", "search_run", "search_hit", "screening_decision", "document", "passage",
+        "extraction", "claim_passage", "citation_check",
     }
 )
 
@@ -74,6 +78,11 @@ _AGENT_WRITES = {
     "agent:planner": frozenset({"observation", "artifact", "approval", "cost_entry"}),
     "agent:programmer": frozenset({"observation", "artifact", "approval", "cost_entry"}),
     "agent:reviewer": frozenset({"observation", "artifact", "claim", "cost_entry"}),
+    # The librarian proposes: which papers to keep, what each one reports, what follows from
+    # them. It cannot create a paper, a passage or a citation link.
+    "agent:librarian": frozenset(
+        {"observation", "screening_decision", "extraction", "claim", "cost_entry"}
+    ),
 }
 
 _AGENT_READS = {
@@ -81,6 +90,10 @@ _AGENT_READS = {
     "agent:programmer": frozenset({"project", "protocol", "experiment", "dataset", "artifact", "lesson"}),
     # Blind review: the reviewer reads the specification and the code, not the author's notes.
     "agent:reviewer": frozenset({"project", "protocol", "experiment", "artifact"}),
+    # Screening is blind: the librarian does not read earlier decisions or extractions.
+    "agent:librarian": frozenset(
+        {"project", "protocol", "paper", "search_run", "search_hit", "document", "passage"}
+    ),
 }
 
 
