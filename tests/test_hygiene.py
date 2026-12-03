@@ -11,7 +11,7 @@ from auditpapers.security.redact import contains_secret
 
 TEXT_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".toml", ".json", ".sql", ".txt", ".cfg", ".example", ""}
 SKIP_ANYWHERE = {".git", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
-SKIP_AT_ROOT = {"var", "data", "papers_manual", "private"}       # local state, never committed
+SKIP_AT_ROOT = {"var", "data", "papers_manual", "private", "notes"}       # local state, never committed
 EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 ALLOWED_EMAIL_DOMAINS = ("example.org", "example.com", "users.noreply.github.com")
 USER_PATH = re.compile(r"(?i)(c:\\users\\|/users/[a-z]|/home/[a-z]|/sessions/)")
@@ -67,7 +67,7 @@ class Hygiene(unittest.TestCase):
 
     def test_gitignore_keeps_local_state_out(self):
         ignored = (ROOT / ".gitignore").read_text(encoding="utf-8")
-        for entry in ("var/", "data/", "papers_manual/", "private/", ".env"):
+        for entry in ("var/", "data/", "papers_manual/", "private/", "notes/", ".env"):
             self.assertIn(entry, ignored)
 
     def test_license_and_credit(self):

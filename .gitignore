@@ -22,6 +22,8 @@ build/
 /papers_manual/
 # Private research data: never in the public repository
 /private/
+# Planning and working notes (decisions, status, owner steps): kept on the owner's machine only
+/notes/
 
 # Editors / OS
 .vscode/

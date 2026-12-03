@@ -1,7 +1,7 @@
 """Provider router and the three agents, exercised with scripted fake providers.
 
 No real model is called here. The CLI and gateway adapters are not covered: they need
-credentials and are listed as not verified in docs/STATUS.md.
+credentials and are listed as not verified in README.md.
 """
 
 import json

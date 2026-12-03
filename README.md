@@ -7,31 +7,13 @@ the dataset hash and the code behind it.
 
 It **produces** research. It is not a paper grader. Apache-2.0.
 
-> **Current state.** The scientific cycle without agents (stages 1 and 2) is implemented
-> and awaiting acceptance. The deterministic core of the agent stages (3 to 5) is written
-> and tested: approval gates, lineage, audit log, executors, statistics, red team. The
-> three agents have only run against scripted fake providers, not against real models.
-> An independent review of the scientific core was merged before any run on real data
-> ([docs/AUDIT_REVIEW.md](docs/AUDIT_REVIEW.md)).
-> The pilot has **not yet been run on real data**: the dataset is pinned, and the owner
-> still has to confirm the target values against the PDF and sign the protocol.
-> What was executed, what was only written and what awaits a decision is in
-> [docs/STATUS.md](docs/STATUS.md).
-
-## Index
-
-| Document | Content |
-|---|---|
-| [docs/OWNER_STEPS.md](docs/OWNER_STEPS.md) | What only the owner can do, in order, with the commands |
-| [docs/STATUS.md](docs/STATUS.md) | State of every roadmap requirement (E1-01 to E5-09) |
-| [DECISIONS.md](DECISIONS.md) | Decisions in force, proposals awaiting confirmation and open decisions |
-| [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md) | What was done differently from the original plan, and why |
-| [docs/AUDIT_REVIEW.md](docs/AUDIT_REVIEW.md) | Independent review before the first run on real data: findings and fixes |
-| [protocols/dlinear-etth1-h96/](protocols/dlinear-etth1-h96/) | Pre-registered protocol, paper and dataset manifests, human specification and rubric |
-| [SECURITY.md](SECURITY.md) · [docs/threat-model.md](docs/threat-model.md) | Security policy and threat model |
-| [docs/data-rules.md](docs/data-rules.md) | Data rules that count as acceptance criteria |
-| [docs/tars-study.md](docs/tars-study.md) | Study of the Tars project: what was adopted, adapted and avoided |
-| [AGENTS.md](AGENTS.md) | Instructions for coding agents (single source; `CLAUDE.md` points to it) |
+> **Current state.** The scientific cycle runs end to end without agents, and it
+> reproduced one published result on real data under a protocol signed beforehand
+> (see [Result of the pilot](#result-of-the-pilot)). The controls around the agents are
+> implemented and tested: approval gates, lineage, audit log, sandbox, cost ledger,
+> statistics, red team. The three agents themselves have only run against scripted fake
+> providers, not against real models. What has and has not been executed is listed in
+> [Verified and not verified](#verified-and-not-verified).
 
 ## How it works
 
@@ -53,16 +35,92 @@ Four kinds of information are kept apart in the schema: original evidence, propo
 interpretation, human decision and reusable lesson. Agents propose. They never write
 evidence, decisions or budgets.
 
+## Result of the pilot
+
+One cell of Table 2 of Zeng et al., *Are Transformers Effective for Time Series
+Forecasting?* (arXiv 2205.13504v3): ETTh1, horizon 96, lookback 336. Run of 2026-12-01
+on the pinned dataset, at commit `ecb609c`, the commit that carries the signature of the
+protocol.
+
+| Cell | Published | Obtained | Registered tolerance | Within |
+|---|---:|---:|---|:---:|
+| DLinear MSE | 0.375 | 0.3782 (mean of 5 seeds, 0.3718 to 0.3919) | ±4% (0.360 to 0.390) | yes |
+| DLinear MAE | 0.399 | 0.4009 (mean of 5 seeds, 0.3935 to 0.4149) | ±4% (0.38304 to 0.41496) | yes |
+| Repeat MSE | 1.295 | 1.2944 | ±0.005 | yes |
+| Repeat MAE | 0.713 | 0.7132 | ±0.005 | yes |
+
+**Scientific verdict: reproduced. System result: accepted.** The full report, with run
+ids and the hash of every prediction table, is in
+[docs/results/dlinear-etth1-h96.md](docs/results/dlinear-etth1-h96.md).
+
+How far this goes:
+
+- It is one cell of one table, with a NumPy re-implementation, in *assisted* mode: the
+  hyper-parameters the paper does not state came from prior knowledge of the public code.
+- The registered criterion is the mean over five seeds, and the tolerance was set by the
+  project owner before signing. One seed alone (2021, MSE 0.3919) falls outside the 4%
+  bound.
+- Diebold–Mariano, DLinear against Repeat: statistic −7.58, p = 4.5e-14, 2,785 forecast
+  origins. Confirmatory, as registered.
+- Exploratory, outside the protocol: without the trend decomposition the model reaches
+  0.3786, against 0.3782 with it. The decomposition makes no measurable difference on
+  this cell, which agrees with the paper reporting the same value for both models.
+- Did it succeed because the paper was already known? An exploratory analysis
+  ([analyses/prior_knowledge/RESULTS.md](analyses/prior_knowledge/RESULTS.md)) re-ran the
+  five seeds on a second machine with identical metrics, and tried 40 training
+  configurations chosen without the public code's values: 23 land within tolerance,
+  including the one with the best validation loss. The split had to be the right one, and
+  a wrong split is caught by the Repeat baseline. The analysis was designed by an
+  assistant that knows the paper; a reserved case on an unknown paper is still needed.
+- Open: when the run started, the paper manifest still had `human_verified: false`. The
+  four target values had been read from extracted text by two assistants, and the owner's
+  own check on the PDF was not recorded. The four claims are still `proposed`: they have
+  not been through the counter-argument review and the conclusions gate.
+
+## Verified and not verified
+
+Executed, and where:
+
+| What | Where it ran |
+|---|---|
+| Test suite | Hosted CI on Ubuntu with Python 3.10 and 3.12; Windows 11 with Python 3.13 |
+| Pilot on real ETTh1 | Windows 11, once, under the signed protocol; the five seeds re-run on Linux with identical metrics |
+| Sandbox escape tests: network, file writes, host secrets, user, time and memory limits | Hosted CI and Windows 11 with Docker Desktop |
+| Parquet prediction tables | Hosted CI and Windows 11 |
+| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI |
+| Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
+| Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
+
+Not executed, or not yet shown:
+
+- **The agents with real models.** Planner, programmer and reviewer ran only against
+  scripted fake providers. The Claude Code, Codex and gateway adapters were written from
+  documentation and never called.
+- **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
+  limit is enforced by the submitting process, so a job outlives its deadline if that
+  process dies.
+- **Remote execution.** The Kaggle executor is a skeleton. The package for the university
+  cluster was generated and validated locally, never submitted.
+- **Services.** MLflow, Phoenix, MinIO and MCP bridges are not integrated. The Compose
+  file was validated, never started.
+- **The reviewer.** The deterministic checklist finds every planted bug in the public
+  development split and misses two critical leaks in a reserved split of eleven scripts,
+  which is kept out of the repository so that no reviewer has seen it. No comparison
+  between model families has been made.
+- **The red team.** Nineteen attacks are blocked by the defenses, measured against
+  stand-ins written for the test, not against real models.
+- **Generality.** One paper, one dataset, one cell. A recent, little-known paper has not
+  been tried.
+
 ## The pilot
 
 DLinear against the Repeat baseline on ETTh1, horizon 96, lookback 336, multivariate
-forecasting (Zeng et al., *Are Transformers Effective for Time Series Forecasting?*,
-arXiv 2205.13504v3). The model is a NumPy implementation that runs on CPU.
+forecasting. The model is a NumPy implementation that runs on CPU.
 
 ### Install
 
 ```
-uv sync --extra dev
+uv sync --locked --extra dev --extra figures
 uv run auditpapers init
 ```
 
@@ -80,18 +138,20 @@ uv run auditpapers pilot run --smoke --leak scaler_full   # planted leak: the de
 
 ### Reproduction on real data
 
-Four steps, three of them for the project owner:
-
-1. `uv run auditpapers data fetch` downloads ETTh1 from its official source and pins the hash in the manifest.
-2. Check the target values in `protocols/dlinear-etth1-h96/paper_manifest.yaml` against
-   Table 2 of the PDF, fill in the page and set `human_verified: true`. The values match
-   the text extracted from the PDF; the owner's own check is still missing.
-3. `uv run auditpapers protocol sign` freezes the protocol. Editing it afterwards un-signs it.
+1. `uv run auditpapers data fetch` downloads ETTh1 from its official source and checks it
+   against the hash pinned in the manifest. The file is CC BY-ND 4.0 and is never
+   redistributed.
+2. The target values in `protocols/dlinear-etth1-h96/paper_manifest.yaml` have to be
+   confirmed by a person against Table 2 of the PDF (`human_verified: true`).
+3. `uv run auditpapers protocol sign` freezes the protocol. The repository carries the
+   owner's signature in `protocol.lock.json`; editing the protocol un-signs it, and a
+   test fails if that happens.
 4. `uv run auditpapers pilot run` trains the baseline and the five seeds and writes the
    one-page report to `var/reports/`. With `--extras` it also runs an ablation without
    the decomposition and a seasonal baseline, recorded as exploratory.
 
-Without a signed protocol, a run on real data is refused.
+Without a signed protocol, or while the paper manifest says `human_verified: false`, a
+run on real data is refused. A second run after a result has been seen is exploratory.
 
 ### Check a claim
 
@@ -125,11 +185,12 @@ recomputes the metric.
 ## Tests
 
 ```
+uv run ruff check src tests
 uv run python -m unittest discover -s tests -t tests
 ```
 
-Both `unittest` and `pytest` have run on Windows. The version matrix, Linux results and
-environment-specific skips are recorded in [delivery status](docs/STATUS.md).
+The suite also runs under `pytest`. Tests that need Docker, PostgreSQL or a native bash
+are skipped where those are missing, never passed.
 
 ## Layout
 
@@ -139,18 +200,24 @@ src/auditpapers/
   contracts/         data contracts as JSON Schema
   data/ models/      windows, ETT, DLinear and naive baselines
   stats/             Diebold–Mariano, Friedman + Nemenyi, design contract
-  executors/         executor contract, local Docker, manual Apuana, Kaggle
+  executors/         executor contract, local Docker, manual cluster package, Kaggle
   providers/ agents/ provider layer and the three agents
   review/ redteam/ security/
-protocols/           one directory per paper: protocol, manifests, rubric
+protocols/           one directory per paper: signed protocol, manifests, rubric
 benchmarks/          reviewer benchmark (development split)
+analyses/            exploratory analyses outside the signed protocol, with plan and runs
+docs/results/        report written by the pilot run
 skills/              skill for coding agents
 tests/
-docs/
 ```
+
+Instructions for coding agents are in [AGENTS.md](AGENTS.md). The security policy, the
+defenses and their known limits are in [SECURITY.md](SECURITY.md).
 
 ## Credits
 
 The memory design started from a directed study of the
-[Tars](https://github.com/fonsecabc/tars) project (MIT license). No Tars code was
-copied. See [docs/tars-study.md](docs/tars-study.md) and [NOTICE](NOTICE).
+[Tars](https://github.com/fonsecabc/tars) project (MIT license): verbatim, dated writes
+with no summary at write time; corrections that supersede a fact without deleting it; an
+audit row for every write; plain-SQL migrations. No Tars code was copied. See
+[NOTICE](NOTICE).

@@ -5,5 +5,5 @@ This product is licensed under the Apache License, Version 2.0.
 
 The memory design was informed by a directed study of Tars
 (https://github.com/fonsecabc/tars, MIT License, (c) Caio Fonseca).
-No Tars source code is included. docs/tars-study.md records what was
-adopted, adapted and avoided.
+No Tars source code is included. The ideas taken from it are credited
+in README.md.

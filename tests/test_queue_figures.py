@@ -4,8 +4,8 @@ from unittest import mock
 
 from _util import (
     BUNDLE,
+    DRAFT_PROTOCOL_DIR,
     HUMAN,
-    PROTOCOL_DIR,
     PROTOCOL_SHA,
     ROOT,
     SMOKE,
@@ -139,7 +139,7 @@ class Figures(unittest.TestCase):
         cls.db = memory_db()
         state = pilot.code_state(ROOT)
         with mock.patch.object(pilot, "code_state", lambda repo_root=None: dict(state)):
-            cls.outcome = pilot.run_pilot(cls.db, PROTOCOL_DIR, cls.home, data="synthetic", overrides=SMOKE,
+            cls.outcome = pilot.run_pilot(cls.db, DRAFT_PROTOCOL_DIR, cls.home, data="synthetic", overrides=SMOKE,
                                           synthetic_rows=1000, repo_root=ROOT)
 
     @classmethod

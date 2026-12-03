@@ -30,11 +30,15 @@ predictions, the formula, the configuration, the dataset hash and the code.
 - Everything in English: code, comments, tests and documentation.
 - One branch per experiment.
 - Every database write goes through `store.insert` with a `Provenance`.
-- Every architecture decision becomes an entry in `DECISIONS.md`. Open decisions need
-  the owner's confirmation before they are fixed.
+- Planning notes (decisions, status, owner steps) are not published. They live in
+  `notes/`, which exists only on the owner's machine. If the folder is in your checkout,
+  read `notes/DECISIONS.md` and `notes/docs/STATUS.md` first and record there every
+  architecture decision and every change of state. If it is not, ask the owner before
+  taking a decision that the plan reserves for a human.
 - Prefer the simplest path that meets the acceptance criterion. A new service, agent or
   integration only with a measurement that shows the gain.
-- Say what was executed and what was only written. Update `docs/STATUS.md`.
+- Say what was executed and what was only written, in your report and, when it changes
+  what a reader can rely on, in the "Verified and not verified" section of `README.md`.
 
 ## Commands
 

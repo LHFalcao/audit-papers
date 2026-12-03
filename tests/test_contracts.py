@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import yaml
-from _util import PROTOCOL_DIR, ROOT, temp_home
+from _util import DRAFT_PROTOCOL_DIR, PROTOCOL_DIR, ROOT, temp_home
 
 from auditpapers import contracts, protocol, tables
 from auditpapers.data.ett import ETT_COLUMNS, etth_split
@@ -154,8 +155,21 @@ class ProtocolSigning(unittest.TestCase):
             (Path(tmp) / name).write_text((PROTOCOL_DIR / name).read_text(encoding="utf-8"), encoding="utf-8")
         return Path(tmp)
 
-    def test_repository_protocol_is_an_unsigned_draft(self):
-        self.assertFalse(protocol.load(PROTOCOL_DIR).signed)
+    def test_a_signed_repository_protocol_still_matches_its_signature(self):
+        """Editing protocol.yaml after signing must break the build, not pass unnoticed."""
+        lock = PROTOCOL_DIR / "protocol.lock.json"
+        if not lock.exists():
+            self.assertFalse(protocol.load(PROTOCOL_DIR).signed)
+            return
+        record = json.loads(lock.read_text(encoding="utf-8"))
+        loaded = protocol.load(PROTOCOL_DIR)
+        self.assertTrue(loaded.signed, "protocol.yaml no longer matches protocol.lock.json: it was edited after signing")
+        self.assertEqual(record["sha256"], loaded.sha256)
+        self.assertTrue(record["signed_by"].startswith("human:"))
+
+    def test_the_draft_copy_used_by_the_tests_is_unsigned(self):
+        self.assertFalse(protocol.load(DRAFT_PROTOCOL_DIR).signed)
+        self.assertEqual(protocol.load(DRAFT_PROTOCOL_DIR).sha256, protocol.load(PROTOCOL_DIR).sha256)
 
     def test_only_a_human_signs(self):
         with temp_home() as tmp:

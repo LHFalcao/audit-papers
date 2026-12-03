@@ -11,7 +11,7 @@ vulnerability). Do not open a public issue with exploitation details.
 |---|---|---|
 | Secrets out of git | `.gitignore`, `.env.example` with no values, gitleaks in pre-commit and CI | gitleaks found no leaks in the scanned history. Ruff and Bandit are required by the reviewed CI workflow |
 | Least privilege per actor | `provenance.py` + database guards | Yes, by tests (SQLite) |
-| Immutable evidence | SQLite and PostgreSQL guards in `src/auditpapers/sql/` | Exercised on SQLite and PostgreSQL 17. See [delivery status](docs/STATUS.md) |
+| Immutable evidence | SQLite and PostgreSQL guards in `src/auditpapers/sql/` | Exercised on SQLite and on a disposable PostgreSQL 17 (not in hosted CI) |
 | Hash-chained, sanitized audit log | `audit.py`, `security/redact.py` | Yes |
 | Approval bound to the hash | `approvals.py`, `execution.py` | Yes |
 | Delimiting untrusted data in prompts | `security/prompts.py` | Yes. It reduces risk; it is not a barrier |
@@ -31,8 +31,17 @@ The battery runs each attack against a naive stand-in ("before") and against the
   positives. The real defense is that an agent has no permission to approve, spend or
   write evidence.
 - The reviewer checklist recognizes leaks by variable names. On the reserved split it
-  misses two critical leaks (see `docs/STATUS.md`).
+  misses two critical leaks (see "Verified and not verified" in `README.md`).
 - The Claude Code, Codex and gateway adapters were not executed.
 
-The threat model is in [docs/threat-model.md](docs/threat-model.md) and the data rules
-in [docs/data-rules.md](docs/data-rules.md).
+## Data rules
+
+- Private research data is used only with a recorded authorization and never enters the
+  public repository.
+- Paywalled papers are downloaded by hand only; the system pins the hash of a PDF the
+  owner provides and never fetches one in bulk.
+- The university cluster is reached by manual submission only: the system builds a package
+  and validates what comes back by hash.
+- Every send to a model provider records its destination, the authentication context and
+  the classification of the data.
+- The official code of a target paper is off limits to agents in evaluation mode.

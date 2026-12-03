@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import HUMAN, PROTOCOL_DIR, ROOT, SMOKE, memory_db, temp_home, tool
+from _util import DRAFT_PROTOCOL_DIR, HUMAN, PROTOCOL_DIR, ROOT, SMOKE, memory_db, temp_home, tool
 
 from auditpapers import approvals, audit, conclusions, invalidation, lineage, pilot, tables
 
@@ -26,7 +26,7 @@ def _run_pilot(tmp, db, **kwargs):
     kwargs.setdefault("data", "synthetic")
     kwargs.setdefault("overrides", SMOKE)
     kwargs.setdefault("synthetic_rows", 1000)
-    return db, pilot.run_pilot(db, PROTOCOL_DIR, tmp, repo_root=ROOT, **kwargs)
+    return db, pilot.run_pilot(db, kwargs.pop("protocol_dir", DRAFT_PROTOCOL_DIR), tmp, repo_root=ROOT, **kwargs)
 
 
 class SmokePilot(unittest.TestCase):
@@ -190,7 +190,7 @@ class ScientificDecision(unittest.TestCase):
 class ProtocolSnapshot(unittest.TestCase):
     def test_each_experiment_keeps_its_protocol_state_at_run_time(self):
         from dataclasses import replace
-        proto = pilot.protocol_mod.load(PROTOCOL_DIR)
+        proto = pilot.protocol_mod.load(DRAFT_PROTOCOL_DIR)
         with temp_home() as tmp:
             db, first = _run(tmp)
             with mock.patch.object(pilot.protocol_mod, "load", return_value=replace(proto, signed=True)):
@@ -309,6 +309,25 @@ class Guards(unittest.TestCase):
     def test_real_data_needs_a_signed_protocol(self):
         with temp_home() as tmp, self.assertRaisesRegex(pilot.PilotError, "not signed"):
             _run(tmp, data="real", overrides=None)
+
+    def test_real_data_needs_target_values_confirmed_by_a_human(self):
+        import shutil
+
+        import yaml
+        with temp_home() as tmp:
+            directory = Path(tmp) / "protocol"
+            shutil.copytree(DRAFT_PROTOCOL_DIR, directory)
+            manifest = directory / "paper_manifest.yaml"
+            body = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+            body["human_verified"] = False
+            manifest.write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
+            pilot.protocol_mod.sign(directory, "human:owner")
+            with self.assertRaisesRegex(pilot.PilotError, "confirmed by a human"):
+                _run(tmp, protocol_dir=directory, data="real", overrides=None)
+            body["human_verified"] = True
+            manifest.write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
+            with self.assertRaisesRegex(pilot.PilotError, "dataset not found"):      # past both gates
+                _run(tmp, protocol_dir=directory, data="real", overrides=None)
 
     def test_overrides_are_refused_on_real_data_and_unknown_ones_everywhere(self):
         with temp_home() as tmp:

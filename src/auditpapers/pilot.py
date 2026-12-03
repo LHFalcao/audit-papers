@@ -113,7 +113,7 @@ def run_pilot(
     protocol_dir = Path(protocol_dir)
     proto = protocol_mod.load(protocol_dir)
     body = proto.body
-    contracts.load_yaml(protocol_dir / body["paper"], "paper_manifest")
+    paper = contracts.load_yaml(protocol_dir / body["paper"], "paper_manifest")
     manifest = contracts.load_yaml(protocol_dir / body["dataset"], "dataset_manifest")
     channels = list(body["task"]["features"])
     overrides = dict(overrides or {})
@@ -130,6 +130,11 @@ def run_pilot(
             raise PilotError(
                 "the protocol is not signed. Review protocols/<id>/protocol.yaml and run "
                 "`auditpapers protocol sign` before running on real data."
+            )
+        if not paper["human_verified"]:
+            raise PilotError(
+                "the published target values have not been confirmed by a human. Check them against "
+                "the pinned PDF and set human_verified: true in the paper manifest before running on real data."
             )
         path = fetch.locate(home, manifest)
         if path is None:

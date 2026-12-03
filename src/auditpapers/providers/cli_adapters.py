@@ -77,7 +77,7 @@ class CodexProvider:
     capabilities: Capabilities = field(default_factory=lambda: Capabilities(
         structured_output=True, code_agent=True, billing="subscription", family="openai",
         # Set to True only after both training options are switched off in the account,
-        # and record that decision in DECISIONS.md.
+        # and record that decision in the project notes.
         accepts_private_data=False, auth_context="codex subscription login"))
 
     def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:

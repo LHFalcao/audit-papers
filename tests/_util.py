@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -18,6 +19,12 @@ from auditpapers.db import connect
 from auditpapers.provenance import Provenance
 
 PROTOCOL_DIR = ROOT / "protocols" / "dlinear-etth1-h96"
+
+# The repository's protocol may be signed. Tests that exercise the pipeline use a copy without the
+# signature, so they do not depend on, and cannot touch, the pre-registration of record.
+_draft = tempfile.TemporaryDirectory(prefix="auditpapers-draft-protocol-")
+DRAFT_PROTOCOL_DIR = Path(_draft.name) / PROTOCOL_DIR.name
+shutil.copytree(PROTOCOL_DIR, DRAFT_PROTOCOL_DIR, ignore=shutil.ignore_patterns("protocol.lock.json"))
 HUMAN = Provenance("human:owner", "tests")
 SMOKE = {"lookback": 24, "horizon": 12, "max_epochs": 2, "seeds": [1, 2]}
 BUNDLE = {"code": "c" * 64, "data": "d" * 64, "config": "f" * 64}
