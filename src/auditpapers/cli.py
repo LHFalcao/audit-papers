@@ -17,6 +17,7 @@ from . import (
     ledger,
     lessons,
     lineage,
+    literature,
     store,
 )
 from . import (
@@ -41,6 +42,7 @@ from .metrics import describe_tolerance
 from .notify import notify
 from .provenance import Provenance
 from .redteam import battery
+from .registries import openalex
 from .review import benchmark, checklist
 
 DEFAULT_PROTOCOL = "protocols/dlinear-etth1-h96"
@@ -566,6 +568,188 @@ def lessons_decide(lesson_id: str, verdict: str, reason: str | None) -> None:
 def lessons_revoke(lesson_id: str, reason: str) -> None:
     lessons.revoke(_db(), lesson_id, _human(), reason)
     click.echo("revoked")
+
+
+# ---------------------------------------------------------------- literature
+REVIEW_CONTRACT = "review_protocol"
+
+
+def _review(directory: str):
+    try:
+        return protocol_mod.load(directory, REVIEW_CONTRACT)
+    except (OSError, ValueError) as error:
+        raise click.ClickException(f"cannot read the review protocol in {directory}: {error}") from error
+
+
+def _review_ids(db, proto) -> tuple[str, str]:
+    project_id = _project(db, proto.body["id"])
+    row = db.one("SELECT id FROM protocol WHERE project_id = ? AND sha256 = ?", (project_id, proto.sha256))
+    if row is None:
+        raise click.ClickException("this version of the protocol has no recorded search yet")
+    return project_id, row["id"]
+
+
+@main.group("literature")
+def literature_group() -> None:
+    """Literature review: protocol, searches, screening and citations."""
+
+
+@literature_group.command("show")
+@click.option("--dir", "directory", required=True, help="directory with the review's protocol.yaml")
+def literature_show(directory: str) -> None:
+    """Print the review protocol: question, searches, criteria and whether it is signed."""
+    proto = _review(directory)
+    body = proto.body
+    click.echo(f"id        {body['id']}  version {body['version']}")
+    click.echo(f"sha256    {proto.sha256}")
+    click.echo(f"signed    {'yes, by ' + str(proto.signed_by) if proto.signed else 'NO (draft)'}")
+    click.echo(f"question  {body['question']}")
+    click.echo(f"window    {body['window']['from_year']} to {body['window']['to_year']}")
+    for search in body["searches"]:
+        click.echo(f"search    {search['registry']} [{search.get('scope', 'all')}] {search['query']}"
+                   f"  filters={json.dumps(search.get('filters', {}), sort_keys=True)}")
+    for kind in ("inclusion_criteria", "exclusion_criteria"):
+        for criterion in body[kind]:
+            click.echo(f"{kind[:9]} {criterion['id']}: {criterion['text']}")
+    click.echo(f"fields    {', '.join(f['name'] for f in body['extraction_fields'])}")
+    click.echo(f"limit     {body['limits']['max_records_per_search']} records per search")
+
+
+@literature_group.command("sign")
+@click.option("--dir", "directory", required=True)
+@click.option("--yes", is_flag=True, help="skip the confirmation prompt")
+def literature_sign(directory: str, yes: bool) -> None:
+    """Freeze the review protocol. After this, a new query or criterion is a new version."""
+    proto = _review(directory)
+    if not yes:
+        click.confirm(
+            f"Sign review protocol {proto.body['id']} ({proto.sha256[:16]}...)? After signing, any edit "
+            "un-signs it and no further search is recorded under it.", abort=True)
+    signer = _human()
+    signed = protocol_mod.sign(directory, signer.actor, REVIEW_CONTRACT)
+    db = _db()
+    project_id = store.ensure_project(db, signed.body["id"], signer)
+    store.insert(db, "decision", {"project_id": project_id, "subject_type": "protocol",
+                                  "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
+                                  "verdict": "approved", "rationale": "review protocol signed"}, signer)
+    click.echo(f"signed by {signer.actor}: {signed.sha256}")
+
+
+@literature_group.command("search")
+@click.option("--dir", "directory", required=True)
+def literature_search(directory: str) -> None:
+    """Run the searches the signed protocol lists and record what the registry returns."""
+    proto = _review(directory)
+    if not proto.signed:
+        raise click.ClickException("the review protocol is not signed: run `auditpapers literature sign` first")
+    db = _db()
+    client = openalex.OpenAlex(credential=os.environ.get(openalex.KEY_ENV))
+    prov = Provenance(f"tool:{client.name}", f"protocol:{proto.sha256}", run_ref=new_id("lit"))
+    project_id = store.ensure_project(db, proto.body["id"], prov)
+    for search in proto.body["searches"]:
+        if search["registry"] != client.name:
+            click.echo(f"skipped  {search['registry']}: no client for this registry yet")
+            continue
+        try:
+            out = literature.run_search(db, project_id=project_id, protocol=proto, registry=client.name,
+                                        query=search["query"], client=client, home=_home(), prov=prov)
+        except (openalex.RegistryError, literature.LiteratureError) as error:
+            raise click.ClickException(str(error)) from error
+        matched = "unknown" if out["n_matched"] is None else out["n_matched"]
+        click.echo(f"search   {out['search_run_id']}  matched {matched}, retrieved {out['n_returned']}, "
+                   f"papers {len(out['paper_ids'])}, reported cost ${out['cost_usd']:.4f}")
+        if out["skipped"]:
+            click.echo(f"         {len(out['skipped'])} returned works had no title and were not recorded")
+        if out["note"]:
+            click.echo(f"note     {out['note']}")
+
+
+@literature_group.command("status")
+@click.option("--dir", "directory", required=True)
+def literature_status(directory: str) -> None:
+    """Searches recorded under this protocol version and where screening stands."""
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    for run in db.query("SELECT * FROM search_run WHERE project_id = ? AND protocol_id = ? ORDER BY id",
+                        (project_id, protocol_id)):
+        matched = "unknown" if run["n_matched"] is None else run["n_matched"]
+        click.echo(f"search   {run['executed_at']}  {run['registry']}  matched {matched}, "
+                   f"retrieved {run['n_hits']}  {run['query']}")
+    for stage in proto.body["screening"]["stages"]:
+        rows = literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
+        decided = [r for r in rows if r["verdict"]]
+        counts = {v: sum(1 for r in decided if r["verdict"] == v) for v in ("include", "exclude", "unsure")}
+        proposed = sum(1 for r in rows if not r["verdict"] and r["proposed"])
+        click.echo(f"{stage:15s} papers {len(rows)}: decided include {counts['include']}, exclude "
+                   f"{counts['exclude']}, unsure {counts['unsure']}; proposed only {proposed}; "
+                   f"untouched {len(rows) - len(decided) - proposed}")
+
+
+@literature_group.command("papers")
+@click.option("--dir", "directory", required=True)
+@click.option("--stage", type=click.Choice(literature.STAGES), default="title_abstract", show_default=True)
+@click.option("--pending", is_flag=True, help="only papers without a human decision")
+def literature_papers(directory: str, stage: str, pending: bool) -> None:
+    """List the papers the searches found, with the proposal and the decision of each."""
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    for row in literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage):
+        if pending and row["verdict"]:
+            continue
+        paper = db.one("SELECT title, year FROM paper WHERE id = ?", (row["paper_id"],))
+        state = row["verdict"] or (f"proposed {row['proposed']}" if row["proposed"] else "untouched")
+        click.echo(f"{row['paper_id']}  {paper['year'] or '----'}  [{state}]  {paper['title'][:90]}")
+
+
+@literature_group.command("decide")
+@click.argument("paper_id")
+@click.argument("verdict", type=click.Choice(["include", "exclude", "unsure"]))
+@click.option("--dir", "directory", required=True)
+@click.option("--stage", type=click.Choice(literature.STAGES), default="title_abstract", show_default=True)
+@click.option("--criterion", default=None, help="exclusion criterion of the protocol, required to exclude")
+@click.option("--reason", default=None)
+def literature_decide(paper_id: str, verdict: str, directory: str, stage: str, criterion: str | None,
+                      reason: str | None) -> None:
+    """Record your screening decision for one paper. Only a human's decision binds."""
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    try:
+        row_id = literature.screen(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id,
+                                   stage=stage, verdict=verdict, prov=_human(), criterion=criterion,
+                                   rationale=reason)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"recorded {row_id}: {verdict}")
+
+
+@literature_group.command("trace")
+@click.argument("claim_id")
+@click.option("--project", required=True)
+def literature_trace(claim_id: str, project: str) -> None:
+    """From a claim to the quoted words, the document, its version and the registry record."""
+    db = _db()
+    project_id = _project(db, project)
+    rows = literature.trace(db, claim_id, project_id=project_id)
+    status = {s["claim_passage_id"]: s for s in
+              literature.citation_status(db, project_id=project_id, claim_id=claim_id)}
+    for row in rows:
+        levels = status[row["claim_passage_id"]]["levels"]
+        checks = "  ".join(f"{level}:{levels[level] or 'not checked'}" for level in sorted(levels))
+        identifier = row["doi"] or row["arxiv_id"] or row["paper_id"]
+        click.echo(f"{row['relation']}: \"{row['quote']}\"")
+        click.echo(f"    paper    {row['paper_title']} ({row['paper_year']})  {identifier}  via {row['registry']}")
+        click.echo(f"    read as  {row['document_version']}  passage {row['passage_ordinal']}"
+                   f"{'' if row['passage_page'] is None else ', page ' + str(row['passage_page'])}")
+        click.echo(f"    checks   {checks}")
+    problems = literature.verify(db, claim_id, project_id=project_id)
+    if problems:
+        for problem in problems:
+            click.echo(f"PROBLEM  {problem}")
+        raise click.ClickException("the claim cannot be cited as it stands")
+    click.echo("usable: every citation passed the four checks")
 
 
 # ---------------------------------------------------------------- apuana

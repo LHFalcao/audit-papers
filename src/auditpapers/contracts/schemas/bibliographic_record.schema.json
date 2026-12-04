@@ -91,6 +91,30 @@
     "retrieved_at": {
       "type": "string",
       "minLength": 1
+    },
+    "pdf_url": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "retracted": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "language": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "work_type": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   }
 }

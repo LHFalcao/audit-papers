@@ -1,0 +1,293 @@
+{
+ "_note": "Trimmed from a live response of api.openalex.org/works read on 2026-12-03 (OpenAlex data is CC0). Fields the client does not read were dropped, author ids were replaced by a placeholder, the first abstract stops after its first sentence and the second abstract was removed. Values that remain are as returned.",
+ "meta": {
+  "count": 94086,
+  "db_response_time_ms": 147,
+  "page": null,
+  "per_page": 2,
+  "next_cursor": "IlsxNzAuMDk3ODQsIDE3MTcxMTM2MDAwMDAsICdodHRwczovL29wZW5hbGV4Lm9yZy9XNDM4NzU2MTMwNSddIg==",
+  "cost_usd": 0.001
+ },
+ "results": [
+  {
+   "id": "https://openalex.org/W4382203079",
+   "doi": "https://doi.org/10.1609/aaai.v37i9.26317",
+   "title": "Are Transformers Effective for Time Series Forecasting?",
+   "display_name": "Are Transformers Effective for Time Series Forecasting?",
+   "publication_year": 2023,
+   "publication_date": "2023-06-26",
+   "ids": {
+    "openalex": "https://openalex.org/W4382203079",
+    "doi": "https://doi.org/10.1609/aaai.v37i9.26317",
+    "arxiv": "https://arxiv.org/abs/2205.13504"
+   },
+   "language": "en",
+   "primary_location": {
+    "id": "doi:10.1609/aaai.v37i9.26317",
+    "doi": "https://doi.org/10.1609/aaai.v37i9.26317",
+    "is_oa": true,
+    "landing_page_url": "https://doi.org/10.1609/aaai.v37i9.26317",
+    "pdf_url": "https://ojs.aaai.org/index.php/AAAI/article/download/26317/26089",
+    "source": {
+     "id": "https://openalex.org/S4210191458",
+     "display_name": "Proceedings of the AAAI Conference on Artificial Intelligence",
+     "type": "conference"
+    },
+    "license": null,
+    "version": "publishedVersion"
+   },
+   "type": "conference-paper",
+   "open_access": {
+    "is_oa": true,
+    "oa_status": "diamond"
+   },
+   "authorships": [
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Ailing Zeng"
+     }
+    },
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Muxi Chen"
+     }
+    },
+    {
+     "author": {
+      "id": null,
+      "display_name": "Lei Zhang"
+     }
+    },
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Qiang Xu"
+     }
+    }
+   ],
+   "is_retracted": false,
+   "locations": [
+    {
+     "id": "doi:10.1609/aaai.v37i9.26317",
+     "doi": "https://doi.org/10.1609/aaai.v37i9.26317",
+     "is_oa": true,
+     "landing_page_url": "https://doi.org/10.1609/aaai.v37i9.26317",
+     "pdf_url": "https://ojs.aaai.org/index.php/AAAI/article/download/26317/26089",
+     "source": {
+      "id": "https://openalex.org/S4210191458",
+      "display_name": "Proceedings of the AAAI Conference on Artificial Intelligence",
+      "type": "conference"
+     },
+     "license": null,
+     "version": "publishedVersion"
+    },
+    {
+     "id": "pmh:oai:arXiv.org:2205.13504",
+     "doi": "https://doi.org/10.48550/arxiv.2205.13504",
+     "is_oa": true,
+     "landing_page_url": "http://arxiv.org/abs/2205.13504",
+     "pdf_url": "https://arxiv.org/pdf/2205.13504",
+     "source": {
+      "id": "https://openalex.org/S4306400194",
+      "display_name": "arXiv",
+      "type": "repository"
+     },
+     "license": "cc-by",
+     "version": "submittedVersion"
+    }
+   ],
+   "best_oa_location": {
+    "id": "doi:10.1609/aaai.v37i9.26317",
+    "doi": "https://doi.org/10.1609/aaai.v37i9.26317",
+    "is_oa": true,
+    "landing_page_url": "https://doi.org/10.1609/aaai.v37i9.26317",
+    "pdf_url": "https://ojs.aaai.org/index.php/AAAI/article/download/26317/26089",
+    "source": {
+     "id": "https://openalex.org/S4210191458",
+     "display_name": "Proceedings of the AAAI Conference on Artificial Intelligence",
+     "type": "conference"
+    },
+    "license": null,
+    "version": "publishedVersion"
+   },
+   "abstract_inverted_index": {
+    "Recently,": [
+     0
+    ],
+    "there": [
+     1
+    ],
+    "has": [
+     2
+    ],
+    "been": [
+     3
+    ],
+    "a": [
+     4
+    ],
+    "surge": [
+     5
+    ],
+    "of": [
+     6
+    ],
+    "Transformer-based": [
+     7
+    ],
+    "solutions": [
+     8
+    ],
+    "for": [
+     9
+    ],
+    "the": [
+     10
+    ],
+    "long-term": [
+     11
+    ],
+    "time": [
+     12
+    ],
+    "series": [
+     13
+    ],
+    "forecasting": [
+     14
+    ],
+    "(LTSF)": [
+     15
+    ],
+    "task.": [
+     16
+    ]
+   }
+  },
+  {
+   "id": "https://openalex.org/W4387561305",
+   "doi": "https://doi.org/10.48550/arxiv.2310.06625",
+   "title": "iTransformer: Inverted Transformers Are Effective for Time Series Forecasting",
+   "display_name": "iTransformer: Inverted Transformers Are Effective for Time Series Forecasting",
+   "publication_year": 2024,
+   "publication_date": "2024-05-31",
+   "ids": {
+    "openalex": "https://openalex.org/W4387561305",
+    "doi": "https://doi.org/10.48550/arxiv.2310.06625",
+    "arxiv": "https://arxiv.org/abs/2310.06625"
+   },
+   "language": "en",
+   "primary_location": {
+    "id": "pmh:oai:proceedings.iclr.cc:2024/2ea18fdc667e0ef2ad82b2b4d65147ad",
+    "doi": null,
+    "is_oa": true,
+    "landing_page_url": "https://proceedings.iclr.cc/paper_files/paper/2024/hash/2ea18fdc667e0ef2ad82b2b4d65147ad-Abstract-Conference.html",
+    "pdf_url": "https://proceedings.iclr.cc/paper_files/paper/2024/file/2ea18fdc667e0ef2ad82b2b4d65147ad-Paper-Conference.pdf",
+    "source": {
+     "id": "https://openalex.org/S4306419637",
+     "display_name": "International Conference on Learning Representations",
+     "type": "conference"
+    },
+    "license": null,
+    "version": "publishedVersion"
+   },
+   "type": "conference-paper",
+   "open_access": {
+    "is_oa": true,
+    "oa_status": "diamond"
+   },
+   "authorships": [
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Yong Liu"
+     }
+    },
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Tengge Hu"
+     }
+    },
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Haoran Zhang"
+     }
+    },
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Haixu Wu"
+     }
+    },
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Shiyu Wang"
+     }
+    },
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Lintao Ma"
+     }
+    },
+    {
+     "author": {
+      "id": "https://openalex.org/A0",
+      "display_name": "Mingsheng Long"
+     }
+    }
+   ],
+   "is_retracted": false,
+   "locations": [
+    {
+     "id": "pmh:oai:proceedings.iclr.cc:2024/2ea18fdc667e0ef2ad82b2b4d65147ad",
+     "doi": null,
+     "is_oa": true,
+     "landing_page_url": "https://proceedings.iclr.cc/paper_files/paper/2024/hash/2ea18fdc667e0ef2ad82b2b4d65147ad-Abstract-Conference.html",
+     "pdf_url": "https://proceedings.iclr.cc/paper_files/paper/2024/file/2ea18fdc667e0ef2ad82b2b4d65147ad-Paper-Conference.pdf",
+     "source": {
+      "id": "https://openalex.org/S4306419637",
+      "display_name": "International Conference on Learning Representations",
+      "type": "conference"
+     },
+     "license": null,
+     "version": "publishedVersion"
+    },
+    {
+     "id": "pmh:oai:arXiv.org:2310.06625",
+     "doi": "https://doi.org/10.48550/arxiv.2310.06625",
+     "is_oa": true,
+     "landing_page_url": "http://arxiv.org/abs/2310.06625",
+     "pdf_url": "https://arxiv.org/pdf/2310.06625",
+     "source": {
+      "id": "https://openalex.org/S4306400194",
+      "display_name": "arXiv",
+      "type": "repository"
+     },
+     "license": "cc-by-nc-nd",
+     "version": "submittedVersion"
+    }
+   ],
+   "best_oa_location": {
+    "id": "pmh:oai:proceedings.iclr.cc:2024/2ea18fdc667e0ef2ad82b2b4d65147ad",
+    "doi": null,
+    "is_oa": true,
+    "landing_page_url": "https://proceedings.iclr.cc/paper_files/paper/2024/hash/2ea18fdc667e0ef2ad82b2b4d65147ad-Abstract-Conference.html",
+    "pdf_url": "https://proceedings.iclr.cc/paper_files/paper/2024/file/2ea18fdc667e0ef2ad82b2b4d65147ad-Paper-Conference.pdf",
+    "source": {
+     "id": "https://openalex.org/S4306419637",
+     "display_name": "International Conference on Learning Representations",
+     "type": "conference"
+    },
+    "license": null,
+    "version": "publishedVersion"
+   },
+   "abstract_inverted_index": null
+  }
+ ]
+}

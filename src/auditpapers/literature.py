@@ -16,17 +16,21 @@ The rule enforced here is the counterpart of "the model does no arithmetic":
   The last one counts only when a human made it.
 
 This module holds the data model's write path and the deterministic checks.
-It does not search, download, read PDFs or call a model.
+It does not download or read PDFs and it never calls a model. Searching is done
+by a registry client (``auditpapers.registries``) handed to ``run_search``.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import tempfile
 import unicodedata
+from pathlib import Path
 
 from . import store
 from .contracts import validate
+from .data.fetch import store_bronze
 from .db import Database
 from .hashing import canonical_json, sha256_bytes, sha256_json
 from .ids import utcnow
@@ -69,6 +73,7 @@ _ARXIV_NEW = re.compile(r"^(\d{2})(\d{2})\.(\d{4,5})(?:v(\d+))?$")
 _ARXIV_OLD = re.compile(r"^([a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v(\d+))?$")
 _ARXIV_PREFIXES = ("https://arxiv.org/abs/", "http://arxiv.org/abs/", "https://arxiv.org/pdf/",
                    "http://arxiv.org/pdf/", "arxiv:")
+_ARXIV_DOI = "10.48550/arxiv."
 
 
 def normalize_doi(value: str) -> str:
@@ -112,9 +117,18 @@ def title_key(title: str) -> str:
 
 
 def dedup_key(record: dict) -> str:
-    """One key per work: the DOI, else the arXiv identifier, else the registry id, else the title."""
+    """One key per work: the DOI, else the arXiv identifier, else the registry id, else the title.
+
+    The DOI that arXiv itself mints (``10.48550/arXiv.<id>``) names the preprint, so it keys
+    as the arXiv identifier: a registry that reports only that DOI and one that reports only
+    the arXiv id then agree.
+    """
     if record.get("doi"):
-        return "doi:" + normalize_doi(record["doi"])
+        doi = normalize_doi(record["doi"])
+        if not doi.startswith(_ARXIV_DOI):
+            return "doi:" + doi
+        if not record.get("arxiv_id"):
+            return "arxiv:" + normalize_arxiv_id(doi[len(_ARXIV_DOI):])[0]
     if record.get("arxiv_id"):
         return "arxiv:" + normalize_arxiv_id(record["arxiv_id"])[0]
     if record.get("openalex_id"):
@@ -262,12 +276,62 @@ def register_paper(db: Database, project_id: str, record: dict, prov: Provenance
     }, prov)
 
 
+def planned_search(body: dict, registry: str, query: str) -> dict:
+    """What the protocol fixes for one query: its scope, its filters and the publication window."""
+    for search in body["searches"]:
+        if search["registry"] == registry and search["query"] == query:
+            return {"scope": search.get("scope", "all"), "filters": search.get("filters", {}),
+                    "window": body["window"]}
+    raise LiteratureError("this query is not in the signed protocol; amend the protocol first")
+
+
+def run_search(
+    db: Database, *, project_id: str, protocol: Protocol, registry: str, query: str, client,
+    home: str | Path, prov: Provenance,
+) -> dict:
+    """Run one planned query through a registry client and record everything it returned.
+
+    Nothing is sent before the protocol is checked. The raw response goes to the bronze layer
+    under its hash, with the request URLs (which never carry a key), and the search row points
+    at it. Returns what ``record_search`` returns plus the counts a report needs.
+    """
+    if not protocol.signed:
+        raise LiteratureError("the review protocol must be signed before the first search")
+    body = validate("review_protocol", protocol.body)
+    planned = planned_search(body, registry, query)
+    if client.name != registry:
+        raise LiteratureError(f"the client queries '{client.name}', not '{registry}'")
+    executed_at = utcnow()
+    found = client.search(query, limit=body["limits"]["max_records_per_search"],
+                          retrieved_at=executed_at, **planned)
+    raw = canonical_json({"registry": registry, "query": query, "executed_at": executed_at,
+                          "urls": found.urls, "pages": found.pages})
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / f"{registry}-search.json"
+        staged.write_text(raw, encoding="utf-8")
+        stored, digest = store_bronze(home, staged)
+    out = record_search(
+        db, project_id=project_id, protocol=protocol, registry=registry, query=query,
+        records=found.records, prov=prov, executed_at=executed_at,
+        response_uri=stored.relative_to(Path(home)).as_posix(), response_sha256=digest,
+        n_returned=found.n_returned, n_matched=found.n_matched,
+    )
+    out.update(n_returned=found.n_returned, n_matched=found.n_matched, skipped=found.skipped,
+               cost_usd=found.cost_usd, note=found.note)
+    return out
+
+
 def record_search(
     db: Database, *, project_id: str, protocol: Protocol, registry: str, query: str,
     records: list[dict], prov: Provenance, executed_at: str | None = None,
-    response_uri: str | None = None,
+    response_uri: str | None = None, response_sha256: str | None = None,
+    n_returned: int | None = None, n_matched: int | None = None,
 ) -> dict:
     """Record one search and what it returned. Returns the run id and the papers, in rank order.
+
+    ``n_returned`` counts the works the registry sent, including any that could not be turned
+    into a record; ``n_matched`` is how many it said match. ``response_sha256`` is the hash of
+    the stored raw response; without one, the hash of the records is kept.
 
     ``protocol`` is the review protocol as it is on disk now. It must be signed and must list
     this query for this registry: a search nobody planned is a deviation, and a deviation is a
@@ -276,9 +340,7 @@ def record_search(
     if not protocol.signed:
         raise LiteratureError("the review protocol must be signed before the first search")
     body = validate("review_protocol", protocol.body)
-    planned = [s for s in body["searches"] if s["registry"] == registry and s["query"] == query]
-    if not planned:
-        raise LiteratureError("this query is not in the signed protocol; amend the protocol first")
+    planned = planned_search(body, registry, query)
     limit = body["limits"]["max_records_per_search"]
     if len(records) > limit:
         raise LiteratureError(f"{len(records)} records exceed the protocol limit of {limit} per search")
@@ -291,9 +353,10 @@ def record_search(
         run_id = store.insert(db, "search_run", {
             "project_id": project_id, "protocol_id": protocol_id, "protocol_signed": True,
             "registry": registry,
-            "query": query, "filters_json": canonical_json(planned[0].get("filters", {})),
-            "executed_at": executed_at or utcnow(), "n_hits": len(records),
-            "response_sha256": sha256_json(records), "response_uri": response_uri,
+            "query": query, "filters_json": canonical_json(planned),
+            "executed_at": executed_at or utcnow(),
+            "n_hits": len(records) if n_returned is None else n_returned, "n_matched": n_matched,
+            "response_sha256": response_sha256 or sha256_json(records), "response_uri": response_uri,
         }, prov)
         for record in records:
             paper_id = register_paper(db, project_id, record, prov)
@@ -307,13 +370,51 @@ def record_search(
     return {"search_run_id": run_id, "protocol_id": protocol_id, "paper_ids": paper_ids}
 
 
+_FILE_VERSION = re.compile(r"^file:[0-9a-f]{64}$")
+
+
+def version_ref(version: str) -> tuple[str, str]:
+    """Parse the identifier of the version that was read: ``(kind, value)``.
+
+    ``arxiv:<id>v<N>`` (the version number is required), ``doi:<doi>`` for the version of
+    record, or ``file:<sha256>`` for a file whose version nobody could establish.
+    """
+    kind, _, value = version.partition(":")
+    if kind == "arxiv":
+        base, number = normalize_arxiv_id(value)
+        if number is None:
+            raise LiteratureError("an arXiv document names its version, as in arxiv:2205.13504v3")
+        return "arxiv", f"{base}v{number}"
+    if kind == "doi":
+        return "doi", normalize_doi(value)
+    if _FILE_VERSION.match(version):
+        return "file", value
+    raise LiteratureError("a document version is arxiv:<id>v<N>, doi:<doi> or file:<sha256>")
+
+
+def _version_belongs(kind: str, value: str, paper: dict) -> bool:
+    if kind == "doi":
+        return paper["doi"] == value
+    if kind == "arxiv":
+        return bool(paper["arxiv_id"]) and normalize_arxiv_id(paper["arxiv_id"])[0] == normalize_arxiv_id(value)[0]
+    return True
+
+
 def add_document(
     db: Database, *, project_id: str, paper_id: str, text: str, version: str, extractor: str,
     access: str, prov: Provenance, license_id: str | None = None, artifact_id: str | None = None,
     text_uri: str | None = None,
 ) -> dict:
-    """Store the text of a paper as it was read, split into passages. Returns the ids."""
-    _require(db, "paper", paper_id, project_id)
+    """Store the text of a paper as it was read, split into passages. Returns the ids.
+
+    ``version`` says which version the text is (see ``version_ref``). An identifier that does
+    not belong to the paper is refused: the text of one work is never filed under another.
+    """
+    paper = _require(db, "paper", paper_id, project_id)
+    kind, value = version_ref(version)
+    if not _version_belongs(kind, value, paper):
+        raise LiteratureError(f"{kind}:{value} is not an identifier of this paper")
+    version = f"{kind}:{value}"
     passages = split_passages(text)
     if not passages:
         raise LiteratureError("the document has no text")
@@ -449,7 +550,9 @@ def cite(
     """Tie a claim to the words that support or contradict it. Returns the link id.
 
     Records the checks a program can make: the passage was located (always, or the link is
-    refused) and the reference exists (when the paper came from a registry response).
+    refused), the reference exists (when the paper came from a registry response) and the
+    version is the one that was read (when the document carries an arXiv version or a DOI; the
+    citation must then name exactly that identifier).
     """
     if prov.kind == "agent":
         raise LiteratureError("an agent proposes a quote; the link is written by a tool or a human")
@@ -463,7 +566,7 @@ def cite(
     if existing:
         return existing["id"]
     paper = db.one(
-        "SELECT p.registry, p.record_sha256 FROM paper p JOIN document d ON d.paper_id = p.id "
+        "SELECT p.registry, p.record_sha256, d.version FROM paper p JOIN document d ON d.paper_id = p.id "
         "WHERE d.id = ?", (passage["document_id"],),
     )
     with db.tx():
@@ -479,6 +582,9 @@ def cite(
             check(db, project_id=project_id, claim_passage_id=link_id, level=1, outcome="pass",
                   method="registry-record", prov=checker,
                   details={"registry": paper["registry"], "record_sha256": paper["record_sha256"]})
+        if not paper["version"].startswith("file:"):
+            check(db, project_id=project_id, claim_passage_id=link_id, level=2, outcome="pass",
+                  method="version-match", prov=checker, details={"cite_as": paper["version"]})
     return link_id
 
 

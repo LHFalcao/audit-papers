@@ -62,10 +62,28 @@
           },
           "query": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "maxLength": 3000
           },
           "filters": {
-            "type": "object"
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "integer",
+                "boolean"
+              ]
+            },
+            "propertyNames": {
+              "pattern": "^[a-z][a-z0-9_.]*$"
+            }
+          },
+          "scope": {
+            "enum": [
+              "all",
+              "title_abstract",
+              "title_abstract_keywords"
+            ]
           }
         }
       }

@@ -111,13 +111,13 @@ Not executed, or not yet shown:
   stand-ins written for the test, not against real models.
 - **Generality.** One paper, one dataset, one cell. A recent, little-known paper has not
   been tried.
-- **Literature review.** Only the data model and its deterministic checks exist
-  (`auditpapers.literature`): a paper enters from a registry response or from a human,
-  never from an agent; a search needs a signed review protocol that planned it; an
-  extracted value and a citation are refused unless the quoted words are in the stored
-  passage, character for character. Nothing searches, downloads, reads a PDF, screens or
-  writes a synthesis yet, and no review has been run. The PostgreSQL guards of this layer
-  were written and not executed.
+- **Literature review.** The data model, its deterministic checks and one registry
+  client exist (see [Literature review](#literature-review)). The OpenAlex client was
+  written from the API documentation and tested against a trimmed copy of a live
+  response; the request it builds was accepted by the live API when sent by hand, but
+  the code itself has never called the network. Nothing downloads or reads a PDF,
+  screens or writes a synthesis yet, and no review has been run. The PostgreSQL guards
+  of this layer were written and not executed.
 
 ## The pilot
 
@@ -171,6 +171,38 @@ uv run auditpapers lineage verify <claim id> --project dlinear-etth1-h96
 seed, code) → dataset → protocol. `verify` re-reads the files, checks the hashes and
 recomputes the metric.
 
+## Literature review
+
+The counterpart of "the model does no arithmetic" is **the model does not cite from
+memory**. What is in place:
+
+- A paper exists only as a row written from a registry response, with its hash, or by a
+  human. An agent cannot create one; the database refuses it as well.
+- A review protocol (question, queries, publication window, criteria, extraction fields)
+  is signed before the first search. A search is recorded only if the signed protocol
+  lists it, and the raw response is kept under its hash.
+- A screening decision or an extracted value written by an agent is a proposal. Only a
+  human's decision binds, and an exclusion names a criterion of the protocol.
+- An extracted value and a citation carry the passage and the exact words. A paraphrase,
+  an ellipsis or one changed digit is refused, by the code and again by a database
+  trigger.
+- A citation is usable after four checks: the reference exists, the version is the one
+  that was read, the passage was located, the passage supports the claim. The last one
+  counts only when a human made it.
+
+```
+auditpapers literature show   --dir protocols/examples/literature-review
+auditpapers literature sign   --dir <your review>      # after rewriting the example
+auditpapers literature search --dir <your review>      # OpenAlex; set OPENALEX_API_KEY to read past 100 works
+auditpapers literature papers --dir <your review> --pending
+auditpapers literature decide <paper id> exclude --dir <your review> --criterion E2
+auditpapers literature status --dir <your review>
+auditpapers literature trace  <claim id> --project <review id>
+```
+
+Searching is the only step that runs today. Reading PDFs, screening and extraction by
+an agent, synthesis and the report are not built.
+
 ## Other commands
 
 | Command | What for |
@@ -207,11 +239,13 @@ src/auditpapers/
   contracts/         data contracts as JSON Schema
   data/ models/      windows, ETT, DLinear and naive baselines
   stats/             Diebold–Mariano, Friedman + Nemenyi, design contract
-  literature.py      sources, screening, extraction and citation checks (data model only)
+  literature.py      sources, screening, extraction and the four citation checks
+  registries/        bibliographic registry clients (OpenAlex)
   executors/         executor contract, local Docker, manual cluster package, Kaggle
   providers/ agents/ provider layer and the three agents
   review/ redteam/ security/
-protocols/           one directory per paper: signed protocol, manifests, rubric
+protocols/           one directory per paper: signed protocol, manifests, rubric;
+                     examples/ holds a draft review protocol to copy
 benchmarks/          reviewer benchmark (development split)
 analyses/            exploratory analyses outside the signed protocol, with plan and runs
 docs/results/        report written by the pilot run

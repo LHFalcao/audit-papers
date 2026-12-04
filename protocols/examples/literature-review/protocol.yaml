@@ -1,0 +1,83 @@
+# Example of a review protocol. It is a draft on purpose: copy the directory, rewrite the
+# question, the queries and the criteria for your own review, read it again, and only then
+# sign it with `auditpapers literature sign --dir <your directory>`.
+#
+# What signing fixes: the queries (a search is recorded only if it is listed here), the
+# publication window, the criteria an exclusion may name and the fields an extraction may
+# fill. Changing any of them afterwards un-signs the protocol; the change is a new version.
+id: example-ltsf-linear-baselines
+version: 0.1.0
+status: draft
+question: >-
+  Which long-term time series forecasting papers compare a proposed model against a
+  linear baseline on public benchmarks, and how often does the baseline win?
+scope_note: >-
+  Illustration only. The queries below were not tuned and the criteria were not piloted.
+
+searches:
+  # scope: all (title, abstract, full text, keywords), title_abstract or title_abstract_keywords.
+  # A narrow scope keeps the number of matches close to the number you can read.
+  - registry: openalex
+    scope: title_abstract
+    query: '"long-term time series forecasting" AND (linear OR transformer)'
+    filters:
+      is_retracted: false
+
+window:
+  from_year: 2021
+  to_year: 2026
+languages: [en]
+
+inclusion_criteria:
+  - id: I1
+    text: Proposes or evaluates a model for multivariate long-horizon forecasting.
+  - id: I2
+    text: Reports MSE or MAE on at least one public benchmark dataset.
+exclusion_criteria:
+  - id: E1
+    text: No quantitative evaluation on a public dataset.
+  - id: E2
+    text: Not about forecasting (classification, anomaly detection, imputation only).
+  - id: E3
+    text: Survey, tutorial or position paper without new experiments.
+
+screening:
+  stages: [title_abstract, full_text]
+  # Share of the model's proposals a human re-screens blind, per stage.
+  human_sample_fraction: 0.2
+  unsure_goes_to: human
+
+# One row per paper and field. A reported value needs the passage and the exact words;
+# "not reported" is a valid answer. `mention_depth` is here because tools tend to count a
+# passing mention as a substantial discussion.
+extraction_fields:
+  - name: datasets
+    type: list
+    description: Benchmark datasets with reported results, as named in the paper.
+  - name: has_linear_baseline
+    type: boolean
+    description: Is a linear model (DLinear, NLinear, Linear or similar) among the baselines?
+  - name: linear_baseline_wins
+    type: string
+    description: Sentence of the paper stating where the linear baseline is better, if any.
+  - name: seeds
+    type: number
+    description: Number of random seeds or repetitions the results are averaged over.
+  - name: code_released
+    type: boolean
+    description: Does the paper give a link to its code?
+  - name: mention_depth
+    type: string
+    description: "How the paper treats linear baselines: substantial, brief or passing."
+
+appraisal:
+  - id: Q1
+    text: Are baselines tuned with the same budget as the proposed model?
+  - id: Q2
+    text: Are results reported over more than one seed, with dispersion?
+  - id: Q3
+    text: Is the data split stated precisely enough to be reproduced?
+
+limits:
+  # Without an OpenAlex key a search reads one page: at most 100 works.
+  max_records_per_search: 100

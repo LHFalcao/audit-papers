@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 import yaml
-from _util import agent, temp_home, tool, world
+from _util import ROOT, agent, temp_home, tool, world
 
 from auditpapers import literature, protocol, store
 from auditpapers.contracts import ContractError, errors_for
@@ -90,7 +90,7 @@ class World(unittest.TestCase):
 
     def document(self, paper_id=None, text=TEXT):
         paper_id = paper_id or self.paper()
-        out = lit.add_document(self.db, project_id=self.a, paper_id=paper_id, text=text, version="arXiv v3",
+        out = lit.add_document(self.db, project_id=self.a, paper_id=paper_id, text=text, version="arxiv:2205.13504v3",
                                extractor="pdftotext 24.02", access="open", prov=tool(name="tool:ingest"))
         return paper_id, out
 
@@ -185,6 +185,12 @@ class Contracts(unittest.TestCase):
                        {k: v for k, v in REVIEW.items() if k != "question"},
                        dict(REVIEW, searches=[{"registry": "google_scholar", "query": "x"}])):
             self.assertTrue(errors_for("review_protocol", broken))
+
+    def test_the_example_protocol_is_a_valid_unsigned_draft(self):
+        example = protocol.load(ROOT / "protocols" / "examples" / "literature-review", "review_protocol")
+        self.assertFalse(example.signed)
+        self.assertEqual(example.body["status"], "draft")
+        self.assertFalse((example.directory / protocol.LOCK_NAME).exists())
 
     def test_exclusion_needs_a_criterion_and_a_reported_value_needs_a_quote(self):
         self.assertTrue(errors_for("screening_decision",
@@ -466,7 +472,7 @@ class Citations(World):
         link = self.cite()
         self.assertEqual(self.cite(quote=self.quote.replace(" existing ", "\nexisting ")), link)
         (state,) = self.status()
-        self.assertEqual(state["levels"], {1: "pass", 2: None, 3: "pass", 4: None})
+        self.assertEqual(state["levels"], {1: "pass", 2: "pass", 3: "pass", 4: None})
         self.assertFalse(state["verified"])
 
     def test_a_hand_typed_record_does_not_prove_the_reference_exists(self):
@@ -481,7 +487,6 @@ class Citations(World):
         def check(**kw):
             return lit.check(self.db, project_id=self.a, claim_passage_id=link, **kw)
 
-        check(level=2, outcome="pass", method="version-match", prov=tool(name="tool:citations"))
         check(level=4, outcome="pass", method="model-judgment", prov=tool(name="tool:citations"))
         self.assertEqual(self.status()[0]["levels"][4], "proposed")
         self.assertFalse(self.status()[0]["verified"])
@@ -499,10 +504,9 @@ class Citations(World):
 
     def test_a_later_failure_withdraws_the_citation(self):
         link = self.cite()
-        for level, method, prov in ((2, "version-match", tool(name="tool:citations")),
-                                    (4, "human-judgment", human())):
-            lit.check(self.db, project_id=self.a, claim_passage_id=link, level=level, outcome="pass",
-                      method=method, prov=prov)
+        lit.check(self.db, project_id=self.a, claim_passage_id=link, level=4, outcome="pass",
+                  method="human-judgment", prov=human())
+        self.assertTrue(self.status()[0]["verified"])
         lit.check(self.db, project_id=self.a, claim_passage_id=link, level=2, outcome="fail",
                   method="version-match", prov=tool(name="tool:citations"),
                   details={"read": "arXiv v3", "cited": "AAAI 2023"})
@@ -515,7 +519,7 @@ class Citations(World):
         self.cite()
         (row,) = lit.trace(self.db, self.claim_id, project_id=self.a)
         self.assertEqual((row["paper_id"], row["doi"], row["document_version"], row["passage_page"]),
-                         (self.paper_id, "10.1609/aaai.v37i9.26317", "arXiv v3", 1))
+                         (self.paper_id, "10.1609/aaai.v37i9.26317", "arxiv:2205.13504v3", 1))
         self.assertEqual(lit.trace(self.db, self.claim_id, project_id=self.b), [])
         uncited = self.claim(text="uncited")
         self.assertEqual(lit.verify(self.db, uncited, project_id=self.a), [f"claim {uncited} cites no passage"])
