@@ -1,0 +1,51 @@
+# Example of a project charter. One project is one article. Copy the directory, rewrite
+# it for your article, and sign it with `auditpapers charter sign --dir <your directory>`.
+#
+# Signing is refused while the venue's policy on AI is not recorded: read the policy
+# yourself, paste the relevant text, its URL and the date you read it. Whether the article
+# complies is your judgment, not the system's.
+id: example-reproduction-study
+version: 0.1.0
+status: draft
+title: A reproduction and extension study (working title)
+
+# reproduction, new_method or survey. The type selects which phases the project goes
+# through; `auditpapers charter show` lists them.
+article_type: reproduction
+
+venue:
+  name: Example Journal of Reproducible Research
+  class: journal                 # journal, conference or workshop
+  review: double_blind           # double_blind, single_blind or open
+  deadline: null                 # a date, or null for rolling submission
+  template: null                 # name or URL of the LaTeX template; required to sign
+  ai_policy:
+    url: null
+    quoted_text: null
+    read_on: null
+
+compute:
+  executors: [local_cpu, kaggle, cluster_manual]
+  gpu_hours_ceiling: 30
+
+# Ceiling for paid API calls of this project. Zero means subscriptions only.
+budget_usd: 0
+
+data:
+  classification: public         # private data may only run on the cluster
+  private_data_may_go_to: []
+
+third_parties:
+  # Text describing an unpublished idea is not sent to AI assistants unless this is true.
+  idea_text_to_ai_assistants: false
+  discovery_channels: [openalex]
+
+writing:
+  agent_drafts: [methods, results]
+  owner_rewrites: [introduction, discussion]
+
+# Actions with effect outside the system. The system prepares and validates; a human acts.
+owner_only:
+  - submit to the venue
+  - submit a job to the cluster
+  - contact the authors of a paper

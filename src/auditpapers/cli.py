@@ -12,6 +12,7 @@ import click
 from . import (
     approvals,
     audit,
+    charter,
     conclusions,
     invalidation,
     ledger,
@@ -568,6 +569,74 @@ def lessons_decide(lesson_id: str, verdict: str, reason: str | None) -> None:
 def lessons_revoke(lesson_id: str, reason: str) -> None:
     lessons.revoke(_db(), lesson_id, _human(), reason)
     click.echo("revoked")
+
+
+# ---------------------------------------------------------------- charter
+def _charter(directory: str):
+    try:
+        return charter.load(directory)
+    except (OSError, ValueError) as error:
+        raise click.ClickException(f"cannot read the charter in {directory}: {error}") from error
+
+
+@main.group("charter")
+def charter_group() -> None:
+    """Project charter: what one article is and under which constraints it is produced."""
+
+
+@charter_group.command("show")
+@click.option("--dir", "directory", required=True, help="directory with the project's charter.yaml")
+def charter_show(directory: str) -> None:
+    """Print the charter, the phases its article type goes through and what is missing to sign."""
+    loaded = _charter(directory)
+    body = loaded.body
+    venue = body["venue"]
+    click.echo(f"id        {body['id']}  version {body['version']}")
+    click.echo(f"sha256    {loaded.sha256}")
+    click.echo(f"signed    {'yes, by ' + str(loaded.signed_by) if loaded.signed else 'NO (draft)'}")
+    click.echo(f"title     {body['title']}")
+    click.echo(f"type      {body['article_type']}")
+    click.echo("phases    " + ", ".join(f"{n} {charter.PHASES[n]}" for n in loaded.phases))
+    click.echo(f"venue     {venue['name']} ({venue['class']}, {venue['review'].replace('_', '-')}, "
+               f"deadline {venue['deadline'] or 'none'})")
+    click.echo(f"compute   {', '.join(body['compute']['executors'])}; "
+               f"GPU ceiling {body['compute']['gpu_hours_ceiling']} h; API budget ${body['budget_usd']}")
+    click.echo(f"data      {body['data']['classification']}")
+    click.echo(f"channels  {', '.join(body['third_parties']['discovery_channels'])}; idea text to AI "
+               f"assistants: {'yes' if body['third_parties']['idea_text_to_ai_assistants'] else 'no'}")
+    click.echo(f"writing   agent drafts {', '.join(body['writing']['agent_drafts']) or 'nothing'}; "
+               f"owner rewrites {', '.join(body['writing']['owner_rewrites']) or 'nothing'}")
+    for action in body["owner_only"]:
+        click.echo(f"owner     {action}")
+    missing = charter.missing_for_signature(body)
+    if missing:
+        click.echo("to sign   fill in: " + ", ".join(missing))
+
+
+@charter_group.command("sign")
+@click.option("--dir", "directory", required=True)
+@click.option("--yes", is_flag=True, help="skip the confirmation prompt")
+def charter_sign(directory: str, yes: bool) -> None:
+    """Freeze the charter. Refused while the venue's policy on AI is not recorded."""
+    loaded = _charter(directory)
+    missing = charter.missing_for_signature(loaded.body)
+    if missing:
+        raise click.ClickException("not ready to sign; fill in: " + ", ".join(missing))
+    if not yes:
+        click.confirm(
+            f"Sign charter {loaded.body['id']} ({loaded.sha256[:16]}...)? You are stating that you read "
+            "the venue's policy on AI recorded in it. After signing, any edit un-signs it.", abort=True)
+    signer = _human()
+    try:
+        signed = charter.sign(directory, signer.actor)
+    except (PermissionError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    db = _db()
+    project_id = store.ensure_project(db, signed.body["id"], signer)
+    store.insert(db, "decision", {"project_id": project_id, "subject_type": "charter",
+                                  "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
+                                  "verdict": "approved", "rationale": "charter signed"}, signer)
+    click.echo(f"signed by {signer.actor}: {signed.sha256}")
 
 
 # ---------------------------------------------------------------- literature

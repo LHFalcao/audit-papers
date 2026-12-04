@@ -208,6 +208,7 @@ an agent, synthesis and the report are not built.
 | Command | What for |
 |---|---|
 | `auditpapers status` | Projects, runs, pending approvals and the state of the audit chain |
+| `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, compute, what only the owner does. Signing is refused until the policy text is recorded |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
 | `auditpapers queue list` / `add` / `priority` | Queue of approved work, by priority |
@@ -239,13 +240,14 @@ src/auditpapers/
   contracts/         data contracts as JSON Schema
   data/ models/      windows, ETT, DLinear and naive baselines
   stats/             Diebold–Mariano, Friedman + Nemenyi, design contract
+  charter.py         one article: its type, venue, constraints; signed by the owner
   literature.py      sources, screening, extraction and the four citation checks
   registries/        bibliographic registry clients (OpenAlex)
   executors/         executor contract, local Docker, manual cluster package, Kaggle
   providers/ agents/ provider layer and the three agents
   review/ redteam/ security/
 protocols/           one directory per paper: signed protocol, manifests, rubric;
-                     examples/ holds a draft review protocol to copy
+                     examples/ holds a draft charter and a draft review protocol to copy
 benchmarks/          reviewer benchmark (development split)
 analyses/            exploratory analyses outside the signed protocol, with plan and runs
 docs/results/        report written by the pilot run
