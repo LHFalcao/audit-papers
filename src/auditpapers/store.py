@@ -25,6 +25,7 @@ _PREFIX = {
     "paper": "pap", "search_run": "sea", "search_hit": "hit", "screening_decision": "scr",
     "document": "doc", "passage": "psg", "extraction": "ext", "claim_passage": "cps",
     "citation_check": "chk",
+    "task": "tsk", "tool_call": "tcl",
 }
 
 # Tables that are global by design (no project_id column or nullable project).

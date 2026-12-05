@@ -68,6 +68,9 @@ _EVIDENCE_TABLES = frozenset(
         # (or by a human); the database refuses an agent on those tables as well.
         "paper", "search_run", "search_hit", "screening_decision", "document", "passage",
         "extraction", "claim_passage", "citation_check",
+        # Evidence about the system itself: agent calls and what their sessions did with tools.
+        # Written by the runner and the session hooks; the database refuses an agent here too.
+        "task", "tool_call",
     }
 )
 

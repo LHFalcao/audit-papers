@@ -1,0 +1,139 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "tool_answer",
+  "description": "The shape of every answer a tool gives an agent: what happened, what was touched, what can be done next. A refusal also says why, whether trying again can work and when to stop.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "summary",
+    "ids",
+    "next"
+  ],
+  "properties": {
+    "status": {
+      "enum": [
+        "ok",
+        "warning",
+        "refused"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "^[^\\r\\n]+$"
+    },
+    "ids": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "next": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "data": {
+      "type": "object"
+    },
+    "refusal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cause",
+        "retry",
+        "stop"
+      ],
+      "properties": {
+        "cause": {
+          "type": "string",
+          "minLength": 1
+        },
+        "retry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "possible"
+          ],
+          "properties": {
+            "possible": {
+              "type": "boolean"
+            },
+            "how": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "stop": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "refused"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "refusal"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "refusal"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "refusal"
+        ],
+        "properties": {
+          "refusal": {
+            "properties": {
+              "retry": {
+                "properties": {
+                  "possible": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "refusal": {
+            "properties": {
+              "retry": {
+                "required": [
+                  "how"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
