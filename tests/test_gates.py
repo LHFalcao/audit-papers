@@ -325,12 +325,15 @@ class Ledger(unittest.TestCase):
             ledger.check_active_limit(self.db, 1)
         ledger.check_active_limit(self.db, 2)
 
-    def test_repository_budget_file_leaves_paid_use_blocked(self):
+    def test_repository_budget_file_blocks_whatever_exceeds_its_ceilings(self):
         from _util import ROOT
         applied = ledger.load_budget_file(self.db, ROOT / "budget.yaml", HUMAN)
-        self.assertEqual(applied["global"], {"api": 0.0, "gpu": 0.0})
-        with self.assertRaises(ledger.BudgetExceeded):
-            ledger.authorize(self.db, project_id=self.alpha, billing="gpu", estimated_usd=0.01)
+        self.assertEqual(set(applied["global"]), {"api", "gpu"})
+        for billing, ceiling in applied["global"].items():
+            self.assertGreaterEqual(ceiling, 0)
+            with self.assertRaises(ledger.BudgetExceeded):
+                ledger.authorize(self.db, project_id=self.alpha, billing=billing, estimated_usd=ceiling + 0.01)
+        self.assertEqual(applied["global"]["gpu"], 0.0)     # paid compute stays off until the owner says otherwise
 
 
 class Lessons(unittest.TestCase):

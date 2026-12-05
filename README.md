@@ -72,10 +72,16 @@ How far this goes:
   including the one with the best validation loss. The split had to be the right one, and
   a wrong split is caught by the Repeat baseline. The analysis was designed by an
   assistant that knows the paper; a reserved case on an unknown paper is still needed.
-- Open: when the run started, the paper manifest still had `human_verified: false`. The
-  four target values had been read from extracted text by two assistants, and the owner's
-  own check on the PDF was not recorded. The four claims are still `proposed`: they have
-  not been through the counter-argument review and the conclusions gate.
+- What was closed afterwards, on 2026-12-05. When the run started, the paper manifest
+  still had `human_verified: false`: the four target values had been read from extracted
+  text by two assistants. The owner has since opened the pinned PDF and found the same
+  four values in Table 2, page 5. That check came after the run, not before it, and the
+  manifest says so. The same day the owner re-ran `lineage verify` on the four claims
+  (all intact) and took them through the counter-argument review and the conclusions
+  gate: the two Repeat claims are `supported`; the two DLinear claims are `weak`, because
+  the ablation shows that the decomposition does not explain the result on this cell. The
+  owner approved the conclusions with that reservation recorded. Approval is a decision;
+  it does not upgrade a claim.
 
 ## Verified and not verified
 
