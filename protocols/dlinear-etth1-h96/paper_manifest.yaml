@@ -16,13 +16,13 @@ official_code:
   access_in_evaluation_mode: blocked
 target_tables:
   - table: "Table 2 (multivariate long-term forecasting errors)"
-    page: null               # to fill after opening the pinned PDF (probably 5, not confirmed)
+    page: 5                  # of 15; read by the owner on the pinned PDF on 2026-12-05
     cells:
       - {cell_id: T2-ETTh1-96-DLinear-MSE, model: DLinear, metric: mse, value: 0.375}
       - {cell_id: T2-ETTh1-96-DLinear-MAE, model: DLinear, metric: mae, value: 0.399}
       - {cell_id: T2-ETTh1-96-Repeat-MSE,  model: Repeat,  metric: mse, value: 1.295}
       - {cell_id: T2-ETTh1-96-Repeat-MAE,  model: Repeat,  metric: mae, value: 0.713}
-human_verified: false
+human_verified: true
 notes: >
   Checked by the assistant on 2026-11-23 against the text extracted from
   https://arxiv.org/pdf/2205.13504v3: in Table 2 the ETTh1 row for horizon 96
@@ -36,3 +36,11 @@ notes: >
   be read (Table 2 appears to be on page 5); the PDF hash is still unpinned.
   human_verified stays false until the owner opens the pinned PDF, confirms the
   four cells and fills in the page.
+
+  Update of 2026-12-05. The owner opened the pinned PDF (the sha256 above) and
+  reported: Table 2 is on page 5 of 15; the ETTh1 row for horizon 96 reads
+  DLinear 0.375 / 0.399 and Repeat 1.295 / 0.713; the four cells match. This
+  check was made after the pilot ran on real data (2026-12-01), not before it:
+  the run happened while human_verified was still false, and since then the
+  pilot refuses to start on real data without it. The owner sets
+  human_verified; the assistant recorded the page and this note.
