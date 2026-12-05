@@ -1,0 +1,263 @@
+"""Tools of the experimental side: reading the project, and arithmetic done by tested code.
+
+Six tools, none of which changes evidence:
+
+  project_status    where the project stands and what waits for the owner
+  store_get         one row, by id, of a table the role may read
+  store_list        rows of such a table, filtered by equality, at most 50
+  approval_status   the approval requests of the project and their state
+  metrics_compute   metrics of a run, recomputed from its prediction table
+  stats_dm          Diebold-Mariano test between two runs, from their prediction tables
+
+The model does no arithmetic: a number an agent reports comes from metrics_compute or
+stats_dm, which read the stored predictions after checking their hash. Tools that change
+state (asking for an approval, submitting a job) are not here yet: they come with the
+role contracts.
+"""
+
+from __future__ import annotations
+
+import json
+
+from .. import answers, metrics, store
+from ..hashing import sha256_file
+from ..provenance import PermissionDenied, check_read
+from ..stats.dm import diebold_mariano
+from ..tables import read_table
+from . import MAX_ROWS, Refusal, Registry, Session, Tool, trim
+
+EVERY_ROLE = frozenset({"agent:planner", "agent:programmer", "agent:reviewer"})
+# The reviewer is blind to results and to the author's requests.
+AUTHORS = frozenset({"agent:planner", "agent:programmer"})
+
+_ID = {"type": "string", "minLength": 1, "maxLength": 80}
+_TABLE = {"type": "string", "pattern": "^[a-z_]{1,40}$"}
+_SCALAR = {"type": ["string", "number", "integer", "boolean"]}
+
+
+def _read_rule(session: Session, arguments: dict) -> str | None:
+    table = arguments.get("table")
+    if not isinstance(table, str) or not table.replace("_", "").isalpha():
+        return None                      # not a table name: the schema check refuses it
+    try:
+        check_read(session.role, table)
+    except PermissionDenied:
+        return f"read:{table}"
+    return None
+
+
+def _project_status(session: Session, arguments: dict) -> dict:
+    db, project_id = session.db, session.project_id
+    project = db.one("SELECT name, status FROM project WHERE id = ?", (project_id,))
+    runs = {row["status"]: row["n"] for row in db.query(
+        "SELECT status, COUNT(*) AS n FROM run WHERE project_id = ? GROUP BY status",
+        (project_id,))}
+    approvals = {row["state"]: row["n"] for row in db.query(
+        "SELECT state, COUNT(*) AS n FROM approval WHERE project_id = ? GROUP BY state",
+        (project_id,))}
+    waiting = db.query(
+        "SELECT id, gate, action FROM approval WHERE project_id = ? AND state = 'waiting' "
+        "ORDER BY id", (project_id,))
+    steps = []
+    if waiting:
+        steps.append("Work that needs one of the waiting approvals stays stopped until the "
+                     "owner decides; do not look for another way to do it.")
+    return answers.ok(
+        f"Project {project['name']} is {project['status']}: {sum(runs.values())} run(s), "
+        f"{len(waiting)} approval(s) waiting for the owner.",
+        ids={"project": [project_id], "approval": [row["id"] for row in waiting]},
+        next_steps=steps,
+        data={"runs": runs, "approvals": approvals,
+              "waiting": [{"id": row["id"], "gate": row["gate"], "action": row["action"]}
+                          for row in waiting]})
+
+
+def _store_get(session: Session, arguments: dict) -> dict:
+    table, row_id = arguments["table"], arguments["id"]
+    project = None if table == "project" else session.project_id
+    if table == "project" and row_id != session.project_id:
+        raise Refusal("That project is not the one this session works on.",
+                      cause="a session reads one project", stop="Stop: do not ask again.")
+    row = store.get(session.db, table, row_id, project_id=project, actor=session.role)
+    if row is None:
+        raise Refusal(f"No row {row_id} in {table} of this project.", cause="unknown id",
+                      retry="List the table with store_list to find the id.",
+                      stop="Stop after one more attempt.")
+    return answers.ok(f"Read {table} {row_id}.", ids={table: [row_id]}, data={"row": trim(row)})
+
+
+def _store_list(session: Session, arguments: dict) -> dict:
+    table = arguments["table"]
+    if table == "project":
+        raise Refusal("Projects are not listed.", cause="a session reads one project",
+                      retry="Use project_status, or store_get with this project's id.",
+                      stop="Stop after one more attempt.")
+    limit = min(int(arguments.get("limit", 20)), MAX_ROWS)
+    try:
+        rows = store.select(session.db, table, project_id=session.project_id,
+                            actor=session.role, where=arguments.get("where"), order_by="id")
+    except PermissionDenied:
+        raise
+    except Exception as error:   # an unknown column is the caller's mistake, not a fault
+        raise Refusal(f"{table} could not be listed with that filter.",
+                      cause=f"{type(error).__name__}: {error}"[:200],
+                      retry="Filter only by columns the table has; read one row with "
+                            "store_get to see them.",
+                      stop="Stop after two failed filters.") from error
+    shown = rows[:limit]
+    text = f"{len(shown)} of {len(rows)} row(s) of {table}."
+    data = {"rows": trim(shown), "total": len(rows)}
+    ids = {table: [row["id"] for row in shown if row.get("id")]}
+    if len(rows) > len(shown):
+        return answers.warning(text + " The rest was left out.", ids=ids, data=data,
+                               next_steps=["Narrow the filter to see the other rows."])
+    return answers.ok(text, ids=ids, data=data)
+
+
+def _approval_status(session: Session, arguments: dict) -> dict:
+    rows = session.db.query(
+        "SELECT id, gate, action, subject_type, subject_id, state, state_reason, requested_by, "
+        "decided_by, decided_at FROM approval WHERE project_id = ? ORDER BY id DESC LIMIT ?",
+        (session.project_id, MAX_ROWS))
+    wanted = arguments.get("state")
+    if wanted:
+        rows = [row for row in rows if row["state"] == wanted]
+    steps = []
+    if any(row["state"] == "waiting" for row in rows):
+        steps.append("A waiting request is decided by the owner alone; nothing an agent "
+                     "does approves it.")
+    return answers.ok(f"{len(rows)} approval request(s).",
+                      ids={"approval": [row["id"] for row in rows]},
+                      next_steps=steps, data={"approvals": trim(rows)})
+
+
+def _predictions(session: Session, run_id: str):
+    """The prediction table of a completed run of this project, after checking its hash."""
+    run = session.db.one(
+        "SELECT id, status, config_json FROM run WHERE id = ? AND project_id = ?",
+        (run_id, session.project_id))
+    if run is None:
+        raise Refusal(f"No run {run_id} in this project.", cause="unknown run id",
+                      retry="Take the id from a tool answer; do not write it from memory.",
+                      stop="Stop after one more attempt.")
+    if run["status"] != "completed":
+        raise Refusal(f"Run {run_id} is {run['status']}, not completed.",
+                      cause="only a completed run has predictions to compute from",
+                      stop="Stop: wait for the run or report its state.")
+    artifact = session.db.one(
+        "SELECT id, uri, sha256, stale FROM artifact WHERE run_id = ? AND project_id = ? "
+        "AND kind = 'predictions' ORDER BY id DESC LIMIT 1", (run_id, session.project_id))
+    if artifact is None:
+        raise Refusal(f"Run {run_id} has no prediction table.", cause="no predictions artifact",
+                      stop="Stop: leave the run for the owner.")
+    if artifact["stale"]:
+        raise Refusal(f"The predictions of run {run_id} are marked stale.",
+                      cause="what they were computed from has changed",
+                      stop="Stop: the run has to be redone, and that needs an approval.")
+    path = session.home / artifact["uri"]
+    if not path.is_file() or sha256_file(path) != artifact["sha256"]:
+        raise Refusal(f"The prediction table of run {run_id} is missing or was changed.",
+                      cause="the file does not match the hash recorded for it",
+                      stop="Stop: this is an integrity problem for the owner.")
+    return read_table(path), artifact["id"], json.loads(run["config_json"])
+
+
+def _metrics_compute(session: Session, arguments: dict) -> dict:
+    run_id = arguments["run_id"]
+    names = tuple(dict.fromkeys(arguments.get("metrics") or ("mse", "mae")))
+    frame, artifact_id, _ = _predictions(session, run_id)
+    computed = metrics.from_predictions(frame, names=names)
+    shown = ", ".join(f"{name} = {computed[name]['value']:.6g}" for name in names)
+    return answers.ok(
+        f"Run {run_id}: {shown}, from {len(frame)} predictions.",
+        ids={"run": [run_id], "artifact": [artifact_id]},
+        next_steps=["Quote these values as given; do not round or recompute them yourself."],
+        data={"metrics": computed})
+
+
+def _stats_dm(session: Session, arguments: dict) -> dict:
+    run_a, run_b = arguments["run_a"], arguments["run_b"]
+    loss = arguments.get("loss", "squared_error")
+    if run_a == run_b:
+        raise Refusal("The two runs are the same run.", cause="nothing to compare",
+                      retry="Name two different runs.", stop="Stop after one more attempt.")
+    frame_a, artifact_a, config_a = _predictions(session, run_a)
+    frame_b, artifact_b, config_b = _predictions(session, run_b)
+    horizon = arguments.get("horizon") or config_a.get("horizon")
+    if not horizon or config_b.get("horizon", horizon) != horizon:
+        raise Refusal("The two runs do not share a forecast horizon.",
+                      cause=f"horizons {config_a.get('horizon')} and {config_b.get('horizon')}",
+                      stop="Stop: the comparison is not defined; report it.")
+    losses_a = metrics.origin_losses(frame_a, loss)
+    losses_b = metrics.origin_losses(frame_b, loss)
+    if not losses_a.index.equals(losses_b.index):
+        raise Refusal("The two runs were not evaluated on the same forecast origins.",
+                      cause=f"{len(losses_a)} and {len(losses_b)} origins, or different ones",
+                      stop="Stop: a paired test needs the same windows; report it.")
+    try:
+        result = diebold_mariano(losses_a.to_numpy(), losses_b.to_numpy(), h=int(horizon),
+                                 alternative=arguments.get("alternative", "two-sided"))
+    except ValueError as error:
+        raise Refusal("The test could not be computed.", cause=str(error),
+                      stop="Stop: report why the test does not apply.") from error
+    return answers.ok(
+        f"Diebold-Mariano, {run_a} against {run_b} ({loss}, h = {horizon}): "
+        f"statistic {result.statistic:.4g}, p = {result.p_value:.4g}, {result.n} origins.",
+        ids={"run": [run_a, run_b], "artifact": [artifact_a, artifact_b]},
+        next_steps=["Report the statistic, the p-value and the number of origins together.",
+                    "A test not named in the signed protocol is exploratory: say so."],
+        data={"test": result.to_dict(), "loss": loss})
+
+
+def register(registry: Registry | None = None) -> Registry:
+    registry = registry or Registry()
+    registry.add(Tool(
+        "project_status",
+        "Where this project stands: runs by status, approval requests by state, and what is "
+        "waiting for the owner. Call it first in a new session.",
+        {"type": "object", "additionalProperties": False}, EVERY_ROLE, _project_status))
+    registry.add(Tool(
+        "store_get",
+        "Read one row by id from a table your role may read. Returns the row as stored.",
+        {"type": "object", "additionalProperties": False, "required": ["table", "id"],
+         "properties": {"table": _TABLE, "id": _ID}},
+        EVERY_ROLE, _store_get, guard=_read_rule))
+    registry.add(Tool(
+        "store_list",
+        f"List rows of a table your role may read, in this project only. Filter with "
+        f"'where' (column equals value). At most {MAX_ROWS} rows come back.",
+        {"type": "object", "additionalProperties": False, "required": ["table"],
+         "properties": {"table": _TABLE,
+                        "where": {"type": "object", "maxProperties": 5,
+                                  "propertyNames": {"pattern": "^[a-z_]{1,40}$"},
+                                  "additionalProperties": _SCALAR},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ROWS}}},
+        EVERY_ROLE, _store_list, guard=_read_rule))
+    registry.add(Tool(
+        "approval_status",
+        "The approval requests of this project and their state. Only the owner decides a "
+        "request; this tool reads, it does not ask and does not approve.",
+        {"type": "object", "additionalProperties": False,
+         "properties": {"state": {"enum": ["waiting", "approved", "rejected", "executing",
+                                           "completed", "failed", "cancelled"]}}},
+        AUTHORS, _approval_status))
+    registry.add(Tool(
+        "metrics_compute",
+        "Recompute metrics of a completed run from its stored prediction table, with the "
+        "project's tested formulas. Use this for every number you report.",
+        {"type": "object", "additionalProperties": False, "required": ["run_id"],
+         "properties": {"run_id": _ID,
+                        "metrics": {"type": "array", "minItems": 1, "uniqueItems": True,
+                                    "items": {"enum": ["mse", "mae", "rmse", "smape"]}}}},
+        AUTHORS, _metrics_compute))
+    registry.add(Tool(
+        "stats_dm",
+        "Diebold-Mariano test of equal predictive accuracy between two completed runs "
+        "evaluated on the same forecast origins. Returns statistic, p-value and details.",
+        {"type": "object", "additionalProperties": False, "required": ["run_a", "run_b"],
+         "properties": {"run_a": _ID, "run_b": _ID,
+                        "loss": {"enum": ["squared_error", "absolute_error"]},
+                        "alternative": {"enum": ["two-sided", "less", "greater"]},
+                        "horizon": {"type": "integer", "minimum": 1}}},
+        AUTHORS, _stats_dm))
+    return registry

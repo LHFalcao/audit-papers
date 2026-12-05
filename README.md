@@ -104,16 +104,21 @@ Not executed, or not yet shown:
   documentation as read on 2026-12-05 and are tested against a scripted stand-in
   executable; neither has called the real program. The gateway adapter was never called.
   Agent calls and the tool calls of a session have their records (`task`, `tool_call`)
-  and a call cache, tested with scripted providers; nothing writes tool-call rows yet,
-  because the session hooks do not exist. The PostgreSQL guards of these two tables were
-  written and not executed.
+  and a call cache, tested with scripted providers. The PostgreSQL guards of these two
+  tables were written and not executed.
+- **Tools for agent sessions.** Six read-and-compute tools exist behind one entry point
+  that checks the role, validates the input, records the call and answers in a fixed
+  shape. They are tested by calling that entry point directly: no transport carries
+  them to a real session yet, the hooks that would record a session's other tool calls
+  do not exist, and the tools that change state (asking for an approval, submitting a
+  job) are not written.
 - **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
   limit is enforced by the submitting process, so a job outlives its deadline if that
   process dies.
 - **Remote execution.** The Kaggle executor is a skeleton. The package for the university
   cluster was generated and validated locally, never submitted.
-- **Services.** MLflow, Phoenix, MinIO and MCP bridges are not integrated. The Compose
-  file was validated, never started.
+- **Services.** MLflow, Phoenix and MinIO are not integrated, and there is no MCP server
+  yet. The Compose file was validated, never started.
 - **The reviewer.** The deterministic checklist finds every planted bug in the public
   development split and misses two critical leaks in a reserved split of eleven scripts,
   which is kept out of the repository so that no reviewer has seen it. No comparison
@@ -261,6 +266,7 @@ src/auditpapers/
   providers/ agents/ provider layer and the three agents
   calls.py           record of every agent call (also a cache) and of every tool call
   answers.py         the shape of a tool's answer: status, summary, ids, next step
+  tools/             what an agent session may call: role check, input check, record, answer
   review/ redteam/ security/
 protocols/           one directory per paper: signed protocol, manifests, rubric;
                      examples/ holds a draft charter and a draft review protocol to copy
