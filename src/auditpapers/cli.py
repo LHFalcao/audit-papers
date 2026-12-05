@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 import time
 from pathlib import Path
 
@@ -45,6 +47,9 @@ from .provenance import Provenance
 from .redteam import battery
 from .registries import openalex
 from .review import benchmark, checklist
+from .tools import Session
+from .tools.experiment import register as register_tools
+from .tools.mcp_stdio import Server
 
 DEFAULT_PROTOCOL = "protocols/dlinear-etth1-h96"
 
@@ -860,6 +865,50 @@ def apuana_validate(package_dir: str, returned_dir: str) -> None:
         raise click.ClickException(f"return rejected: {error}") from error
     for item in accepted:
         click.echo(f"accepted {item['name']}  sha256={item['sha256']}")
+
+
+@main.group("mcp")
+def mcp_group() -> None:
+    """The project's tools for agent sessions, over the Model Context Protocol."""
+
+
+def _agent_role(role: str) -> str:
+    if not re.fullmatch(r"agent:[a-z_]{1,40}", role):
+        raise click.ClickException("a role looks like 'agent:programmer'")
+    return role
+
+
+@mcp_group.command("tools")
+@click.option("--role", required=True, help="Agent role, for example agent:programmer.")
+def mcp_tools(role: str) -> None:
+    """List the tools a role may call."""
+    available = register_tools().available(_agent_role(role))
+    if not available:
+        click.echo(f"no tool is available to {role}")
+    for tool in available:
+        click.echo(f"{tool.name:18s} {tool.description}")
+
+
+@mcp_group.command("serve")
+@click.option("--project", required=True, help="Project name. Fixed for the whole session.")
+@click.option("--role", required=True, help="Agent role. Fixed for the whole session.")
+@click.option("--session", "session_id", required=True, help="Session id, recorded with every call.")
+@click.option("--run-ref", default=None, help="Run reference for provenance. Default: the session id.")
+def mcp_serve(project: str, role: str, session_id: str, run_ref: str | None) -> None:
+    """Serve the tools to one agent session on standard input and output.
+
+    Started by the code that launches an agent, never by the agent. Standard output
+    carries protocol messages only; anything else goes to standard error.
+    """
+    role = _agent_role(role)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", session_id):
+        raise click.ClickException("a session id is 1 to 80 letters, digits, '_', '.' or '-'")
+    wire = sys.stdout.buffer
+    sys.stdout = sys.stderr          # a stray print can no longer corrupt the protocol stream
+    db = _db()
+    session = Session(db=db, home=_home(), project_id=_project(db, project), role=role,
+                      session_id=session_id, run_ref=run_ref or session_id)
+    Server(register_tools(), session).serve(sys.stdin.buffer, wire)
 
 
 if __name__ == "__main__":

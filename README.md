@@ -108,17 +108,19 @@ Not executed, or not yet shown:
   tables were written and not executed.
 - **Tools for agent sessions.** Six read-and-compute tools exist behind one entry point
   that checks the role, validates the input, records the call and answers in a fixed
-  shape. They are tested by calling that entry point directly: no transport carries
-  them to a real session yet, the hooks that would record a session's other tool calls
-  do not exist, and the tools that change state (asking for an approval, submitting a
-  job) are not written.
+  shape. An MCP server offers them on standard input and output, in both eras of the
+  protocol (with and without the `initialize` handshake). It was written from the
+  specification and is tested with scripted requests, in process and through a pipe: no
+  real client has connected to it. The hooks that would record a session's other tool
+  calls do not exist, and the tools that change state (asking for an approval,
+  submitting a job) are not written.
 - **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
   limit is enforced by the submitting process, so a job outlives its deadline if that
   process dies.
 - **Remote execution.** The Kaggle executor is a skeleton. The package for the university
   cluster was generated and validated locally, never submitted.
-- **Services.** MLflow, Phoenix and MinIO are not integrated, and there is no MCP server
-  yet. The Compose file was validated, never started.
+- **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was
+  validated, never started.
 - **The reviewer.** The deterministic checklist finds every planted bug in the public
   development split and misses two critical leaks in a reserved split of eleven scripts,
   which is kept out of the repository so that no reviewer has seen it. No comparison
@@ -240,6 +242,7 @@ an agent, synthesis and the report are not built.
 | `auditpapers lessons list` / `decide` / `revoke` | Governed lessons |
 | `auditpapers apuana package` / `validate` | Package for manual submission to the cluster, and hash validation of what comes back |
 | `auditpapers audit verify` / `tail` | Hash-chained audit log |
+| `auditpapers mcp tools --role <role>` / `mcp serve` | The tools a role may call; `serve` offers them to one agent session over the Model Context Protocol, with project, role and session fixed on the command line |
 
 ## Tests
 
