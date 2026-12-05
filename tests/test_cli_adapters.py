@@ -326,9 +326,9 @@ class Launchers(unittest.TestCase):
         self.assertEqual((launcher.argv, launcher.batch), ((str(Path("/usr/bin/tool")),), False))
 
     def test_a_missing_program_is_an_error_that_names_it(self):
-        with mock.patch.object(cli_adapters.shutil, "which", return_value=None):
-            with self.assertRaises(ProviderError) as caught:
-                resolve_launcher("tool", "@vendor/tool")
+        missing = mock.patch.object(cli_adapters.shutil, "which", return_value=None)
+        with missing, self.assertRaises(ProviderError) as caught:
+            resolve_launcher("tool", "@vendor/tool")
         self.assertIn("tool", str(caught.exception))
 
     def test_through_a_batch_file_an_argument_the_interpreter_would_misread_is_refused(self):
