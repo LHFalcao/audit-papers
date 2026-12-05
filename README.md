@@ -100,8 +100,9 @@ Executed, and where:
 Not executed, or not yet shown:
 
 - **The agents with real models.** Planner, programmer and reviewer ran only against
-  scripted fake providers. The Claude Code, Codex and gateway adapters were written from
-  documentation and never called.
+  scripted fake providers. The Claude Code and Codex adapters follow the vendors'
+  documentation as read on 2026-12-05 and are tested against a scripted stand-in
+  executable; neither has called the real program. The gateway adapter was never called.
 - **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
   limit is enforced by the submitting process, so a job outlives its deadline if that
   process dies.

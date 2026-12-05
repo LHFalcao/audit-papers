@@ -1,7 +1,8 @@
 """Provider router and the three agents, exercised with scripted fake providers.
 
-No real model is called here. The CLI and gateway adapters are not covered: they need
-credentials and are listed as not verified in README.md.
+No real model is called here. The gateway adapter is not covered: it needs credentials
+and is listed as not verified in README.md. The translation done by the two CLI adapters
+is covered in test_cli_adapters.py, against a stand-in executable.
 """
 
 import json

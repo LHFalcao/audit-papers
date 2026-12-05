@@ -32,7 +32,9 @@ The battery runs each attack against a naive stand-in ("before") and against the
   write evidence.
 - The reviewer checklist recognizes leaks by variable names. On the reserved split it
   misses two critical leaks (see "Verified and not verified" in `README.md`).
-- The Claude Code, Codex and gateway adapters were not executed.
+- The Claude Code, Codex and gateway adapters were not executed against the real
+  programs. The two CLI adapters send the prompt on standard input, give the session no
+  tools and run it in an empty directory; that is tested with a stand-in executable only.
 
 ## Data rules
 

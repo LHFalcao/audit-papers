@@ -1,36 +1,129 @@
 """Adapters for the two subscription CLIs and the API gateway.
 
-STATUS: NOT VERIFIED. None of these three adapters was executed in the session
-that created them (no CLI, no network, no credentials there). The command
-lines follow the public documentation as the author remembered it and must be
-checked against the current docs before use:
-  Claude Code, non-interactive: `claude -p ... --output-format json`
-  Codex, non-interactive:       `codex exec ...`  (https://learn.chatgpt.com/docs/non-interactive-mode)
-  Gateway:                      an OpenAI-compatible /v1/chat/completions endpoint (for example LiteLLM)
+STATUS: CHECKED AGAINST THE DOCUMENTATION, NOT YET RUN AGAINST THE REAL CLIs.
+The command lines of the two CLI adapters follow the vendors' documentation as read
+on 2026-12-05, and their translation is tested with scripted stand-in executables.
+Neither has called the real program yet: that is the first real run of sprint 1A.
+The gateway adapter is unchanged and was never executed.
 
-The shared rules (budget, data policy, fallback, validation, audit) live in
-router.py and are tested there with scripted providers. What remains to be
-verified here is only the translation to and from each backend.
+  Claude Code, non-interactive mode and CLI reference:
+    https://code.claude.com/docs/en/headless
+    https://code.claude.com/docs/en/cli-reference
+  Codex, non-interactive mode and command reference:
+    https://learn.chatgpt.com/codex/non-interactive-mode
+    https://learn.chatgpt.com/codex/developer-commands?surface=cli
+  Gateway: an OpenAI-compatible /v1/chat/completions endpoint (for example LiteLLM)
+
+Three rules hold for both CLI adapters:
+
+1. The prompt never travels on the command line: it goes in on standard input. A
+   prompt can be longer than a command line may be, and on Windows a CLI installed
+   through npm is a batch file, where an argument is re-read by the command
+   interpreter and can be mangled or run as a command. A schema goes in a file where
+   the CLI takes a path (Codex). Claude Code takes it inline only: it is passed
+   inline when the program is started directly, and inside the prompt when the only
+   way in is the batch file.
+2. A structured generation is a question, not a task: the session gets no tools, and
+   it runs in an empty directory so that no project configuration is loaded into it.
+3. The answer comes back as text and is validated by the router, not here.
+
+The shared rules (budget, data policy, fallback, validation, audit) live in router.py
+and are tested there with scripted providers.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess  # nosec B404 - fixed argv, no shell
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .base import Capabilities, ProviderError, ProviderTimeout, QuotaExceeded, Usage
 
 _QUOTA_HINTS = ("usage limit", "rate limit", "quota", "too many requests", "limit reached")
+_BATCH_SUFFIXES = (".cmd", ".bat")
+_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
+# Characters the Windows command interpreter gives a meaning to when it re-reads the
+# arguments of a batch file.
+_BATCH_UNSAFE = set('&|<>^%"\r\n')
+
+# The one thing said on the command line; the real prompt is on standard input.
+_INSTRUCTION = "Follow the instructions given on standard input and answer exactly as they ask."
 
 
-def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None, stdin: str | None = None) -> str:
+@dataclass(frozen=True)
+class Launcher:
+    """How a CLI is started: the first words of its command line."""
+
+    argv: tuple[str, ...]
+    batch: bool = False   # True: the arguments pass through the command interpreter
+
+
+def resolve_launcher(executable: str, package: str | None = None) -> Launcher:
+    """Find the CLI on the PATH and, where it is an npm batch file, go around it.
+
+    npm installs a command as a batch file next to `node_modules/<package>/`, and that
+    batch file only starts the program named in the package's `bin` entry. Starting
+    that program directly keeps the command interpreter out of the way. Where the
+    program cannot be found, the batch file is used and reported as such, and the
+    adapters then refuse any argument the interpreter could misread.
+    """
+    found = shutil.which(executable)
+    if found is None:
+        raise ProviderError(f"{executable} was not found on the PATH")
+    path = Path(found)
+    if path.suffix.lower() not in _BATCH_SUFFIXES:
+        return Launcher((str(path),))
+    target = _npm_target(path, executable, package) if package else None
+    if target is None:
+        return Launcher((str(path),), batch=True)
+    if target.suffix.lower() in _SCRIPT_SUFFIXES:
+        node = path.with_name("node.exe")
+        runner = str(node) if node.is_file() else shutil.which("node")
+        if runner is None:
+            return Launcher((str(path),), batch=True)
+        return Launcher((runner, str(target)))
+    return Launcher((str(target),))
+
+
+def _npm_target(shim: Path, executable: str, package: str) -> Path | None:
+    root = shim.parent / "node_modules" / package
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, cwd=cwd,  # nosec B603
-                              input=stdin, check=False)
+        manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    entry = manifest.get("bin")
+    if isinstance(entry, dict):
+        entry = entry.get(executable) or next(iter(entry.values()), None)
+    if not isinstance(entry, str):
+        return None
+    target = (root / entry).resolve()
+    if root.resolve() not in target.parents or not target.is_file():
+        return None
+    if target.suffix.lower() in _BATCH_SUFFIXES:
+        return None
+    return target
+
+
+def _check_batch_safe(argv: list[str]) -> None:
+    for word in argv[1:]:
+        if not word or _BATCH_UNSAFE & set(word):
+            raise ProviderError(
+                f"{argv[0]} is a batch file and this argument is not safe to pass through "
+                f"the command interpreter: {word[:60]!r}")
+
+
+def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
+         stdin: str | None = None) -> str:
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=timeout_s, cwd=cwd,  # nosec B603
+                              input=stdin, check=False, text=True, encoding="utf-8",
+                              errors="replace")
     except subprocess.TimeoutExpired as error:
         raise ProviderTimeout(f"{argv[0]} did not answer in {timeout_s}s") from error
     except OSError as error:
@@ -43,46 +136,149 @@ def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None, stdin: str 
     return done.stdout
 
 
+def _with_schema(prompt: str, schema: dict) -> str:
+    return (f"{prompt}\n\nAnswer with one JSON object that satisfies this JSON Schema, "
+            f"and nothing else:\n{json.dumps(schema)}")
+
+
+def _fail(name: str, message: str) -> ProviderError:
+    if any(hint in message.lower() for hint in _QUOTA_HINTS):
+        return QuotaExceeded(f"{name}: quota reached")
+    return ProviderError(f"{name}: {message.strip()[:300]}")
+
+
 @dataclass
 class ClaudeCodeProvider:
-    """Claude Code in non-interactive (print) mode. Billed to the subscription."""
+    """Claude Code in non-interactive (print) mode. Billed to the subscription.
+
+    Not in bare mode: bare mode does not use the subscription login and runs no hook.
+    """
 
     name: str = "claude-code"
     model: str = "default"
     executable: str = "claude"
-    argv_prefix: list = field(default_factory=list)   # e.g. a sandbox launcher
+    package: str = "@anthropic-ai/claude-code"
+    launcher: Launcher | None = None    # set in tests; resolved from the PATH otherwise
+    native_schema: bool = True          # pass the schema with --json-schema
     capabilities: Capabilities = field(default_factory=lambda: Capabilities(
         structured_output=True, code_agent=True, billing="subscription", family="anthropic",
         accepts_private_data=False, auth_context="claude subscription login"))
 
+    def command(self, schema: dict, launcher: Launcher) -> list[str]:
+        argv = [*launcher.argv, "-p", _INSTRUCTION, "--output-format", "json",
+                # Whatever would ask for permission is denied, and every tool, built-in
+                # or MCP, is taken out of the session.
+                "--permission-mode", "dontAsk", "--disallowedTools", "*",
+                "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
+        if self.model != "default":
+            argv += ["--model", self.model]
+        if self.native_schema and not launcher.batch:
+            argv += ["--json-schema", json.dumps(schema)]
+        return argv
+
     def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
-        full = f"{prompt}\n\nAnswer with one JSON object that satisfies this JSON Schema, and nothing else:\n{json.dumps(schema)}"
-        out = _run([*self.argv_prefix, self.executable, "-p", full, "--output-format", "json"], timeout_s=timeout_s)
+        launcher = self.launcher or resolve_launcher(self.executable, self.package)
+        argv = self.command(schema, launcher)
+        native = "--json-schema" in argv
+        if launcher.batch:
+            _check_batch_safe(argv)
+        with tempfile.TemporaryDirectory(prefix="auditpapers-claude-") as empty:
+            out = _run(argv, timeout_s=timeout_s, cwd=empty,
+                       stdin=prompt if native else _with_schema(prompt, schema))
         try:
             envelope = json.loads(out)
         except json.JSONDecodeError as error:
             raise ProviderError("claude: output was not the expected JSON envelope") from error
+        if not isinstance(envelope, dict):
+            raise ProviderError("claude: output was not the expected JSON envelope")
+        if envelope.get("is_error"):
+            raise _fail("claude", str(envelope.get("result") or envelope.get("subtype") or ""))
         usage = envelope.get("usage") or {}
-        return str(envelope.get("result", "")), Usage(int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)))
+        spent = Usage(int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)))
+        if "structured_output" in envelope:
+            return json.dumps(envelope["structured_output"]), spent
+        # No structured output: the run ended without one (the model declined, for
+        # example), or the schema travelled in the prompt. The router validates the text.
+        return str(envelope.get("result", "")), spent
 
 
 @dataclass
 class CodexProvider:
-    """Codex in non-interactive mode. Billed to the subscription."""
+    """Codex in non-interactive mode (`codex exec`). Billed to the subscription."""
 
     name: str = "codex"
     model: str = "default"
     executable: str = "codex"
-    argv_prefix: list = field(default_factory=list)
+    package: str = "@openai/codex"
+    launcher: Launcher | None = None
+    native_schema: bool = True          # pass the schema with --output-schema
     capabilities: Capabilities = field(default_factory=lambda: Capabilities(
         structured_output=True, code_agent=True, billing="subscription", family="openai",
         # Set to True only after both training options are switched off in the account,
         # and record that decision in the project notes.
         accepts_private_data=False, auth_context="codex subscription login"))
 
+    def command(self, launcher: Launcher, schema_path: str | None, answer_path: str) -> list[str]:
+        argv = [*launcher.argv, "exec", "-",            # "-": the prompt is standard input
+                "--sandbox", "read-only",                # model-run commands cannot write
+                "--skip-git-repo-check", "--ephemeral", "--ignore-user-config",
+                "--color", "never", "--json", "--output-last-message", answer_path]
+        if self.model != "default":
+            argv += ["--model", self.model]
+        if schema_path is not None:
+            argv += ["--output-schema", schema_path]
+        return argv
+
     def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
-        full = f"{prompt}\n\nAnswer with one JSON object that satisfies this JSON Schema, and nothing else:\n{json.dumps(schema)}"
-        return _run([*self.argv_prefix, self.executable, "exec", full], timeout_s=timeout_s), Usage()
+        launcher = self.launcher or resolve_launcher(self.executable, self.package)
+        with tempfile.TemporaryDirectory(prefix="auditpapers-codex-") as scratch:
+            # The run's working directory holds nothing; its two files sit beside it.
+            empty = Path(scratch) / "empty"
+            empty.mkdir()
+            answer_path = Path(scratch) / "answer.txt"
+            schema_path = None
+            if self.native_schema:
+                schema_path = Path(scratch) / "schema.json"
+                schema_path.write_text(json.dumps(schema), encoding="utf-8")
+            argv = self.command(launcher, str(schema_path) if schema_path else None,
+                                str(answer_path))
+            if launcher.batch:
+                _check_batch_safe(argv)
+            out = _run(argv, timeout_s=timeout_s, cwd=str(empty),
+                       stdin=prompt if self.native_schema else _with_schema(prompt, schema))
+            last, spent = _read_codex_events(out)
+            if answer_path.is_file():
+                last = answer_path.read_text(encoding="utf-8")
+        if last is None:
+            raise ProviderError("codex: the run ended without a final message")
+        return last, spent
+
+
+def _read_codex_events(out: str) -> tuple[str | None, Usage]:
+    """Final message and usage from the JSON Lines that `codex exec --json` prints."""
+    last, spent = None, Usage()
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        if kind in ("turn.failed", "error"):
+            detail = event.get("error") or event.get("message") or event
+            if isinstance(detail, dict):
+                detail = detail.get("message") or json.dumps(detail)
+            raise _fail("codex", str(detail))
+        if kind == "item.completed":
+            item = event.get("item") or {}
+            if item.get("type") == "agent_message":
+                last = str(item.get("text", ""))
+        elif kind == "turn.completed":
+            usage = event.get("usage") or {}
+            spent = Usage(int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)))
+    return last, spent
 
 
 @dataclass
@@ -102,14 +298,16 @@ class GatewayProvider:
     def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
         base, key = os.environ.get(self.base_url_env), os.environ.get(self.api_key_env)
         if not base or not key:
-            raise ProviderError(f"{self.base_url_env} and {self.api_key_env} must be set outside the repository")
+            raise ProviderError(
+                f"{self.base_url_env} and {self.api_key_env} must be set outside the repository")
         if not base.startswith(("https://", "http://127.0.0.1", "http://localhost")):
             raise ProviderError("the gateway must be reached over https or on localhost")
         body = json.dumps({
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
             "response_format": {"type": "json_schema",
-                                "json_schema": {"name": schema.get("title", "output"), "schema": schema}},
+                                "json_schema": {"name": schema.get("title", "output"),
+                                                "schema": schema}},
         }).encode("utf-8")
         request = urllib.request.Request(
             base.rstrip("/") + "/v1/chat/completions", data=body, method="POST",
@@ -126,6 +324,7 @@ class GatewayProvider:
         except urllib.error.URLError as error:
             raise ProviderError(f"gateway unreachable: {error.reason}") from error
         usage = payload.get("usage") or {}
-        tokens_in, tokens_out = int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
+        tokens_in = int(usage.get("prompt_tokens", 0))
+        tokens_out = int(usage.get("completion_tokens", 0))
         cost = tokens_in / 1000 * self.usd_per_1k_in + tokens_out / 1000 * self.usd_per_1k_out
         return payload["choices"][0]["message"]["content"], Usage(tokens_in, tokens_out, cost)
