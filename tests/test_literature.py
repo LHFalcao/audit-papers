@@ -1,5 +1,6 @@
 """Literature layer: the model does not cite from memory."""
 
+import json
 import sqlite3
 import unittest
 from pathlib import Path
@@ -166,6 +167,30 @@ class Text(unittest.TestCase):
     def test_a_quote_too_short_to_mean_anything_is_refused(self):
         with self.assertRaises(lit.LiteratureError):
             lit.locate_quote("DLinear", lit.split_passages(TEXT)[2]["text"])
+
+    def test_a_quote_that_inverts_its_sentence_is_flagged(self):
+        passage = lit.matching_form(
+            "Contrary to earlier reports, it is not the case that the Transformer baseline outperforms "
+            "the linear model on ETTh1. The gain appears only at horizon 720, however.")
+        inverted = lit.quote_context("the Transformer baseline outperforms the linear model on ETTh1", passage)
+        self.assertEqual((inverted["whole_sentence"], inverted["negations"]), (False, ["not"]))
+        self.assertTrue(inverted["sentence"].startswith("Contrary to earlier reports"))
+        narrowed = lit.quote_context("The gain appears", passage)
+        self.assertEqual((narrowed["negations"], narrowed["hedges"]), ([], ["however", "only"]))
+
+    def test_a_whole_sentence_leaves_nothing_out(self):
+        passage = lit.matching_form("The model doesn't use attention. We release the code. Results follow.")
+        whole = lit.quote_context("We release the code.", passage)
+        self.assertEqual(whole, {"sentence": "We release the code.", "whole_sentence": True,
+                                 "negations": [], "hedges": []})
+        self.assertEqual(lit.quote_context("The model", passage)["negations"], ["doesn't"])
+
+    def test_abbreviations_do_not_end_a_sentence(self):
+        passage = lit.matching_form("Zeng et al. report that the baseline cannot be beaten; see Fig. 2 for "
+                                    "details. Another sentence.")
+        context = lit.quote_context("see Fig. 2 for details", passage)
+        self.assertEqual(context["negations"], ["cannot"])
+        self.assertNotIn("Another sentence", context["sentence"])
 
     def test_number_must_be_written_as_a_number(self):
         quote = "an MSE of 0.375 and an MAE of .399 over 1,000 windows at horizon 96."
@@ -474,6 +499,18 @@ class Citations(World):
         (state,) = self.status()
         self.assertEqual(state["levels"], {1: "pass", 2: "pass", 3: "pass", 4: None})
         self.assertFalse(state["verified"])
+
+    def test_what_the_quote_leaves_out_is_recorded_with_the_located_passage(self):
+        text = TEXT + "\nIt is not true that DLinear outperforms every Transformer on every dataset we tried.\n"
+        _, out = self.document(self.paper(doi="10.5555/hedged", arxiv_id="2205.13504v3", openalex_id="W77"),
+                               text=text)
+        self.cite(passage_id=out["passage_ids"][-1], quote="DLinear outperforms every Transformer on every dataset")
+        details = json.loads(self.db.one(
+            "SELECT details_json FROM citation_check WHERE level = 3 ORDER BY id DESC")["details_json"])
+        self.assertEqual((details["whole_sentence"], details["left_out_negations"]), (False, ["not"]))
+        (state,) = self.status()
+        self.assertEqual(state["context"]["negations"], ["not"])
+        self.assertEqual(state["levels"][3], "pass")
 
     def test_a_hand_typed_record_does_not_prove_the_reference_exists(self):
         manual = lit.register_paper(self.db, self.a, record(registry="manual", doi="10.5555/manual"), human())

@@ -186,6 +186,9 @@ memory**. What is in place:
 - An extracted value and a citation carry the passage and the exact words. A paraphrase,
   an ellipsis or one changed digit is refused, by the code and again by a database
   trigger.
+- An exact quote can still invert its sentence. The record of a located quote says whether
+  it is a whole sentence and which negations or hedges the quote leaves out of it, and
+  `literature trace` prints the whole sentence with a caution.
 - A citation is usable after four checks: the reference exists, the version is the one
   that was read, the passage was located, the passage supports the claim. The last one
   counts only when a human made it.

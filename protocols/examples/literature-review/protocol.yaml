@@ -49,7 +49,8 @@ screening:
 
 # One row per paper and field. A reported value needs the passage and the exact words;
 # "not reported" is a valid answer. `mention_depth` is here because tools tend to count a
-# passing mention as a substantial discussion.
+# passing mention as a substantial discussion; `stated_limitations` because a finding quoted
+# without the limits its authors gave it reads stronger than the paper does.
 extraction_fields:
   - name: datasets
     type: list
@@ -66,6 +67,9 @@ extraction_fields:
   - name: code_released
     type: boolean
     description: Does the paper give a link to its code?
+  - name: stated_limitations
+    type: string
+    description: What the authors themselves say limits their result, in their words. Often absent; say so.
   - name: mention_depth
     type: string
     description: "How the paper treats linear baselines: substantial, brief or passing."

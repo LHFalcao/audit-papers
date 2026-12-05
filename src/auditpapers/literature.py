@@ -199,6 +199,52 @@ def locate_quote(quote: str, passage_text: str, *, min_chars: int = MIN_QUOTE_CH
     return wanted, offset
 
 
+# Words that can turn or narrow what a sentence says. If one of them sits in the part of the
+# sentence a quote leaves out, the quote may not mean what the sentence means.
+_NEGATION = re.compile(
+    r"\b(?:not|no|never|none|neither|nor|without|cannot|fails?|failed|lacks?|lacked|\w+n't)\b",
+    re.IGNORECASE)
+_HEDGE = re.compile(
+    r"\b(?:only|except|unless|however|but|although|though|whereas|despite|may|might|could|"
+    r"sometimes|partially|partly|rarely|seldom|hardly|limited|preliminary)\b", re.IGNORECASE)
+_SENTENCE_END = re.compile(r"[.!?][\"')\]]*\s+(?=[\"'(\[]*[A-Z])")
+_ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|et al|figs?|eqs?|sec|tab|vs|cf|resp|approx|no)|\b[A-Z])\.$")
+
+
+def _sentence_bounds(text: str) -> list[int]:
+    """Offsets at which a sentence starts, plus the end of the text."""
+    bounds = [0]
+    for match in _SENTENCE_END.finditer(text):
+        stop = match.start() + 1                      # just after the full stop
+        if not _ABBREVIATION.search(text[:stop]):
+            bounds.append(match.end())
+    bounds.append(len(text))
+    return bounds
+
+
+def quote_context(quote: str, passage_text: str) -> dict:
+    """The sentence or sentences a quote sits in, and what the quote leaves out of them.
+
+    An exact quote can still invert its source: "X outperforms the baseline" is found word for
+    word inside "it is not the case that X outperforms the baseline". This does not refuse such
+    a quote; it reports the negations and the hedging or exception words that sit in the same
+    sentence outside the quoted part, so that whoever judges whether the passage supports the
+    claim reads the whole sentence. Sentence splitting is by punctuation and is approximate.
+    """
+    wanted, offset = locate_quote(quote, passage_text, min_chars=1)
+    end = offset + len(wanted)
+    bounds = _sentence_bounds(passage_text)
+    start = max(b for b in bounds if b <= offset)
+    stop = min(b for b in bounds if b >= end)
+    left_out = passage_text[start:offset] + " " + passage_text[end:stop]
+    return {
+        "sentence": passage_text[start:stop].strip(),
+        "whole_sentence": not left_out.strip(" .,;:!?\"')(["),
+        "negations": sorted({m.lower() for m in _NEGATION.findall(left_out)}),
+        "hedges": sorted({m.lower() for m in _HEDGE.findall(left_out)}),
+    }
+
+
 def _number_in(value: float, quote: str) -> bool:
     """Is the number written in the quote, as a number and not as part of another one?"""
     literal = repr(value)
@@ -552,13 +598,16 @@ def cite(
     Records the checks a program can make: the passage was located (always, or the link is
     refused), the reference exists (when the paper came from a registry response) and the
     version is the one that was read (when the document carries an arXiv version or a DOI; the
-    citation must then name exactly that identifier).
+    citation must then name exactly that identifier). The record of the located passage also
+    says whether the quote is a whole sentence and which negations or hedges it leaves out
+    (see ``quote_context``).
     """
     if prov.kind == "agent":
         raise LiteratureError("an agent proposes a quote; the link is written by a tool or a human")
     _require(db, "claim", claim_id, project_id)
     passage = _require(db, "passage", passage_id, project_id)
     wanted, offset = locate_quote(quote, passage["text"])
+    context = quote_context(wanted, passage["text"])
     existing = db.one(
         "SELECT id FROM claim_passage WHERE claim_id = ? AND passage_id = ? AND quote = ?",
         (claim_id, passage_id, wanted),
@@ -577,7 +626,10 @@ def cite(
         checker = Provenance(CHECKER, f"actor:{prov.actor}", run_ref=prov.run_ref or link_id)
         check(db, project_id=project_id, claim_passage_id=link_id, level=3, outcome="pass",
               method="exact-substring", prov=checker,
-              details={"offset": offset, "passage_sha256": passage["text_sha256"]})
+              details={"offset": offset, "passage_sha256": passage["text_sha256"],
+                       "whole_sentence": context["whole_sentence"],
+                       "left_out_negations": context["negations"],
+                       "left_out_hedges": context["hedges"]})
         if paper["registry"] != "manual":
             check(db, project_id=project_id, claim_passage_id=link_id, level=1, outcome="pass",
                   method="registry-record", prov=checker,
@@ -623,10 +675,12 @@ def citation_status(db: Database, *, project_id: str, claim_id: str) -> list[dic
         ):
             proposed = row["method"] == "model-judgment" and row["outcome"] == "pass"
             levels[row["level"]] = "proposed" if proposed else row["outcome"]
+        passage = db.one("SELECT text FROM passage WHERE id = ?", (link["passage_id"],))
         result.append({
             "claim_passage_id": link["claim_passage_id"], "relation": link["relation"],
             "paper_id": link["paper_id"], "passage_id": link["passage_id"], "levels": levels,
             "verified": all(state == "pass" for state in levels.values()),
+            "context": quote_context(link["quote"], passage["text"]),
         })
     return result
 

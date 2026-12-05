@@ -813,6 +813,12 @@ def literature_trace(claim_id: str, project: str) -> None:
         click.echo(f"    read as  {row['document_version']}  passage {row['passage_ordinal']}"
                    f"{'' if row['passage_page'] is None else ', page ' + str(row['passage_page'])}")
         click.echo(f"    checks   {checks}")
+        context = status[row["claim_passage_id"]]["context"]
+        if not context["whole_sentence"]:
+            click.echo(f"    sentence {context['sentence']}")
+        left_out = context["negations"] + context["hedges"]
+        if left_out:
+            click.echo(f"    CAUTION  the rest of the sentence contains: {', '.join(left_out)}")
     problems = literature.verify(db, claim_id, project_id=project_id)
     if problems:
         for problem in problems:

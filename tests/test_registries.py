@@ -364,6 +364,8 @@ class CommandLine(unittest.TestCase):
         self.assertNotEqual(pending.exit_code, 0)
         self.assertIn("read as  arxiv:2205.13504v3  passage 1, page 1", pending.output)
         self.assertIn("level 4 (the passage supports the claim) is not checked", pending.output)
+        self.assertIn("    sentence Surprisingly, our results show that LTSF-Linear outperforms", pending.output)
+        self.assertNotIn("CAUTION", pending.output)
         literature.check(db, project_id=project_id, claim_passage_id=link, level=4, outcome="pass",
                          method="human-judgment", prov=Provenance("human:owner", "tests"))
         usable = self.run_cli("trace", claim, "--project", REVIEW["id"])
