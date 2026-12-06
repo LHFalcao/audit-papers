@@ -1,0 +1,12 @@
+# Only what the Dockerfile copies is sent to the Docker daemon as build context.
+# The evidence store, private data, notes and the local environment never are.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!NOTICE
+!uv.lock
+!src/
+!protocols/
+!benchmarks/
+**/__pycache__/

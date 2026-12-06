@@ -44,6 +44,28 @@ JOB_FILE, VALUES_FILE = "job.json", "values.npy"
 INFO_FILE, ERROR_FILE = "info.json", "error.json"
 ENTRY = "from auditpapers.agentjob import main\n\nraise SystemExit(main())\n"
 
+# The smallest model that satisfies the interface: it repeats the last value it saw.
+# Used to try the job's path end to end without an agent, and as an example of the shape.
+EXAMPLE_MODEL = '''"""Repeat the last observed value over the whole horizon."""
+
+import numpy as np
+
+
+class Repeat:
+    def __init__(self, horizon):
+        self.horizon = horizon
+
+    def fit(self, x_train, y_train, x_val, y_val):
+        return {"epochs": 0}
+
+    def predict(self, x):
+        return np.repeat(x[:, -1:, :], self.horizon, axis=1)
+
+
+def make_model(lookback, horizon, channels, seed):
+    return Repeat(horizon)
+'''
+
 
 class JobError(RuntimeError):
     """The model did not satisfy the interface. The text is for the programmer."""

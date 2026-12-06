@@ -1226,6 +1226,32 @@ def flow_init(project: str, protocol_dir: str, data_kind: str) -> None:
     click.echo(f"    dataset  {inputs.dataset_sha256[:16]}  {inputs.dataset_row['name']}")
 
 
+@flow_group.command("try-job")
+@click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False))
+@click.option("--job", "job_runner", default="docker", show_default=True,
+              type=click.Choice(["docker", "in-process"]))
+def flow_try_job(protocol_dir: str, job_runner: str) -> None:
+    """Run the example model through the job container, on synthetic data.
+
+    No agent, no login, no approval and no record: it shows that the container gives the
+    predictions the harness gives in this process. Needs the image built:
+    docker build -t auditpapers-cpu:1 .
+    """
+    scratch = (_home() / "scratch-flow" / new_id("try")).resolve()
+    inputs = agentrun.load_inputs(protocol_dir, _home(), data="synthetic", synthetic_rows=1200,
+                                  overrides={"lookback": 48, "horizon": 24, "seeds": [1, 2]})
+    runner = agentrun.docker_runner(timeout_s=600) if job_runner == "docker" \
+        else agentrun.in_process
+    found = agentrun.job_trial(inputs, runner, scratch)
+    click.echo(f"job through {job_runner}: ran={found['ran']} seeds={found['seeds']}")
+    if found["error"]:
+        raise click.ClickException(found["error"])
+    click.echo(f"largest difference from the in-process harness: {found['largest_difference']}")
+    if not found["same"]:
+        raise click.ClickException("the container did not give the harness's predictions")
+    click.echo("as expected: the container gave the same predictions")
+
+
 @flow_group.command("run")
 @click.option("--project", required=True, help="Project name.")
 @click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False),

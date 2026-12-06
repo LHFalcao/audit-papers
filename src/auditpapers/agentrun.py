@@ -478,3 +478,38 @@ def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, 
     return conclusions.request_gate(db, project_id, experiment_id, challenges,
                                     inputs.protocol_sha256, prov.run_ref,
                                     source=f"execution:{approval_id}")
+
+
+def job_trial(inputs: Inputs, runner: Runner, scratch: str | Path) -> dict:
+    """Run the example model through a runner and through the harness in-process.
+
+    No agent, no approval and no database: this shows that the runner (the container, in
+    real use) gives the predictions the harness gives here. Returns what was compared.
+    """
+    scratch = Path(scratch)
+    workspace = scratch / "copy"
+    (workspace / MODEL_DIR).mkdir(parents=True, exist_ok=True)
+    (workspace / MODEL_DIR / agentjob.MODEL_FILE).write_text(agentjob.EXAMPLE_MODEL,
+                                                             encoding="utf-8")
+    found = {"seeds": list(inputs.seeds), "ran": False, "same": False, "error": None,
+             "largest_difference": None}
+    code, data, out = _build_job(scratch / "job-runner", workspace, inputs)
+    if not runner(code, data, out):
+        found["error"] = _job_error(out)
+        return found
+    found["ran"] = True
+    code, data, here = _build_job(scratch / "job-here", workspace, inputs)
+    if not in_process(code, data, here):
+        found["error"] = "in-process: " + _job_error(here)
+        return found
+    largest = 0.0
+    for seed in inputs.seeds:
+        theirs = np.load(out / agentjob.prediction_file(seed), allow_pickle=False)
+        ours = np.load(here / agentjob.prediction_file(seed), allow_pickle=False)
+        if theirs.shape != ours.shape:
+            found["error"] = f"seed {seed}: shapes {theirs.shape} and {ours.shape}"
+            return found
+        largest = max(largest, float(np.abs(theirs - ours).max()))
+    found["largest_difference"] = largest
+    found["same"] = largest <= 1e-9
+    return found

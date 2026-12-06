@@ -174,6 +174,44 @@ class Refusing(WithExecution):
                                  overrides={"max_epochs": 1})
 
 
+class Trial(unittest.TestCase):
+    def setUp(self):
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        self.scratch = Path(self._tmp.name)
+        self.inputs = agentrun.load_inputs(DRAFT_PROTOCOL_DIR, self.scratch, data="synthetic",
+                                           synthetic_rows=800, overrides=OVERRIDES)
+
+    def test_a_runner_that_gives_the_harness_s_predictions_passes_the_trial(self):
+        found = agentrun.job_trial(self.inputs, agentrun.in_process, self.scratch)
+        self.assertEqual((found["ran"], found["same"], found["error"], found["seeds"]),
+                         (True, True, None, [1, 2]))
+        self.assertEqual(found["largest_difference"], 0.0)
+
+    def test_a_runner_that_fails_or_gives_other_numbers_does_not(self):
+        found = agentrun.job_trial(self.inputs, lambda code, data, out: False, self.scratch)
+        self.assertEqual((found["ran"], found["same"]), (False, False))
+        self.assertIn("without saying why", found["error"])
+
+        def shifted(code, data, out):
+            import numpy as np
+
+            agentrun.in_process(code, data, out)
+            path = out / "pred-seed1.npy"
+            np.save(path, np.load(path) + 0.5, allow_pickle=False)
+            return True
+
+        found = agentrun.job_trial(self.inputs, shifted, self.scratch)
+        self.assertEqual((found["ran"], found["same"]), (True, False))
+        self.assertAlmostEqual(found["largest_difference"], 0.5)
+
+    def test_the_example_model_passes_the_static_checks_an_agent_s_code_must_pass(self):
+        from auditpapers import agentjob
+        from auditpapers.security.static_checks import check_code
+
+        self.assertEqual(check_code(agentjob.EXAMPLE_MODEL), [])
+
+
 class Container(unittest.TestCase):
     def test_the_job_is_started_with_no_network_as_nobody_and_with_python_as_entry_point(self):
         from auditpapers.executors.base import JobSpec
