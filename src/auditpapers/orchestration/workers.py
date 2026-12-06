@@ -126,7 +126,14 @@ def _program(setup: Setup, position: Position) -> None:
                                           sort_keys=True)}
     rounds = setup.db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 2 "
                           "AND source = ?", (setup.project_id, f"plan:{plan_id}"))["n"]
-    if "code" in position.ids:
+    if "execution" in position.ids:
+        # The model failed when it was run: what the job said is the finding.
+        failed = approvals.get(setup.db, position.ids["execution"])
+        said = (failed.get("state_reason") or "")[len(flow.MODEL_FAILED):].strip()
+        inputs["findings"] = json.dumps([{
+            "rule": "RUN", "severity": "critical", "line": 0,
+            "message": f"The model failed when the harness ran it: {said}"}], indent=2)
+    elif "code" in position.ids:
         code = approvals.get(setup.db, position.ids["code"])
         review = flow.latest_review(setup.db, setup.project_id, setup.home, code["bundle"]["code"])
         if review and review["verdict"] != "pass":
@@ -192,6 +199,10 @@ def _execute(setup: Setup, position: Position) -> None:
         agentrun.execute(setup.db, setup.home, setup.project_id, position.ids["execution"],
                          setup.workspace, setup.inputs, setup.runner,
                          executor_name=setup.executor_name)
+    except agentrun.ModelFailed:
+        # Recorded on the execution, which is now failed: the position sends the code back
+        # to the programmer. Not a stall of the flow.
+        return
     except (agentrun.AgentRunError, approvals.ApprovalError) as error:
         raise WorkerFailed(f"the execution did not complete: {error}") from error
 

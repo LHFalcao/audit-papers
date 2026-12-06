@@ -143,6 +143,25 @@ class Reviewing(WithProject):
         self.decide(newer)
         self.assertEqual(self.at(), ("code", "agent:programmer", False))
 
+    def test_a_model_that_failed_when_run_goes_back_to_the_programmer_within_the_cap(self):
+        for number in range(1, flow.MAX_ROUNDS + 1):
+            code = self.propose()
+            self.review(self.code_sha(code), "pass")
+            self.decide(code)
+            run = self.ask(3, f"code:{code}", "tool:flow")
+            self.decide(run)
+            approvals.transition(self.db, run, "executing", HUMAN)
+            approvals.transition(self.db, run, "failed", HUMAN,
+                                 "ModelFailed: RuntimeError at model.py:91: gradient check failed")
+            found = flow.position(self.db, self.alpha, self.home)
+            if number < flow.MAX_ROUNDS:
+                self.assertEqual((found.phase, found.next, found.blocked),
+                                 ("code", "agent:programmer", None), number)
+                self.assertEqual(found.ids["execution"], run)
+            else:
+                self.assertEqual((found.phase, found.next), ("execution", "human:owner"))
+                self.assertIn("still fails", found.blocked)
+
     def test_an_execution_that_failed_is_blocked_for_the_owner(self):
         code = self.propose()
         self.review(self.code_sha(code), "pass")

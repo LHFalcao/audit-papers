@@ -23,6 +23,7 @@ from . import (
     lessons,
     lineage,
     literature,
+    measure,
     store,
 )
 from . import (
@@ -41,7 +42,7 @@ from .data import fetch as fetch_mod
 from .db import connect, database_url
 from .executors import apuana
 from .executors.base import JobSpec
-from .hashing import sha256_tree
+from .hashing import sha256_file, sha256_tree
 from .ids import month_of, new_id, utcnow
 from .metrics import describe_tolerance
 from .notify import notify
@@ -1200,6 +1201,109 @@ def session_try_network() -> None:
     if not found["as_expected"]:
         raise click.ClickException("the network did not behave as designed")
     click.echo("as expected: out only through the proxy, and only to what it allows")
+
+
+@main.group("measure")
+def measure_group() -> None:
+    """Measures of the agents, with fresh calls, in a scratch home. Never on a real project."""
+
+
+def _measure_home() -> Path:
+    scratch = (_home() / "scratch-measures").resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    return scratch
+
+
+@measure_group.command("reviewer")
+@click.option("--repeats", default=3, show_default=True, type=click.IntRange(1, 10))
+@click.option("--provider", "cli_name", default="claude", show_default=True,
+              type=click.Choice(["claude", "codex"]), help="The CLI the reviewer runs on.")
+def measure_reviewer(repeats: int, cli_name: str) -> None:
+    """Review every development case of the benchmark several times, and count.
+
+    Real calls on the subscription login: scripts times repeats. The reserved split is
+    never sent. The whole result is saved under measures/ in the scratch home.
+    """
+    scratch = _measure_home()
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    try:
+        project_id = store.ensure_project(
+            db, "measures", Provenance("tool:measure", "cli", run_ref=new_id("mea")))
+        provider = ClaudeCodeProvider() if cli_name == "claude" else CodexProvider()
+        found = measure.reviewer_reliability(db, project_id, [provider], repeats=repeats)
+    finally:
+        db.close()
+    path = measure.save(found, scratch, f"reviewer-{cli_name}")
+    click.echo(measure.render(found))
+    click.echo(f"saved: {path}")
+
+
+_CELL_REQUEST = ("Implement the DLinear model registered in the protocol, to be trained and "
+                 "evaluated by the fixed harness on the registered split.")
+
+
+@measure_group.command("cell")
+@click.option("--repeats", default=3, show_default=True, type=click.IntRange(1, 5))
+@click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False))
+@click.option("--data", "data_kind", default="real", show_default=True,
+              type=click.Choice(["real", "synthetic"]))
+@click.option("--job", "job_runner", default="docker", show_default=True,
+              type=click.Choice(["docker", "in-process"]))
+def measure_cell(repeats: int, protocol_dir: str, data_kind: str, job_runner: str) -> None:
+    """Repeat the whole cell with real agents, each repeat in a scratch project of its own.
+
+    The four gates of each flow are approved by this command, which is why it only runs
+    in the scratch home: nothing it records is evidence about a paper. Run from the
+    project folder; each repeat gets a fresh working copy.
+    """
+    from .orchestration import workers as flow_workers
+
+    if job_runner == "in-process" and data_kind == "real":
+        raise click.ClickException("on real data an agent-written model runs in the container")
+    scratch = _measure_home()
+    run = new_id("cel")
+    try:
+        inputs = agentrun.load_inputs(protocol_dir, _home(), data=data_kind)
+    except agentrun.AgentRunError as error:
+        raise click.ClickException(str(error)) from error
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    results = []
+    try:
+        for number in range(1, repeats + 1):
+            name = f"cell-{run}-{number}"
+            project_id = agentrun.setup_project(db, name, inputs)["project_id"]
+            workspace = firstrun.make_workspace(
+                Path("."), Path.home() / "audit-sessions" / f"{run}-{number}")
+            setup = flow_workers.Setup(
+                db=db, home=scratch, project=name, project_id=project_id, workspace=workspace,
+                control=scratch / "control", request=_CELL_REQUEST, branch="exp/agents",
+                providers=[ClaudeCodeProvider()], run_ref=new_id("run"), inputs=inputs,
+                executor_name=job_runner,
+                runner=agentrun.docker_runner() if job_runner == "docker"
+                else agentrun.in_process)
+            found = measure.cell_run(db, scratch, project_id, flow_workers.build(setup))
+            found["project"] = name
+            found["results"] = measure.cell_summary(db, scratch, project_id,
+                                                    inputs.body["targets"])
+            model = workspace / agentrun.MODEL_DIR / "model.py"
+            found["model_sha256"] = sha256_file(model) if model.is_file() else None
+            results.append(found)
+            click.echo(f"repeat {number}: {found['ended']}; gates approved by the script "
+                       f"{found['gates_approved_by_script']}; rounds of code "
+                       f"{found['rounds_of_code']}")
+            for cell in found["results"]["cells"]:
+                click.echo(f"    {cell['model']:11s} {cell['metric']:4s} {cell['mean']:.4f} "
+                           f"(n={cell['runs']}, {cell['lowest']:.4f} to {cell['highest']:.4f}) "
+                           f"published {cell['published']}  within={cell['within']}")
+            click.echo(f"    leak checks passed: {found['results']['leak_passed']}; refused "
+                       f"tool calls: {[(r['rule'], r['n']) for r in found['refused_tool_calls']]}")
+    finally:
+        db.close()
+    whole = {"run_ref": run, "repeats": repeats, "data_kind": data_kind, "results": results,
+             "reached_done": sum(1 for found in results if found["reached_done"])}
+    path = measure.save(whole, scratch, "cell")
+    click.echo(f"reached the end: {whole['reached_done']} of {repeats}")
+    click.echo(f"saved: {path}")
 
 
 @main.group("flow")

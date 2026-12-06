@@ -290,6 +290,52 @@ class WholeCell(unittest.TestCase):
         self.assertEqual(self.step().after.phase, "done")
         self.assertEqual(audit.verify(self.db), (True, None))
 
+    def test_a_model_that_fails_when_run_goes_back_to_the_programmer_with_what_the_job_said(self):
+        broken = REPEAT.replace('return {"epochs": 0,', 'raise RuntimeError("gradient check '
+                                'failed: 1.0e-06")\n        return {"epochs": 0,')
+        written = []
+
+        def session(db, contract, inputs, **options):
+            written.append(inputs)
+            folder = self.workspace / agentrun.MODEL_DIR
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "model.py").write_text(broken if len(written) == 1 else REPEAT,
+                                             encoding="utf-8")
+            return SimpleNamespace(status="ok", session_id=f"ses_{len(written)}")
+
+        self.session = session
+        self.workers = build(Setup(
+            db=self.db, home=self.home, project="cell-agents", project_id=self.project,
+            workspace=self.workspace, control=self.control, request="x", branch="exp/cell",
+            providers=[self.provider], run_ref="run_test", session=session,
+            inputs=self.inputs, runner=agentrun.in_process, executor_name="in-process"))
+        self.script.append(spec_json(protocol_sha256=self.inputs.protocol_sha256))
+        self.step()
+        self.approve()                                                   # gate 1
+        self.step()                                                      # program (broken)
+        self.script.append(review_json())
+        self.step()
+        self.approve()                                                   # gate 2
+        self.step()
+        self.approve()                                                   # gate 3
+        failed = self.step()
+        self.assertEqual((failed.did, failed.note), ("execute", None))   # not a stall
+        self.assertEqual((failed.after.phase, failed.after.next), ("code", flow.PROGRAMMER))
+        fixed = self.step()
+        self.assertEqual((fixed.did, fixed.after.next), ("program", flow.REVIEWER))
+        self.assertIn("gradient check failed", written[1]["findings"])
+        self.assertNotIn("findings", written[0])
+        self.script.append(review_json())
+        self.assertEqual(self.step().after.next, flow.OWNER)             # gate 2 again
+        self.approve()
+        self.step()
+        self.approve()                                                   # gate 3 again
+        ran = self.step()
+        self.assertEqual((ran.did, ran.note, ran.after.phase), ("execute", None, "conclusions"))
+        states = [row["state"] for row in self.db.query(
+            "SELECT state FROM approval WHERE gate = 3 ORDER BY created_at, id")]
+        self.assertEqual(states, ["failed", "completed"])
+
     def test_a_model_that_breaks_in_the_job_ends_the_execution_as_failed_for_the_owner(self):
         self.script.append(spec_json(protocol_sha256=self.inputs.protocol_sha256))
         self.step()

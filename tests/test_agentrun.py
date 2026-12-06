@@ -180,9 +180,11 @@ class Refusing(WithExecution):
         with self.assertRaises(agentrun.AgentRunError) as caught:
             self.execute(approval_id)
         self.assertIn("shape", str(caught.exception))
+        self.assertIsInstance(caught.exception, agentrun.ModelFailed)   # the model's own fault
         approval = approvals.get(self.db, approval_id)
         self.assertEqual(approval["state"], "failed")
         self.assertIn("shape", approval["state_reason"])
+        self.assertTrue(approval["state_reason"].startswith("ModelFailed:"))
         self.assertEqual(self.db.query("SELECT id FROM run"), [])
 
     def test_an_interrupted_execution_is_closed_as_failed_and_not_left_running(self):
@@ -198,8 +200,9 @@ class Refusing(WithExecution):
 
     def test_the_owner_can_ask_again_for_an_execution_that_did_not_complete(self):
         first = self.approved()
-        with self.assertRaises(agentrun.AgentRunError):
+        with self.assertRaises(agentrun.AgentRunError) as caught:
             self.execute(first, lambda code, data, out: False)
+        self.assertNotIsInstance(caught.exception, agentrun.ModelFailed)  # the job never ran
         again = agentrun.retry_execution(self.db, self.project, by=HUMAN, reason="try again")
         self.assertNotEqual(again, first)
         new = approvals.get(self.db, again)

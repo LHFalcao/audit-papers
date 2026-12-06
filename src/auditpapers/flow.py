@@ -20,8 +20,10 @@ it read (`code:<sha256>`). A review is read from its file after checking the fil
 
 The owner sees a code proposal only once a review of that exact code has passed: until
 then the next move is the reviewer's, or the programmer's again when the review failed.
-The number of code proposals for one plan is the number of rounds; at the cap the
-position is blocked and belongs to the owner.
+A model that fails when it is run (its own error, a broken interface) also goes back to
+the programmer, with the failure as the finding; an execution that could not run for
+another reason stays with the owner. The number of code proposals for one plan is the
+number of rounds; at the cap the position is blocked and belongs to the owner.
 
 STATUS: tested against a database with scripted records. Not yet used by a graph.
 """
@@ -38,6 +40,7 @@ from .hashing import sha256_file, sha256_json
 from .provenance import Provenance
 
 MAX_ROUNDS = 3
+MODEL_FAILED = "ModelFailed:"       # how agentrun.execute starts the reason of such a failure
 OWNER, CODE, RUN = "human:owner", "code", "run"
 PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
 _PASSED = ("approved", "executing", "completed")
@@ -162,6 +165,18 @@ def position(db: Database, project_id: str, home: Path) -> Position:
     if run["state"] == "executing":
         return Position("execution", RUN, "The execution is running.", ids)
     if run["state"] in _CLOSED:
+        reason = (run.get("state_reason") or "")
+        if run["state"] == "failed" and reason.startswith(MODEL_FAILED):
+            # The model itself failed in the job: a defect of the code, back to its author.
+            # New code is a new proposal, so it is reviewed and gated again.
+            if rounds >= MAX_ROUNDS:
+                return Position("execution", OWNER,
+                                f"The model failed in the job on round {rounds}.", ids,
+                                blocked=f"the cap of {MAX_ROUNDS} code proposals for this plan "
+                                        f"was reached and the model still fails when run")
+            return Position("code", PROGRAMMER,
+                            f"The model of round {rounds} failed when run; the programmer "
+                            f"fixes it.", ids)
         return Position("execution", OWNER, f"The execution was {run['state']}{_why(run)}.", ids,
                         blocked="an execution that ended without completing is the owner's "
                                 "to look at before anything is run again")

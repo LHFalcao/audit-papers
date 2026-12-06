@@ -81,6 +81,15 @@ class AgentRunError(RuntimeError):
     """The execution cannot start or cannot be trusted as configured."""
 
 
+class ModelFailed(AgentRunError):
+    """The agent's model failed inside the job: its own error, or a broken interface.
+
+    This is a defect of the code that was written, so the flow sends it back to the
+    programmer as a finding. A job that could not run at all (no container, a time
+    limit) is not this.
+    """
+
+
 @dataclass(frozen=True)
 class Inputs:
     """The cell to run, read by code from the protocol and the stored data."""
@@ -196,14 +205,20 @@ def _build_job(job_dir: Path, workspace: Path, inputs: Inputs) -> tuple[Path, Pa
 
 
 def _job_error(out: Path) -> str:
+    return str(_job_failure(out))
+
+
+def _job_failure(out: Path) -> AgentRunError:
+    """What a failed job says about itself, as the error to raise."""
     path = out / agentjob.ERROR_FILE
     if not path.is_file():
-        return "the job ended without predictions and without saying why"
+        return AgentRunError("the job ended without predictions and without saying why")
     try:
         found = json.loads(path.read_text(encoding="utf-8"))
-        return f"{found['error']} at {found['where']}: {found['message']}"[:400]
+        text = f"{found['error']} at {found['where']}: {found['message']}"[:400]
     except (ValueError, KeyError):
-        return "the job ended with an error file that cannot be read"
+        return AgentRunError("the job ended with an error file that cannot be read")
+    return AgentRunError(text) if found["where"] == "container" else ModelFailed(text)
 
 
 def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
@@ -243,7 +258,7 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
     if not (code_dir / agentjob.MODEL_FILE).is_file():
         raise AgentRunError(f"the working copy has no {MODEL_DIR}/{agentjob.MODEL_FILE}")
     if not runner(code_dir, data_dir, out_dir):
-        raise AgentRunError(_job_error(out_dir))
+        raise _job_failure(out_dir)
     info = json.loads((out_dir / agentjob.INFO_FILE).read_text(encoding="utf-8"))
 
     def prepare_fn(array: np.ndarray):
