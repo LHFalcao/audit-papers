@@ -54,8 +54,9 @@ class Setup:
     control: Path                         # where session files go, outside the working copy
     request: str                          # what the experiment is asked to do
     branch: str
-    providers: list[StructuredProvider]   # for the planner and the reviewer
+    providers: list[StructuredProvider]   # for the planner, and for the reviewer by default
     run_ref: str
+    reviewer_providers: list[StructuredProvider] | None = None
     session: Callable = roles.run_session # replaced by a stand-in in tests
     registry: Registry = field(default_factory=register)
 
@@ -140,7 +141,8 @@ def _review(setup: Setup, position: Position) -> None:
     for name in names:
         text = (Path(setup.workspace) / name).read_text(encoding="utf-8", errors="replace")
         try:
-            found = reviewer.review(specification, text, ctx=ctx, providers=setup.providers)
+            found = reviewer.review(specification, text, ctx=ctx,
+                                    providers=setup.reviewer_providers or setup.providers)
         except roles.ContractViolation as error:
             raise WorkerFailed(f"{name} could not be given to the reviewer: {error}") from error
         if found["model_error"]:

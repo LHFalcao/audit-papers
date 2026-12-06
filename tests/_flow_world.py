@@ -13,10 +13,13 @@ _n = itertools.count(1)
 
 
 class FlowWorld:
-    def __init__(self):
-        self.db, self.project, self.other = world()
+    def __init__(self, db=None, project=None, home=None):
         self._tmp = temp_home()
-        self.home = Path(self._tmp.name)
+        if db is None:
+            self.db, self.project, self.other = world()
+        else:
+            self.db, self.project, self.other = db, project, None
+        self.home = Path(home or self._tmp.name)
         self.calls = []                       # names of the workers called, in order
         self.verdicts = []                    # scripted review verdicts; default "pass"
         self.idle = set()                     # workers that return without doing anything

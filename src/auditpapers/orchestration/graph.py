@@ -37,6 +37,7 @@ for this file need the library and are skipped where it is not installed.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TypedDict
 
@@ -124,10 +125,19 @@ def resume(graph, thread_id: str) -> dict | None:
     return _paused(graph.invoke(Command(resume=True), _config(thread_id)))
 
 
+@contextmanager
 def sqlite_checkpointer(home: Path):
-    """A durable checkpointer in the evidence home. Holds positions, never evidence."""
+    """A durable checkpointer in the evidence home. Holds positions, never evidence.
+
+    A context manager: the file is closed on the way out (an open SQLite file cannot be
+    moved or removed on Windows).
+    """
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     path = Path(home) / "flow-checkpoints.sqlite"
     path.parent.mkdir(parents=True, exist_ok=True)
-    return SqliteSaver(sqlite3.connect(str(path), check_same_thread=False))
+    connection = sqlite3.connect(str(path), check_same_thread=False)
+    try:
+        yield SqliteSaver(connection)
+    finally:
+        connection.close()

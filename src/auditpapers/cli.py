@@ -16,6 +16,7 @@ from . import (
     audit,
     charter,
     conclusions,
+    flow,
     invalidation,
     ledger,
     lessons,
@@ -1164,6 +1165,93 @@ def session_try_network() -> None:
     if not found["as_expected"]:
         raise click.ClickException("the network did not behave as designed")
     click.echo("as expected: out only through the proxy, and only to what it allows")
+
+
+@main.group("flow")
+def flow_group() -> None:
+    """The flow of an experiment: where it stands, and running it up to the owner's move."""
+
+
+def _show_position(found: dict) -> None:
+    click.echo(f"phase:   {found['phase']}")
+    click.echo(f"next:    {found['next']}")
+    if found.get("what"):
+        click.echo(f"what:    {found['what']}")
+    for name, value in (found.get("ids") or {}).items():
+        click.echo(f"    {name:12s} {value}")
+    if found.get("blocked"):
+        click.echo(f"blocked: {found['blocked']}")
+    if found.get("note"):
+        click.echo(f"stopped: {found['note']}")
+
+
+@flow_group.command("status")
+@click.option("--project", required=True, help="Project name.")
+def flow_status(project: str) -> None:
+    """Where the project's experiment stands, read from the database alone.
+
+    Calls no model and needs no earlier session: this is what a session that starts cold
+    reads first.
+    """
+    db = _db()
+    try:
+        found = flow.position(db, _project(db, project), _home())
+    finally:
+        db.close()
+    _show_position(found.to_dict())
+
+
+@flow_group.command("run")
+@click.option("--project", required=True, help="Project name.")
+@click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
+              help="The working copy the programmer writes in (made with 'session workspace').")
+@click.option("--request", "request_text", required=True,
+              help="What the experiment is asked to do, in one or two sentences.")
+@click.option("--branch", default="exp/agents", show_default=True)
+@click.option("--reviewer", "reviewer_cli", default="claude", show_default=True,
+              type=click.Choice(["claude", "codex"]), help="The CLI the reviewer runs on.")
+def flow_run(project: str, workspace: str, request_text: str, branch: str,
+             reviewer_cli: str) -> None:
+    """Run the flow until the next move is the owner's, then stop and say what waits.
+
+    Run it again after deciding: the decision is read from the database. Real agents are
+    called on the subscription logins. Nothing here approves anything.
+    """
+    try:
+        from .orchestration import graph as flow_graph
+        from .orchestration import workers as flow_workers
+    except ImportError as error:
+        raise click.ClickException(
+            "the orchestration extra is not installed: uv sync --extra orchestration") from error
+    db = _db()
+    home = _home().resolve()
+    try:
+        project_id = _project(db, project)
+        if flow.position(db, project_id, home).phase == "done":
+            click.echo("The flow of this project is done.")
+            return
+        setup = flow_workers.Setup(
+            db=db, home=home, project=project, project_id=project_id,
+            workspace=Path(workspace).resolve(), control=home / "control",
+            request=request_text, branch=branch, providers=[ClaudeCodeProvider()],
+            reviewer_providers=[CodexProvider()] if reviewer_cli == "codex" else None,
+            run_ref=new_id("run"))
+        thread = f"flow-{project_id}"
+        with flow_graph.sqlite_checkpointer(home) as checkpointer:
+            graph = flow_graph.build(db, home, flow_workers.build(setup),
+                                     checkpointer=checkpointer)
+            if graph.get_state({"configurable": {"thread_id": thread}}).values:
+                paused = flow_graph.resume(graph, thread)
+            else:
+                paused = flow_graph.start(graph, project_id, thread)
+    finally:
+        db.close()
+    if paused is None:
+        click.echo("The flow of this project is done.")
+        return
+    _show_position(paused)
+    if paused.get("note"):
+        raise click.ClickException("the flow stopped without reaching a gate")
 
 
 if __name__ == "__main__":
