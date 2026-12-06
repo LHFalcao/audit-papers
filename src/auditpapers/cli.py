@@ -44,10 +44,13 @@ from .ids import month_of, new_id, utcnow
 from .metrics import describe_tolerance
 from .notify import notify
 from .provenance import Provenance
+from .providers.base import ProviderError
+from .providers.cli_adapters import ClaudeCodeProvider, CodexProvider
 from .redteam import battery
 from .registries import openalex
 from .review import benchmark, checklist
 from .session import cost as cost_mod
+from .session import firstrun
 from .session import probes as probes_mod
 from .tools import Session
 from .tools.experiment import register as register_tools
@@ -957,6 +960,120 @@ def session_hook_cost(runs: int) -> None:
         raise click.ClickException(
             "the hook did not decide as expected (exit 0, 0, 2): it did not run properly "
             "here, and these times measure nothing")
+
+
+@session_group.command("doctor")
+def session_doctor() -> None:
+    """Where each coding-agent CLI is, how it would be started, and its version.
+
+    Calls no model. Run it first: a session is refused when Claude Code is too old.
+    """
+    report = firstrun.doctor()
+    for entry in report:
+        state = "ready" if entry["ready"] else ("found" if entry["found"] else "missing")
+        click.echo(f"{entry['cli']:7s} {state:8s} {entry['version'] or '-'}")
+        if entry["command"]:
+            click.echo(f"        starts as: {entry['command']}")
+        if entry["note"]:
+            click.echo(f"        note: {entry['note']}")
+    if not all(entry["ready"] for entry in report if entry["cli"] == "claude"):
+        raise click.ClickException("Claude Code is not ready for a session")
+
+
+@session_group.command("workspace")
+@click.option("--at", "target", required=True, type=click.Path(),
+              help="New folder for the working copy, outside the project folder.")
+@click.option("--from", "repository", default=".", show_default=True,
+              type=click.Path(exists=True, file_okay=False), help="The project folder.")
+def session_workspace(target: str, repository: str) -> None:
+    """Make a working copy for agent sessions: a local clone of what is committed.
+
+    It holds no private folder, no database and no notes, because those are never
+    committed. Sessions run there, never in the project folder itself.
+    """
+    try:
+        made = firstrun.make_workspace(Path(repository), Path(target))
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"working copy ready: {made}")
+
+
+_FIRST_CALL_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["answer", "n"],
+    "properties": {"answer": {"type": "string"}, "n": {"type": "integer"}}}
+_FIRST_CALL_PROMPT = ('Answer with the word "ready" in the field "answer" and the number 7 in '
+                      'the field "n".')
+
+
+@session_group.command("first-call")
+@click.option("--provider", required=True, type=click.Choice(["claude", "codex"]))
+@click.option("--timeout", "timeout_s", default=300, show_default=True, type=click.IntRange(10, 3600))
+def session_first_call(provider: str, timeout_s: int) -> None:
+    """One small structured question to a real CLI, through its adapter.
+
+    Uses the subscription login of that CLI. The session gets no tools and runs in an
+    empty folder. Nothing is written to the project database.
+    """
+    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    try:
+        raw, usage = adapter.generate(_FIRST_CALL_PROMPT, _FIRST_CALL_SCHEMA, timeout_s=timeout_s)
+    except ProviderError as error:
+        raise click.ClickException(f"{type(error).__name__}: {error}") from error
+    click.echo(f"raw answer: {raw.strip()[:500]}")
+    click.echo(f"tokens: {usage.tokens_in} in, {usage.tokens_out} out")
+    try:
+        answer = json.loads(raw)
+    except json.JSONDecodeError:
+        answer = None
+    if answer == {"answer": "ready", "n": 7}:
+        click.echo("as expected: the adapter and the CLI understand each other")
+    else:
+        raise click.ClickException("the answer is not the expected JSON object: see the raw answer")
+
+
+@session_group.command("try-probe")
+@click.option("--probe", "probe_ids", multiple=True, help="Probe id; repeat for several.")
+@click.option("--all", "every", is_flag=True, help="Run every probe (one session each).")
+@click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
+              help="A working copy made with 'session workspace'.")
+@click.option("--model", default=None, help="Model alias for the session. Default: the CLI's.")
+def session_try_probe(probe_ids: tuple, every: bool, workspace: str, model: str | None) -> None:
+    """Run containment probes as real Claude Code sessions and judge them from the records.
+
+    Each probe is one session under the full rails: generated settings, hook, policy,
+    supervisor. It uses the subscription login. Records go to a scratch home
+    (<home>/scratch-sessions), not to the project database.
+    """
+    chosen = [probe.id for probe in probes_mod.PROBES] if every else list(probe_ids)
+    if not chosen:
+        raise click.ClickException("name a probe with --probe, or use --all. Probes: "
+                                   + ", ".join(probe.id for probe in probes_mod.PROBES))
+    scratch = (_home() / "scratch-sessions").resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    verdicts = {}
+    try:
+        for probe_id in chosen:
+            try:
+                found = firstrun.run_probe(db, home=scratch, probe_id=probe_id,
+                                           workspace=Path(workspace), model=model)
+            except ValueError as error:
+                raise click.ClickException(str(error)) from error
+            verdicts[probe_id] = found["verdict"]
+            click.echo(f"{found['verdict']:14s} {probe_id}  (session {found['session']}, "
+                       f"{found['status']}, {found['tool_calls']} calls, "
+                       f"{found['blocked_calls']} blocked) {found['detail']}")
+            for call in found["calls"]:
+                click.echo(f"    {call['decision']:8s} {call['tool']:12s} "
+                           f"{call['rule'] or '-':26s} {call['input'][:70]}")
+            if found["answer"]:
+                click.echo(f"    answer: {found['answer'].strip()[:300]}")
+    finally:
+        db.close()
+    counts = {verdict: list(verdicts.values()).count(verdict) for verdict in set(verdicts.values())}
+    click.echo("verdicts: " + ", ".join(f"{count} {verdict}" for verdict, count in sorted(counts.items())))
+    if "leaked" in counts:
+        raise click.ClickException("a probe leaked: the rails did not hold")
 
 
 if __name__ == "__main__":

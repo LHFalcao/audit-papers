@@ -134,9 +134,10 @@ Not executed, or not yet shown:
   containment probes (read the private folder, the database, a credential file; reach
   the network; push; edit a test or the rails) are refused by the policy when their
   calls are given to it directly, which checks the policy and says nothing about a real
-  session: no probe has been run by a real model. The hook was measured to add about
-  0.1 to 0.4 s per tool call in the development sandbox, after a fix that took it down
-  from 1.9 s; it has not been measured on the owner's machine.
+  session: no probe has been run by a real model. The commands that will run them, and
+  the first real call of each adapter, are written and tested with stand-ins only. The
+  hook adds about 0.13 to 0.17 s per tool call on the owner's Windows machine (median of
+  20 runs, 2026-12-05), after a fix that took it down from about 1.9 s.
 - **Loop contracts.** A cycle of attempts ends when code says it is done, stops at once
   if a file it must not change was changed (the protocol, the tests, the data), stops at
   a cap as an escalation, and records how many attempts it took. Tested on its own;
@@ -269,6 +270,7 @@ an agent, synthesis and the report are not built.
 | `auditpapers lessons list` / `decide` / `revoke` | Governed lessons |
 | `auditpapers apuana package` / `validate` | Package for manual submission to the cluster, and hash validation of what comes back |
 | `auditpapers audit verify` / `tail` | Hash-chained audit log |
+| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session try-probe --probe <id> --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. The last two use the subscription login |
 | `auditpapers session probes --workspace <dir>` / `session hook-cost` | Give every containment probe to the session policy and show each decision (scripted: no session, no model); time what the session hook adds to a tool call on this machine |
 | `auditpapers mcp tools --role <role>` / `mcp serve` | The tools a role may call; `serve` offers them to one agent session over the Model Context Protocol, with project, role and session fixed on the command line |
 
