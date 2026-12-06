@@ -111,6 +111,31 @@ class Graph(unittest.TestCase):
         self.assertIn("cap", paused["blocked"])
         self.assertEqual(self.world.calls.count("program"), flow.MAX_ROUNDS)
 
+    def test_a_run_that_died_inside_a_step_goes_on_from_the_database(self):
+        from dataclasses import replace
+
+        workers = self.world.workers()
+        died = []
+
+        def dying_plan(position):
+            if not died:
+                died.append(1)
+                raise KeyboardInterrupt
+            workers.plan(position)
+
+        graph = self.module.build(self.world.db, self.world.home,
+                                  replace(workers, plan=dying_plan), checkpointer=self.saver)
+        with self.assertRaises(KeyboardInterrupt):
+            self.module.go(graph, self.world.project, "t1")
+        paused = self.module.go(graph, self.world.project, "t1")       # no interrupt to resume
+        self.assertEqual((paused["phase"], paused["next"]), ("plan", flow.OWNER))
+        self.assertEqual(self.world.calls, ["plan"])
+        again = self.module.go(graph, self.world.project, "t1")        # now there is one
+        self.assertEqual((again["phase"], again["next"]), ("plan", flow.OWNER))
+        self.world.owner_approves()
+        paused = self.module.go(graph, self.world.project, "t1")
+        self.assertEqual((paused["phase"], paused["next"]), ("code", flow.OWNER))
+
     def test_a_limit_of_steps_stops_a_flow_that_keeps_working(self):
         graph = self.build(max_steps=2)
         self.module.start(graph, self.world.project, "t1")

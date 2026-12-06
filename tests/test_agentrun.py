@@ -147,6 +147,47 @@ class Refusing(WithExecution):
         self.assertIn("shape", approval["state_reason"])
         self.assertEqual(self.db.query("SELECT id FROM run"), [])
 
+    def test_an_interrupted_execution_is_closed_as_failed_and_not_left_running(self):
+        def interrupted(code_dir, data_dir, out_dir):
+            raise KeyboardInterrupt
+
+        approval_id = self.approved()
+        with self.assertRaises(KeyboardInterrupt):
+            self.execute(approval_id, interrupted)
+        approval = approvals.get(self.db, approval_id)
+        self.assertEqual(approval["state"], "failed")
+        self.assertIn("interrupted", approval["state_reason"])
+
+    def test_the_owner_can_ask_again_for_an_execution_that_did_not_complete(self):
+        first = self.approved()
+        with self.assertRaises(agentrun.AgentRunError):
+            self.execute(first, lambda code, data, out: False)
+        again = agentrun.retry_execution(self.db, self.project, by=HUMAN, reason="try again")
+        self.assertNotEqual(again, first)
+        new = approvals.get(self.db, again)
+        old = approvals.get(self.db, first)
+        self.assertEqual((new["state"], new["requested_by"], new["source"], new["bundle"]),
+                         ("waiting", "tool:flow", old["source"], old["bundle"]))
+        approvals.decide(self.db, again, verdict="approved", prov=HUMAN, review_seconds=5,
+                         rationale="ok")
+        self.execute(again)
+        self.assertEqual(self.state(again), "completed")
+        with self.assertRaises(agentrun.AgentRunError):          # nothing left to retry
+            agentrun.retry_execution(self.db, self.project, by=HUMAN, reason="again")
+
+    def test_an_execution_marked_as_running_is_closed_only_on_the_owner_s_word(self):
+        approval_id = self.approved()
+        approvals.transition(self.db, approval_id, "executing",
+                             Provenance("tool:agentrun", "x", run_ref="r"))
+        with self.assertRaises(agentrun.AgentRunError):
+            agentrun.retry_execution(self.db, self.project, by=HUMAN, reason="it died")
+        self.assertEqual(self.state(approval_id), "executing")
+        again = agentrun.retry_execution(self.db, self.project, by=HUMAN, reason="it died",
+                                         not_running=True)
+        old = approvals.get(self.db, approval_id)
+        self.assertEqual((old["state"], self.state(again)), ("failed", "waiting"))
+        self.assertIn("closed by the owner", old["state_reason"])
+
     def test_predictions_the_job_did_not_check_are_checked_again_outside(self):
         import numpy as np
 

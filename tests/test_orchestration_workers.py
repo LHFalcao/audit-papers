@@ -94,6 +94,8 @@ class Planning(WithWorkers):
         approval = approvals.get(self.db, step.after.ids["plan"])
         self.assertEqual((approval["gate"], approval["requested_by"]), (1, "agent:planner"))
         self.assertIn("reproduce the cell", self.provider.calls[0])
+        self.assertIn("CONTEXT protocol", self.provider.calls[0])       # in full, not a summary
+        self.assertIn(PROTOCOL_SHA, self.provider.calls[0])
         tools = self.db.query("SELECT tool, role, decision FROM tool_call WHERE phase = 'decision'")
         self.assertEqual([(row["tool"], row["role"], row["decision"]) for row in tools],
                          [("plan_propose", "agent:planner", "allowed")])

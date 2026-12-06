@@ -91,9 +91,19 @@ def _specification(setup: Setup, plan_id: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _protocol_text(setup: Setup) -> str:
+    """The registered protocol in full, as the planner is given it."""
+    row = setup.db.one("SELECT sha256, signed, body_json FROM protocol WHERE project_id = ? "
+                       "ORDER BY created_at DESC, id DESC LIMIT 1", (setup.project_id,))
+    if row is None:
+        raise WorkerFailed("the project has no registered protocol")
+    return json.dumps({"protocol_sha256": row["sha256"], "signed": bool(row["signed"]),
+                       "protocol": json.loads(row["body_json"])}, indent=2, sort_keys=True)
+
+
 def _plan(setup: Setup, position: Position) -> None:
     context = memory.agent_context(setup.db, setup.project_id, PLANNER)
-    inputs = {"request": setup.request.strip(),
+    inputs = {"request": setup.request.strip(), "protocol": _protocol_text(setup),
               "memory": {part["kind"] + str(number): part["text"]
                          for number, part in enumerate(context["parts"])}}
     previous = position.ids.get("plan")

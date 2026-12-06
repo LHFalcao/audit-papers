@@ -16,6 +16,8 @@ inputs:
       optional: true
       many: true
   reference:
+    - name: protocol
+      what: The registered protocol in full, with its hash. Model, training, seeds and targets are in it.
     - name: memory
       what: The protocol summary and the accepted lessons that apply to this role.
       many: true
@@ -24,8 +26,9 @@ do_not_load:
   - the reviewer's findings on other experiments
   - the code of the experiment
 process:
-  - Read the protocol in the context. Its split, lookback, horizon, normalization and metrics are fixed.
-  - Write an experiment specification for the request that follows the protocol on every one of those points.
+  - Read the protocol in the context. Its split, lookback, horizon, normalization, metrics, model settings, training settings and seeds are fixed.
+  - Write an experiment specification for the request that follows the protocol on every one of those points. Take a value from the protocol when it has one; do not propose your own in its place.
+  - "The steps are about the model: its architecture and how it is trained. Loading the data, the split, the scaling, the windows, the metrics and the records are done by the project's fixed harness and are not steps of the plan."
   - Copy the protocol hash into protocol_sha256 exactly as given.
   - Put anything the request asks that the protocol does not cover into 'deviations'. Do not fold it into the plan.
   - Estimate the cost in US dollars. Use 0 for work that runs on CPU locally.
@@ -33,6 +36,7 @@ process:
 rules:
   - The protocol wins over the request. A request that contradicts it is a deviation to report, not a change to make.
   - Do not state or guess any result. A plan has no numbers that only a run can produce.
+  - A deviation is something the request asks for or the model needs that the protocol truly does not settle. Something the protocol settles is not a deviation.
 output:
   contract: experiment_spec
   what: One experiment specification.

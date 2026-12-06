@@ -164,8 +164,27 @@ def _paused(result: dict) -> dict | None:
 
 
 def start(graph, project_id: str, thread_id: str) -> dict | None:
-    """Run a new thread until the owner's move or the end."""
-    return _paused(graph.invoke({"project_id": project_id, "steps": 0}, _config(thread_id)))
+    """Run from the entry point until the owner's move or the end.
+
+    On a thread that already has a state this starts again from `look`: the position is
+    read from the database, so nothing is lost and nothing is done twice.
+    """
+    fresh = {"project_id": project_id, "steps": 0, "stalls": 0, "note": None, "decision": None}
+    return _paused(graph.invoke(fresh, _config(thread_id)))
+
+
+def go(graph, project_id: str, thread_id: str) -> dict | None:
+    """Go on with a thread, whatever state it was left in.
+
+    A thread that stopped at an interrupt is resumed. A thread that has no state, or whose
+    run died inside a step (an interruption, a crash), is started again from the entry
+    point: it has no interrupt to resume.
+    """
+    snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
+    waiting = any(getattr(task, "interrupts", ()) for task in getattr(snapshot, "tasks", ()))
+    if snapshot.values and waiting:
+        return resume(graph, thread_id)
+    return start(graph, project_id, thread_id)
 
 
 def resume(graph, thread_id: str) -> dict | None:

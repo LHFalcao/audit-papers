@@ -216,8 +216,11 @@ def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
     try:
         summary = _run_and_record(db, home, project_id, approval, workspace, inputs, runner,
                                   executor_name, job_dir, prov)
-    except Exception as error:
-        reason = f"{type(error).__name__}: {error}"[:400]
+    except BaseException as error:
+        # Also an interruption (Ctrl+C, a closed window): an approval left in "executing"
+        # would look like a run that is still going, for ever.
+        reason = f"{type(error).__name__}: {error}"[:400] if str(error) \
+            else f"interrupted ({type(error).__name__})"
         approvals.transition(db, approval_id, "failed", prov, reason)
         audit.append(db, actor=ACTOR, action="agentrun:failed", subject_type="approval",
                      subject_id=approval_id, project_id=project_id, details={"reason": reason})
@@ -352,6 +355,36 @@ def _record_seed(db, home, project_id, run_id, seed, config, out_dir, info, inpu
     return {"run_id": run_id, "seed": seed, "predictions_sha256": table_sha,
             "metrics": {name: item["value"] for name, item in computed.items()},
             "training": training}
+
+
+def retry_execution(db: Database, project_id: str, *, by: Provenance, reason: str,
+                    not_running: bool = False) -> str:
+    """Ask for gate 3 again after an execution that did not complete. Returns the new id.
+
+    For the owner's command only. An execution still marked "executing" is first closed as
+    failed, and only when the owner states that nothing is running (`not_running`): code
+    cannot tell a job that died from one that is slow.
+    """
+    last = db.one("SELECT * FROM approval WHERE project_id = ? AND gate = 3 "
+                  "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
+    if last is None:
+        raise AgentRunError("this project has no execution to retry")
+    if last["state"] == "executing":
+        if not not_running:
+            raise AgentRunError("the execution is marked as running; say that it is not, if "
+                                "you know it is not")
+        approvals.transition(db, last["id"], "failed", by, f"closed by the owner: {reason}"[:400])
+    elif last["state"] not in ("failed", "cancelled"):
+        raise AgentRunError(f"the last execution is {last['state']}: there is nothing to retry")
+    tries = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 3 "
+                   "AND source = ?", (project_id, last["source"]))["n"]
+    return approvals.request(
+        db, project_id=project_id, gate=3, action=last["action"],
+        subject_type=last["subject_type"], subject_id=last["subject_id"],
+        bundle=json.loads(last["bundle_json"]), max_budget_usd=last["max_budget_usd"],
+        protocol_sha256=last["protocol_sha256"],
+        prov=Provenance("tool:flow", last["source"], run_ref=new_id("run")),
+        idempotency_key=f"retry:{last['id']}:{tries}")
 
 
 def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float = 2.0,

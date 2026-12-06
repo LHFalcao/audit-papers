@@ -1226,6 +1226,27 @@ def flow_init(project: str, protocol_dir: str, data_kind: str) -> None:
     click.echo(f"    dataset  {inputs.dataset_sha256[:16]}  {inputs.dataset_row['name']}")
 
 
+@flow_group.command("retry-execution")
+@click.option("--project", required=True, help="Project name.")
+@click.option("--reason", required=True, help="Why the execution is asked for again.")
+@click.option("--not-running", is_flag=True,
+              help="State that an execution marked as running is in fact not running.")
+def flow_retry_execution(project: str, reason: str, not_running: bool) -> None:
+    """Ask for gate 3 again after an execution that failed or was interrupted.
+
+    The new request waits for the owner like any other. Nothing is run by this command.
+    """
+    db = _db()
+    try:
+        approval_id = agentrun.retry_execution(db, _project(db, project), by=_human(),
+                                               reason=reason, not_running=not_running)
+    except (agentrun.AgentRunError, approvals.ApprovalError) as error:
+        raise click.ClickException(str(error)) from error
+    finally:
+        db.close()
+    click.echo(f"new execution request, waiting at gate 3: {approval_id}")
+
+
 @flow_group.command("try-job")
 @click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False))
 @click.option("--job", "job_runner", default="docker", show_default=True,
@@ -1319,10 +1340,7 @@ def flow_run(project: str, protocol_dir: str, data_kind: str, job_runner: str,
             graph = flow_graph.build(db, home, flow_workers.build(setup),
                                      checkpointer=checkpointer,
                                      conductor=ask_conductor if with_conductor else None)
-            if graph.get_state({"configurable": {"thread_id": thread}}).values:
-                paused = flow_graph.resume(graph, thread)
-            else:
-                paused = flow_graph.start(graph, project_id, thread)
+            paused = flow_graph.go(graph, project_id, thread)
     finally:
         db.close()
     if paused is None:

@@ -36,7 +36,11 @@ def plan(
     trusted = {part["kind"] + str(i): part["text"] for i, part in enumerate(context["parts"])}
     generation, hits = roles.run_structured(
         ctx, providers, roles.load("planner"),
-        {"request": request.strip(), "sources": untrusted or {}, "memory": trusted})
+        {"request": request.strip(), "sources": untrusted or {}, "memory": trusted,
+         "protocol": json.dumps({"protocol_sha256": protocol["sha256"],
+                                 "signed": bool(protocol["signed"]),
+                                 "protocol": json.loads(protocol["body_json"])},
+                                indent=2, sort_keys=True)})
     spec = generation.data
     # Deterministic check: the plan must point at the protocol that is actually registered.
     if spec["protocol_sha256"] != protocol["sha256"]:
