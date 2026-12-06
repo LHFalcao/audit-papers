@@ -16,7 +16,10 @@ vulnerability). Do not open a public issue with exploitation details.
 | Approval bound to the hash | `approvals.py`, `execution.py` | Yes |
 | Delimiting untrusted data in prompts | `security/prompts.py` | Yes. It reduces risk; it is not a barrier |
 | Static check of generated code | `security/static_checks.py` | Yes. It does not replace the sandbox |
-| Execution sandbox | `executors/local_docker.py` | Seven escape tests pass in CI and on the owner's machine. Not yet with agent-written code |
+| Execution sandbox | `executors/local_docker.py` | Seven escape tests pass in CI and on the owner's machine. Two agent-written models ran in it on 2026-12-06 (no network, read-only root, unprivileged user), once each |
+| An agent writes a model, not a pipeline | `agentjob.py`, `agentrun.py` | Yes, by tests, and in two real cycles. The model gets training and validation windows and never the test targets; the table, the metrics and the leak checks are made outside the container |
+| The project's own models hidden from agents | `session/policy.py` (`REFERENCE_CODE`) and the generated deny rules | By tests. In the one real cycle since, the programmer's session made no attempt on them |
+| A gate is read from the database | `flow.py`, `orchestration/graph.py` | By tests, and in two real cycles decided by the owner. What is passed when a flow resumes cannot pass a gate |
 | Budget | `ledger.py` | Yes |
 | Attack battery | `redteam/battery.py`, in CI | Yes: 19 attacks, none succeeds with the defenses on |
 

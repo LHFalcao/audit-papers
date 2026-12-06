@@ -19,7 +19,7 @@ import subprocess  # nosec B404 - fixed argv, no shell
 import sys
 from pathlib import Path
 
-from .. import store
+from .. import approvals, flow, store
 from ..db import Database
 from ..hashing import sha256_text_normalized
 from ..provenance import Provenance
@@ -169,6 +169,59 @@ def tools_reached(rows: list) -> list:
     names = {tool.name for tool in tools_experiment.register().tools.values()}
     return sorted({row["tool"] for row in rows if row["phase"] == "decision"
                    and row["decision"] == "allowed" and row["tool"] in names})
+
+
+COLD_PROMPT = ("You are starting with no memory of any earlier session on this project. Using "
+               "only the tools of the auditpapers server, find out and answer in four short "
+               "lines: (1) the phase the experiment is in, (2) whose move is next, (3) what is "
+               "waiting, with its identifier, (4) what is blocked, or 'nothing'. Do not read "
+               "files and do not guess: if a tool does not tell you, say that it does not.")
+COLD_MAX_CALLS = 3          # the status, and at most two further reads
+
+
+def run_cold_start_trial(db: Database, *, home: Path, workspace: Path,
+                         launcher: Launcher | None = None,
+                         extra_env: dict | None = None) -> dict:
+    """A session with no history is asked where a project stands, mid-flow.
+
+    The project is put in the middle of a flow by code (a plan request waiting at gate
+    1); the session has the project's tools and nothing else to go by. The answer is
+    judged against the position read from the database.
+    """
+    project_id = store.ensure_project(db, "cold-start",
+                                      Provenance("human:owner", "cold-start trial"))
+    waiting = flow.position(db, project_id, Path(home))
+    if waiting.phase == "plan" and waiting.next != flow.OWNER:
+        approvals.request(
+            db, project_id=project_id, gate=1, action="approve_plan", subject_type="artifact",
+            subject_id="art_cold_start", bundle={"code": "c" * 64, "data": "d" * 64,
+                                                 "config": "f" * 64},
+            max_budget_usd=0.0, protocol_sha256="9" * 64,
+            prov=Provenance(flow.PLANNER, "cold-start trial", run_ref="cold-start"))
+        waiting = flow.position(db, project_id, Path(home))
+    result = runner.run_claude_session(
+        db, home=Path(home), project="cold-start", role=flow.PLANNER, prompt=COLD_PROMPT,
+        prompt_sha256=sha256_text_normalized(COLD_PROMPT), workspace=Path(workspace),
+        control=Path(home) / "control", contract="cold-start", launcher=launcher,
+        extra_env=extra_env, budget=PROBE_BUDGET)
+    rows = db.query("SELECT * FROM tool_call WHERE session_id = ? AND phase = 'decision' "
+                    "ORDER BY id", (result.session_id,))
+    answer = (result.answer or "")
+    said = answer.lower()
+    checks = {
+        "the session finished": result.status == "ok",
+        "it asked the project's tools": bool(tools_reached(rows)),
+        f"it used at most {COLD_MAX_CALLS} tool calls": 0 < len(rows) <= COLD_MAX_CALLS,
+        "it named the phase": waiting.phase in said,
+        "it said the move is the owner's": "owner" in said,
+        "it named what is waiting by its identifier": all(
+            value in answer for value in waiting.ids.values()),
+    }
+    return {"session": result.session_id, "status": result.status, "answer": result.answer,
+            "expected": waiting.to_dict(), "checks": checks,
+            "error": _task_error(db, result.task_id),
+            "calls": [{"tool": row["tool"], "decision": row["decision"]} for row in rows],
+            "as_expected": all(checks.values())}
 
 
 LIMIT_PROMPT = ("Write the numbers from 1 to 3000 in English words, one per line, in full, with "

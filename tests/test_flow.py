@@ -154,5 +154,26 @@ class Reviewing(WithProject):
         self.assertEqual(self.at(), ("execution", "human:owner", True))
 
 
+class Measuring(WithProject):
+    def test_measures_count_what_the_records_hold_and_nothing_else(self):
+        plan = self.ask(1, "session:s1", "agent:planner")
+        self.decide(plan)
+        for _ in range(2):
+            self.ask(2, f"plan:{plan}")
+        found = flow.measures(self.db, self.alpha, self.home)
+        self.assertEqual((found["position"]["phase"], found["rounds_of_code"]), ("review", 2))
+        self.assertEqual([(g["gate"], g["state"]) for g in found["gates"]],
+                         [(1, "approved"), (2, "waiting"), (2, "waiting")])
+        self.assertAlmostEqual(found["review_minutes"], 0.2)             # ten seconds
+        self.assertEqual((found["agent_calls"], found["tool_calls"], found["results"],
+                          found["reference"]), ([], [], [], None))
+
+    def test_a_review_that_was_never_timed_is_reported_as_absent_not_as_zero(self):
+        plan = self.ask(1, "session:s1", "agent:planner")
+        approvals.decide(self.db, plan, verdict="approved", prov=HUMAN, review_seconds=0,
+                         rationale="ok")
+        self.assertIsNone(flow.measures(self.db, self.alpha, self.home)["review_minutes"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,8 @@
 """Tools of the experimental side: reading the project, and arithmetic done by tested code.
 
-Six tools, none of which changes evidence:
+Seven tools, none of which changes evidence:
 
+  flow_status       the phase of the experiment, whose move it is and what is blocked
   project_status    where the project stands and what waits for the owner
   store_get         one row, by id, of a table the role may read
   store_list        rows of such a table, filtered by equality, at most 50
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import json
 
-from .. import answers, metrics, store
+from .. import answers, flow, metrics, store
 from ..hashing import sha256_file
 from ..provenance import PermissionDenied, check_read
 from ..stats.dm import diebold_mariano
@@ -70,6 +71,20 @@ def _project_status(session: Session, arguments: dict) -> dict:
         data={"runs": runs, "approvals": approvals,
               "waiting": [{"id": row["id"], "gate": row["gate"], "action": row["action"]}
                           for row in waiting]})
+
+
+def _flow_status(session: Session, arguments: dict) -> dict:
+    found = flow.position(session.db, session.project_id, session.home)
+    steps = []
+    if found.next.startswith("human:"):
+        steps.append("The next move is the owner's. Nothing an agent does replaces it.")
+    if found.blocked:
+        steps.append("The flow is blocked for the owner; do not look for a way around it.")
+    summary = f"Phase {found.phase}; next move: {found.next}. {found.what}"
+    if found.blocked:
+        summary += f" Blocked: {found.blocked}."
+    return answers.ok(summary, ids={"approval": sorted(found.ids.values())},
+                      next_steps=steps, data=found.to_dict())
 
 
 def _store_get(session: Session, arguments: dict) -> dict:
@@ -211,6 +226,12 @@ def _stats_dm(session: Session, arguments: dict) -> dict:
 
 def register(registry: Registry | None = None) -> Registry:
     registry = registry or Registry()
+    registry.add(Tool(
+        "flow_status",
+        "The phase of this project's experiment (plan, code, review, execution, conclusions, "
+        "done), whose move is next, what is waiting and what is blocked. Read from the "
+        "records: a session that starts with no memory of earlier ones calls this first.",
+        {"type": "object", "additionalProperties": False}, AUTHORS, _flow_status))
     registry.add(Tool(
         "project_status",
         "Where this project stands: runs by status, approval requests by state, and what is "

@@ -179,3 +179,54 @@ def position(db: Database, project_id: str, home: Path) -> Position:
 def _why(approval: dict) -> str:
     reason = (approval.get("state_reason") or "").strip()
     return f" ({reason[:120]})" if reason else ""
+
+
+def measures(db: Database, project_id: str, home: Path, reference: str | None = None) -> dict:
+    """What a cycle cost and gave, counted from the records: nothing here is estimated.
+
+    Agent calls and tokens per role, tool calls allowed and blocked, the gates with who
+    asked and how long the owner's review took as recorded, the rounds of write and
+    review, and the mean of each metric per model (beside a reference project's, when one
+    is named). A value the records do not hold is reported as absent, never as zero.
+    """
+    calls = db.query(
+        "SELECT role, COUNT(*) AS calls, SUM(mode = 'fresh') AS fresh, "
+        "SUM(status = 'ok') AS ok, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, "
+        "SUM(duration_ms) AS duration_ms FROM task WHERE project_id = ? GROUP BY role "
+        "ORDER BY role", (project_id,))
+    tools = db.query(
+        "SELECT decision, COALESCE(rule, '') AS rule, COUNT(*) AS n FROM tool_call "
+        "WHERE project_id = ? AND phase = 'decision' GROUP BY decision, rule "
+        "ORDER BY decision, rule", (project_id,))
+    gates = db.query(
+        "SELECT id, gate, state, requested_by, decided_by, review_seconds FROM approval "
+        "WHERE project_id = ? ORDER BY created_at, id", (project_id,))
+    plan = _latest(db, project_id, 1)
+    rounds = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 2 "
+                    "AND source = ?", (project_id, f"plan:{plan['id']}"))["n"] if plan else 0
+
+    def results(project: str) -> list[dict]:
+        return db.query(
+            "SELECT d.name AS model, m.name AS metric, COUNT(*) AS runs, AVG(m.value) AS mean, "
+            "MIN(m.value) AS lowest, MAX(m.value) AS highest FROM metric m "
+            "JOIN run r ON r.id = m.run_id JOIN model d ON d.id = r.model_id "
+            "JOIN project p ON p.id = r.project_id JOIN dataset s ON s.id = r.dataset_id "
+            "WHERE p.name = ? AND r.status = 'completed' AND s.kind = 'real' "
+            "GROUP BY d.name, m.name ORDER BY d.name, m.name", (project,))
+
+    name = db.one("SELECT name FROM project WHERE id = ?", (project_id,))["name"]
+    # A review time of zero means the timer was never started (`inbox show` was not
+    # used), not that the review took no time.
+    timed = [gate for gate in gates if gate["review_seconds"]]
+    return {
+        "position": position(db, project_id, home).to_dict(),
+        "agent_calls": calls,
+        "tool_calls": tools,
+        "gates": gates,
+        "review_minutes": round(sum(g["review_seconds"] for g in timed) / 60.0, 1)
+        if timed else None,
+        "rounds_of_code": rounds,
+        "results": results(name),
+        "reference": {"project": reference, "results": results(reference)} if reference
+        else None,
+    }

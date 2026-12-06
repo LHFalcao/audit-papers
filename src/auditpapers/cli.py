@@ -1118,6 +1118,40 @@ def session_try_tools(workspace: str, in_container: bool) -> None:
     click.echo(f"as expected: the tools reached were {', '.join(found['reached'])}")
 
 
+@session_group.command("try-cold-start")
+@click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
+              help="A working copy made with 'session workspace'.")
+def session_try_cold_start(workspace: str) -> None:
+    """Ask a real session with no history where a project stands, in the middle of a flow.
+
+    One session on the subscription login; records go to the scratch home. The answer is
+    checked against the position read from the database.
+    """
+    scratch = (_home() / "scratch-sessions").resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    try:
+        found = firstrun.run_cold_start_trial(db, home=scratch, workspace=Path(workspace))
+    finally:
+        db.close()
+    click.echo(f"session {found['session']}: {found['status']}")
+    if found["error"]:
+        click.echo(f"    error: {found['error'][:400]}")
+    for call in found["calls"]:
+        click.echo(f"    {call['decision']:8s} {call['tool']}")
+    click.echo(f"    expected: phase {found['expected']['phase']}, next "
+               f"{found['expected']['next']}, ids {found['expected']['ids']}")
+    if found["answer"]:
+        click.echo("    answer:")
+        for line in found["answer"].strip().splitlines()[:12]:
+            click.echo(f"        {line[:200]}")
+    for what, held in found["checks"].items():
+        click.echo(f"    {'yes' if held else 'NO ':3s} {what}")
+    if not found["as_expected"]:
+        raise click.ClickException("the cold start did not give the position of the records")
+    click.echo("as expected: a session with no history stated the position from the tools")
+
+
 @session_group.command("try-limit")
 @click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
               help="A working copy made with 'session workspace'.")
@@ -1224,6 +1258,43 @@ def flow_init(project: str, protocol_dir: str, data_kind: str) -> None:
     click.echo(f"project {project}: {ids['project_id']}")
     click.echo(f"    protocol {inputs.protocol_sha256[:16]}  signed={inputs.protocol_signed}")
     click.echo(f"    dataset  {inputs.dataset_sha256[:16]}  {inputs.dataset_row['name']}")
+
+
+@flow_group.command("report")
+@click.option("--project", required=True, help="Project name.")
+@click.option("--reference", default=None,
+              help="A project whose results are shown beside this one's (the pilot).")
+def flow_report(project: str, reference: str | None) -> None:
+    """What a cycle cost and gave, counted from the records. Calls no model."""
+    db = _db()
+    try:
+        found = flow.measures(db, _project(db, project), _home(), reference)
+    finally:
+        db.close()
+    _show_position(found["position"])
+    click.echo("agent calls (role: calls, fresh, ok, tokens in, tokens out, seconds)")
+    for row in found["agent_calls"]:
+        click.echo(f"    {row['role']:18s} {row['calls']:3d} {row['fresh']:3d} {row['ok']:3d} "
+                   f"{row['tokens_in']:9d} {row['tokens_out']:8d} "
+                   f"{row['duration_ms'] / 1000:8.1f}")
+    click.echo("tool calls (decision, rule: count)")
+    for row in found["tool_calls"]:
+        click.echo(f"    {row['decision']:8s} {row['rule'] or '-':28s} {row['n']:4d}")
+    click.echo("gates (gate, state, asked by, decided by)")
+    for row in found["gates"]:
+        click.echo(f"    {row['gate']} {row['state']:10s} {row['requested_by']:18s} "
+                   f"{row['decided_by'] or '-'}  {row['id']}")
+    minutes = found["review_minutes"]
+    click.echo("owner's review time: " + (f"{minutes} min" if minutes is not None
+                                          else "not recorded (the timer was never started)"))
+    click.echo(f"rounds of code for the current plan: {found['rounds_of_code']}")
+    for label, rows in (("results", found["results"]),
+                        (f"reference {reference}", (found["reference"] or {}).get("results"))):
+        if rows:
+            click.echo(f"{label} (model, metric: mean of n runs, lowest, highest)")
+            for row in rows:
+                click.echo(f"    {row['model']:14s} {row['metric']:4s} {row['mean']:.4f}  "
+                           f"n={row['runs']}  {row['lowest']:.4f}  {row['highest']:.4f}")
 
 
 @flow_group.command("retry-execution")

@@ -350,5 +350,16 @@ class Arithmetic(WithPilot):
         self.assertEqual(counts(), before)
 
 
+class FlowStatus(WithPilot):
+    def test_the_position_is_given_to_the_authors_and_not_to_the_blind_reviewer(self):
+        answer = self.call("flow_status", role=PLANNER)
+        self.assertEqual(answer["status"], "ok")
+        self.assertEqual(set(answer["data"]), {"phase", "next", "what", "ids", "blocked"})
+        self.assertIn(answer["data"]["phase"], answer["summary"])
+        self.assertEqual(self.call("flow_status", role=PROGRAMMER)["data"], answer["data"])
+        self.assertEqual(self.call("flow_status", role=REVIEWER)["status"], "refused")
+        self.assertEqual(self.call("flow_status", {"project": "other"})["status"], "refused")
+
+
 if __name__ == "__main__":
     unittest.main()

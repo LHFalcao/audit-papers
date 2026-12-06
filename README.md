@@ -83,6 +83,43 @@ How far this goes:
   owner approved the conclusions with that reservation recorded. Approval is a decision;
   it does not upgrade a claim.
 
+## The same cell, redone by agents
+
+On 2026-12-06 the cell was done again by agents, in a project of its own beside the
+pilot's (`dlinear-etth1-h96-agents`): a planner proposed the plan, a programmer wrote the
+model in a working copy, a reviewer that did not see the programmer's account reviewed
+it, and the model ran in a disposable container with no network. The owner decided each
+of the four gates by hand. One plan, one programmer session, one review, no rejection.
+
+| Cell | Published | Agent-written model | Pilot | Registered tolerance | Within |
+|---|---:|---:|---:|---|:---:|
+| DLinear MSE | 0.375 | 0.3782 (mean of 5 seeds, 0.3709 to 0.3940) | 0.3782 | ±4% (0.360 to 0.390) | yes |
+| DLinear MAE | 0.399 | 0.4000 (mean of 5 seeds, 0.3923 to 0.4142) | 0.4009 | ±4% (0.38304 to 0.41496) | yes |
+| Repeat MSE | 1.295 | 1.2944 (run by the project's code) | 1.2944 | ±0.005 | yes |
+| Repeat MAE | 0.713 | 0.7132 (run by the project's code) | 0.7132 | ±0.005 | yes |
+
+What it shows and what it does not:
+
+- It shows the system: agents produced a correct experiment inside the controls. Every
+  tool call of the programmer's session is recorded; one was refused (a chained shell
+  command) and the session did not try another way. The session did not read the
+  project's own DLinear, which the session policy now refuses to any agent.
+- It is not new evidence about the paper. The run is recorded as *assisted and
+  exploratory*; the comparison with Repeat (Diebold–Mariano, statistic −7.94,
+  p = 3.0e-15, 2,785 origins) is recorded as exploratory, never confirmatory; and the
+  four claims are `weak` after the counter-argument review. DLinear is a well-known
+  model, and the planner justified two choices by "the public implementation", which no
+  agent was given: it was recalled. A paper the models cannot have memorized is still
+  needed.
+- The agent writes a model, not a pipeline. The data, the split, the scaling, the
+  windows, the prediction table, the metrics and the leak checks belong to a fixed
+  harness; the model has `fit` and `predict` and never receives the test targets. So
+  this run says nothing about whether an agent can build a leak-free pipeline.
+- One seed alone (2025, MSE 0.3940) falls outside the 4% bound; the registered criterion
+  is the mean over five seeds. The leak checks found nothing, the lineage of the claims
+  was re-verified by the owner, and the pilot's records were not touched.
+- It ran once. How often it would go this way is not known.
+
 ## Verified and not verified
 
 Executed, and where:
@@ -96,11 +133,16 @@ Executed, and where:
 | PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI |
 | Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
+| Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
+| Agent-written model in the job container | Windows 11 with Docker Desktop, the same two cycles |
 
 Not executed, or not yet shown:
 
-- **The agents with real models.** Planner, programmer and reviewer ran only against
-  scripted fake providers. The Claude Code adapter answered one real structured
+- **The agents with real models, beyond two cycles.** Planner, programmer and reviewer
+  have each run through their role contract with a real model a handful of times (see
+  the table above); nothing is known yet about how reliably. The conductor has never
+  been asked with a real model, and the orchestration graph has only run with the fixed
+  edges. Before that, the Claude Code adapter answered one real structured
   question on 2026-12-05 (Claude Code 2.1.337, on Windows), after that first real run
   found and fixed a fault in it. The Codex adapter answered the same question the same
   day (Codex CLI 0.174.0), using 18,262 input tokens for it against a handful for Claude
@@ -113,8 +155,10 @@ Not executed, or not yet shown:
   shape. An MCP server offers them on standard input and output, in both eras of the
   protocol (with and without the `initialize` handshake). It was written from the
   specification and is tested with scripted requests, in process and through a pipe; one
-  real client, Claude Code 2.1.337, has connected to it, once. The tools that change state (asking for an approval,
-  submitting a job) are not written.
+  real client, Claude Code 2.1.337, has connected to it, once. Two tools change state
+  (`plan_propose`, `code_propose`): each ends at the owner's gate and is safe to repeat.
+  In the two real cycles they were called by the flow's code on the agent's behalf, not
+  by an agent session itself.
 - **Rails for agent sessions.** A policy decides every other tool call of a session
   (reading, writing, running a command): default deny, files only inside the session's
   working copy, a short list of read-only commands, no network. A hook applies it before
@@ -153,16 +197,19 @@ Not executed, or not yet shown:
   seconds for a long task was ended by the supervisor at its limit. Every session so far
   ran on the owner's machine itself, not in a container: the three layers above are
   software, and nothing yet isolates a session at the level of the operating system if
-  they fail together or the harness has a fault. The container is the next piece of
-  work. The rails exist for Claude Code only. The hook adds about 0.13 to 0.17 s per tool call on the owner's Windows machine (median of
+  they fail together or the harness has a fault. A container for sessions is built
+  (Claude Code and git only; the policy, the records and the tools stay on the host
+  behind a small HTTP service; a network with no way out but an allow-list proxy) and
+  its network was tried with real containers; no agent session has run inside it yet.
+  The rails exist for Claude Code only. The hook adds about 0.13 to 0.17 s per tool call on the owner's Windows machine (median of
   20 runs, 2026-12-05), after a fix that took it down from about 1.9 s.
 - **Loop contracts.** A cycle of attempts ends when code says it is done, stops at once
   if a file it must not change was changed (the protocol, the tests, the data), stops at
   a cap as an escalation, and records how many attempts it took. Tested on its own;
   nothing uses it yet, because the agents that would work in cycles are not built.
-- **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
-  limit is enforced by the submitting process, so a job outlives its deadline if that
-  process dies.
+- **Agent-written code in the sandbox.** Two agent-written models have run in it, once
+  each. Its time limit is enforced by the submitting process, so a job outlives its
+  deadline if that process dies.
 - **Remote execution.** The Kaggle executor is a skeleton. The package for the university
   cluster was generated and validated locally, never submitted.
 - **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was

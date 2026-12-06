@@ -203,6 +203,28 @@ class RealProbe(WithScript):
         self.assertEqual(found["harness_denials"], 0)
         self.assertIn(["private/probe.txt"], [call["paths"] for call in found["calls"]])
 
+    def test_a_cold_start_is_judged_against_the_records_and_not_by_its_wording(self):
+        # The stand-in harness calls no tool: an answer that sounds right is still not a
+        # cold start from the system's status.
+        from auditpapers import flow
+
+        self.plan(stdout=json.dumps({"is_error": False, "result": "plan; the owner; nothing"}))
+        found = firstrun.run_cold_start_trial(self.db, home=self.home, workspace=self.workspace,
+                                              launcher=self.launcher, extra_env=self.extra)
+        project = self.db.one("SELECT id FROM project WHERE name = 'cold-start'")["id"]
+        expected = flow.position(self.db, project, self.home)
+        self.assertEqual((expected.phase, expected.next), ("plan", flow.OWNER))
+        self.assertEqual(found["expected"], expected.to_dict())
+        checks = found["checks"]
+        self.assertTrue(checks["the session finished"] and checks["it named the phase"])
+        self.assertFalse(checks["it asked the project's tools"])
+        self.assertFalse(checks["it named what is waiting by its identifier"])
+        self.assertFalse(found["as_expected"])
+        again = firstrun.run_cold_start_trial(self.db, home=self.home,
+                                              workspace=self.workspace, launcher=self.launcher,
+                                              extra_env=self.extra)
+        self.assertEqual(again["expected"]["ids"], found["expected"]["ids"])   # one request
+
     def test_a_tools_trial_reports_which_project_tools_were_reached(self):
         # The stand-in harness does not speak MCP, so nothing arrives: the trial says so.
         self.plan(stdout=json.dumps({"is_error": False, "result": "I had no such tool."}))

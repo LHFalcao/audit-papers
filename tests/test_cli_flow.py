@@ -10,7 +10,7 @@ from _flow_world import FlowWorld
 from _util import DRAFT_PROTOCOL_DIR, HUMAN, temp_home
 from click.testing import CliRunner
 
-from auditpapers import flow, store
+from auditpapers import approvals, flow, store
 from auditpapers.cli import main
 from auditpapers.db import connect
 
@@ -70,6 +70,16 @@ class Status(WithHome):
             "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--job", "in-process",
             "--request", "x"])
         self.assertIn("runs in the container", refused.output)
+
+    def test_the_report_shows_the_gates_and_says_when_a_review_was_not_timed(self):
+        plan = self.world.ask(1, "session:s", "agent:planner")
+        approvals.decide(self.db, plan, verdict="approved", prov=HUMAN, review_seconds=0,
+                         rationale="ok")
+        done = self.runner.invoke(main, ["flow", "report", "--project", "alpha"])
+        self.assertEqual(done.exit_code, 0, done.output)
+        for expected in ("phase:   code", plan, "agent:planner", "not recorded",
+                         "rounds of code for the current plan: 0"):
+            self.assertIn(expected, done.output)
 
     def test_what_is_blocked_is_said_and_an_unknown_project_is_an_error(self):
         plan = self.world.ask(1, "session:s", "agent:planner")
