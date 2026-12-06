@@ -58,7 +58,8 @@ class SessionFiles:
 
 def permission_rules(role: str) -> list[str]:
     """Deny rules of the harness for this role: the coarse copy of the policy."""
-    rules = ["WebFetch", "WebSearch", "Agent", "PowerShell"]      # removed from the session
+    # Removed from the session altogether.
+    rules = ["WebFetch", "WebSearch", "Agent", "Workflow", "PowerShell"]
     if role not in policy.SHELL_USERS:
         rules.append("Bash")
     if role not in policy.WRITERS:

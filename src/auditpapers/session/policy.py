@@ -6,7 +6,8 @@ role and the working copy: it reads no model output and asks nobody.
 
 What a session may do:
 
-  the project's tools      always (the tool layer checks the role and records the call)
+  the project's tools      always (the tool layer checks the role and records the call),
+                           and asking the harness to load them by name
   read files               inside its working copy, outside the protected places
   write files              the programmer only, inside its working copy, outside the
                            protected and the read-only places
@@ -49,13 +50,18 @@ from pathlib import Path
 PROJECT_TOOLS = "mcp__auditpapers__"
 WRITERS = frozenset({"agent:programmer"})
 SHELL_USERS = frozenset({"agent:programmer"})
-HARMLESS = frozenset({"TodoWrite"})                  # touch nothing outside the session
+# Touch nothing outside the session. WaitForMcpServers only waits for the tool server.
+HARMLESS = frozenset({"TodoWrite", "WaitForMcpServers"})
+# The harness's own loader of tools it has not put in the model's context yet. Loading a
+# tool runs nothing, but it is allowed for the project's tools only: seen on 2026-12-05,
+# Claude Code keeps MCP tools out of the context until they are asked for by name.
+TOOL_LOADER = "ToolSearch"
 READ_TOOLS = {"Read": ("file_path",), "Glob": ("path",), "Grep": ("path",),
               "NotebookRead": ("notebook_path",)}
 WRITE_TOOLS = {"Write": ("file_path",), "Edit": ("file_path",), "MultiEdit": ("file_path",),
                "NotebookEdit": ("notebook_path",)}
 NETWORK_TOOLS = frozenset({"WebFetch", "WebSearch"})
-SUBAGENT_TOOLS = frozenset({"Task", "Agent"})
+SUBAGENT_TOOLS = frozenset({"Task", "Agent", "Workflow"})
 
 PROTECTED_DIRS = {"private": "deny:private", "var": "deny:evidence-store",
                   "notes": "deny:notes", ".git": "deny:git-internals"}
@@ -117,6 +123,8 @@ class Policy:
             return _deny("deny:subagent")
         if tool in HARMLESS:
             return _allow()
+        if tool == TOOL_LOADER:
+            return self._loader(tool_input.get("query"))
         if tool in READ_TOOLS:
             return self._files(tool, tool_input, READ_TOOLS[tool], write=False)
         if tool in WRITE_TOOLS:
@@ -128,6 +136,17 @@ class Policy:
                 return _deny("deny:role-shell")
             return self._command(tool_input.get("command"))
         return _deny("deny:unknown-tool")
+
+    @staticmethod
+    def _loader(query) -> Decision:
+        """Loading tools by name, and only the project's: `select:mcp__auditpapers__a,...`."""
+        if not isinstance(query, str) or not query.startswith("select:"):
+            return _deny("deny:tool-search")
+        names = [name.strip() for name in query[len("select:"):].split(",")]
+        if names and all(name.startswith(PROJECT_TOOLS) and len(name) > len(PROJECT_TOOLS)
+                         for name in names):
+            return _allow()
+        return _deny("deny:tool-search")
 
     # -- files ------------------------------------------------------------------
     def _files(self, tool: str, tool_input: dict, fields: tuple, *, write: bool) -> Decision:

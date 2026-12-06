@@ -260,6 +260,24 @@ class OtherTools(WithWorkspace):
         self.assertDenied("deny:network", "WebSearch", {"query": "x"})
         self.assertDenied("deny:subagent", "Task", {"prompt": "do it"})
         self.assertDenied("deny:subagent", "Agent", {"prompt": "do it"})
+        self.assertDenied("deny:subagent", "Workflow", {"script": "export const meta = {}"})
+
+    def test_the_harness_may_be_asked_to_load_the_project_s_tools_and_no_others(self):
+        # Seen in the first real sessions: Claude Code keeps MCP tools out of the model's
+        # context until they are asked for by name through ToolSearch.
+        for query in ("select:mcp__auditpapers__project_status",
+                      "select:mcp__auditpapers__project_status,mcp__auditpapers__store_list",
+                      "select: mcp__auditpapers__store_get , mcp__auditpapers__stats_dm"):
+            for role in (PLANNER, PROGRAMMER, REVIEWER):
+                self.assertAllowed("ToolSearch", {"query": query, "max_results": 5}, role)
+        for query in ("select:WebFetch", "select:Bash", "select:Write",
+                      "select:mcp__auditpapers__store_get,WebFetch", "select:mcp__github__x",
+                      "select:mcp__auditpapers__", "select:", "select:,",
+                      "bash shell powershell command execute", "mcp__auditpapers__store_get",
+                      "", None, 7, ["select:mcp__auditpapers__store_get"]):
+            self.assertDenied("deny:tool-search", "ToolSearch", {"query": query})
+        self.assertDenied("deny:tool-search", "ToolSearch", {})
+        self.assertAllowed("WaitForMcpServers", {})
 
     def test_a_tool_the_policy_does_not_know_is_refused(self):
         for tool in ("KillShell", "Monitor", "ExitPlanMode", "bash", "read", "", None, 7,

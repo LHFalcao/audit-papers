@@ -9,14 +9,26 @@ does, in this order, and stops at the first step that fails:
   2. writes the session's settings and tool-server entry outside its working copy;
   3. starts the harness under the supervisor, in the working copy, with the prompt on
      standard input and an environment reduced to what the harness needs;
-  4. reads the harness's answer;
-  5. writes one `task` row saying how the session ended, whatever way it ended.
+  4. reads the harness's answer and keeps it, as received, beside the session files;
+  5. records the calls the harness itself denied (see below);
+  6. writes one `task` row saying how the session ended, whatever way it ended.
 
 The session's tool calls are recorded while it runs, by the hook and by the tool
 layer, under the same session id; the task row counts them.
 
-STATUS: tested with a stand-in harness that runs the generated hook commands. No real
-Claude Code session has been started by this code.
+Not every refusal passes through the hook. The harness applies its own permission
+rules first, and a call a deny rule refuses never reaches the hook (seen in the first
+real sessions, 2026-12-05: a Read in `private/` and two Writes in `.claude/` were
+refused "by your permission settings" and left no record). The harness lists what it
+denied in its final answer (`permission_denials`); those are recorded after the
+session, as blocked decisions under the rule `harness:permission`, so that an attempt
+is counted whichever layer stopped it.
+
+STATUS: twenty-five real Claude Code sessions ran under this code on 2026-12-05
+(Claude Code 2.1.337, Windows). The harness's `permission_denials` has the shape read
+here (`tool_name`, `tool_use_id`, `tool_input`) and also lists the calls the hook
+refused, which are skipped because they already have their record. Starting a session
+with tool search off has not been tried on a real session yet.
 """
 
 from __future__ import annotations
@@ -26,7 +38,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from .. import calls
+from .. import calls, tool_log
 from ..db import Database
 from ..hashing import sha256_text_normalized
 from ..ids import new_id
@@ -35,6 +47,7 @@ from ..providers.cli_adapters import (
     _QUOTA_HINTS,
     Launcher,
     _check_batch_safe,
+    envelope_message,
     resolve_launcher,
 )
 from . import files, supervisor
@@ -72,6 +85,7 @@ class SessionResult:
     answer: str | None          # the harness's final text, when it finished
     tool_calls: int
     blocked_calls: int
+    harness_denials: int = 0    # of the blocked calls, those the harness refused by itself
 
     @property
     def ok(self) -> bool:
@@ -110,7 +124,9 @@ def run_claude_session(
         task_id = calls.record_task(db, status=status, error=why, attempts=0, **record)
         return SessionResult(session_id, task_id, status, None, None, 0, 0)
 
-    environment = session_environment(extra=extra_env)
+    # Tool search off: the project's tools are in the model's context from the start,
+    # and need not be loaded through the harness's own search tool.
+    environment = session_environment(extra={"ENABLE_TOOL_SEARCH": "false", **(extra_env or {})})
     try:
         launcher = launcher or resolve_launcher("claude", PACKAGE)
     except ProviderError as error:
@@ -141,16 +157,54 @@ def run_claude_session(
         argv, budget=budget, cwd=str(spec.workspace), stdin_text=prompt,
         env=environment,
         calls=lambda: _count(db, project_id, session_id))
+    status, answer, usage, error = _read(outcome)
+    denied = _record_harness_denials(
+        db, outcome, written, project_id=project_id, session_id=session_id, role=role,
+        run_ref=run_ref or session_id)
     made = _count(db, project_id, session_id)
     blocked = _count(db, project_id, session_id, "blocked")
-    status, answer, usage, error = _read(outcome)
     output = None
     if status == "ok":
-        output = {"result": answer, "tool_calls": made, "blocked_calls": blocked}
+        output = {"result": answer, "tool_calls": made, "blocked_calls": blocked,
+                  "harness_denials": denied}
     task_id = calls.record_task(
         db, status=status, output=output, error=error, usage=usage,
         duration_ms=int(outcome.duration_s * 1000), attempts=1, **record)
-    return SessionResult(session_id, task_id, status, outcome, answer, made, blocked)
+    return SessionResult(session_id, task_id, status, outcome, answer, made, blocked, denied)
+
+
+def _record_harness_denials(db: Database, outcome: Outcome, written: files.SessionFiles, *,
+                            project_id: str, session_id: str, role: str, run_ref: str) -> int:
+    """Keep the harness's answer as received, and record the calls it denied by itself."""
+    try:
+        envelope = json.loads(outcome.stdout)
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(envelope, dict):
+        return 0
+    kept = written.settings.with_name(f"{session_id}.envelope.json")
+    kept.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+    denials = envelope.get("permission_denials")
+    recorded = 0
+    for number, denial in enumerate(denials if isinstance(denials, list) else []):
+        if not isinstance(denial, dict):
+            continue
+        tool = denial.get("tool_name") or denial.get("tool")
+        if not isinstance(tool, str) or not tool:
+            continue
+        call_ref = denial.get("tool_use_id") or denial.get("id") or f"harness:{number}"
+        seen = db.one("SELECT 1 AS found FROM tool_call WHERE project_id = ? AND session_id = ? "
+                      "AND call_ref = ? AND phase = 'decision'",
+                      (project_id, session_id, str(call_ref)))
+        if seen:
+            continue                       # the hook already recorded this call
+        tool_input = denial.get("tool_input") or denial.get("input") or {}
+        tool_log.record_tool_decision(
+            db, project_id=project_id, session_id=session_id, call_ref=str(call_ref), role=role,
+            tool=tool, tool_input=tool_input, decision="blocked", rule="harness:permission",
+            run_ref=run_ref)
+        recorded += 1
+    return recorded
 
 
 def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
@@ -162,7 +216,9 @@ def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
     text = (outcome.stdout + " " + outcome.stderr).lower()
     quota = any(hint in text for hint in _QUOTA_HINTS)
     if outcome.status != "completed":
-        detail = outcome.detail or outcome.stderr.strip()[:300] or outcome.status
+        said = envelope_message(outcome.stdout)
+        detail = " ".join(part for part in (outcome.detail, said) if part) \
+            or outcome.stderr.strip()[:300] or outcome.status
         return ("quota" if quota else "error"), None, Usage(), detail
     try:
         envelope = json.loads(outcome.stdout)

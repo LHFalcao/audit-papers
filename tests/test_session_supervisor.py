@@ -1,6 +1,7 @@
 """The supervisor, with small scripted child processes standing in for a session."""
 
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -145,8 +146,8 @@ class WholeGroup(Supervised):
         time.sleep(4)
         self.assertFalse(marker.exists(), "a process started by the session outlived it")
 
-    @unittest.skipIf(supervisor.WINDOWS, "on Windows what a finished session left cannot be found")
     def test_a_session_that_finishes_does_not_leave_processes_behind(self):
+        # On Windows this holds through the job object the session is put in.
         marker = self.folder / "marker.txt"
         outcome, _ = self.run_session(self.CHILD, str(marker), "0.2")
         self.assertEqual(outcome.status, "completed")
@@ -180,6 +181,29 @@ class WholeGroup(Supervised):
         outcome, _ = self.run_session(code, str(done), budget=Budget(wall_s=1, silence_s=60))
         self.assertEqual((outcome.status, outcome.returncode), ("timeout", 143))
         self.assertEqual(done.read_text(encoding="utf-8"), "closed")
+
+
+class WindowsJob(Supervised):
+    @unittest.skipUnless(supervisor.WINDOWS, "job objects are a Windows matter")
+    def test_a_session_on_windows_runs_inside_a_job_that_empties_when_ended(self):
+        child = subprocess.Popen(python("import time; time.sleep(60)"))
+        job = supervisor._job_for(child)
+        try:
+            self.assertIsNotNone(job, "no job object could be made for the process")
+            self.assertEqual(job.active(), 1)
+            supervisor.end_group(child, job=job)
+            self.assertEqual(job.active(), 0)
+            self.assertIsNotNone(child.poll())
+        finally:
+            child.kill()
+            child.wait()
+            if job is not None:
+                job.close()
+
+    def test_elsewhere_there_is_no_job_and_the_process_group_is_used(self):
+        if supervisor.WINDOWS:
+            self.skipTest("on Windows a job is used")
+        self.assertIsNone(supervisor._job_for(None))
 
 
 class Environment(Supervised):

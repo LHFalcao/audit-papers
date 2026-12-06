@@ -21,8 +21,17 @@ session that fills a pipe nobody reads would hang), keeps at most `max_output_by
 each and says when it cut. It never raises for what the session does: the outcome says
 what happened.
 
-STATUS: tested with scripted child processes on Linux. Killing a process tree on
-Windows is written and not yet run there.
+On Windows the session is put in a job object, the operating system's own notion of
+"this process and everything it starts". Ending the job ends all of it at once, and
+the supervisor waits until the job is empty before it returns. This replaced
+`taskkill /T`, which was seen on 2026-12-05 to leave a race: a process started while
+the tree was being walked survived for a moment and still held the working directory,
+so that the folder could not be removed right after. `taskkill` remains as the
+fallback when a job cannot be created.
+
+STATUS: tested with scripted child processes on Linux and on the owner's Windows
+machine, where the job object code passed its tests and ended one real Claude Code
+session at an eight-second limit (2026-12-05).
 """
 
 from __future__ import annotations
@@ -102,15 +111,88 @@ def _feed(pipe, data: bytes) -> None:
         pipe.close()
 
 
-def end_group(process: subprocess.Popen, grace_s: float = GRACE_S) -> None:
+class _Job:
+    """A Windows job object holding one session: the process and all it starts."""
+
+    _ACCOUNTING = 1                       # JobObjectBasicAccountingInformation
+
+    def __init__(self, process: subprocess.Popen):
+        import ctypes
+        from ctypes import wintypes
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [("TotalUserTime", ctypes.c_longlong),
+                        ("TotalKernelTime", ctypes.c_longlong),
+                        ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                        ("TotalPageFaultCount", wintypes.DWORD),
+                        ("TotalProcesses", wintypes.DWORD),
+                        ("ActiveProcesses", wintypes.DWORD),
+                        ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel.TerminateJobObject.restype = wintypes.BOOL
+        kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.QueryInformationJobObject.restype = wintypes.BOOL
+        kernel.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._ctypes, self._kernel, self._accounting = ctypes, kernel, Accounting
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError("CreateJobObjectW failed")
+        if not kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
+            kernel.CloseHandle(self.handle)
+            self.handle = None
+            raise OSError("AssignProcessToJobObject failed")
+
+    def active(self) -> int:
+        """How many processes of the job are still alive; -1 when that cannot be read."""
+        info = self._accounting()
+        read = self._kernel.QueryInformationJobObject(
+            self.handle, self._ACCOUNTING, self._ctypes.byref(info),
+            self._ctypes.sizeof(info), None)
+        return int(info.ActiveProcesses) if read else -1
+
+    def end(self, grace_s: float) -> None:
+        """End every process of the job and wait until none is left."""
+        self._kernel.TerminateJobObject(self.handle, 1)
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline and self.active() > 0:
+            time.sleep(POLL_S)
+
+    def close(self) -> None:
+        if self.handle:
+            self._kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _job_for(process: subprocess.Popen):
+    """A job object for the process on Windows; None elsewhere or when it cannot be made."""
+    if not WINDOWS:
+        return None
+    try:
+        return _Job(process)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def end_group(process: subprocess.Popen, grace_s: float = GRACE_S, job=None) -> None:
     """End the process and everything it started.
 
-    Known limit on Windows: once the session's own process has ended, what it left
-    running can no longer be found through it and is not ended here.
+    On Windows without a job object, what a session that already ended left running
+    can no longer be found through it and is not ended here.
     """
-    if WINDOWS and process.poll() is not None:
+    if job is not None:
+        job.end(grace_s)
+    elif WINDOWS and process.poll() is not None:
         return
-    if WINDOWS:
+    elif WINDOWS:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],  # nosec B603 B607
                        capture_output=True, check=False)
     else:
@@ -155,6 +237,7 @@ def run(argv: list[str], *, budget: Budget, cwd: str | None = None, stdin_text: 
     except OSError as error:
         return Outcome("not_started", None, "", "", 0.0, False, 0,
                        detail=f"could not start {argv[0]}: {error}")
+    job = _job_for(process)
     out = _Drain(process.stdout, budget.max_output_bytes)
     err = _Drain(process.stderr, budget.max_output_bytes)
     feeder = threading.Thread(target=_feed, args=(process.stdin, stdin_text.encode("utf-8")),
@@ -190,7 +273,9 @@ def run(argv: list[str], *, budget: Budget, cwd: str | None = None, stdin_text: 
             break
         time.sleep(POLL_S)
     # Always: a session that ended by itself may have left children behind.
-    end_group(process)
+    end_group(process, job=job)
+    if job is not None:
+        job.close()
     for thread in (out, err):
         thread.join(timeout=GRACE_S)
     for pipe in (process.stdout, process.stderr):

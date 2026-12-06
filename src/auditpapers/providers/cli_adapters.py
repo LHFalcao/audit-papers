@@ -1,10 +1,12 @@
 """Adapters for the two subscription CLIs and the API gateway.
 
-STATUS: CHECKED AGAINST THE DOCUMENTATION, NOT YET RUN AGAINST THE REAL CLIs.
-The command lines of the two CLI adapters follow the vendors' documentation as read
-on 2026-12-05, and their translation is tested with scripted stand-in executables.
-Neither has called the real program yet: that is the first real run of sprint 1A.
-The gateway adapter is unchanged and was never executed.
+STATUS: the Claude Code adapter answered one real structured question on 2026-12-05
+(Claude Code 2.1.337, Windows, subscription login). That run found one fault, since
+fixed: denying every tool also denied `StructuredOutput`, the tool through which
+`--json-schema` returns its answer. The Codex adapter answered the same question the
+same day (Codex CLI 0.174.0), with no change needed. One call each is all that was run.
+Both follow the vendors' documentation as read on 2026-12-05, and their translation is
+tested with scripted stand-in executables. The gateway adapter was never executed.
 
   Claude Code, non-interactive mode and CLI reference:
     https://code.claude.com/docs/en/headless
@@ -25,6 +27,8 @@ Three rules hold for both CLI adapters:
    way in is the batch file.
 2. A structured generation is a question, not a task: the session gets no tools, and
    it runs in an empty directory so that no project configuration is loaded into it.
+   The one exception is Claude Code's `StructuredOutput`, which is how the answer to a
+   schema comes back: no built-in tool is loaded and that single tool is allowed.
 3. The answer comes back as text and is validated by the router, not here.
 
 The shared rules (budget, data policy, fallback, validation, audit) live in router.py
@@ -132,8 +136,29 @@ def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
     if done.returncode != 0:
         if any(hint in text.lower() for hint in _QUOTA_HINTS):
             raise QuotaExceeded(f"{argv[0]}: quota reached")
-        raise ProviderError(f"{argv[0]} exited with {done.returncode}: {text.strip()[:300]}")
+        said = envelope_message(done.stdout or "") or text.strip()[:300]
+        raise ProviderError(f"{argv[0]} exited with {done.returncode}: {said}")
     return done.stdout
+
+
+def envelope_message(stdout: str) -> str:
+    """What a harness said went wrong, when it failed and still printed its JSON envelope.
+
+    Claude Code prints a failure inside a run (a missing login, for example) as the
+    `result` of its envelope and exits with an error code. The envelope is long, so the
+    reason is read out of it and not cut out of its beginning.
+    """
+    try:
+        envelope = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    if not isinstance(envelope, dict):
+        return ""
+    # `subtype` can read "success" on a failed run, so it is the last resort only.
+    for key in ("result", "error", "subtype"):
+        if envelope.get(key):
+            return str(envelope[key])[:400]
+    return ""
 
 
 def _with_schema(prompt: str, schema: dict) -> str:
@@ -165,15 +190,21 @@ class ClaudeCodeProvider:
         accepts_private_data=False, auth_context="claude subscription login"))
 
     def command(self, schema: dict, launcher: Launcher) -> list[str]:
+        # Whatever would ask for permission is denied, and no MCP server is loaded.
         argv = [*launcher.argv, "-p", _INSTRUCTION, "--output-format", "json",
-                # Whatever would ask for permission is denied, and every tool, built-in
-                # or MCP, is taken out of the session.
-                "--permission-mode", "dontAsk", "--disallowedTools", "*",
+                "--permission-mode", "dontAsk",
                 "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
         if self.model != "default":
             argv += ["--model", self.model]
         if self.native_schema and not launcher.batch:
-            argv += ["--json-schema", json.dumps(schema)]
+            # --json-schema returns the answer through the StructuredOutput tool, which
+            # `--disallowedTools "*"` would deny as well. No built-in tool is loaded, and
+            # that one tool is allowed.
+            argv += ["--tools", "", "--allowedTools", "StructuredOutput",
+                     "--json-schema", json.dumps(schema)]
+        else:
+            # Every tool is denied. (An empty argument cannot pass through a batch file.)
+            argv += ["--disallowedTools", "*"]
         return argv
 
     def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:

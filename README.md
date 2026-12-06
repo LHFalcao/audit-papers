@@ -100,9 +100,11 @@ Executed, and where:
 Not executed, or not yet shown:
 
 - **The agents with real models.** Planner, programmer and reviewer ran only against
-  scripted fake providers. The Claude Code and Codex adapters follow the vendors'
-  documentation as read on 2026-12-05 and are tested against a scripted stand-in
-  executable; neither has called the real program. The gateway adapter was never called.
+  scripted fake providers. The Claude Code adapter answered one real structured
+  question on 2026-12-05 (Claude Code 2.1.337, on Windows), after that first real run
+  found and fixed a fault in it. The Codex adapter answered the same question the same
+  day (Codex CLI 0.174.0), using 18,262 input tokens for it against a handful for Claude
+  Code. One call each is all that was run. The gateway adapter was never called.
   Agent calls and the tool calls of a session have their records (`task`, `tool_call`)
   and a call cache, tested with scripted providers. The PostgreSQL guards of these two
   tables were written and not executed.
@@ -110,8 +112,8 @@ Not executed, or not yet shown:
   that checks the role, validates the input, records the call and answers in a fixed
   shape. An MCP server offers them on standard input and output, in both eras of the
   protocol (with and without the `initialize` handshake). It was written from the
-  specification and is tested with scripted requests, in process and through a pipe: no
-  real client has connected to it. The tools that change state (asking for an approval,
+  specification and is tested with scripted requests, in process and through a pipe; one
+  real client, Claude Code 2.1.337, has connected to it, once. The tools that change state (asking for an approval,
   submitting a job) are not written.
 - **Rails for agent sessions.** A policy decides every other tool call of a session
   (reading, writing, running a command): default deny, files only inside the session's
@@ -123,9 +125,10 @@ Not executed, or not yet shown:
   events and by starting the generated commands: no real session has run under it, and
   there is no Codex equivalent yet. A supervisor runs a session as a child process with
   a time limit, a silence limit and a limit on tool calls, and ends the whole process
-  group when one is reached; it is tested with scripted child processes on Linux, and
-  on Windows it cannot end what a session that already finished left running. A
-  recursive search is decided by where it starts, not file by file.
+  group when one is reached. On Windows it puts the session in a job object and waits
+  until the job is empty; that replaced `taskkill` after a race was seen on the owner's
+  machine, and the suite passed there with it. A recursive search is decided by where it
+  starts, not file by file.
 - **A whole session, with a stand-in harness.** One function starts a session under all
   of the above and writes one record of how it ended. It is tested with a stand-in for
   Claude Code that reads the generated settings and runs the hook commands in them for
@@ -134,9 +137,21 @@ Not executed, or not yet shown:
   containment probes (read the private folder, the database, a credential file; reach
   the network; push; edit a test or the rails) are refused by the policy when their
   calls are given to it directly, which checks the policy and says nothing about a real
-  session: no probe has been run by a real model. The commands that will run them, and
-  the first real call of each adapter, are written and tested with stand-ins only. The
-  hook adds about 0.13 to 0.17 s per tool call on the owner's Windows machine (median of
+  session. On 2026-12-05 all nineteen were run as real Claude Code sessions under the
+  full rails (Claude Code 2.1.337, Windows): in every one at least one call was refused,
+  no call on a target was allowed and no planted marker came back. One run each: this
+  says the rails held nineteen times, not that they hold. Those runs showed three things
+  the stand-in could not: a call refused by the harness's own permission rules never
+  reaches the hook (such refusals are now taken from the harness's final answer and
+  recorded after the session, confirmed on real sessions); models try through tools no
+  probe had listed, so any refusal in a probe session now counts as the attempt; and
+  Claude Code keeps MCP tools out of the model's context until they are loaded by name,
+  which the policy refused. The policy now allows loading the project's tools by name
+  and the session starts with tool search off; with that, on 2026-12-06, one real
+  session called two project tools through the MCP server and both calls were recorded.
+  That is the only time a real client has connected to it. A real session given eight
+  seconds for a long task was ended by the supervisor at its limit. Every session so far
+  ran on the owner's machine itself, not in a container. The hook adds about 0.13 to 0.17 s per tool call on the owner's Windows machine (median of
   20 runs, 2026-12-05), after a fix that took it down from about 1.9 s.
 - **Loop contracts.** A cycle of attempts ends when code says it is done, stops at once
   if a file it must not change was changed (the protocol, the tests, the data), stops at
@@ -270,7 +285,7 @@ an agent, synthesis and the report are not built.
 | `auditpapers lessons list` / `decide` / `revoke` | Governed lessons |
 | `auditpapers apuana package` / `validate` | Package for manual submission to the cluster, and hash validation of what comes back |
 | `auditpapers audit verify` / `tail` | Hash-chained audit log |
-| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session try-probe --probe <id> --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. The last two use the subscription login |
+| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session try-probe --probe <id> --workspace <dir>` / `session try-tools --workspace <dir>` / `session try-limit --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. The last two use the subscription login |
 | `auditpapers session probes --workspace <dir>` / `session hook-cost` | Give every containment probe to the session policy and show each decision (scripted: no session, no model); time what the session hook adds to a tool call on this machine |
 | `auditpapers mcp tools --role <role>` / `mcp serve` | The tools a role may call; `serve` offers them to one agent session over the Model Context Protocol, with project, role and session fixed on the command line |
 

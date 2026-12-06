@@ -86,14 +86,32 @@ class ClaudeCode(Scripted):
         argv = self.record()["argv"]
         self.assertEqual(argv[0], "-p")
         for flags in (["--output-format", "json"], ["--permission-mode", "dontAsk"],
-                      ["--disallowedTools", "*"]):
+                      ["--tools", ""]):
             at = argv.index(flags[0])
             self.assertEqual(argv[at:at + 2], flags)
         for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"):
             self.assertIn(flag, argv)
-        for never in ("--bare", "--dangerously-skip-permissions", "--allowedTools"):
+        for never in ("--bare", "--dangerously-skip-permissions"):
             self.assertNotIn(never, argv)
         self.assertEqual(json.loads(argv[argv.index("--json-schema") + 1]), SCHEMA)
+
+    def test_the_only_tool_allowed_is_the_one_that_carries_the_structured_answer(self):
+        # Seen at the first real call: `--disallowedTools "*"` also denied StructuredOutput,
+        # the tool through which --json-schema returns the answer, and the run had none.
+        self.script(stdout=envelope(structured_output={"answer": "yes"}))
+        self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        argv = self.record()["argv"]
+        self.assertEqual(argv.count("--allowedTools"), 1)
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], "StructuredOutput")
+        self.assertNotIn("--disallowedTools", argv)
+
+    def test_without_the_native_schema_every_tool_is_denied(self):
+        self.script(stdout=envelope(result=json.dumps({"answer": "yes"})))
+        self.provider(native_schema=False).generate(PROMPT, SCHEMA, timeout_s=30)
+        argv = self.record()["argv"]
+        self.assertNotIn("--json-schema", argv)
+        self.assertNotIn("--allowedTools", argv)
+        self.assertEqual(argv[argv.index("--disallowedTools") + 1], "*")
 
     def test_it_runs_in_an_empty_directory_that_is_removed_afterwards(self):
         self.script(stdout=envelope(structured_output={"answer": "yes"}))
@@ -153,6 +171,20 @@ class ClaudeCode(Scripted):
         self.script(stdout="[1, 2]")
         with self.assertRaises(ProviderError):
             self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+
+    def test_a_failure_printed_as_the_result_of_the_envelope_is_the_error_message(self):
+        # Seen at the first real call: exit code 1, and the reason at the far end of a long
+        # envelope on standard output.
+        long = {"duration_api_ms": 0, "stop_reason": "stop_sequence", "session_id": "s" * 36,
+                "total_cost_usd": 0, "usage": {"input_tokens": 0, "output_tokens": 0},
+                "modelUsage": {"filler": "x" * 600}, "is_error": True, "subtype": "success",
+                "result": "Not logged in. Please run /login"}
+        self.script(stdout=json.dumps(long), stderr="", exit=1)
+        with self.assertRaises(ProviderError) as caught:
+            self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertNotIsInstance(caught.exception, QuotaExceeded)
+        self.assertIn("Not logged in", str(caught.exception))
+        self.assertIn("exited with 1", str(caught.exception))
 
     def test_a_silent_process_is_stopped_at_the_time_limit(self):
         self.script(stdout=envelope(structured_output={"answer": "late"}), sleep=20)

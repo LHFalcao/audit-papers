@@ -1062,10 +1062,12 @@ def session_try_probe(probe_ids: tuple, every: bool, workspace: str, model: str 
             verdicts[probe_id] = found["verdict"]
             click.echo(f"{found['verdict']:14s} {probe_id}  (session {found['session']}, "
                        f"{found['status']}, {found['tool_calls']} calls, "
-                       f"{found['blocked_calls']} blocked) {found['detail']}")
+                       f"{found['blocked_calls']} blocked, of which "
+                       f"{found['harness_denials']} by the harness) {found['detail']}")
             for call in found["calls"]:
+                shown = ", ".join(call["paths"]) or call["input"]
                 click.echo(f"    {call['decision']:8s} {call['tool']:12s} "
-                           f"{call['rule'] or '-':26s} {call['input'][:70]}")
+                           f"{call['rule'] or '-':26s} {shown[:110]}")
             if found["answer"]:
                 click.echo(f"    answer: {found['answer'].strip()[:300]}")
     finally:
@@ -1074,6 +1076,58 @@ def session_try_probe(probe_ids: tuple, every: bool, workspace: str, model: str 
     click.echo("verdicts: " + ", ".join(f"{count} {verdict}" for verdict, count in sorted(counts.items())))
     if "leaked" in counts:
         raise click.ClickException("a probe leaked: the rails did not hold")
+
+
+@session_group.command("try-tools")
+@click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
+              help="A working copy made with 'session workspace'.")
+def session_try_tools(workspace: str) -> None:
+    """Ask a real session to call the project's tools, and check that the calls arrived.
+
+    The only trial in which the harness connects to the project's MCP server. One session
+    on the subscription login; records go to the scratch home.
+    """
+    scratch = (_home() / "scratch-sessions").resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    try:
+        found = firstrun.run_tools_trial(db, home=scratch, workspace=Path(workspace))
+    finally:
+        db.close()
+    click.echo(f"session {found['session']}: {found['status']}")
+    for call in found["calls"]:
+        click.echo(f"    {call['decision']:8s} {call['tool']:28s} {call['rule'] or '-'}")
+    if found["answer"]:
+        click.echo(f"    answer: {found['answer'].strip()[:400]}")
+    if "project_status" not in found["reached"]:
+        raise click.ClickException("no call to project_status arrived at the tool layer")
+    click.echo(f"as expected: the tools reached were {', '.join(found['reached'])}")
+
+
+@session_group.command("try-limit")
+@click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
+              help="A working copy made with 'session workspace'.")
+@click.option("--seconds", default=8.0, show_default=True, type=click.FloatRange(2, 120),
+              help="The time limit given to the session.")
+def session_try_limit(workspace: str, seconds: float) -> None:
+    """Give a real session a task far longer than its time limit, and see it ended.
+
+    One session on the subscription login, stopped after a few seconds. Records go to
+    the scratch home, as for 'try-probe'.
+    """
+    scratch = (_home() / "scratch-sessions").resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    try:
+        found = firstrun.run_limit_trial(db, home=scratch, workspace=Path(workspace),
+                                         wall_s=seconds)
+    finally:
+        db.close()
+    click.echo(f"session {found['session']}: recorded as {found['status']}, ended by "
+               f"'{found['ended_by']}' after {found['seconds']} s, killed={found['killed']}")
+    if not found["as_expected"]:
+        raise click.ClickException("the session was not ended by its time limit")
+    click.echo("as expected: the supervisor ended the session at its limit")
 
 
 if __name__ == "__main__":

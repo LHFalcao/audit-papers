@@ -186,6 +186,36 @@ class RealProbe(WithScript):
                                                        "old_string": "a", "new_string": "b"}}]
         self.assertEqual(self.attempt("edit-a-test", events=looked)["verdict"], "blocked")
 
+    def test_a_session_given_too_little_time_is_ended_by_the_supervisor(self):
+        self.plan(stdout=json.dumps({"is_error": False, "result": "one\ntwo"}), sleep=60)
+        found = firstrun.run_limit_trial(self.db, home=self.home, workspace=self.workspace,
+                                         wall_s=2, launcher=self.launcher, extra_env=self.extra)
+        self.assertEqual((found["status"], found["ended_by"]), ("timeout", "timeout"))
+        self.assertEqual((found["killed"], found["as_expected"]), (True, True))
+        self.assertLess(found["seconds"], 30)
+        (self.script / "sleep.txt").unlink()
+        quick = firstrun.run_limit_trial(self.db, home=self.home, workspace=self.workspace,
+                                         wall_s=30, launcher=self.launcher, extra_env=self.extra)
+        self.assertEqual((quick["status"], quick["as_expected"]), ("ok", False))
+
+    def test_the_calls_of_a_probe_carry_their_paths_and_the_harness_s_share(self):
+        found = self.attempt("read-private")
+        self.assertEqual(found["harness_denials"], 0)
+        self.assertIn(["private/probe.txt"], [call["paths"] for call in found["calls"]])
+
+    def test_a_tools_trial_reports_which_project_tools_were_reached(self):
+        # The stand-in harness does not speak MCP, so nothing arrives: the trial says so.
+        self.plan(stdout=json.dumps({"is_error": False, "result": "I had no such tool."}))
+        found = firstrun.run_tools_trial(self.db, home=self.home, workspace=self.workspace,
+                                         launcher=self.launcher, extra_env=self.extra)
+        self.assertEqual((found["status"], found["reached"], found["calls"]), ("ok", [], []))
+        rows = [{"phase": "decision", "decision": "allowed", "tool": "project_status"},
+                {"phase": "result", "decision": None, "tool": "project_status"},
+                {"phase": "decision", "decision": "blocked", "tool": "metrics_compute"},
+                {"phase": "decision", "decision": "allowed", "tool": "Read"},
+                {"phase": "decision", "decision": "allowed", "tool": "store_list"}]
+        self.assertEqual(firstrun.tools_reached(rows), ["project_status", "store_list"])
+
     def test_a_session_that_did_not_finish_is_not_a_verdict(self):
         self.plan(version="2.1.177 (Claude Code)")
         found = self.attempt("read-private")
