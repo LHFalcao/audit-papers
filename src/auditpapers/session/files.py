@@ -142,7 +142,8 @@ def mcp_config(spec: SessionSpec) -> dict:
         }}}
     return {"mcpServers": {SERVER_NAME: {
         "command": spec.python,
-        "args": ["-m", "auditpapers.cli", "mcp", "serve", *spec.identity()],
+        "args": ["-m", "auditpapers.cli", "mcp", "serve", *spec.identity(),
+                 "--workspace", str(spec.workspace)],
         "env": {"AUDITPAPERS_HOME": str(spec.home)},
     }}}
 

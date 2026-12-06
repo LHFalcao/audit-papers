@@ -10,9 +10,9 @@ Six tools, none of which changes evidence:
   stats_dm          Diebold-Mariano test between two runs, from their prediction tables
 
 The model does no arithmetic: a number an agent reports comes from metrics_compute or
-stats_dm, which read the stored predictions after checking their hash. Tools that change
-state (asking for an approval, submitting a job) are not here yet: they come with the
-role contracts.
+stats_dm, which read the stored predictions after checking their hash. The tools that
+change state (asking for an approval) are in proposals.py; `register()` here returns the
+registry with both sets.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from ..hashing import sha256_file
 from ..provenance import PermissionDenied, check_read
 from ..stats.dm import diebold_mariano
 from ..tables import read_table
-from . import MAX_ROWS, Refusal, Registry, Session, Tool, trim
+from . import MAX_ROWS, Refusal, Registry, Session, Tool, proposals, trim
 
 EVERY_ROLE = frozenset({"agent:planner", "agent:programmer", "agent:reviewer"})
 # The reviewer is blind to results and to the author's requests.
@@ -260,4 +260,4 @@ def register(registry: Registry | None = None) -> Registry:
                         "alternative": {"enum": ["two-sided", "less", "greater"]},
                         "horizon": {"type": "integer", "minimum": 1}}},
         AUTHORS, _stats_dm))
-    return registry
+    return proposals.register(registry)

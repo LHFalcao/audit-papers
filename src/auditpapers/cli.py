@@ -900,7 +900,10 @@ def mcp_tools(role: str) -> None:
 @click.option("--role", required=True, help="Agent role. Fixed for the whole session.")
 @click.option("--session", "session_id", required=True, help="Session id, recorded with every call.")
 @click.option("--run-ref", default=None, help="Run reference for provenance. Default: the session id.")
-def mcp_serve(project: str, role: str, session_id: str, run_ref: str | None) -> None:
+@click.option("--workspace", default=None, type=click.Path(exists=True, file_okay=False),
+              help="The session's working copy, for the tools that read its code.")
+def mcp_serve(project: str, role: str, session_id: str, run_ref: str | None,
+              workspace: str | None) -> None:
     """Serve the tools to one agent session on standard input and output.
 
     Started by the code that launches an agent, never by the agent. Standard output
@@ -913,7 +916,8 @@ def mcp_serve(project: str, role: str, session_id: str, run_ref: str | None) -> 
     sys.stdout = sys.stderr          # a stray print can no longer corrupt the protocol stream
     db = _db()
     session = Session(db=db, home=_home(), project_id=_project(db, project), role=role,
-                      session_id=session_id, run_ref=run_ref or session_id)
+                      session_id=session_id, run_ref=run_ref or session_id,
+                      workspace=Path(workspace).resolve() if workspace else None)
     Server(register_tools(), session).serve(sys.stdin.buffer, wire)
 
 

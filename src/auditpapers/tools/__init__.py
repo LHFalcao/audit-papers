@@ -50,6 +50,7 @@ class Session:
     role: str            # 'agent:planner', ...
     session_id: str
     run_ref: str
+    workspace: Path | None = None     # the session's working copy, for tools that read it
 
 
 @dataclass(frozen=True)

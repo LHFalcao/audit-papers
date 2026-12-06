@@ -202,7 +202,8 @@ class SessionService:
         try:
             session = Session(db=db, home=served.home or Path("."), project_id=served.project_id,
                               role=served.role, session_id=served.session_id,
-                              run_ref=served.run_ref or served.session_id)
+                              run_ref=served.run_ref or served.session_id,
+                              workspace=Path(served.workspace))
             # A reference of its own for each request: JSON-RPC ids may repeat.
             server = Server(self._registry, session, process=process)
             server.legacy_version = legacy
