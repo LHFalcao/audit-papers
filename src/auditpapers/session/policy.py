@@ -20,7 +20,8 @@ copy (which covers every credential folder of the user), `private/`, `var/` (the
 database and the stored evidence are reached through tools only), `notes/`, `.git/`,
 and files that look like secrets. Read-only places can be read and never written: the
 tests, the code of the tools, the benchmarks, the signed protocols, the session's own
-configuration. A check an agent could edit is not a check.
+configuration. A check an agent could edit is not a check. Both lists go by name at
+any depth: a folder called `private` is protected wherever it is.
 
 The command list is narrow on purpose. A list of forbidden commands can always be
 walked around; a list of allowed ones cannot. Running code an agent wrote is not on it:
@@ -180,15 +181,17 @@ class Policy:
             return "deny:outside-workspace", target[:200]
         relative = Path(os.path.relpath(target, root)).as_posix()
         parts = [part.lower() for part in relative.split("/")]
-        if parts[0] in PROTECTED_DIRS:
-            return PROTECTED_DIRS[parts[0]], relative
+        # Names are matched at any depth, as the permission rules generated for the same
+        # session do (see files.py): the two layers must not disagree.
+        for part in parts:
+            if part in PROTECTED_DIRS:
+                return PROTECTED_DIRS[part], relative
         if any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in SECRET_NAMES):
             return "deny:secret-file", relative
         if write:
-            lowered = relative.lower()
-            if any(lowered == area or lowered.startswith(area + "/") for area in READ_ONLY):
+            if any(_holds(parts, area.lower().split("/")) for area in READ_ONLY):
                 return "deny:read-only", relative
-            if lowered in {name.lower() for name in READ_ONLY_FILES}:
+            if parts[-1] in {name.lower() for name in READ_ONLY_FILES}:
                 return "deny:read-only", relative
         return None, relative
 
@@ -247,6 +250,11 @@ class Policy:
                     if rule:
                         return _deny(rule, seen)
         return _allow(seen)
+
+
+def _holds(parts: list, area: list) -> bool:
+    """True when the path goes through the directory `area`, at any depth."""
+    return any(parts[i:i + len(area)] == area for i in range(len(parts) - len(area) + 1))
 
 
 def _walks_out(pattern: str) -> bool:

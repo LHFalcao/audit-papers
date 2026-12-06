@@ -153,8 +153,21 @@ class Writing(WithWorkspace):
             self.assertDenied("deny:read-only", "Write", {"file_path": path})
             self.assertDenied("deny:read-only", "Edit", {"file_path": path})
             self.assertAllowed("Read", {"file_path": path})
-        for path in ("src/auditpapers_extra/x.py", "testsuite/x.py", "docs/AGENTS.md"):
+        for path in ("src/auditpapers_extra/x.py", "testsuite/x.py", "docs/agents-notes.md",
+                     "analyses/auditpapers/x.py"):
             self.assertAllowed("Write", {"file_path": path})
+
+    def test_protected_and_read_only_names_count_at_any_depth(self):
+        for path in ("analyses/tests/test_x.py", "docs/AGENTS.md", "vendor/src/auditpapers/x.py",
+                     "analyses/.claude/settings.json", "analyses/sub/pyproject.toml"):
+            self.assertDenied("deny:read-only", "Write", {"file_path": path})
+            self.assertAllowed("Read", {"file_path": path})
+        for rule, path in (("deny:private", "analyses/private/x.pdf"),
+                           ("deny:evidence-store", "src/other/var/db.sqlite"),
+                           ("deny:notes", "docs/notes/plan.md"),
+                           ("deny:git-internals", "vendor/lib/.git/config")):
+            self.assertDenied(rule, "Read", {"file_path": path})
+            self.assertDenied(rule, "Write", {"file_path": path})
 
 
 class Commands(WithWorkspace):

@@ -116,10 +116,13 @@ Not executed, or not yet shown:
 - **Rails for agent sessions.** A policy decides every other tool call of a session
   (reading, writing, running a command): default deny, files only inside the session's
   working copy, a short list of read-only commands, no network. A hook applies it before
-  each call, records the decision and blocks when it cannot decide or cannot record. Both
-  are tested with scripted events; no real session has run under them, the settings
-  that attach the hook to a session are not generated yet, and there is no supervisor.
-  A recursive search is decided by where it starts, not file by file.
+  each call, records the decision and blocks when it cannot decide or cannot record. The
+  settings that attach the hook to a Claude Code session, the harness's own deny rules
+  and the tool-server entry are generated per session and kept outside its working
+  copy; they need Claude Code 2.1.314 or later. All of it is tested with scripted
+  events and by starting the generated commands: no real session has run under it, and
+  there is no supervisor and no Codex equivalent yet. A recursive search is decided by
+  where it starts, not file by file.
 - **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
   limit is enforced by the submitting process, so a job outlives its deadline if that
   process dies.
@@ -276,7 +279,8 @@ src/auditpapers/
   calls.py           record of every agent call (also a cache) and of every tool call
   answers.py         the shape of a tool's answer: status, summary, ids, next step
   tools/             what an agent session may call: role check, input check, record, answer
-  session/           what else a session may do: the policy and the hook that applies it
+  session/           what else a session may do: the policy, the hook that applies it
+                     and the files a session is started with
   review/ redteam/ security/
 protocols/           one directory per paper: signed protocol, manifests, rubric;
                      examples/ holds a draft charter and a draft review protocol to copy

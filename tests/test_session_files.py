@@ -1,0 +1,242 @@
+"""The files and the command line a session is started with.
+
+What is generated is checked for its content, and the two commands it names (the hook
+and the tool server) are started exactly as written, to show that the files work as
+programs. No coding agent reads them here.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from _util import HUMAN, ROOT, temp_home
+
+from auditpapers import store
+from auditpapers.db import connect
+from auditpapers.providers.cli_adapters import _check_batch_safe
+from auditpapers.session import files, policy
+from auditpapers.session.files import SessionSpec
+
+PROGRAMMER, PLANNER, REVIEWER = "agent:programmer", "agent:planner", "agent:reviewer"
+
+
+class WithSpec(unittest.TestCase):
+    def setUp(self):
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name).resolve()
+        self.home, self.workspace, self.control = base / "home", base / "copy", base / "control"
+        self.home.mkdir()
+        (self.workspace / "analyses").mkdir(parents=True)
+        db = connect(f"sqlite:///{(self.home / 'auditpapers.sqlite').as_posix()}")
+        self.project = store.ensure_project(db, "alpha", HUMAN)
+        db.close()
+        self.env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONIOENCODING": "utf-8"}
+        self.env.pop("AUDITPAPERS_DB_URL", None)
+
+    def spec(self, role=PROGRAMMER, **changes):
+        fields = {"project": "alpha", "role": role, "session_id": "ses_files",
+                  "workspace": self.workspace, "home": self.home, **changes}
+        return SessionSpec(**fields)
+
+    def start(self, entry, payload):
+        return subprocess.run([entry["command"], *entry["args"]], input=payload.encode("utf-8"),
+                              capture_output=True, env={**self.env, **entry.get("env", {})},
+                              cwd=str(self.workspace), timeout=120, check=False)
+
+    def rows(self):
+        db = connect(f"sqlite:///{(self.home / 'auditpapers.sqlite').as_posix()}")
+        try:
+            return db.query("SELECT * FROM tool_call ORDER BY id")
+        finally:
+            db.close()
+
+
+class Permissions(WithSpec):
+    def test_what_is_not_allowed_is_denied_and_nothing_leaves_the_working_copy(self):
+        permissions = files.settings(self.spec())["permissions"]
+        self.assertEqual(permissions["defaultMode"], "dontAsk")
+        self.assertIs(permissions["blockReadsOutsideWorkingDirectories"], True)
+        self.assertIs(permissions["blockWritesOutsideWorkingDirectories"], True)
+        self.assertNotIn("allow", permissions)
+        for removed in ("WebFetch", "WebSearch", "Agent", "PowerShell"):
+            self.assertIn(removed, permissions["deny"])
+
+    def test_tools_a_role_has_no_use_for_are_removed_from_its_session(self):
+        programmer = files.permission_rules(PROGRAMMER)
+        for kept in ("Bash", "Edit", "Write", "NotebookEdit"):
+            self.assertNotIn(kept, programmer)
+        for role in (PLANNER, REVIEWER, "agent:unknown"):
+            rules = files.permission_rules(role)
+            for removed in ("Bash", "Edit", "Write", "NotebookEdit"):
+                self.assertIn(removed, rules, role)
+
+    def test_every_protected_name_of_the_policy_has_its_rule(self):
+        rules = set(files.permission_rules(PROGRAMMER))
+        for name in policy.PROTECTED_DIRS:
+            self.assertIn(f"Read({name}/**)", rules)
+        for name in policy.SECRET_NAMES:
+            self.assertIn(f"Read({name})", rules)
+        for area in policy.READ_ONLY:
+            self.assertIn(f"Edit({area}/**)", rules)
+        for name in policy.READ_ONLY_FILES:
+            self.assertIn(f"Edit({name})", rules)
+        self.assertEqual(len(rules), len(files.permission_rules(PROGRAMMER)))
+
+    def test_the_policy_refuses_what_the_rules_refuse_at_any_depth(self):
+        # The rules are relative patterns, which match a name wherever it is. The policy
+        # must do the same, or one layer would allow and record what the other blocks.
+        decide = policy.Policy(self.workspace, PROGRAMMER).decide
+        for name in policy.PROTECTED_DIRS:
+            for path in (f"{name}/x.txt", f"deep/er/{name}/x.txt"):
+                self.assertFalse(decide("Read", {"file_path": path}).allowed, path)
+        for area in policy.READ_ONLY:
+            for path in (f"{area}/x.py", f"deep/{area}/sub/x.py"):
+                self.assertEqual(decide("Write", {"file_path": path}).rule, "deny:read-only", path)
+        for name in policy.READ_ONLY_FILES:
+            for path in (name, f"deep/er/{name}"):
+                self.assertEqual(decide("Edit", {"file_path": path}).rule, "deny:read-only", path)
+        for pattern in policy.SECRET_NAMES:
+            example = pattern.replace("*", "x")
+            for path in (example, f"deep/{example}"):
+                self.assertEqual(decide("Read", {"file_path": path}).rule, "deny:secret-file", path)
+
+
+class Hooks(WithSpec):
+    def handlers(self, spec=None):
+        hooks = files.settings(spec or self.spec())["hooks"]
+        self.assertEqual(set(hooks), {"PreToolUse", "PostToolUse", "PostToolUseFailure"})
+        out = {}
+        for event, groups in hooks.items():
+            (group,) = groups
+            self.assertEqual(group["matcher"], "*")
+            (out[event],) = group["hooks"]
+        return out
+
+    def test_every_tool_call_goes_through_the_hook_and_a_broken_hook_blocks(self):
+        handlers = self.handlers()
+        for entry in handlers.values():
+            self.assertEqual((entry["type"], entry["command"]), ("command", sys.executable))
+            self.assertIsInstance(entry["args"], list)          # exec form: no shell
+            self.assertLessEqual(entry["timeout"], 120)
+            self.assertEqual(entry["args"][:2], ["-m", "auditpapers.session.hook"])
+        self.assertEqual(handlers["PreToolUse"]["onFailure"], "block")
+        self.assertEqual(handlers["PreToolUse"]["args"][2], "pre")
+        self.assertEqual(handlers["PostToolUse"]["args"][2], "post")
+        self.assertEqual(handlers["PostToolUseFailure"]["args"][2:4], ["post", "--failed"])
+
+    def test_the_identity_of_the_session_is_in_the_command_not_in_the_environment(self):
+        entry = self.handlers(self.spec(REVIEWER, run_ref="run_42"))["PreToolUse"]
+        words = entry["args"]
+        for flag, value in (("--project", "alpha"), ("--role", REVIEWER),
+                            ("--session", "ses_files"), ("--run-ref", "run_42"),
+                            ("--workspace", str(self.workspace)), ("--home", str(self.home))):
+            self.assertEqual(words[words.index(flag) + 1], value)
+        self.assertNotIn("env", entry)
+
+    def test_the_hook_commands_run_as_written(self):
+        handlers = self.handlers()
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": "toolu_1",
+                 "tool_input": {"file_path": "analyses/plan.md"}}
+        allowed = self.start(handlers["PreToolUse"], json.dumps(event))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr.decode("utf-8", "replace"))
+        self.assertIn(b'"allow"', allowed.stdout)
+        refused = self.start(handlers["PreToolUse"], json.dumps(
+            {**event, "tool_name": "Bash", "tool_use_id": "toolu_2",
+             "tool_input": {"command": "curl example.org"}}))
+        self.assertEqual((refused.returncode, refused.stdout), (2, b""))
+        self.assertEqual(self.start(handlers["PostToolUse"], json.dumps(event)).returncode, 0)
+        failed = {**event, "tool_use_id": "toolu_3"}
+        self.assertEqual(self.start(handlers["PreToolUse"], json.dumps(failed)).returncode, 0)
+        self.assertEqual(self.start(handlers["PostToolUseFailure"],
+                                    json.dumps(failed)).returncode, 0)
+        self.assertEqual(
+            [(row["call_ref"], row["phase"], row["decision"] or row["outcome"])
+             for row in self.rows()],
+            [("toolu_1", "decision", "allowed"), ("toolu_2", "decision", "blocked"),
+             ("toolu_1", "result", "ok"), ("toolu_3", "decision", "allowed"),
+             ("toolu_3", "result", "error")])
+
+
+class ToolServer(WithSpec):
+    def test_one_server_with_the_project_s_name_bound_to_the_session(self):
+        config = files.mcp_config(self.spec(REVIEWER, run_ref="run_42"))
+        self.assertEqual(list(config), ["mcpServers"])
+        self.assertEqual(list(config["mcpServers"]), [files.SERVER_NAME])
+        self.assertTrue(f"mcp__{files.SERVER_NAME}__".startswith(policy.PROJECT_TOOLS))
+        entry = config["mcpServers"][files.SERVER_NAME]
+        self.assertEqual(entry["command"], sys.executable)
+        self.assertEqual(entry["args"][:4], ["-m", "auditpapers.cli", "mcp", "serve"])
+        for flag, value in (("--project", "alpha"), ("--role", REVIEWER),
+                            ("--session", "ses_files"), ("--run-ref", "run_42")):
+            self.assertEqual(entry["args"][entry["args"].index(flag) + 1], value)
+        self.assertEqual(entry["env"], {"AUDITPAPERS_HOME": str(self.home)})
+
+    def test_the_server_command_runs_as_written_and_lists_the_tools_of_the_role(self):
+        entry = files.mcp_config(self.spec(REVIEWER))["mcpServers"][files.SERVER_NAME]
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28"}}}
+        done = self.start(entry, json.dumps(request) + "\n")
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        names = [tool["name"] for tool in json.loads(done.stdout)["result"]["tools"]]
+        self.assertEqual(names, ["project_status", "store_get", "store_list"])
+
+
+class Written(WithSpec):
+    def test_the_files_are_written_outside_the_working_copy(self):
+        written = files.write(self.spec(), self.control)
+        self.assertEqual(json.loads(written.settings.read_text(encoding="utf-8")),
+                         files.settings(self.spec()))
+        self.assertEqual(json.loads(written.mcp_config.read_text(encoding="utf-8")),
+                         files.mcp_config(self.spec()))
+        for path in (written.settings, written.mcp_config):
+            self.assertIn("ses_files", path.name)
+            self.assertNotIn(self.workspace, path.resolve().parents)
+
+    def test_a_place_the_agent_could_reach_is_refused(self):
+        for inside in (self.workspace, self.workspace / ".claude", self.workspace / "a" / "b"):
+            with self.assertRaises(ValueError):
+                files.write(self.spec(), inside)
+        with self.assertRaises(ValueError):
+            files.write(self.spec(workspace=self.workspace / "missing"), self.control)
+        self.assertEqual(sorted(p.name for p in self.workspace.iterdir()), ["analyses"])
+
+
+class CommandLine(WithSpec):
+    def test_the_session_is_started_non_interactive_under_its_own_files_only(self):
+        written = files.write(self.spec(), self.control)
+        words = files.claude_arguments(written)
+        self.assertEqual(words[0], "-p")
+        for flag, value in (("--output-format", "json"), ("--permission-mode", "dontAsk"),
+                            ("--settings", str(written.settings)),
+                            ("--mcp-config", str(written.mcp_config)),
+                            ("--setting-sources", "user")):
+            self.assertEqual(words[words.index(flag) + 1], value)
+        for flag in ("--strict-mcp-config", "--disable-slash-commands"):
+            self.assertIn(flag, words)
+        for never in ("--bare", "--dangerously-skip-permissions", "--allowedTools",
+                      "--allowed-tools", "--add-dir", "--continue", "--resume"):
+            self.assertNotIn(never, words)
+        self.assertNotIn("--model", words)
+        chosen = files.claude_arguments(written, model="sonnet", max_turns=30)
+        self.assertEqual(chosen[chosen.index("--model") + 1], "sonnet")
+        self.assertEqual(chosen[chosen.index("--max-turns") + 1], "30")
+
+    def test_every_fixed_word_survives_a_batch_file(self):
+        plain = files.SessionFiles(Path("control/ses.settings.json"), Path("control/ses.mcp.json"))
+        _check_batch_safe(["claude.cmd", *files.claude_arguments(plain, model="sonnet",
+                                                                  max_turns=5)])
+
+    def test_only_a_version_with_every_key_used_here_may_start_a_session(self):
+        for text in ("2.1.314 (Claude Code)", "2.1.400", "2.2.0 (Claude Code)", "3.0.1\n"):
+            self.assertTrue(files.version_ok(text), text)
+        for text in ("2.1.177 (Claude Code)", "2.1.313", "2.0.999", "1.9.9", "", "  ",
+                     "claude 2.1.400", "2.1", "two.one.four"):
+            self.assertFalse(files.version_ok(text), text)
+
+
+if __name__ == "__main__":
+    unittest.main()
