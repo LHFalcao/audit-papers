@@ -65,13 +65,15 @@ class _Reply(Exception):
 
 
 class Server:
-    def __init__(self, registry: Registry, session: Session, *, name: str = "auditpapers"):
+    def __init__(self, registry: Registry, session: Session, *, name: str = "auditpapers",
+                 process: str | None = None):
         self.registry, self.session = registry, session
         self.info = {"name": name, "version": __version__}
         self.legacy_version: str | None = None       # set by `initialize`
         # JSON-RPC ids restart when a client restarts the process; this keeps the
-        # references of two processes of one session apart.
-        self._process = uuid.uuid4().hex[:8]
+        # references of two processes of one session apart. A transport that builds a
+        # server for each request (HTTP) names the reference itself.
+        self._process = process or uuid.uuid4().hex[:8]
 
     # -- one message ------------------------------------------------------------
     def handle(self, message) -> dict | None:

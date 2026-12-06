@@ -1,5 +1,6 @@
 """The session service: the policy and the records over HTTP, with scripted requests."""
 
+import base64
 import json
 import os
 import unittest
@@ -11,9 +12,26 @@ from _util import HUMAN, temp_home
 
 from auditpapers import audit, store
 from auditpapers.db import connect
-from auditpapers.session.service import MAX_BODY, Served, SessionService
+from auditpapers.session.service import HEADER_MISMATCH, MAX_BODY, Served, SessionService
+from auditpapers.tools.experiment import register
+from auditpapers.tools.mcp_stdio import LEGACY_VERSIONS, MODERN_VERSIONS
 
 PROGRAMMER, REVIEWER = "agent:programmer", "agent:reviewer"
+MODERN = MODERN_VERSIONS[0]
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+_AS_BODY = object()
+
+
+def modern(method, request_id=1, version=MODERN, **params):
+    return {"jsonrpc": "2.0", "id": request_id, "method": method,
+            "params": {**params, "_meta": {VERSION_KEY: version}}}
+
+
+def legacy(method, request_id=1, **params):
+    message = {"jsonrpc": "2.0", "id": request_id, "method": method}
+    if params:
+        message["params"] = params
+    return message
 
 
 def event(tool, tool_input, call_ref="toolu_1"):
@@ -41,13 +59,15 @@ class WithService(unittest.TestCase):
         return self.service.add_session(Served(self.project, role, session_id, self.workspace,
                                                seen_as=seen_as, run_ref="run_test"))
 
-    def post(self, path, payload, ticket=None, raw=None, method="POST"):
+    def post(self, path, payload, ticket=None, raw=None, method="POST", headers=None):
         data = raw if raw is not None else json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(self.service.url + path, data=data, method=method)
         request.add_header("Content-Type", "application/json")
         sent = self.ticket if ticket is None else ticket
         if sent:
             request.add_header("Authorization", "Bearer " + sent)
+        for name, value in (headers or {}).items():
+            request.add_header(name, value)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return response.status, json.loads(response.read().decode("utf-8") or "{}")
@@ -56,6 +76,24 @@ class WithService(unittest.TestCase):
 
     def rows(self):
         return self.db.query("SELECT * FROM tool_call ORDER BY id")
+
+    def mcp(self, message, ticket=None, version=_AS_BODY, method=_AS_BODY, name=_AS_BODY,
+            extra=None):
+        """Send one message to the tool server, with the headers the body calls for."""
+        params = message.get("params", {}) if isinstance(message, dict) else {}
+        named = params.get("_meta", {}).get(VERSION_KEY)
+        headers = {"Accept": "application/json, text/event-stream", **(extra or {})}
+        if version is _AS_BODY:
+            version = named
+        if method is _AS_BODY:
+            method = message.get("method") if named else None
+        if name is _AS_BODY:
+            name = params.get("name") if named and method == "tools/call" else None
+        for header, value in (("MCP-Protocol-Version", version), ("Mcp-Method", method),
+                              ("Mcp-Name", name)):
+            if value is not None:
+                headers[header] = value
+        return self.post("/mcp", message, ticket=ticket, headers=headers)
 
 
 class Deciding(WithService):
@@ -147,15 +185,18 @@ class FailingClosed(WithService):
         self.assertNotIn("hookSpecificOutput", again[1])
         self.assertEqual(len(self.rows()), 1)
 
-    def test_only_the_three_endpoints_answer_and_only_to_post(self):
+    def test_only_the_named_endpoints_answer_and_only_to_post(self):
         good = event("Read", {"file_path": "/work/analyses/a.md"})
         self.assertEqual(self.post("/hook/other", good)[0], 404)
         self.assertEqual(self.post("/", good)[0], 404)
+        self.assertEqual(self.post("/mcp/other", good)[0], 404)
         self.assertEqual(self.post("/hook/pre", good, method="PUT")[0], 405)
-        request = urllib.request.Request(self.service.url + "/hook/pre")
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            urllib.request.urlopen(request, timeout=30)
-        self.assertEqual(caught.exception.code, 405)
+        self.assertEqual(self.post("/mcp", good, method="DELETE")[0], 405)
+        for path in ("/hook/pre", "/mcp"):
+            request = urllib.request.Request(self.service.url + path)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request, timeout=30)
+            self.assertEqual(caught.exception.code, 405)
         self.assertEqual(self.rows(), [])
 
     def test_the_service_keeps_answering_after_bad_requests(self):
@@ -164,6 +205,107 @@ class FailingClosed(WithService):
         status, body = self.post("/hook/pre", event("Read", {"file_path": "/work/analyses/a.md"}))
         self.assertEqual((status, body["hookSpecificOutput"]["permissionDecision"]),
                          (200, "allow"))
+
+
+class ServingTools(WithService):
+    """The project's tools over HTTP: one JSON-RPC message in, one JSON object out."""
+
+    def test_a_modern_client_discovers_lists_and_calls_without_a_handshake(self):
+        status, body = self.mcp(modern("server/discover"))
+        self.assertEqual(status, 200)
+        self.assertIn(MODERN, body["result"]["supportedVersions"])
+        status, body = self.mcp(modern("tools/list", 2))
+        names = {tool["name"] for tool in body["result"]["tools"]}
+        self.assertEqual((status, body["result"]["resultType"]), (200, "complete"))
+        self.assertIn("project_status", names)
+        status, body = self.mcp(modern("tools/call", 3, name="project_status", arguments={}))
+        self.assertEqual((status, body["id"], body["result"]["isError"]), (200, 3, False))
+        self.assertEqual(body["result"]["structuredContent"]["status"], "ok")
+        (row,) = [row for row in self.rows() if row["phase"] == "decision"]
+        self.assertEqual((row["tool"], row["role"], row["session_id"], row["decision"]),
+                         ("project_status", PROGRAMMER, "ses_http", "allowed"))
+        self.assertEqual(audit.verify(self.db), (True, None))
+
+    def test_an_earlier_client_opens_with_initialize_and_is_remembered_by_its_ticket(self):
+        status, body = self.mcp(legacy("tools/list"))
+        self.assertEqual(status, 400)                     # nothing agreed yet
+        status, body = self.mcp(legacy("initialize", 0, protocolVersion=LEGACY_VERSIONS[0],
+                                       capabilities={}), version=None)
+        self.assertEqual((status, body["result"]["protocolVersion"]), (200, LEGACY_VERSIONS[0]))
+        status, body = self.mcp({"jsonrpc": "2.0", "method": "notifications/initialized"},
+                                version=LEGACY_VERSIONS[0])
+        self.assertEqual((status, body), (202, {}))
+        status, body = self.mcp(legacy("tools/list", 1), version=LEGACY_VERSIONS[0])
+        self.assertEqual(status, 200)
+        self.assertNotIn("resultType", body["result"])
+        status, body = self.mcp(legacy("tools/call", 2, name="project_status", arguments={}),
+                                version=LEGACY_VERSIONS[0])
+        self.assertEqual((status, body["result"]["isError"]), (200, False))
+        # What one session agreed says nothing about another.
+        other = self.add(REVIEWER, "ses_reviewer")
+        self.assertEqual(self.mcp(legacy("tools/list", 1), ticket=other)[0], 400)
+
+    def test_the_caller_is_the_ticket_and_a_role_gets_only_its_tools(self):
+        registry = register()
+        for role, session_id in ((REVIEWER, "ses_reviewer"), ("agent:nobody", "ses_nobody")):
+            ticket = self.add(role, session_id)
+            _, body = self.mcp(modern("tools/list"), ticket=ticket)
+            listed = {tool["name"] for tool in body["result"]["tools"]}
+            self.assertEqual(listed, {tool.name for tool in registry.available(role)})
+        self.assertEqual(registry.available("agent:nobody"), [])
+        nobody = self.add("agent:nobody", "ses_nobody_2")
+        status, body = self.mcp(modern("tools/call", 9, name="project_status", arguments={}),
+                                ticket=nobody)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["result"]["isError"])
+        (row,) = [row for row in self.rows() if row["session_id"] == "ses_nobody_2"]
+        self.assertEqual((row["decision"], row["role"]), ("blocked", "agent:nobody"))
+
+    def test_two_calls_with_the_same_request_id_are_two_records(self):
+        for _ in range(2):
+            status, body = self.mcp(modern("tools/call", 1, name="project_status", arguments={}))
+            self.assertEqual((status, body["result"]["isError"]), (200, False))
+        decisions = [row["call_ref"] for row in self.rows() if row["phase"] == "decision"]
+        self.assertEqual(len(set(decisions)), 2)
+
+    def test_headers_that_disagree_with_the_body_are_refused_before_any_tool_runs(self):
+        call = modern("tools/call", 4, name="project_status", arguments={})
+        for wrong in ({"version": None}, {"version": LEGACY_VERSIONS[0]}, {"method": None},
+                      {"method": "tools/list"}, {"name": None}, {"name": "store_get"}):
+            status, body = self.mcp(call, **wrong)
+            self.assertEqual((status, body["error"]["code"], body["id"]),
+                             (400, HEADER_MISMATCH, 4), wrong)
+        status, body = self.mcp(legacy("ping"), version="1999-01-01")
+        self.assertEqual((status, body["error"]["code"]), (400, -32022))
+        self.assertEqual(self.rows(), [])
+        wrapped = "=?base64?" + base64.b64encode(b"project_status").decode("ascii") + "?="
+        status, body = self.mcp(call, name=wrapped)
+        self.assertEqual((status, body["result"]["isError"]), (200, False))
+
+    def test_what_the_server_does_not_speak_is_said_with_the_status_the_protocol_names(self):
+        status, body = self.mcp(modern("tools/list", version="2099-01-01"))
+        self.assertEqual((status, body["error"]["code"]), (400, -32022))
+        self.assertIn(MODERN, body["error"]["data"]["supported"])
+        status, body = self.mcp(modern("resources/list"))
+        self.assertEqual((status, body["error"]["code"]), (404, -32601))
+        status, body = self.mcp(modern("tools/call", 5, name="no_such_tool", arguments={}))
+        self.assertEqual((status, body["error"]["code"]), (200, -32602))
+        self.assertEqual(self.mcp([1, 2])[0], 400)
+        self.assertEqual(self.post("/mcp", None, raw=b"not json")[0], 400)
+        self.assertEqual(self.rows(), [])
+
+    def test_the_tool_server_answers_no_one_without_a_ticket_and_no_other_origin(self):
+        listing = modern("tools/list")
+        for wrong in ("wrong-ticket", ""):
+            status, body = self.mcp(listing, ticket=wrong)
+            self.assertEqual(status, 401)
+            self.assertNotIn("result", body)
+        status, body = self.mcp(listing, extra={"Origin": "https://example.org"})
+        self.assertEqual(status, 403)
+        self.assertNotIn("result", body)
+        self.assertEqual(self.mcp(listing, extra={"Origin": self.service.url})[0], 200)
+        self.service.remove_session(self.ticket)
+        self.assertEqual(self.mcp(listing)[0], 401)
 
 
 if __name__ == "__main__":
