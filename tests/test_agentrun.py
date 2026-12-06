@@ -317,6 +317,38 @@ class Container(unittest.TestCase):
         plain = build_command(spec, "/jobs/out", "job_1")
         self.assertNotIn("--entrypoint", plain)
 
+    def test_the_time_limit_is_inside_the_container_and_not_only_with_who_started_it(self):
+        from unittest import mock
+
+        from auditpapers.executors.base import JobSpec
+        from auditpapers.executors.local_docker import build_command
+
+        spec = JobSpec(run_id="job_1", code_dir="/jobs/code", entrypoint="run_job.py",
+                       code_sha256="c" * 64, data_dir="/jobs/data")
+        words = build_command(spec, "/jobs/out", "job_1", image=agentrun.JOB_IMAGE,
+                              python_entrypoint=True, deadline_s=900)
+        self.assertEqual(words[-7:], ["--entrypoint", "timeout", agentrun.JOB_IMAGE,
+                                      "--kill-after=10", "900", "python",
+                                      "/work/code/run_job.py"])
+        seen = {}
+
+        def started(argv, **options):
+            seen.setdefault("argv", argv)
+            seen.setdefault("timeout", options.get("timeout"))
+            return mock.Mock(returncode=124, stderr="")
+
+        with temp_home() as folder:
+            out = Path(folder) / "out"
+            out.mkdir()
+            with mock.patch("auditpapers.agentrun.subprocess.run", side_effect=started):
+                done = agentrun.docker_runner(timeout_s=900)(Path(folder), Path(folder), out)
+            said = json.loads((out / "error.json").read_text(encoding="utf-8"))
+        self.assertFalse(done)
+        self.assertIn("timeout", seen["argv"])
+        self.assertEqual(seen["timeout"], 960)                       # a minute after the job's own
+        self.assertIn("stopped inside the container after the 900 s limit", said["message"])
+        self.assertEqual(said["where"], "container")                  # not the model's fault
+
     def test_a_docker_that_is_not_there_fails_the_job_and_says_why(self):
         import tempfile
         from unittest import mock

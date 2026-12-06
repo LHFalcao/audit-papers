@@ -477,6 +477,8 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
 
     The isolation is the executor's (`local_docker.build_command`): no network, read-only
     root, no capabilities, an unprivileged user, the code and the data mounted read-only.
+    The time limit is kept twice: inside the container, by `timeout`, and here, a minute
+    later, for a container that would not even start its clock.
     """
 
     def run(code_dir: Path, data_dir: Path, out_dir: Path) -> bool:
@@ -490,9 +492,12 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
         said, code = "", 1
         try:
             done = subprocess.run(  # nosec B603 - argv built by build_command
-                build_command(spec, out_dir, key, image=image, python_entrypoint=True),
-                capture_output=True, text=True, timeout=timeout_s, check=False)
+                build_command(spec, out_dir, key, image=image, python_entrypoint=True,
+                              deadline_s=timeout_s),
+                capture_output=True, text=True, timeout=timeout_s + 60, check=False)
             said, code = done.stderr, done.returncode
+            if code in (124, 137):                       # ended by `timeout` in the container
+                said = f"stopped inside the container after the {timeout_s} s limit"
         except subprocess.TimeoutExpired:
             subprocess.run(["docker", "kill", _name(key)],  # nosec B603 B607
                            capture_output=True, check=False)

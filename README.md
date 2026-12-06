@@ -207,9 +207,11 @@ Not executed, or not yet shown:
   if a file it must not change was changed (the protocol, the tests, the data), stops at
   a cap as an escalation, and records how many attempts it took. Tested on its own;
   nothing uses it yet, because the agents that would work in cycles are not built.
-- **Agent-written code in the sandbox.** Two agent-written models have run in it, once
-  each. Its time limit is enforced by the submitting process, so a job outlives its
-  deadline if that process dies.
+- **Agent-written code in the sandbox.** A handful of agent-written models have run in
+  it. For those jobs the time limit is now also kept inside the container (`timeout` as
+  the entry point), after a job was seen to outlive a submitter that had been killed;
+  that has been tested for the command it builds, not yet by letting a job run out its
+  time. The older executor path still relies on the submitting process alone.
 - **Remote execution.** The Kaggle executor is a skeleton. The package for the university
   cluster was generated and validated locally, never submitted.
 - **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was

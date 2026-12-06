@@ -46,11 +46,15 @@ def _record_state(directory: Path, state: str) -> None:
 
 
 def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *, image: str = DEFAULT_IMAGE,
-                  python_entrypoint: bool = False) -> list[str]:
+                  python_entrypoint: bool = False, deadline_s: int | None = None) -> list[str]:
     """The exact `docker run` argv. Pure function, so the isolation flags can be tested.
 
     ``python_entrypoint`` replaces the image's own entry point with `python`: needed for an
     image that starts another program by default (the project's image starts its CLI).
+    ``deadline_s`` (with ``python_entrypoint``) puts the time limit inside the container:
+    the entry point becomes `timeout`, which ends the job by itself, so that a job does
+    not outlive its limit when the process that started it is gone (seen on 2026-12-06:
+    a submitter was killed and its container kept a processor busy).
     """
     command = [
         "docker", "run",
@@ -74,7 +78,10 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     ]
     if spec.data_dir:
         command += ["--volume", f"{Path(spec.data_dir).resolve().as_posix()}:/work/data:ro"]
-    if python_entrypoint:
+    if python_entrypoint and deadline_s:
+        command += ["--entrypoint", "timeout", image, "--kill-after=10", str(int(deadline_s)),
+                    "python", f"/work/code/{spec.entrypoint}", *spec.args]
+    elif python_entrypoint:
         command += ["--entrypoint", "python", image, f"/work/code/{spec.entrypoint}", *spec.args]
     else:
         command += [image, "python", f"/work/code/{spec.entrypoint}", *spec.args]
