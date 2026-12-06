@@ -121,8 +121,11 @@ Not executed, or not yet shown:
   and the tool-server entry are generated per session and kept outside its working
   copy; they need Claude Code 2.1.314 or later. All of it is tested with scripted
   events and by starting the generated commands: no real session has run under it, and
-  there is no supervisor and no Codex equivalent yet. A recursive search is decided by
-  where it starts, not file by file.
+  there is no Codex equivalent yet. A supervisor runs a session as a child process with
+  a time limit, a silence limit and a limit on tool calls, and ends the whole process
+  group when one is reached; it is tested with scripted child processes on Linux, and
+  on Windows it cannot end what a session that already finished left running. A
+  recursive search is decided by where it starts, not file by file.
 - **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
   limit is enforced by the submitting process, so a job outlives its deadline if that
   process dies.
@@ -279,8 +282,8 @@ src/auditpapers/
   calls.py           record of every agent call (also a cache) and of every tool call
   answers.py         the shape of a tool's answer: status, summary, ids, next step
   tools/             what an agent session may call: role check, input check, record, answer
-  session/           what else a session may do: the policy, the hook that applies it
-                     and the files a session is started with
+  session/           what else a session may do: the policy, the hook that applies it,
+                     the files a session is started with and the supervisor
   review/ redteam/ security/
 protocols/           one directory per paper: signed protocol, manifests, rubric;
                      examples/ holds a draft charter and a draft review protocol to copy

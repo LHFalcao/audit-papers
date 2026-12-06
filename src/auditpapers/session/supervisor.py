@@ -1,0 +1,205 @@
+"""The supervisor: runs one session as a child process and ends it when it must end.
+
+A session is given three limits before it starts:
+
+  wall_s      how long it may run in all
+  silence_s   how long it may go without a sign of life (the heartbeat)
+  max_calls   how many tool calls it may make
+
+and the supervisor, not the session, decides when one is reached. It then ends the
+whole process group: the harness, the commands it started and whatever those started.
+On POSIX the group is first asked to stop (SIGTERM, which lets a harness close its
+session) and killed after a short grace; on Windows the process tree is killed at once.
+
+A sign of life is anything the caller counts: by default the bytes the session has
+written; a caller adds the tool calls recorded for the session. A model that thinks
+for a long time without calling a tool or writing anything looks exactly like a hung
+process, so `silence_s` has to be generous, and `wall_s` is the limit that always holds.
+
+The supervisor reads standard output and standard error while the session runs (a
+session that fills a pipe nobody reads would hang), keeps at most `max_output_bytes` of
+each and says when it cut. It never raises for what the session does: the outcome says
+what happened.
+
+STATUS: tested with scripted child processes on Linux. Killing a process tree on
+Windows is written and not yet run there.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import signal
+import subprocess  # nosec B404 - fixed argv, no shell
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+GRACE_S = 5.0
+POLL_S = 0.1
+WINDOWS = sys.platform == "win32"
+
+
+@dataclass(frozen=True)
+class Budget:
+    wall_s: float
+    silence_s: float
+    max_calls: int | None = None
+    max_output_bytes: int = 10_000_000
+
+    def __post_init__(self):
+        if self.wall_s <= 0 or self.silence_s <= 0:
+            raise ValueError("a session needs a time limit and a silence limit above zero")
+        if self.max_calls is not None and self.max_calls < 0:
+            raise ValueError("the call limit cannot be negative")
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: str                # completed, failed, timeout, stalled, over_calls, not_started
+    returncode: int | None
+    stdout: str
+    stderr: str
+    duration_s: float
+    killed: bool
+    calls: int
+    truncated: bool = False
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "completed"
+
+
+class _Drain(threading.Thread):
+    """Reads a pipe to its end, keeping the first `limit` bytes and counting all of them."""
+
+    def __init__(self, pipe, limit: int):
+        super().__init__(daemon=True)
+        self.pipe, self.limit = pipe, limit
+        self.kept, self.seen = bytearray(), 0
+
+    def run(self) -> None:
+        with contextlib.suppress(OSError, ValueError):   # the pipe went away with the process
+            while True:
+                chunk = self.pipe.read1(65536)
+                if not chunk:
+                    break
+                self.seen += len(chunk)
+                room = self.limit - len(self.kept)
+                if room > 0:
+                    self.kept += chunk[:room]
+
+    def text(self) -> str:
+        return bytes(self.kept).decode("utf-8", errors="replace")
+
+
+def _feed(pipe, data: bytes) -> None:
+    with contextlib.suppress(OSError, ValueError):       # the session ended without reading it all
+        pipe.write(data)
+        pipe.close()
+
+
+def end_group(process: subprocess.Popen, grace_s: float = GRACE_S) -> None:
+    """End the process and everything it started.
+
+    Known limit on Windows: once the session's own process has ended, what it left
+    running can no longer be found through it and is not ended here.
+    """
+    if WINDOWS and process.poll() is not None:
+        return
+    if WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],  # nosec B603 B607
+                       capture_output=True, check=False)
+    else:
+        for sign, wait_s in ((signal.SIGTERM, grace_s), (signal.SIGKILL, grace_s)):
+            try:
+                os.killpg(process.pid, sign)
+            except (ProcessLookupError, PermissionError):
+                break                              # the group is already gone
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                process.poll()                     # collect the leader, or the group never empties
+                if not _group_alive(process.pid):
+                    break
+                time.sleep(POLL_S)
+            if not _group_alive(process.pid):
+                break
+    try:
+        process.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
+def _group_alive(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def run(argv: list[str], *, budget: Budget, cwd: str | None = None, stdin_text: str = "",
+        env: dict | None = None, calls: Callable[[], int] | None = None) -> Outcome:
+    """Run a session to its end or to its limit. `calls` counts its recorded tool calls."""
+    started = time.monotonic()
+    options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS \
+        else {"start_new_session": True}
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    try:
+        process = subprocess.Popen(argv, cwd=cwd, env=env, **pipes, **options)  # nosec B603
+    except OSError as error:
+        return Outcome("not_started", None, "", "", 0.0, False, 0,
+                       detail=f"could not start {argv[0]}: {error}")
+    out = _Drain(process.stdout, budget.max_output_bytes)
+    err = _Drain(process.stderr, budget.max_output_bytes)
+    feeder = threading.Thread(target=_feed, args=(process.stdin, stdin_text.encode("utf-8")),
+                              daemon=True)
+    for thread in (out, err, feeder):
+        thread.start()
+
+    def count() -> int:
+        try:
+            return int(calls()) if calls else 0
+        except Exception:  # noqa: BLE001 - a counter that fails must not end the supervision
+            return -1
+
+    status, detail, killed = "", "", False
+    pulse, last_alive, made = None, started, 0
+    while True:
+        if process.poll() is not None:
+            break
+        now = time.monotonic()
+        counted = count()
+        made = max(made, counted)
+        beat = (out.seen, err.seen, counted)
+        if beat != pulse:
+            pulse, last_alive = beat, now
+        if budget.max_calls is not None and made > budget.max_calls:
+            status, detail = "over_calls", f"{made} tool calls, limit {budget.max_calls}"
+        elif now - started > budget.wall_s:
+            status, detail = "timeout", f"ran longer than {budget.wall_s:g} s"
+        elif now - last_alive > budget.silence_s:
+            status, detail = "stalled", f"no sign of life for {budget.silence_s:g} s"
+        if status:
+            killed = True
+            break
+        time.sleep(POLL_S)
+    # Always: a session that ended by itself may have left children behind.
+    end_group(process)
+    for thread in (out, err):
+        thread.join(timeout=GRACE_S)
+    for pipe in (process.stdout, process.stderr):
+        with contextlib.suppress(OSError, ValueError):
+            pipe.close()
+    made = max(made, count())
+    if not status:
+        status = "completed" if process.returncode == 0 else "failed"
+        detail = "" if process.returncode == 0 else f"exit code {process.returncode}"
+    return Outcome(status, process.returncode, out.text(), err.text(),
+                   time.monotonic() - started, killed, max(made, 0),
+                   truncated=out.seen > len(out.kept) or err.seen > len(err.kept), detail=detail)
