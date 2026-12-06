@@ -16,11 +16,19 @@ Claude Code's documentation as read on 2026-12-05 (permissions, hooks, mcp, head
 cli-reference). Tested for their content; never yet given to a real session. Several
 keys need a recent version: `onFailure` 2.1.295, `blockWritesOutsideWorkingDirectories`
 2.1.314. MIN_CLAUDE_CODE is the lowest version a session may be started with.
+
+A session may instead be bound to the session service (service.py): give the spec a
+`ServiceLink` and both files point at its HTTP endpoints, with no command of this project
+in them. That is what a container needs, since it holds neither this package nor the
+database. The session's ticket is never written: the files name an environment variable
+and the harness reads it when it sends a request. The HTTP shapes follow the hooks and
+mcp pages as read on 2026-12-06 and have not been given to a real session.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +38,25 @@ from . import policy
 MIN_CLAUDE_CODE = (2, 1, 314)
 SERVER_NAME = "auditpapers"               # tools appear as mcp__auditpapers__<tool>
 HOOK_TIMEOUT_S = 60
+TICKET_VARIABLE = "AUDITPAPERS_SESSION_TICKET"
 _INSTRUCTION = "Follow the instructions given on standard input."
+_VARIABLE_NAME = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+
+
+@dataclass(frozen=True)
+class ServiceLink:
+    """Where a session finds the session service, and the variable that holds its ticket."""
+
+    url: str                              # as the session reaches it, e.g. http://host:8123
+    ticket_variable: str = TICKET_VARIABLE
+
+    def __post_init__(self):
+        if not self.url.startswith(("http://", "https://")) or self.url.endswith("/"):
+            raise ValueError("the service address is an http(s) URL without a final slash")
+        if any(mark in self.url for mark in "$@?#") or any(c.isspace() for c in self.url):
+            raise ValueError("the service address carries no credential, variable or query")
+        if not _VARIABLE_NAME.match(self.ticket_variable):
+            raise ValueError("the ticket variable is a plain environment variable name")
 
 
 @dataclass(frozen=True)
@@ -42,6 +68,7 @@ class SessionSpec:
     home: Path                            # where the database and the evidence live
     run_ref: str | None = None
     python: str = sys.executable          # the interpreter that has this package
+    service: ServiceLink | None = None    # set: hooks and tools over HTTP, no local command
 
     def identity(self) -> list[str]:
         words = ["--project", self.project, "--role", self.role, "--session", self.session_id]
@@ -74,10 +101,18 @@ def permission_rules(role: str) -> list[str]:
 
 def settings(spec: SessionSpec) -> dict:
     def handler(*words: str, block_on_failure: bool) -> dict:
-        entry = {"type": "command", "command": spec.python, "timeout": HOOK_TIMEOUT_S,
-                 # Exec form: no shell reads these arguments.
-                 "args": ["-m", "auditpapers.session.hook", *words, *spec.identity(),
-                          "--workspace", str(spec.workspace), "--home", str(spec.home)]}
+        link = spec.service
+        if link is not None:
+            path = "/hook/" + "-".join(words).replace("--", "")     # pre, post, post-failed
+            entry = {"type": "http", "url": link.url + path, "timeout": HOOK_TIMEOUT_S,
+                     "headers": {"Authorization": f"Bearer ${link.ticket_variable}"},
+                     # The only variable the harness may put into a header of this hook.
+                     "allowedEnvVars": [link.ticket_variable]}
+        else:
+            entry = {"type": "command", "command": spec.python, "timeout": HOOK_TIMEOUT_S,
+                     # Exec form: no shell reads these arguments.
+                     "args": ["-m", "auditpapers.session.hook", *words, *spec.identity(),
+                              "--workspace", str(spec.workspace), "--home", str(spec.home)]}
         if block_on_failure:
             entry["onFailure"] = "block"          # a hook that cannot run blocks the call
         return {"matcher": "*", "hooks": [entry]}
@@ -98,6 +133,13 @@ def settings(spec: SessionSpec) -> dict:
 
 
 def mcp_config(spec: SessionSpec) -> dict:
+    link = spec.service
+    if link is not None:
+        # An entry with a `url` needs its `type`: without one it is read as a command.
+        return {"mcpServers": {SERVER_NAME: {
+            "type": "http", "url": link.url + "/mcp",
+            "headers": {"Authorization": "Bearer ${" + link.ticket_variable + "}"},
+        }}}
     return {"mcpServers": {SERVER_NAME: {
         "command": spec.python,
         "args": ["-m", "auditpapers.cli", "mcp", "serve", *spec.identity()],

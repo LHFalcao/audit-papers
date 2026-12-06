@@ -10,6 +10,8 @@ import os
 import subprocess
 import sys
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from _util import HUMAN, ROOT, temp_home
@@ -18,7 +20,8 @@ from auditpapers import store
 from auditpapers.db import connect
 from auditpapers.providers.cli_adapters import _check_batch_safe
 from auditpapers.session import files, policy
-from auditpapers.session.files import SessionSpec
+from auditpapers.session.files import TICKET_VARIABLE, ServiceLink, SessionSpec
+from auditpapers.session.service import Served, SessionService
 
 PROGRAMMER, PLANNER, REVIEWER = "agent:programmer", "agent:planner", "agent:reviewer"
 
@@ -183,6 +186,105 @@ class ToolServer(WithSpec):
         self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
         names = [tool["name"] for tool in json.loads(done.stdout)["result"]["tools"]]
         self.assertEqual(names, ["project_status", "store_get", "store_list"])
+
+
+class OverHttp(WithSpec):
+    """A session bound to the session service: the same rules, no command of this project."""
+
+    def setUp(self):
+        super().setUp()
+        self.service = SessionService(
+            f"sqlite:///{(self.home / 'auditpapers.sqlite').as_posix()}").start()
+        self.addCleanup(self.service.stop)
+        self.ticket = self.service.add_session(Served(
+            self.project, PROGRAMMER, "ses_files", self.workspace, seen_as="/work",
+            home=self.home))
+        self.link = ServiceLink(self.service.url)
+
+    def send(self, entry, payload, extra=None):
+        """Do what the harness does with an HTTP entry: fill the variable, post the body."""
+        headers = {name: value.replace("${" + TICKET_VARIABLE + "}", self.ticket)
+                   .replace("$" + TICKET_VARIABLE, self.ticket)
+                   for name, value in entry["headers"].items()}
+        request = urllib.request.Request(entry["url"], data=json.dumps(payload).encode("utf-8"),
+                                         headers={"Content-Type": "application/json",
+                                                  **headers, **(extra or {})})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, json.loads(response.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read().decode("utf-8") or "{}")
+
+    def test_the_permission_rules_do_not_depend_on_how_the_hook_is_reached(self):
+        local = files.settings(self.spec())
+        bound = files.settings(self.spec(service=self.link))
+        self.assertEqual(bound["permissions"], local["permissions"])
+        self.assertEqual(set(bound["hooks"]), set(local["hooks"]))
+
+    def test_the_files_name_the_ticket_variable_and_never_a_ticket_or_a_command(self):
+        spec = self.spec(service=self.link)
+        written = files.write(spec, self.control)
+        for path in (written.settings, written.mcp_config):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(self.ticket, text)
+            self.assertIn(TICKET_VARIABLE, text)
+            for word in ("command", "auditpapers.session.hook", sys.executable,
+                         str(self.home), str(self.workspace)):
+                self.assertNotIn(json.dumps(word)[1:-1], text, word)
+
+    def test_every_hook_is_an_http_entry_and_a_failed_request_blocks_the_call(self):
+        handlers = Hooks.handlers(self, self.spec(service=self.link))
+        ends = {"PreToolUse": "/hook/pre", "PostToolUse": "/hook/post",
+                "PostToolUseFailure": "/hook/post-failed"}
+        for event, entry in handlers.items():
+            self.assertEqual((entry["type"], entry["url"]),
+                             ("http", self.service.url + ends[event]))
+            self.assertEqual(entry["headers"], {"Authorization": "Bearer $" + TICKET_VARIABLE})
+            self.assertEqual(entry["allowedEnvVars"], [TICKET_VARIABLE])
+            self.assertLessEqual(entry["timeout"], 120)
+        self.assertEqual(handlers["PreToolUse"]["onFailure"], "block")
+
+    def test_the_hook_entries_reach_the_service_as_written(self):
+        handlers = Hooks.handlers(self, self.spec(service=self.link))
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": "toolu_1",
+                 "tool_input": {"file_path": "/work/analyses/a.md"}}
+        status, body = self.send(handlers["PreToolUse"], event)
+        self.assertEqual((status, body["hookSpecificOutput"]["permissionDecision"]),
+                         (200, "allow"))
+        refused = {**event, "tool_use_id": "toolu_2", "tool_input": {"file_path": "/etc/passwd"}}
+        status, body = self.send(handlers["PreToolUse"], refused)
+        self.assertEqual((status, body["hookSpecificOutput"]["permissionDecision"]),
+                         (200, "deny"))
+        self.assertEqual(self.send(handlers["PostToolUse"], event), (200, {}))
+        self.assertEqual(self.send(handlers["PostToolUseFailure"], refused), (200, {}))
+        rows = [(row["call_ref"], row["phase"], row["decision"] or row["outcome"])
+                for row in self.rows()]
+        self.assertEqual(rows, [("toolu_1", "decision", "allowed"),
+                                ("toolu_2", "decision", "blocked"),
+                                ("toolu_1", "result", "ok")])
+
+    def test_the_tool_server_entry_reaches_the_service_as_written(self):
+        (name, entry), = files.mcp_config(self.spec(service=self.link))["mcpServers"].items()
+        self.assertEqual((name, entry["type"], entry["url"]),
+                         (files.SERVER_NAME, "http", self.service.url + "/mcp"))
+        self.assertEqual(entry["headers"],
+                         {"Authorization": "Bearer ${" + TICKET_VARIABLE + "}"})
+        version = "2026-07-28"
+        listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {
+            "_meta": {"io.modelcontextprotocol/protocolVersion": version}}}
+        status, body = self.send(entry, listing, {"MCP-Protocol-Version": version,
+                                                  "Mcp-Method": "tools/list"})
+        self.assertEqual(status, 200)
+        self.assertIn("project_status", {tool["name"] for tool in body["result"]["tools"]})
+
+    def test_an_address_that_could_carry_something_else_is_refused(self):
+        for wrong in ("host:8123", "http://host:8123/", "http://user:word@host:8123",
+                      "http://$HOST:8123", "http://host:8123?x=1", "http://ho st:8123"):
+            with self.assertRaises(ValueError, msg=wrong):
+                ServiceLink(wrong)
+        for wrong in ("lower", "WITH-DASH", "1FIRST", "A B", ""):
+            with self.assertRaises(ValueError, msg=wrong):
+                ServiceLink("http://host:8123", wrong)
 
 
 class Written(WithSpec):
