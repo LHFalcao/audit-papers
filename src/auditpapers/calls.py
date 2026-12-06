@@ -112,6 +112,7 @@ def dispatch(
     ctx: RunContext, providers: list[StructuredProvider], prompt: str, contract: str, *,
     prompt_sha256: str, fresh: bool = False, cycle: str | None = None, attempt_no: int = 1,
     session_id: str | None = None, max_attempts: int = 2, timeout_s: int = 120,
+    input_sha256: str | None = None,
 ) -> Generation:
     """Call an agent and record the call.
 
@@ -119,11 +120,13 @@ def dispatch(
     template, without the input. With `fresh=False` a stored answer for the same key is
     returned without calling anything, and the reuse is itself recorded. Whatever
     happens, one row is written; an exception from the router is recorded and raised
-    again unchanged.
+    again unchanged. `input_sha256` identifies the input; it defaults to the hash of the
+    prompt, and a caller whose prompt carries something random (the boundary around
+    untrusted text) gives the hash of the inputs themselves.
     """
     if not providers:
         raise ProviderError("no provider configured")
-    input_sha256 = sha256_text_normalized(prompt)
+    input_sha256 = input_sha256 or sha256_text_normalized(prompt)
     key = {"project_id": ctx.project_id, "role": ctx.agent, "contract": contract,
            "prompt_sha256": prompt_sha256, "input_sha256": input_sha256}
     place = {"cycle": cycle, "attempt_no": attempt_no, "session_id": session_id,

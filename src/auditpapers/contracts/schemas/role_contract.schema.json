@@ -1,0 +1,65 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "role_contract",
+  "description": "What makes a role: what it is given, what it must not be given, the steps it follows, what it must produce, how that is checked and how much it may read. One file per role, run by one runner.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["role", "kind", "purpose", "inputs", "do_not_load", "process", "rules", "output", "check", "budget"],
+  "properties": {
+    "role": {"type": "string", "pattern": "^agent:[a-z][a-z-]*$"},
+    "kind": {"enum": ["structured", "session"],
+             "description": "structured: one model call answered in an output contract. session: an agent session with tools."},
+    "purpose": {"type": "string", "minLength": 20},
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["working", "reference"],
+      "properties": {
+        "working": {"type": "array", "items": {"$ref": "#/definitions/input"}},
+        "reference": {"type": "array", "items": {"$ref": "#/definitions/input"}}
+      }
+    },
+    "do_not_load": {"type": "array", "items": {"type": "string", "minLength": 3}},
+    "process": {"type": "array", "minItems": 1, "maxItems": 9, "items": {"type": "string", "minLength": 5}},
+    "rules": {"type": "array", "items": {"type": "string", "minLength": 5}},
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contract"],
+      "properties": {"contract": {"type": "string", "pattern": "^[a-z][a-z_]*$"},
+                     "what": {"type": "string"}}
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["by", "name"],
+      "properties": {"by": {"enum": ["tool", "role", "owner"]}, "name": {"type": "string", "minLength": 3}}
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context_tokens"],
+      "properties": {
+        "context_tokens": {"type": "integer", "minimum": 500, "maximum": 60000},
+        "max_attempts": {"type": "integer", "minimum": 1, "maximum": 3},
+        "wall_s": {"type": "integer", "minimum": 30, "maximum": 7200},
+        "silence_s": {"type": "integer", "minimum": 30, "maximum": 3600},
+        "max_calls": {"type": "integer", "minimum": 1, "maximum": 500}
+      }
+    }
+  },
+  "definitions": {
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "what"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z_]*$"},
+        "what": {"type": "string", "minLength": 5},
+        "untrusted": {"type": "boolean", "description": "Text that did not come from the project: delimited as data."},
+        "optional": {"type": "boolean"},
+        "many": {"type": "boolean", "description": "A set of named texts instead of one text."}
+      }
+    }
+  }
+}

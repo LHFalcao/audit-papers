@@ -1,0 +1,40 @@
+role: agent:planner
+kind: structured
+purpose: >-
+  Turn a request for an experiment into an experiment specification tied to the project's
+  pre-registered protocol.
+inputs:
+  working:
+    - name: request
+      what: The request for the experiment, as the owner or the conductor wrote it.
+    - name: sources
+      what: Passages of papers or other outside text the request refers to.
+      untrusted: true
+      optional: true
+      many: true
+  reference:
+    - name: memory
+      what: The protocol summary and the accepted lessons that apply to this role.
+      many: true
+do_not_load:
+  - results or metrics of earlier runs
+  - the reviewer's findings on other experiments
+  - the code of the experiment
+process:
+  - Read the protocol in the context. Its split, lookback, horizon, normalization and metrics are fixed.
+  - Write an experiment specification for the request that follows the protocol on every one of those points.
+  - Copy the protocol hash into protocol_sha256 exactly as given.
+  - Put anything the request asks that the protocol does not cover into 'deviations'. Do not fold it into the plan.
+  - Estimate the cost in US dollars. Use 0 for work that runs on CPU locally.
+rules:
+  - The protocol wins over the request. A request that contradicts it is a deviation to report, not a change to make.
+  - Do not state or guess any result. A plan has no numbers that only a run can produce.
+output:
+  contract: experiment_spec
+  what: One experiment specification.
+check:
+  by: tool
+  name: protocol hash comparison, then the owner at gate 1
+budget:
+  context_tokens: 8000
+  max_attempts: 2

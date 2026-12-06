@@ -1,27 +1,21 @@
-"""Planner: a request becomes an experiment specification tied to the pre-registered protocol."""
+"""Planner: a request becomes an experiment specification tied to the pre-registered protocol.
+
+What the model is told is the role's contract (roles/planner.yaml), run by the one
+runner of roles. This wrapper is the deterministic part around it: it gathers the
+inputs, checks the answer against the registered protocol and asks for gate 1.
+"""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-from .. import approvals, memory, store
+from .. import approvals, memory, roles, store
 from ..hashing import sha256_file, sha256_json
 from ..provenance import Provenance
 from ..providers.base import InvalidOutput, RunContext, StructuredProvider
-from ..providers.router import generate_structured
-from ..security.prompts import build_prompt
 
 ROLE = "agent:planner"
-
-_INSTRUCTIONS = """Write an experiment specification for the request below.
-The specification must follow the pre-registered protocol given as context: same split, lookback,
-horizon, normalization and metrics. Copy the protocol hash into protocol_sha256 exactly.
-Anything the request asks that the protocol does not cover goes into 'deviations'.
-Estimate the cost in US dollars; use 0 for work that runs on CPU locally.
-
-REQUEST
-{request}"""
 
 
 def plan(
@@ -40,8 +34,9 @@ def plan(
                      (ctx.project_id,))
     context = memory.agent_context(db, ctx.project_id, ROLE)
     trusted = {part["kind"] + str(i): part["text"] for i, part in enumerate(context["parts"])}
-    prompt, hits = build_prompt(_INSTRUCTIONS.format(request=request.strip()), untrusted, trusted)
-    generation = generate_structured(ctx, providers, prompt, "experiment_spec")
+    generation, hits = roles.run_structured(
+        ctx, providers, roles.load("planner"),
+        {"request": request.strip(), "sources": untrusted or {}, "memory": trusted})
     spec = generation.data
     # Deterministic check: the plan must point at the protocol that is actually registered.
     if spec["protocol_sha256"] != protocol["sha256"]:

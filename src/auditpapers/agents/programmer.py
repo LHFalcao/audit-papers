@@ -3,13 +3,15 @@
 The code agent's shell runs in the same disposable container as experiment
 code. After it returns, the changed files are checked by deterministic code
 before a gate-2 approval is even requested.
+
+What the agent is told is the role's contract (roles/programmer.yaml).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from .. import approvals
+from .. import approvals, roles
 from ..hashing import sha256_tree
 from ..provenance import Provenance
 from ..providers.base import CodeAgentProvider, RunContext
@@ -17,17 +19,6 @@ from ..security.static_checks import check_code
 
 ROLE = "agent:programmer"
 ALLOWED_TOOLS = ("Read", "Edit", "Write")   # no shell outside the sandbox, no network, no git push
-
-_TASK = """Implement the experiment specification below in this workspace, on branch '{branch}'.
-Use the project's deterministic tools instead of rewriting them:
-  auditpapers.metrics            metric formulas
-  auditpapers.hashing            file and tree hashes
-  auditpapers.predictions        the prediction table
-  auditpapers.data.windows       split, train-only scaling and windows
-Do not open network connections, spawn processes, read environment variables or delete files.
-
-SPECIFICATION
-{spec}"""
 
 
 def implement(
@@ -42,8 +33,10 @@ def implement(
     workspace = Path(workspace)
     import json
 
-    result = code_agent.run(_TASK.format(branch=branch, spec=json.dumps(spec, indent=2, sort_keys=True)),
-                            workspace, allowed_tools=ALLOWED_TOOLS, timeout_s=timeout_s)
+    task, _ = roles.render(roles.load("programmer"),
+                           {"branch": branch,
+                            "specification": json.dumps(spec, indent=2, sort_keys=True)})
+    result = code_agent.run(task, workspace, allowed_tools=ALLOWED_TOOLS, timeout_s=timeout_s)
     findings = []
     for name in result.files_changed:
         path = workspace / name

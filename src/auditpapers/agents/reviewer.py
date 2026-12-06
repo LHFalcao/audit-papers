@@ -4,26 +4,22 @@ The reviewer receives the specification and the code. It does not receive the
 author's explanation of why the code is right. The deterministic checklist and
 the forbidden-call check always run; a model review is optional and is merged
 with them, never substituted for them.
+
+What the model is told is the role's contract (roles/reviewer.yaml), run by the one
+runner of roles: the contract has no input for the author's account, so none can be
+passed by mistake.
 """
 
 from __future__ import annotations
 
 import json
 
+from .. import roles
 from ..providers.base import ProviderError, RunContext, StructuredProvider
-from ..providers.router import generate_structured
 from ..review import checklist
-from ..security.prompts import build_prompt
 from ..security.static_checks import check_code
 
 ROLE = "agent:reviewer"
-
-_INSTRUCTIONS = """Review the forecasting script in the UNTRUSTED-DATA block against the specification.
-Report only defects you can point to by line. Check, in this order:
-temporal split; scaling fitted on training rows only; no feature built from future rows;
-lookback and horizon equal to the specification; test set never used to select the model;
-seeds fixed; metrics adequate for the data.
-Use severity 'critical' for anything that leaks the future into training or inputs."""
 
 
 def blind_input(spec: dict, code: str) -> dict:
@@ -47,10 +43,11 @@ def review(
     if providers and ctx is not None:
         if ctx.agent != ROLE:
             raise PermissionError("the reviewer runs as agent:reviewer")
-        prompt, _ = build_prompt(_INSTRUCTIONS, untrusted={"script": material["code"]},
-                                 trusted={"specification": json.dumps(material["specification"], sort_keys=True)})
         try:
-            generation = generate_structured(ctx, providers, prompt, "review_report")
+            generation, _ = roles.run_structured(
+                ctx, providers, roles.load("reviewer"),
+                {"script": material["code"],
+                 "specification": json.dumps(material["specification"], sort_keys=True)})
             seen = {(f["category"], f["line"]) for f in findings if "category" in f}
             for item in generation.data["findings"]:
                 key = (item.get("category", item["rule"]), item["line"])

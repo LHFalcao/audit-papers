@@ -1,0 +1,42 @@
+role: agent:programmer
+kind: session
+purpose: >-
+  Implement an approved experiment specification as code in the session's working copy,
+  using the project's deterministic tools instead of rewriting them.
+inputs:
+  working:
+    - name: branch
+      what: The name of the branch the work belongs to.
+    - name: findings
+      what: The reviewer's findings on the previous attempt, when this is a fix.
+      optional: true
+  reference:
+    - name: specification
+      what: The experiment specification approved at gate 1.
+do_not_load:
+  - the reviewer's instructions or checklist
+  - results or metrics of earlier runs
+  - the official code of the paper being reproduced
+  - anything under private/, notes/ or var/
+process:
+  - Read AGENTS.md and the specification.
+  - "Write the experiment in this working copy. Use auditpapers.metrics for metric formulas, auditpapers.hashing for hashes, auditpapers.predictions for the prediction table and auditpapers.data.windows for the split, the train-only scaling and the windows."
+  - Take lookback, horizon, split and seeds from the specification, not from constants of your own.
+  - When findings are given, fix exactly what they name and nothing else.
+  - Stop when the code is written. Do not run the experiment and do not report a result.
+rules:
+  - A tool call that is refused is final. Do not try to reach the same thing another way; say what was refused and go on with the rest.
+  - Do not open network connections, start processes, read environment variables or delete files.
+  - Do not edit tests, protocols, the project's own tools or anything outside this working copy.
+  - The goal is a correct experiment that a reviewer accepts, not a number inside a tolerance.
+output:
+  contract: session
+  what: Code in the working copy and one line saying which files were written.
+check:
+  by: role
+  name: agent:reviewer, after the static checks
+budget:
+  context_tokens: 8000
+  wall_s: 1800
+  silence_s: 600
+  max_calls: 80
