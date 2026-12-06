@@ -20,6 +20,10 @@ analytics = ["duckdb>=1.0"]
 tracking = ["mlflow>=2.14"]
 figures = ["matplotlib>=3.8"]
 dev = ["pytest>=8", "ruff>=0.5", "bandit>=1.7"]
+orchestration = [
+    "langgraph>=1.2.25",
+    "langgraph-checkpoint-sqlite>=3.1.3",
+]
 
 [project.scripts]
 auditpapers = "auditpapers.cli:main"
