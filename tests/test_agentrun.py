@@ -1,0 +1,178 @@
+"""An agent-written model run and recorded, in-process on synthetic data."""
+
+import json
+import unittest
+from pathlib import Path
+
+from _util import DRAFT_PROTOCOL_DIR, HUMAN, memory_db, temp_home
+from test_agentjob import REPEAT
+
+from auditpapers import agentrun, approvals, audit, metrics
+from auditpapers.hashing import sha256_file, sha256_tree
+from auditpapers.provenance import Provenance
+from auditpapers.tables import read_table
+
+OVERRIDES = {"lookback": 24, "horizon": 12, "seeds": [1, 2]}
+
+
+class WithExecution(unittest.TestCase):
+    def setUp(self):
+        self.db = memory_db()
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.home, self.workspace = base / "home", base / "copy"
+        self.home.mkdir()
+        (self.workspace / agentrun.MODEL_DIR).mkdir(parents=True)
+        self.inputs = agentrun.load_inputs(DRAFT_PROTOCOL_DIR, self.home, data="synthetic",
+                                           synthetic_rows=800, overrides=OVERRIDES)
+        self.project = agentrun.setup_project(self.db, "cell-agents", self.inputs)["project_id"]
+        self.write_model(REPEAT)
+
+    def write_model(self, text):
+        (self.workspace / agentrun.MODEL_DIR / "model.py").write_text(text, encoding="utf-8")
+
+    def approved(self):
+        """An execution request for the working copy as it is now, approved by the owner."""
+        bundle = {"code": sha256_tree(self.workspace, patterns=("**/*.py",)),
+                  "data": self.inputs.dataset_sha256, "config": self.inputs.protocol_sha256}
+        approval_id = approvals.request(
+            self.db, project_id=self.project, gate=3, action="execute", subject_type="branch",
+            subject_id="exp/cell", bundle=bundle, max_budget_usd=0.0,
+            protocol_sha256=self.inputs.protocol_sha256,
+            prov=Provenance("tool:flow", "code:apr_code", run_ref="run_test"))
+        approvals.decide(self.db, approval_id, verdict="approved", prov=HUMAN, review_seconds=5,
+                         rationale="ok")
+        return approval_id
+
+    def execute(self, approval_id, runner=agentrun.in_process):
+        return agentrun.execute(self.db, self.home, self.project, approval_id, self.workspace,
+                                self.inputs, runner)
+
+    def state(self, approval_id):
+        return approvals.get(self.db, approval_id)["state"]
+
+
+class Recording(WithExecution):
+    def test_an_approved_execution_leaves_runs_predictions_and_metrics_for_every_seed(self):
+        approval_id = self.approved()
+        summary = self.execute(approval_id)
+        self.assertEqual(self.state(approval_id), "completed")
+        runs = self.db.query("SELECT * FROM run WHERE project_id = ? ORDER BY seed",
+                             (self.project,))
+        self.assertEqual([(row["seed"], row["status"]) for row in runs],
+                         [(1, "completed"), (2, "completed")])
+        for row, recorded in zip(runs, summary["runs"]):
+            config = json.loads(row["config_json"])
+            self.assertTrue(config["assisted"] and config["exploratory"])
+            self.assertEqual(row["code_tree_sha256"], summary["code_sha256"])
+            names = {m["name"] for m in self.db.query(
+                "SELECT name FROM metric WHERE run_id = ?", (row["id"],))}
+            self.assertEqual(names, set(self.inputs.body["metrics"]))
+            self.assertEqual(recorded["run_id"], row["id"])
+        self.assertTrue(summary["leak"]["passed"], summary["leak"])
+        self.assertIn("predictions", summary["leak"]["checks_run"])
+        self.assertEqual(audit.verify(self.db), (True, None))
+
+    def test_a_metric_of_a_run_traces_back_to_its_saved_predictions(self):
+        summary = self.execute(self.approved())
+        run_id = summary["runs"][0]["run_id"]
+        metric = self.db.one("SELECT * FROM metric WHERE run_id = ? AND name = 'mse'", (run_id,))
+        artifact = self.db.one("SELECT * FROM artifact WHERE id = ?",
+                               (metric["predictions_artifact_id"],))
+        path = self.home / artifact["uri"]
+        self.assertEqual(sha256_file(path), artifact["sha256"])
+        again = metrics.from_predictions(read_table(path), names=("mse",))["mse"]["value"]
+        self.assertEqual(metric["value"], again)
+        self.assertEqual(metric["value"], summary["runs"][0]["metrics"]["mse"])
+
+    def test_the_summary_is_stored_and_names_the_execution_it_belongs_to(self):
+        approval_id = self.approved()
+        summary = self.execute(approval_id)
+        artifact = self.db.one("SELECT * FROM artifact WHERE id = ?", (summary["artifact_id"],))
+        stored = json.loads((self.home / artifact["uri"]).read_text(encoding="utf-8"))
+        self.assertEqual((artifact["kind"], artifact["source"], stored["execution_approval"]),
+                         ("report", f"execution:{approval_id}", approval_id))
+        self.assertEqual(len(stored["deviations"]), 2)          # synthetic, and overrides
+
+    def test_the_job_is_given_the_model_files_and_nothing_else_of_the_working_copy(self):
+        (self.workspace / "private").mkdir()
+        (self.workspace / "private" / "notes.py").write_text("X = 1\n", encoding="utf-8")
+        (self.workspace / agentrun.MODEL_DIR / "helper.py").write_text("Y = 1\n",
+                                                                       encoding="utf-8")
+        seen = {}
+
+        def runner(code_dir, data_dir, out_dir):
+            seen["code"] = sorted(path.name for path in code_dir.iterdir())
+            seen["data"] = sorted(path.name for path in data_dir.iterdir())
+            return agentrun.in_process(code_dir, data_dir, out_dir)
+
+        self.execute(self.approved(), runner)
+        self.assertEqual(seen, {"code": ["helper.py", "model.py", "run_job.py"],
+                                "data": ["job.json", "values.npy"]})
+
+
+class Refusing(WithExecution):
+    def test_code_changed_after_the_approval_is_not_run_and_the_approval_is_cancelled(self):
+        approval_id = self.approved()
+        self.write_model(REPEAT + "\nEXTRA = 1\n")
+        called = []
+        with self.assertRaises(approvals.StaleApproval):
+            self.execute(approval_id, lambda *folders: called.append(1) or True)
+        self.assertEqual((called, self.state(approval_id)), ([], "cancelled"))
+        self.assertEqual(self.db.query("SELECT id FROM run"), [])
+
+    def test_an_execution_nobody_approved_is_not_run(self):
+        approval_id = self.approved()
+        waiting = approvals.request(
+            self.db, project_id=self.project, gate=3, action="execute", subject_type="branch",
+            subject_id="exp/other", bundle=approvals.get(self.db, approval_id)["bundle"],
+            max_budget_usd=0.0, protocol_sha256=self.inputs.protocol_sha256,
+            prov=Provenance("tool:flow", "code:apr_other", run_ref="run_test"))
+        with self.assertRaises(approvals.ApprovalError):
+            self.execute(waiting)
+        self.assertEqual(self.state(waiting), "waiting")
+        self.execute(approval_id)
+        with self.assertRaises(approvals.ApprovalError):          # an approval runs once
+            self.execute(approval_id)
+
+    def test_a_model_that_fails_ends_the_execution_as_failed_with_the_reason(self):
+        self.write_model(REPEAT.replace("self.horizon, axis=1)", "self.horizon + 1, axis=1)"))
+        approval_id = self.approved()
+        with self.assertRaises(agentrun.AgentRunError) as caught:
+            self.execute(approval_id)
+        self.assertIn("shape", str(caught.exception))
+        approval = approvals.get(self.db, approval_id)
+        self.assertEqual(approval["state"], "failed")
+        self.assertIn("shape", approval["state_reason"])
+        self.assertEqual(self.db.query("SELECT id FROM run"), [])
+
+    def test_predictions_the_job_did_not_check_are_checked_again_outside(self):
+        import numpy as np
+
+        def forged(code_dir, data_dir, out_dir):
+            agentrun.in_process(code_dir, data_dir, out_dir)
+            path = out_dir / "pred-seed2.npy"
+            np.save(path, np.load(path)[:-1], allow_pickle=False)
+            return True
+
+        approval_id = self.approved()
+        with self.assertRaises(agentrun.AgentRunError):
+            self.execute(approval_id, forged)
+        rows = self.db.query("SELECT status FROM run ORDER BY seed")
+        statuses = [row["status"] for row in rows]
+        self.assertEqual((statuses, self.state(approval_id)), (["completed", "failed"], "failed"))
+
+    def test_real_data_needs_a_signed_protocol_and_refuses_overrides(self):
+        with self.assertRaises(agentrun.AgentRunError):
+            agentrun.load_inputs(DRAFT_PROTOCOL_DIR, self.home, data="real")
+        with self.assertRaises(agentrun.AgentRunError):
+            agentrun.load_inputs(DRAFT_PROTOCOL_DIR, self.home, data="real",
+                                 overrides={"horizon": 12})
+        with self.assertRaises(agentrun.AgentRunError):
+            agentrun.load_inputs(DRAFT_PROTOCOL_DIR, self.home, data="synthetic",
+                                 overrides={"max_epochs": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()
