@@ -1,0 +1,12 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "conductor_choice",
+  "description": "What the conductor answers when the flow asks it: one of the options it was given, and why.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["choice", "reason"],
+  "properties": {
+    "choice": {"type": "string", "pattern": "^[a-z_]{1,40}$"},
+    "reason": {"type": "string", "minLength": 3, "maxLength": 600}
+  }
+}

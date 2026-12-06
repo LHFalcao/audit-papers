@@ -4,13 +4,19 @@
     paused = start(graph, project_id, thread_id)      # runs until the owner's move, or the end
     paused = resume(graph, thread_id)                 # after the owner decided, or to look again
 
-Three nodes and no more:
+Three nodes, and a fourth when a conductor is given:
 
-    look   reads the position from the database (flow.position)
-    work   does the one step the position calls for (orchestration.advance)
-    wait   interrupts: the move is the owner's, or a run's, or the flow is stuck
+    look     reads the position from the database (flow.position)
+    work     does the one step the position calls for (orchestration.advance)
+    wait     interrupts: the move is the owner's, or a run's, or the flow is stuck
+    conduct  asks the conductor where there is something to decide (conductor.py): after
+             a stall, or when a failed review sends code back. It can answer "proceed" or
+             stop the flow for the owner; it has no edge to anything else.
 
     START -> look -> work -> look -> ... -> wait -> look -> ... -> END (done)
+
+Without a conductor the edges are fixed: a stall goes straight to `wait`. That is the
+graph the conductor is to be compared with.
 
 What the library is used for: the graph, conditional edges, the checkpointer and
 `interrupt`. Its ready-made agents and tool loops are not used: a worker goes through the
@@ -44,10 +50,11 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from .. import flow
+from .. import audit, flow
 from ..db import Database
 from ..flow import OWNER, RUN
-from . import Workers, advance
+from . import ACTOR, Workers, advance
+from .conductor import PROCEED, needs_choice, options
 
 MAX_STEPS = 40
 
@@ -60,10 +67,17 @@ class FlowState(TypedDict, total=False):
     ids: dict
     blocked: str | None
     note: str | None              # why the flow stopped without a gate, when it did
+    stalls: int                   # stalls since the last wait
+    decision: str | None          # the conductor's last choice, as code took it
 
 
-def build(db: Database, home: Path, workers: Workers, *, checkpointer, max_steps: int = MAX_STEPS):
-    """Compile the graph over one database, one evidence home and one set of workers."""
+def build(db: Database, home: Path, workers: Workers, *, checkpointer,
+          max_steps: int = MAX_STEPS, conductor=None):
+    """Compile the graph over one database, one evidence home and one set of workers.
+
+    `conductor`, when given, is called as conductor(position, note, stalls) and returns an
+    object with `choice` and `reason`.
+    """
 
     def look(state: FlowState) -> dict:
         found = flow.position(db, state["project_id"], home)
@@ -77,14 +91,43 @@ def build(db: Database, home: Path, workers: Workers, *, checkpointer, max_steps
             return "wait"
         if state.get("steps", 0) >= max_steps:
             return "wait"
+        if conductor is not None:
+            found = flow.position(db, state["project_id"], home)
+            if needs_choice(found, state.get("note")):
+                return "conduct"
         return "work"
+
+    def conduct(state: FlowState) -> dict:
+        found = flow.position(db, state["project_id"], home)
+        stalls = state.get("stalls", 0)
+        if PROCEED not in options(found, stalls):
+            decision, reason, asked = "escalate", "no further retry is allowed here", False
+        else:
+            choice = conductor(found, state.get("note"), stalls)
+            # Anything but a plain "proceed" stops the flow: there is no other edge.
+            decision = PROCEED if choice.choice == PROCEED else "escalate"
+            reason, asked = str(choice.reason)[:300], True
+        audit.append(db, actor=ACTOR, action=f"flow:conductor-{decision}",
+                     subject_type="project", subject_id=state["project_id"],
+                     project_id=state["project_id"],
+                     details={"phase": found.phase, "next": found.next, "asked": asked,
+                              "stalls": stalls, "reason": reason})
+        if decision == PROCEED:
+            return {"decision": decision, "note": None}
+        return {"decision": decision, "note": f"the conductor stopped the flow: {reason}"}
+
+    def after_conduct(state: FlowState) -> str:
+        return "work" if state.get("decision") == PROCEED else "wait"
 
     def work(state: FlowState) -> dict:
         step = advance(db, state["project_id"], home, workers)
-        return {"steps": state.get("steps", 0) + 1, "note": step.note}
+        stalls = state.get("stalls", 0) + 1 if step.note else 0
+        return {"steps": state.get("steps", 0) + 1, "note": step.note, "stalls": stalls}
 
     def after_work(state: FlowState) -> str:
-        return "wait" if state.get("note") else "look"
+        if state.get("note"):
+            return "look" if conductor is not None else "wait"
+        return "look"
 
     def wait(state: FlowState) -> dict:
         # Nothing before the interrupt: this node runs again from its first line on resume.
@@ -92,14 +135,19 @@ def build(db: Database, home: Path, workers: Workers, *, checkpointer, max_steps
                    "blocked": state.get("blocked"), "note": state.get("note"),
                    "steps": state.get("steps", 0)})
         # The value given on resume is not read: what was decided is in the database.
-        return {"note": None, "steps": 0}
+        return {"note": None, "steps": 0, "stalls": 0, "decision": None}
 
     builder = StateGraph(FlowState)
     builder.add_node("look", look)
     builder.add_node("work", work)
     builder.add_node("wait", wait)
     builder.add_edge(START, "look")
-    builder.add_conditional_edges("look", after_look, ["work", "wait", END])
+    targets = ["work", "wait", END]
+    if conductor is not None:
+        builder.add_node("conduct", conduct)
+        builder.add_conditional_edges("conduct", after_conduct, ["work", "wait"])
+        targets.append("conduct")
+    builder.add_conditional_edges("look", after_look, targets)
     builder.add_conditional_edges("work", after_work, ["look", "wait"])
     builder.add_edge("wait", "look")
     return builder.compile(checkpointer=checkpointer)

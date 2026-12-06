@@ -86,6 +86,9 @@ _AGENT_WRITES = {
     "agent:librarian": frozenset(
         {"observation", "screening_decision", "extraction", "claim", "cost_entry"}
     ),
+    # The conductor chooses among moves code allows. The cost of its own calls is the only
+    # thing recorded in its name: it proposes nothing and decides nothing.
+    "agent:conductor": frozenset({"cost_entry"}),
 }
 
 _AGENT_READS = {

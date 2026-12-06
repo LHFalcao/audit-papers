@@ -45,7 +45,7 @@ from .ids import month_of, new_id, utcnow
 from .metrics import describe_tolerance
 from .notify import notify
 from .provenance import Provenance
-from .providers.base import ProviderError
+from .providers.base import ProviderError, RunContext
 from .providers.cli_adapters import ClaudeCodeProvider, CodexProvider
 from .redteam import battery
 from .registries import openalex
@@ -1210,14 +1210,18 @@ def flow_status(project: str) -> None:
 @click.option("--branch", default="exp/agents", show_default=True)
 @click.option("--reviewer", "reviewer_cli", default="claude", show_default=True,
               type=click.Choice(["claude", "codex"]), help="The CLI the reviewer runs on.")
+@click.option("--conductor", "with_conductor", is_flag=True,
+              help="Ask the conductor agent after a stall or a failed review. Without it "
+                   "the edges are fixed and a stall stops the flow.")
 def flow_run(project: str, workspace: str, request_text: str, branch: str,
-             reviewer_cli: str) -> None:
+             reviewer_cli: str, with_conductor: bool) -> None:
     """Run the flow until the next move is the owner's, then stop and say what waits.
 
     Run it again after deciding: the decision is read from the database. Real agents are
     called on the subscription logins. Nothing here approves anything.
     """
     try:
+        from .orchestration import conductor as flow_conductor
         from .orchestration import graph as flow_graph
         from .orchestration import workers as flow_workers
     except ImportError as error:
@@ -1238,8 +1242,15 @@ def flow_run(project: str, workspace: str, request_text: str, branch: str,
             run_ref=new_id("run"))
         thread = f"flow-{project_id}"
         with flow_graph.sqlite_checkpointer(home) as checkpointer:
+            def ask_conductor(position, note, stalls):
+                ctx = RunContext(db=db, run_id=setup.run_ref, project_id=project_id,
+                                 agent=flow_conductor.ROLE)
+                return flow_conductor.choose(
+                    ctx, setup.providers, flow_conductor.situation(position, note, stalls))
+
             graph = flow_graph.build(db, home, flow_workers.build(setup),
-                                     checkpointer=checkpointer)
+                                     checkpointer=checkpointer,
+                                     conductor=ask_conductor if with_conductor else None)
             if graph.get_state({"configurable": {"thread_id": thread}}).values:
                 paused = flow_graph.resume(graph, thread)
             else:

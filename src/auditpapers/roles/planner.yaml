@@ -6,7 +6,7 @@ purpose: >-
 inputs:
   working:
     - name: request
-      what: The request for the experiment, as the owner or the conductor wrote it.
+      what: The request for the experiment, as the owner wrote it.
     - name: owner_note
       what: Why the owner rejected the previous plan, in the owner's words.
       optional: true

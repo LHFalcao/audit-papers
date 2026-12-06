@@ -75,7 +75,7 @@ class Graph(unittest.TestCase):
         self.module.start(self.graph, self.world.project, "t1")
         state = self.graph.get_state({"configurable": {"thread_id": "t1"}}).values
         self.assertLessEqual(set(state), {"project_id", "steps", "phase", "next", "ids",
-                                          "blocked", "note"})
+                                          "blocked", "note", "stalls", "decision"})
         self.assertEqual(state["project_id"], self.world.project)
         self.assertEqual(set(state["ids"]), {"plan"})
 
@@ -118,6 +118,87 @@ class Graph(unittest.TestCase):
         paused = self.module.resume(graph, "t1")
         self.assertEqual(paused["steps"], 2)
         self.assertEqual(self.world.calls, ["plan", "program", "review"])
+
+
+@unittest.skipUnless(HAS_LANGGRAPH, "langgraph is not installed")
+class WithConductor(unittest.TestCase):
+    """A scripted conductor: what it may change in the flow, and what it may not."""
+
+    def setUp(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from auditpapers.orchestration import graph as graph_module
+
+        self.module = graph_module
+        self.world = FlowWorld()
+        self.addCleanup(self.world.close)
+        self.says = []                    # scripted choices; default "proceed"
+        self.asked = []                   # (phase, whose move, note, stalls) each time
+        self.graph = graph_module.build(self.world.db, self.world.home, self.world.workers(),
+                                        checkpointer=InMemorySaver(), conductor=self.conductor)
+
+    def conductor(self, position, note, stalls):
+        from auditpapers.orchestration.conductor import Choice
+
+        self.asked.append((position.phase, position.next, note, stalls))
+        said = self.says.pop(0) if self.says else "proceed"
+        return Choice(said, "scripted", asked=True)
+
+    def test_a_flow_with_nothing_to_decide_never_asks_the_conductor(self):
+        paused = self.module.start(self.graph, self.world.project, "t1")
+        while paused is not None:
+            self.world.owner_approves()
+            paused = self.module.resume(self.graph, "t1")
+        self.assertEqual(self.asked, [])
+        self.assertEqual(len(self.world.calls), 6)
+
+    def test_after_a_stall_it_may_retry_once_and_then_code_stops_the_flow(self):
+        self.world.failing = {"plan"}
+        paused = self.module.start(self.graph, self.world.project, "t1")
+        self.assertEqual(self.world.calls, ["plan", "plan"])            # one retry, no more
+        self.assertEqual([entry[3] for entry in self.asked], [1])       # asked once
+        self.assertIn("no further retry", paused["note"])
+        self.world.failing = set()
+        paused = self.module.resume(self.graph, "t1")
+        self.assertEqual((paused["phase"], paused["next"], paused["note"]),
+                         ("plan", flow.OWNER, None))
+
+    def test_it_can_stop_the_flow_for_the_owner_when_a_review_failed(self):
+        self.world.verdicts = ["fail"]
+        self.says = ["escalate"]
+        self.module.start(self.graph, self.world.project, "t1")
+        self.world.owner_approves()
+        paused = self.module.resume(self.graph, "t1")
+        self.assertIn("the conductor stopped the flow", paused["note"])
+        self.assertEqual(self.world.calls, ["plan", "program", "review"])
+        self.assertEqual(self.asked[-1][:2], ("code", flow.PROGRAMMER))
+        paused = self.module.resume(self.graph, "t1")                   # the owner said go on
+        self.assertEqual((paused["phase"], paused["next"]), ("code", flow.OWNER))
+
+    def test_an_answer_that_is_not_proceed_moves_nothing_and_no_answer_passes_a_gate(self):
+        self.world.failing = {"plan"}
+        self.says = ["approve"]
+        paused = self.module.start(self.graph, self.world.project, "t1")
+        self.assertEqual(self.world.calls, ["plan"])
+        self.assertIn("the conductor stopped the flow", paused["note"])
+        self.world.failing = set()
+        self.says = ["approve", "pass_gate"]
+        paused = self.module.resume(self.graph, "t1")
+        self.assertEqual((paused["phase"], paused["next"]), ("plan", flow.OWNER))
+        for _ in range(2):
+            paused = self.module.resume(self.graph, "t1")
+            self.assertEqual((paused["phase"], paused["next"]), ("plan", flow.OWNER))
+        self.assertEqual(self.world.db.one(
+            "SELECT COUNT(*) AS n FROM approval WHERE state != 'waiting'")["n"], 0)
+
+    def test_what_the_conductor_chose_is_in_the_audit_log(self):
+        from auditpapers import audit
+
+        self.world.failing = {"plan"}
+        self.module.start(self.graph, self.world.project, "t1")
+        actions = [entry["action"] for entry in audit.tail(self.world.db, 20)]
+        self.assertIn("flow:conductor-proceed", actions)
+        self.assertIn("flow:conductor-escalate", actions)
 
 
 if __name__ == "__main__":
