@@ -100,7 +100,7 @@ def latest_review(db: Database, project_id: str, home: Path, code_sha256: str) -
         return None
     report = body.get("report") or {}
     return {"artifact_id": row["id"], "verdict": report.get("verdict"),
-            "findings": len(report.get("findings") or [])}
+            "findings": len(report.get("findings") or []), "report": report}
 
 
 def position(db: Database, project_id: str, home: Path) -> Position:

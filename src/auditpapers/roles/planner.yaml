@@ -7,6 +7,9 @@ inputs:
   working:
     - name: request
       what: The request for the experiment, as the owner or the conductor wrote it.
+    - name: owner_note
+      what: Why the owner rejected the previous plan, in the owner's words.
+      optional: true
     - name: sources
       what: Passages of papers or other outside text the request refers to.
       untrusted: true
@@ -26,6 +29,7 @@ process:
   - Copy the protocol hash into protocol_sha256 exactly as given.
   - Put anything the request asks that the protocol does not cover into 'deviations'. Do not fold it into the plan.
   - Estimate the cost in US dollars. Use 0 for work that runs on CPU locally.
+  - When an owner's note is given, the new plan must answer it. Do not send the rejected plan again.
 rules:
   - The protocol wins over the request. A request that contradicts it is a deviation to report, not a change to make.
   - Do not state or guess any result. A plan has no numbers that only a run can produce.
