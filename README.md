@@ -111,9 +111,15 @@ Not executed, or not yet shown:
   shape. An MCP server offers them on standard input and output, in both eras of the
   protocol (with and without the `initialize` handshake). It was written from the
   specification and is tested with scripted requests, in process and through a pipe: no
-  real client has connected to it. The hooks that would record a session's other tool
-  calls do not exist, and the tools that change state (asking for an approval,
+  real client has connected to it. The tools that change state (asking for an approval,
   submitting a job) are not written.
+- **Rails for agent sessions.** A policy decides every other tool call of a session
+  (reading, writing, running a command): default deny, files only inside the session's
+  working copy, a short list of read-only commands, no network. A hook applies it before
+  each call, records the decision and blocks when it cannot decide or cannot record. Both
+  are tested with scripted events; no real session has run under them, the settings
+  that attach the hook to a session are not generated yet, and there is no supervisor.
+  A recursive search is decided by where it starts, not file by file.
 - **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
   limit is enforced by the submitting process, so a job outlives its deadline if that
   process dies.
@@ -270,6 +276,7 @@ src/auditpapers/
   calls.py           record of every agent call (also a cache) and of every tool call
   answers.py         the shape of a tool's answer: status, summary, ids, next step
   tools/             what an agent session may call: role check, input check, record, answer
+  session/           what else a session may do: the policy and the hook that applies it
   review/ redteam/ security/
 protocols/           one directory per paper: signed protocol, manifests, rubric;
                      examples/ holds a draft charter and a draft review protocol to copy

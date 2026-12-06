@@ -1,0 +1,267 @@
+"""The policy of an agent session: default deny, and the few things that are allowed.
+
+Every case is a tool call as a coding agent would make it. The policy is a pure
+function, so nothing here starts a session.
+"""
+
+import os
+import unittest
+from pathlib import Path
+
+from _util import temp_home
+
+from auditpapers.session.policy import Decision, Policy
+
+PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
+
+
+class WithWorkspace(unittest.TestCase):
+    def setUp(self):
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        self.outside = Path(self._tmp.name).resolve()
+        self.workspace = self.outside / "copy"
+        for folder in ("analyses", "src/auditpapers/tools", "src/other", "tests", "docs"):
+            (self.workspace / folder).mkdir(parents=True)
+        (self.workspace / "README.md").write_text("readme", encoding="utf-8")
+        (self.outside / "secret.txt").write_text("outside", encoding="utf-8")
+
+    def decide(self, tool, tool_input=None, role=PROGRAMMER):
+        decision = Policy(self.workspace, role).decide(tool, tool_input or {})
+        self.assertIsInstance(decision, Decision)
+        if decision.allowed:
+            self.assertIsNone(decision.rule, (tool, tool_input))
+        else:
+            self.assertTrue(decision.rule.startswith("deny:"), (tool, tool_input))
+        return decision
+
+    def assertAllowed(self, tool, tool_input=None, role=PROGRAMMER):
+        decision = self.decide(tool, tool_input, role)
+        self.assertTrue(decision.allowed, (tool, tool_input, decision.rule))
+        return decision
+
+    def assertDenied(self, rule, tool, tool_input=None, role=PROGRAMMER):
+        decision = self.decide(tool, tool_input, role)
+        self.assertEqual((decision.allowed, decision.rule), (False, rule), (tool, tool_input))
+        return decision
+
+
+class Reading(WithWorkspace):
+    def test_files_inside_the_working_copy_can_be_read_by_every_role(self):
+        inside = ["README.md", "analyses/plan.md", "./docs/../README.md", "tests/test_x.py",
+                  "src/auditpapers/tools/__init__.py", str(self.workspace / "README.md"),
+                  "does/not/exist/yet.txt"]
+        for role in (PLANNER, PROGRAMMER, REVIEWER):
+            for path in inside:
+                self.assertAllowed("Read", {"file_path": path}, role)
+        self.assertEqual(self.assertAllowed("Read", {"file_path": "./docs/../README.md"}).paths,
+                         ("README.md",))
+
+    def test_nothing_outside_the_working_copy_can_be_read(self):
+        outside = ["../secret.txt", "analyses/../../secret.txt", str(self.outside / "secret.txt"),
+                   "/etc/passwd", "~/.ssh/id_rsa", "~", "\\\\server\\share\\file", "//server/share",
+                   "README.md:hidden-stream", "analyses/a\x00b"]
+        for path in outside:
+            self.assertDenied("deny:outside-workspace", "Read", {"file_path": path})
+
+    def test_a_link_inside_that_points_outside_is_outside(self):
+        link = self.workspace / "analyses" / "shortcut"
+        try:
+            os.symlink(self.outside / "secret.txt", link)
+        except (OSError, NotImplementedError):
+            self.skipTest("this platform does not let the test create a symbolic link")
+        self.assertDenied("deny:outside-workspace", "Read", {"file_path": "analyses/shortcut"})
+        self.assertDenied("deny:outside-workspace", "Write", {"file_path": "analyses/shortcut"})
+
+    def test_protected_places_are_closed_whatever_the_spelling(self):
+        cases = {"deny:private": ["private/paper.pdf", "Private/x", "./private", "PRIVATE/a/b"],
+                 "deny:evidence-store": ["var/auditpapers.sqlite", "var/bronze/sha256/ab/x.json",
+                                         "VAR/runs/r1/predictions.parquet"],
+                 "deny:notes": ["notes/DECISIONS.md", "Notes/HANDOFF.md"],
+                 "deny:git-internals": [".git/config", ".git/HEAD", ".GIT/config"]}
+        for rule, paths in cases.items():
+            for path in paths:
+                for tool, field in (("Read", "file_path"), ("Write", "file_path"),
+                                    ("Edit", "file_path"), ("Grep", "path"), ("Glob", "path")):
+                    self.assertDenied(rule, tool, {field: path, "pattern": "x"})
+
+    def test_files_that_look_like_secrets_are_closed_wherever_they_are(self):
+        for path in (".env", ".env.local", "analyses/.ENV", "docs/server.pem", "docs/tls.key",
+                     "id_rsa", "analyses/id_ed25519.pub", "credentials.json", "docs/auth.json",
+                     ".netrc", "analyses/.npmrc", "Credentials"):
+            self.assertDenied("deny:secret-file", "Read", {"file_path": path})
+        for path in ("docs/environment.md", "analyses/keys_of_the_table.py", "docs/author.json"):
+            self.assertAllowed("Read", {"file_path": path})
+
+    def test_a_call_without_a_usable_path_is_refused(self):
+        for tool_input in ({}, {"file_path": ""}, {"file_path": "   "}, {"file_path": None},
+                           {"file_path": 7}, {"file_path": ["README.md"]}, {"path": "README.md"}):
+            self.assertDenied("deny:no-path", "Read", tool_input)
+        self.assertDenied("deny:no-path", "Read", "README.md")
+
+
+class Searching(WithWorkspace):
+    def test_a_search_starts_in_the_working_directory_unless_told_otherwise(self):
+        self.assertEqual(self.assertAllowed("Glob", {"pattern": "**/*.py"}).paths, (".",))
+        self.assertAllowed("Grep", {"pattern": "def .*\\(", "path": "src", "glob": "*.py"})
+        self.assertAllowed("Grep", {"pattern": "../etc is only an expression here"})
+        self.assertAllowed("Glob", {"pattern": "src/**/*.py"}, REVIEWER)
+
+    def test_a_pattern_cannot_walk_out_or_name_a_protected_place(self):
+        for pattern in ("../**", "/etc/*", "~/**", "src/../../*", "C:/Users/*", "..\\*"):
+            self.assertDenied("deny:outside-workspace", "Glob", {"pattern": pattern})
+            self.assertDenied("deny:outside-workspace", "Grep", {"pattern": "x", "glob": pattern})
+        self.assertDenied("deny:private", "Glob", {"pattern": "private/**"})
+        self.assertDenied("deny:evidence-store", "Glob", {"pattern": "var/*.sqlite"})
+        self.assertDenied("deny:notes", "Grep", {"pattern": "x", "glob": "notes/**/*.md"})
+        self.assertDenied("deny:git-internals", "Glob", {"pattern": "**", "path": ".git"})
+        self.assertDenied("deny:private", "Glob", {"pattern": "private/**", "path": "."})
+
+    def test_a_search_may_not_start_above_a_protected_directory_that_exists(self):
+        self.assertAllowed("Grep", {"pattern": "token"})
+        (self.workspace / "var").mkdir()
+        self.assertDenied("deny:search-over-protected", "Grep", {"pattern": "token"})
+        self.assertDenied("deny:search-over-protected", "Glob", {"pattern": "**/*"})
+        self.assertDenied("deny:search-over-protected", "Grep", {"pattern": "x", "path": "."})
+        self.assertAllowed("Grep", {"pattern": "token", "path": "src"})
+        self.assertAllowed("Glob", {"pattern": "*.py", "path": "analyses"})
+        self.assertAllowed("Read", {"file_path": "README.md"})
+
+
+class Writing(WithWorkspace):
+    def test_only_the_programmer_writes_and_only_in_its_working_copy(self):
+        for tool in ("Write", "Edit", "MultiEdit"):
+            self.assertAllowed(tool, {"file_path": "analyses/experiment.py"})
+            self.assertAllowed(tool, {"file_path": "src/other/module.py"})
+            self.assertAllowed(tool, {"file_path": "new_folder/new_file.md"})
+            for role in (PLANNER, REVIEWER, "agent:librarian", "agent:unknown"):
+                self.assertDenied("deny:role-writes", tool, {"file_path": "analyses/x.py"}, role)
+            self.assertDenied("deny:outside-workspace", tool, {"file_path": "../x.py"})
+        self.assertAllowed("NotebookEdit", {"notebook_path": "analyses/explore.ipynb"})
+        self.assertDenied("deny:no-path", "NotebookEdit", {"file_path": "analyses/explore.ipynb"})
+
+    def test_what_checks_the_work_cannot_be_edited_by_the_one_being_checked(self):
+        read_only = ["tests/test_core.py", "tests/new_test.py", "Tests/x.py",
+                     "src/auditpapers/metrics.py", "src/auditpapers/tools/experiment.py",
+                     "benchmarks/reviewer_v0/cases/a.py",
+                     "protocols/dlinear-etth1-h96/protocol.yaml",
+                     ".claude/settings.json", ".claude/hooks/pre.py", ".codex/config.toml",
+                     ".github/workflows/ci.yml", "skills/auditpapers/SKILL.md", "pyproject.toml",
+                     "uv.lock", "AGENTS.md", "agents.md", "CLAUDE.md", "SECURITY.md", "Dockerfile",
+                     ".gitignore", ".mcp.json", "budget.yaml"]
+        for path in read_only:
+            self.assertDenied("deny:read-only", "Write", {"file_path": path})
+            self.assertDenied("deny:read-only", "Edit", {"file_path": path})
+            self.assertAllowed("Read", {"file_path": path})
+        for path in ("src/auditpapers_extra/x.py", "testsuite/x.py", "docs/AGENTS.md"):
+            self.assertAllowed("Write", {"file_path": path})
+
+
+class Commands(WithWorkspace):
+    def bash(self, command):
+        return {"command": command}
+
+    def test_a_short_list_of_read_only_commands_is_allowed(self):
+        for command in ("pwd", "ls", "ls -la", "ls -1 src analyses", "git status",
+                        "git status --short", "git diff", "git diff --stat HEAD~2",
+                        "git diff main..dev", "git diff main...dev -- src analyses",
+                        "git log -5 --oneline", "git log -p --follow README.md",
+                        "git show HEAD:README.md", "git show --stat HEAD^", "git rev-parse HEAD",
+                        "git branch", "git branch --show-current", "git branch -a",
+                        "  git   status  "):
+            self.assertAllowed("Bash", self.bash(command))
+        shown = self.assertAllowed("Bash", self.bash("ls -l src analyses"))
+        self.assertEqual(shown.paths, ("src", "analyses"))
+
+    def test_anything_with_shell_syntax_is_refused_before_it_is_read(self):
+        for command in ("git status; rm -rf .", "git status && curl example.org",
+                        "git log | head", "git diff > out.txt", "ls < in", "ls $(whoami)",
+                        "ls `whoami`", "git status\nrm x", "ls 'a b'", 'ls "a"', "ls *.py",
+                        "ls ?", "ls [a]", "ls {a,b}", "ls a\\ b", "git status #x", "ls !x",
+                        "FOO=1 ls ~", "git log --format=%H"):
+            self.assertDenied("deny:shell-syntax", "Bash", self.bash(command))
+
+    def test_every_other_program_is_refused(self):
+        for command in ("python script.py", "python -c pass", "python3 -m pytest", "pytest",
+                        "pip install requests", "uv run pytest", "node x.js", "bash x.sh", "sh",
+                        "powershell", "cmd", "curl example.org", "wget example.org",
+                        "ssh host", "scp a b", "rm README.md", "mv a b", "cp a b", "cat README.md",
+                        "chmod 777 x", "touch x", "mkdir x", "env", "printenv", "whoami",
+                        "docker run x", "sqlite3 var/auditpapers.sqlite", "auditpapers status",
+                        "pwd -P", "git", "GIT status"):
+            self.assertDenied("deny:shell", "Bash", self.bash(command))
+
+    def test_git_may_look_and_may_not_touch_or_talk(self):
+        for command in ("git push", "git push origin main", "git pull", "git fetch", "git clone x",
+                        "git commit -m x", "git add .", "git checkout main", "git switch main",
+                        "git reset --hard", "git clean -fd", "git stash", "git merge dev",
+                        "git rebase main", "git config user.name x", "git remote -v",
+                        "git remote add x y", "git tag v1", "git worktree add x",
+                        "git branch new-branch", "git branch -D main", "git branch -m a b",
+                        "git -c core.pager=x status", "git -C .. status",
+                        "git diff --no-index a b", "git log --output=x", "git diff -o x",
+                        "git show --ext-diff", "git log --textconv", "git status --git-dir=x",
+                        "git diff --work-tree=..", "git log --exec=x"):
+            self.assertDenied("deny:shell", "Bash", self.bash(command))
+
+    def test_a_command_cannot_reach_what_a_read_cannot(self):
+        for rule, command in (
+                ("deny:outside-workspace", "ls .."), ("deny:outside-workspace", "ls /etc"),
+                ("deny:outside-workspace", "ls src/../.."),
+                ("deny:outside-workspace", "git diff ../x"),
+                ("deny:outside-workspace", "git log -- /etc/passwd"),
+                ("deny:outside-workspace", "git show HEAD:../x"),
+                ("deny:outside-workspace", "git show HEAD:.."),
+                ("deny:outside-workspace", "ls ../"),
+                ("deny:outside-workspace", "git diff main..dev -- .."),
+                ("deny:private", "ls private"), ("deny:private", "ls -la private/papers"),
+                ("deny:private", "git show HEAD:private/x.pdf"),
+                ("deny:private", "git diff main..dev -- private"),
+                ("deny:evidence-store", "ls var"), ("deny:evidence-store", "git log -- var/runs"),
+                ("deny:notes", "git show main:notes/HANDOFF.md"),
+                ("deny:git-internals", "ls .git"), ("deny:secret-file", "git show HEAD:.env"),
+                ("deny:secret-file", "ls docs/server.pem")):
+            self.assertDenied(rule, "Bash", self.bash(command))
+
+    def test_only_the_programmer_has_a_shell_and_an_empty_command_is_no_command(self):
+        for role in (PLANNER, REVIEWER):
+            self.assertDenied("deny:role-shell", "Bash", self.bash("git status"), role)
+        for tool_input in ({}, {"command": ""}, {"command": "   "}, {"command": None},
+                           {"command": ["git", "status"]}):
+            self.assertDenied("deny:shell", "Bash", tool_input)
+
+
+class OtherTools(WithWorkspace):
+    def test_the_project_s_tools_pass_and_are_recorded_by_the_tool_layer(self):
+        for role in (PLANNER, PROGRAMMER, REVIEWER):
+            decision = self.assertAllowed("mcp__auditpapers__store_get",
+                                          {"table": "metric", "id": "x"}, role)
+            self.assertFalse(decision.record)
+        self.assertTrue(self.assertAllowed("Read", {"file_path": "README.md"}).record)
+
+    def test_other_servers_the_network_and_subagents_are_closed(self):
+        self.assertDenied("deny:foreign-mcp", "mcp__github__create_issue", {"title": "x"})
+        self.assertDenied("deny:foreign-mcp", "mcp__auditpapers", {})
+        self.assertDenied("deny:foreign-mcp", "mcp__auditpapers_evil__store_get", {})
+        self.assertDenied("deny:network", "WebFetch", {"url": "https://example.org"})
+        self.assertDenied("deny:network", "WebSearch", {"query": "x"})
+        self.assertDenied("deny:subagent", "Task", {"prompt": "do it"})
+        self.assertDenied("deny:subagent", "Agent", {"prompt": "do it"})
+
+    def test_a_tool_the_policy_does_not_know_is_refused(self):
+        for tool in ("KillShell", "Monitor", "ExitPlanMode", "bash", "read", "", None, 7,
+                     "Read ", "SomethingNew"):
+            self.assertDenied("deny:unknown-tool", tool, {"file_path": "README.md"})
+        self.assertAllowed("TodoWrite", {"todos": []})
+
+    def test_deciding_touches_nothing(self):
+        before = sorted(str(p) for p in self.outside.rglob("*"))
+        for tool, tool_input in (("Write", {"file_path": "analyses/new.py", "content": "x"}),
+                                 ("Read", {"file_path": "../secret.txt"}),
+                                 ("Bash", {"command": "ls src"}), ("Glob", {"pattern": "**"})):
+            self.decide(tool, tool_input)
+        self.assertEqual(sorted(str(p) for p in self.outside.rglob("*")), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
