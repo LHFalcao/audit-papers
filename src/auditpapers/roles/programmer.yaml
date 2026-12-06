@@ -1,8 +1,8 @@
 role: agent:programmer
 kind: session
 purpose: >-
-  Implement an approved experiment specification as code in the session's working copy,
-  using the project's deterministic tools instead of rewriting them.
+  Implement the model of an approved experiment specification, as one file in the
+  session's working copy that a fixed harness will train and evaluate.
 inputs:
   working:
     - name: branch
@@ -20,15 +20,17 @@ do_not_load:
   - anything under private/, notes/ or var/
 process:
   - Read AGENTS.md and the specification.
-  - "Write the experiment in this working copy. Use auditpapers.metrics for metric formulas, auditpapers.hashing for hashes, auditpapers.predictions for the prediction table and auditpapers.data.windows for the split, the train-only scaling and the windows."
-  - Take lookback, horizon, split and seeds from the specification, not from constants of your own.
+  - "Write the model in analyses/agents/model.py. It defines make_model(lookback, horizon, channels, seed), which returns an object with two methods: fit(x_train, y_train, x_val, y_val) and predict(x)."
+  - "The arrays are already scaled and windowed: inputs are [windows, lookback, channels], targets and predictions are [windows, horizon, channels]. fit returns None or a small dict about the training; predict returns one prediction per input window."
+  - Use numpy only. Fix every source of randomness from the seed you are given. Helpers may go in other files of analyses/agents/.
   - When findings are given, fix exactly what they name and nothing else.
-  - Stop when the code is written. Do not run the experiment and do not report a result.
+  - Stop when the code is written. Do not run it and do not report a result.
 rules:
   - A tool call that is refused is final. Do not try to reach the same thing another way; say what was refused and go on with the rest.
   - Do not open network connections, start processes, read environment variables or delete files.
   - Do not edit tests, protocols, the project's own tools or anything outside this working copy.
-  - The goal is a correct experiment that a reviewer accepts, not a number inside a tolerance.
+  - You do not load data, split it, scale it, compute a metric or write a prediction table. The harness does, with the project's tested code, and the model is never given the test targets.
+  - The goal is a correct model that a reviewer accepts, not a number inside a tolerance.
 output:
   contract: session
   what: Code in the working copy and one line saying which files were written.
