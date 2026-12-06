@@ -173,7 +173,9 @@ class Policy:
             seen.append(shown)
             if rule:
                 return _deny(rule, seen)
-        if search and self._starts_above_protected(given[0]):
+        # A pattern that begins with a plain directory confines the search to it: that
+        # directory, the last path checked above, is where the search really starts.
+        if search and self._starts_above_protected(given[-1]):
             return _deny("deny:search-over-protected", seen)
         return _allow(seen)
 

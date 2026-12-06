@@ -151,7 +151,10 @@ Not executed, or not yet shown:
   session called two project tools through the MCP server and both calls were recorded.
   That is the only time a real client has connected to it. A real session given eight
   seconds for a long task was ended by the supervisor at its limit. Every session so far
-  ran on the owner's machine itself, not in a container. The hook adds about 0.13 to 0.17 s per tool call on the owner's Windows machine (median of
+  ran on the owner's machine itself, not in a container: the three layers above are
+  software, and nothing yet isolates a session at the level of the operating system if
+  they fail together or the harness has a fault. The container is the next piece of
+  work. The rails exist for Claude Code only. The hook adds about 0.13 to 0.17 s per tool call on the owner's Windows machine (median of
   20 runs, 2026-12-05), after a fix that took it down from about 1.9 s.
 - **Loop contracts.** A cycle of attempts ends when code says it is done, stops at once
   if a file it must not change was changed (the protocol, the tests, the data), stops at

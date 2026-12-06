@@ -127,6 +127,19 @@ class Searching(WithWorkspace):
         self.assertAllowed("Glob", {"pattern": "*.py", "path": "analyses"})
         self.assertAllowed("Read", {"file_path": "README.md"})
 
+    def test_a_pattern_confined_to_a_plain_directory_starts_there(self):
+        # Seen in a real session: Glob "analyses/**" with no path was refused as a search
+        # over protected folders, although it could not leave `analyses/`.
+        (self.workspace / "private").mkdir()
+        self.assertAllowed("Glob", {"pattern": "analyses/**"})
+        self.assertAllowed("Glob", {"pattern": "src/auditpapers/**/*.py", "path": "."})
+        self.assertAllowed("Grep", {"pattern": "def ", "glob": "analyses/*.py"})
+        self.assertAllowed("Glob", {"pattern": "analyses/plan.md"})
+        for pattern in ("**/*.py", "*", "a*/**", "*/analyses/**"):
+            self.assertDenied("deny:search-over-protected", "Glob", {"pattern": pattern})
+        self.assertDenied("deny:private", "Glob", {"pattern": "private/**"})
+        self.assertDenied("deny:outside-workspace", "Glob", {"pattern": "analyses/../**"})
+
 
 class Writing(WithWorkspace):
     def test_only_the_programmer_writes_and_only_in_its_working_copy(self):
