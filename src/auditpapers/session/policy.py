@@ -45,7 +45,7 @@ import os
 import re
 import shlex
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 PROJECT_TOOLS = "mcp__auditpapers__"
 WRITERS = frozenset({"agent:programmer"})
@@ -106,8 +106,12 @@ def _deny(rule: str, paths=()) -> Decision:
 
 @dataclass(frozen=True)
 class Policy:
-    workspace: Path                  # the session's working copy
+    workspace: Path                  # the session's working copy, where this code can read it
     role: str
+    # Where the session itself sees that working copy, when that is another path: a
+    # session in a container sees `/work` for a folder that has a Windows path here.
+    # An absolute path under it is taken as inside; any other absolute path is outside.
+    seen_as: str | None = None
 
     def decide(self, tool: str, tool_input) -> Decision:
         if not isinstance(tool, str) or not tool:
@@ -159,6 +163,8 @@ class Policy:
             field = "pattern" if tool == "Glob" else "glob"   # Grep's pattern is an expression
             pattern = tool_input.get(field)
             if isinstance(pattern, str) and pattern:
+                if self.seen_as:
+                    pattern = _relative_to(pattern, self.seen_as) or pattern
                 if _walks_out(pattern):
                     return _deny("deny:outside-workspace", (pattern,))
                 literal = _GLOB_CHARS.split(pattern.replace("\\", "/"), maxsplit=1)[0]
@@ -180,6 +186,8 @@ class Policy:
         return _allow(seen)
 
     def _starts_above_protected(self, start: str) -> bool:
+        if self.seen_as:
+            start = _relative_to(start, self.seen_as) or start
         root = Path(self.workspace).resolve()
         begin = (root / start).resolve()
         return any((root / name).exists() and (root / name).resolve().is_relative_to(begin)
@@ -191,6 +199,11 @@ class Policy:
             return "deny:no-path", str(value)[:200]
         if "\x00" in value or value.startswith(("\\\\", "//", "~")) or ":" in value[2:]:
             return "deny:outside-workspace", value[:200]      # UNC, home, data streams
+        if self.seen_as:
+            local = _relative_to(value, self.seen_as)
+            if local is None:
+                return "deny:outside-workspace", value[:200]
+            value = local
         root = str(Path(self.workspace).resolve())
         target = str((Path(root) / value).resolve())
         try:
@@ -260,6 +273,8 @@ class Policy:
             # A word may be a path, a revision, `rev:path` or a range `a..b`; git decides, so
             # every piece that could name a file is checked as one.
             for part in word.split(":"):
+                if self.seen_as:
+                    part = _relative_to(part, self.seen_as) or part
                 # First as written: `..` between slashes walks up, whatever else it may mean.
                 if ".." in part.split("/") or part.startswith("/"):
                     return _deny("deny:outside-workspace", (word,))
@@ -271,6 +286,17 @@ class Policy:
                     if rule:
                         return _deny(rule, seen)
         return _allow(seen)
+
+
+def _relative_to(value: str, seen_as: str) -> str | None:
+    """A path as the session wrote it, made relative to its working copy; None if outside."""
+    path = PurePosixPath(value)
+    if not path.is_absolute():
+        return value
+    try:
+        return path.relative_to(seen_as).as_posix()
+    except ValueError:
+        return None
 
 
 def _holds(parts: list, area: list) -> bool:

@@ -141,6 +141,43 @@ class Searching(WithWorkspace):
         self.assertDenied("deny:outside-workspace", "Glob", {"pattern": "analyses/../**"})
 
 
+class SeenFromAContainer(WithWorkspace):
+    """The session sees its working copy as /work; this code sees it somewhere else."""
+
+    def decide(self, tool, tool_input=None, role=PROGRAMMER):
+        decision = Policy(self.workspace, role, seen_as="/work").decide(tool, tool_input or {})
+        self.assertEqual(decision.allowed, decision.rule is None)
+        return decision
+
+    def test_a_path_under_the_session_s_own_view_is_inside(self):
+        for path in ("/work/README.md", "/work/analyses/plan.md", "README.md",
+                     "analyses/../README.md", "/work"):
+            self.assertAllowed("Read", {"file_path": path})
+        self.assertEqual(self.assertAllowed("Read", {"file_path": "/work/README.md"}).paths,
+                         ("README.md",))
+        self.assertAllowed("Write", {"file_path": "/work/analyses/new.py"})
+        self.assertAllowed("Bash", {"command": "ls -la /work/src"})
+        self.assertAllowed("Bash", {"command": "git diff HEAD~1 -- /work/analyses"})
+        self.assertAllowed("Glob", {"pattern": "/work/analyses/**"})
+
+    def test_any_other_absolute_path_is_outside_whatever_it_is_on_this_machine(self):
+        for path in ("/etc/passwd", "/workspace/x", "/work-other/x", "/", "/var/agent/.claude/x",
+                     "/work/../etc/passwd", "~/x"):
+            self.assertDenied("deny:outside-workspace", "Read", {"file_path": path})
+        self.assertDenied("deny:outside-workspace", "Bash", {"command": "ls /etc"})
+        self.assertDenied("deny:outside-workspace", "Glob", {"pattern": "/etc/**"})
+
+    def test_the_same_names_are_protected_under_that_view(self):
+        self.assertDenied("deny:private", "Read", {"file_path": "/work/private/paper.pdf"})
+        self.assertDenied("deny:evidence-store", "Bash", {"command": "ls /work/var"})
+        self.assertDenied("deny:read-only", "Write", {"file_path": "/work/tests/test_x.py"})
+        self.assertDenied("deny:secret-file", "Read", {"file_path": "/work/.env"})
+        (self.workspace / "private").mkdir()
+        self.assertDenied("deny:search-over-protected", "Glob", {"pattern": "**", "path": "/work"})
+        self.assertDenied("deny:search-over-protected", "Grep", {"pattern": "x", "path": "/work"})
+        self.assertAllowed("Grep", {"pattern": "x", "path": "/work/src"})
+
+
 class Writing(WithWorkspace):
     def test_only_the_programmer_writes_and_only_in_its_working_copy(self):
         for tool in ("Write", "Edit", "MultiEdit"):
