@@ -145,6 +145,7 @@ class ProposingCode(WithProject):
         self.assertEqual((approval["subject_type"], approval["subject_id"]),
                          ("branch", "exp/dlinear"))
         self.assertEqual(approval["bundle"]["code"], answer["data"]["code_sha256"])
+        self.assertEqual(approval["source"], f"plan:{self.plan_id}")
         self.assertEqual(answer["data"]["files_checked"], ["analyses/experiment.py"])
 
     def test_proposing_unchanged_code_again_creates_nothing_and_changed_code_asks_anew(self):

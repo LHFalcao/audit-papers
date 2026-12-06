@@ -186,7 +186,9 @@ def _code_propose(session: Session, arguments: dict) -> dict:
         bundle={"code": code_sha, "data": dataset["sha256"] if dataset else "no-dataset",
                 "config": bundle["config"]},
         max_budget_usd=plan["max_budget_usd"], protocol_sha256=plan["protocol_sha256"],
-        prov=_provenance(session))
+        # The provenance names the plan, so that the chain plan -> code can be followed
+        # (flow.py); the session is in run_ref and in the tool-call record.
+        prov=Provenance(session.role, f"plan:{plan['id']}", run_ref=session.run_ref))
     return _asked(session, approval_id, f"The code of branch '{arguments['branch']}'", {},
                   {"code_sha256": code_sha, "files_checked": changed})
 
