@@ -9,8 +9,13 @@
   review             the reviewer's contract on each changed file, merged with the
                      deterministic checklist; the report is stored for that exact code
   request_execution  code asks for gate 3 on the approved code
-  execute, conclude  NOT BUILT: they fail with that message, and the flow stops for the
-                     owner once an execution is approved
+  execute            the approved code runs in the job harness and is recorded as
+                     evidence (agentrun.execute); a failure ends the execution as failed
+  conclude           claims for the completed execution, challenged by the deterministic
+                     devil's advocate, and gate 4 is asked (agentrun.conclude)
+
+The last two need to know the cell (`Setup.inputs`) and how to run a job
+(`Setup.runner`); without them they fail and say so.
 
 What a worker hands to a role is built here from records, never from another role's
 words: the reviewer gets the specification and the files, and its contract has no input
@@ -30,7 +35,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import approvals, flow, memory, roles
+from .. import agentrun, approvals, flow, memory, roles
 from ..agents import reviewer
 from ..db import Database
 from ..flow import PLANNER, PROGRAMMER, REVIEWER, Position
@@ -57,6 +62,10 @@ class Setup:
     providers: list[StructuredProvider]   # for the planner, and for the reviewer by default
     run_ref: str
     reviewer_providers: list[StructuredProvider] | None = None
+    inputs: agentrun.Inputs | None = None      # the cell: protocol, series, split, seeds
+    runner: agentrun.Runner | None = None      # how a job is run (the container, in real use)
+    executor_name: str = "local-docker"
+    reference_project: str | None = None       # the project the result is set beside
     session: Callable = roles.run_session # replaced by a stand-in in tests
     registry: Registry = field(default_factory=register)
 
@@ -166,10 +175,25 @@ def _request_execution(setup: Setup, position: Position) -> None:
         prov=Provenance(ACTOR, f"code:{code['id']}", run_ref=setup.run_ref))
 
 
-def _not_built(what: str) -> Callable[[Position], None]:
-    def worker(position: Position) -> None:
-        raise WorkerFailed(f"{what} is not built yet")
-    return worker
+def _execute(setup: Setup, position: Position) -> None:
+    if setup.inputs is None or setup.runner is None:
+        raise WorkerFailed("the flow was started without the cell or without a way to run it")
+    try:
+        agentrun.execute(setup.db, setup.home, setup.project_id, position.ids["execution"],
+                         setup.workspace, setup.inputs, setup.runner,
+                         executor_name=setup.executor_name)
+    except (agentrun.AgentRunError, approvals.ApprovalError) as error:
+        raise WorkerFailed(f"the execution did not complete: {error}") from error
+
+
+def _conclude(setup: Setup, position: Position) -> None:
+    if setup.inputs is None:
+        raise WorkerFailed("the flow was started without the cell")
+    try:
+        agentrun.conclude(setup.db, setup.home, setup.project_id, position.ids["execution"],
+                          setup.inputs, reference_project=setup.reference_project)
+    except (agentrun.AgentRunError, ValueError) as error:
+        raise WorkerFailed(f"no conclusion was proposed: {error}") from error
 
 
 def build(setup: Setup) -> Workers:
@@ -178,5 +202,4 @@ def build(setup: Setup) -> Workers:
 
     return Workers(plan=bound(_plan), program=bound(_program), review=bound(_review),
                    request_execution=bound(_request_execution),
-                   execute=_not_built("starting an approved execution"),
-                   conclude=_not_built("proposing conclusions"))
+                   execute=bound(_execute), conclude=bound(_conclude))

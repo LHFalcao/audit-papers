@@ -21,25 +21,32 @@
   5. writes a summary of the execution and moves the approval to "completed", or to
      "failed" with the reason.
 
+`conclude` then turns a completed execution into claims tied to their metrics, has the
+deterministic devil's advocate challenge them, and asks for gate 4. It writes no claim
+when a leak check found something.
+
 The agents' experiment lives in a project of its own (ADR-027) and every run of it is
 marked assisted and exploratory. The record logic follows `pilot.run_pilot`, which does
 the same for the in-tree model.
 
-STATUS: tested in-process on synthetic data. Not yet run through a container, and not
-on the real dataset.
+STATUS: tested in-process on synthetic data. `docker_runner` is tested for the command it
+builds; no container has been started by it, and nothing ran on the real dataset.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import shutil
+import subprocess  # nosec B404 - fixed argv, no shell
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from . import agentjob, approvals, audit, contracts, leakage, metrics, store
+from . import agentjob, approvals, audit, conclusions, contracts, leakage, metrics, store
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data import fetch
@@ -47,6 +54,8 @@ from .data.ett import load_ett
 from .data.synthetic import make_series
 from .data.windows import Split, prepare, proportional_split
 from .db import Database
+from .executors.base import JobSpec
+from .executors.local_docker import _name, build_command
 from .hashing import sha256_bytes, sha256_file, sha256_json, sha256_tree
 from .ids import new_id, utcnow
 from .predictions import predictions_frame
@@ -56,6 +65,7 @@ from .tables import read_table, write_table
 ACTOR = "tool:agentrun"
 MODEL_DIR = "analyses/agents"
 MODEL_NAME = "AgentModel"
+JOB_IMAGE = "auditpapers-cpu:1"       # built from the Dockerfile at the root of the repository
 Runner = Callable[[Path, Path, Path], bool]
 
 
@@ -342,3 +352,129 @@ def _record_seed(db, home, project_id, run_id, seed, config, out_dir, info, inpu
     return {"run_id": run_id, "seed": seed, "predictions_sha256": table_sha,
             "metrics": {name: item["value"] for name, item in computed.items()},
             "training": training}
+
+
+def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float = 2.0,
+                  memory_mb: int = 4096) -> Runner:
+    """A runner that starts the job in a disposable container with no network.
+
+    The isolation is the executor's (`local_docker.build_command`): no network, read-only
+    root, no capabilities, an unprivileged user, the code and the data mounted read-only.
+    """
+
+    def run(code_dir: Path, data_dir: Path, out_dir: Path) -> bool:
+        key = new_id("job")
+        spec = JobSpec(run_id=key, code_dir=str(code_dir), entrypoint="run_job.py",
+                       code_sha256=sha256_tree(code_dir, patterns=("*.py",)),
+                       data_dir=str(data_dir), cpus=cpus, memory_mb=memory_mb,
+                       timeout_s=timeout_s)
+        if os.name == "posix":
+            out_dir.chmod(0o777)  # nosec B103 - the one folder the container's user writes
+        said, code = "", 1
+        try:
+            done = subprocess.run(  # nosec B603 - argv built by build_command
+                build_command(spec, out_dir, key, image=image, python_entrypoint=True),
+                capture_output=True, text=True, timeout=timeout_s, check=False)
+            said, code = done.stderr, done.returncode
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "kill", _name(key)],  # nosec B603 B607
+                           capture_output=True, check=False)
+            said = f"stopped after the {timeout_s} s limit"
+        except OSError as error:
+            said = f"docker could not be started: {error}"
+        finally:
+            with contextlib.suppress(OSError):
+                subprocess.run(["docker", "rm", "--force", _name(key)],  # nosec B603 B607
+                               capture_output=True, check=False)
+        if code != 0 and not (out_dir / agentjob.ERROR_FILE).is_file():
+            (out_dir / agentjob.ERROR_FILE).write_text(json.dumps({
+                "error": "JobFailed", "message": said.strip()[-400:] or f"exit code {code}",
+                "where": "container", "interface": False}), encoding="utf-8")
+        return code == 0
+
+    return run
+
+
+def _summary(db: Database, home: Path, project_id: str, approval_id: str) -> dict:
+    row = db.one("SELECT uri, sha256 FROM artifact WHERE project_id = ? AND kind = 'report' "
+                 "AND source = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                 (project_id, f"execution:{approval_id}"))
+    path = Path(home) / row["uri"] if row else None
+    if path is None or not path.is_file() or sha256_file(path) != row["sha256"]:
+        raise AgentRunError("the summary of the execution is missing or was changed")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def reference_value(db: Database, project: str, model: str, metric: str) -> dict | None:
+    """What another project obtained for a model: mean over its completed runs on real data."""
+    rows = db.query(
+        "SELECT m.value FROM metric m JOIN run r ON r.id = m.run_id "
+        "JOIN model d ON d.id = r.model_id JOIN project p ON p.id = r.project_id "
+        "JOIN dataset s ON s.id = r.dataset_id "
+        "WHERE p.name = ? AND d.name = ? AND m.name = ? AND r.status = 'completed' "
+        "AND s.kind = 'real'", (project, model, metric))
+    if not rows:
+        return None
+    values = [row["value"] for row in rows]
+    return {"mean": float(np.mean(values)), "runs": len(values)}
+
+
+def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, inputs: Inputs,
+             *, reference_project: str | None = None, model: str = "DLinear") -> str:
+    """Claims for a completed execution, challenged, and sent to gate 4. Returns its id."""
+    approval = approvals.get(db, approval_id)
+    if approval["project_id"] != project_id or approval["gate"] != 3 \
+            or approval["state"] != "completed":
+        raise AgentRunError("conclusions follow an execution of this project that completed")
+    summary = _summary(db, Path(home), project_id, approval_id)
+    if not summary["leak"]["passed"]:
+        raise AgentRunError("a leak check found something: no conclusion is proposed from "
+                            "these runs")
+    experiment_id = summary["experiment_id"]
+    prov = Provenance(ACTOR, f"execution:{approval_id}", run_ref=new_id("pip"))
+    existing = db.query("SELECT id FROM claim WHERE project_id = ? AND experiment_id = ?",
+                        (project_id, experiment_id))
+    if not existing:
+        real = inputs.data_kind == "real"
+        with db.tx():
+            for target in inputs.body["targets"]:
+                if target["model"] != model:
+                    continue
+                name = target["metric"]
+                found = [run["metrics"][name] for run in summary["runs"]]
+                obtained = float(np.mean(found))
+                text = (f"{MODEL_NAME} (a model written by an agent for the {model} "
+                        f"specification; assisted, exploratory): {name.upper()} = "
+                        f"{obtained:.4f} (mean of {len(found)} run(s), std "
+                        f"{float(np.std(found)):.4f}) on {inputs.dataset_row['name']}, horizon "
+                        f"{inputs.horizon}, lookback {inputs.lookback}. ")
+                if real:
+                    within = metrics.within_tolerance(obtained, target["published"],
+                                                      target["tolerance"])
+                    tolerance = metrics.describe_tolerance(target["published"],
+                                                           target["tolerance"])
+                    text += (f"Published: {target['published']}. Tolerance: {tolerance}. Result "
+                             f"{'within' if within else 'outside'} the tolerance.")
+                    pilot = reference_value(db, reference_project, model, name) \
+                        if reference_project else None
+                    if pilot:
+                        text += (f" The pilot's in-tree {model} obtained {pilot['mean']:.4f} "
+                                 f"(mean of {pilot['runs']} run(s)).")
+                else:
+                    text += "Synthetic data: the number is not comparable to the published value."
+                claim_id = store.insert(db, "claim", {
+                    "project_id": project_id, "experiment_id": experiment_id, "text": text}, prov)
+                for run in summary["runs"]:
+                    metric = db.one("SELECT id FROM metric WHERE run_id = ? AND name = ?",
+                                    (run["run_id"], name))
+                    store.insert(db, "claim_evidence", {
+                        "project_id": project_id, "claim_id": claim_id,
+                        "metric_id": metric["id"], "relation": "supports"}, prov)
+                    store.insert(db, "dependency", {
+                        "project_id": project_id, "dependent_type": "claim",
+                        "dependent_id": claim_id, "depends_on_type": "metric",
+                        "depends_on_id": metric["id"]}, prov)
+    challenges = conclusions.challenge(db, project_id, experiment_id, prov.run_ref)
+    return conclusions.request_gate(db, project_id, experiment_id, challenges,
+                                    inputs.protocol_sha256, prov.run_ref,
+                                    source=f"execution:{approval_id}")

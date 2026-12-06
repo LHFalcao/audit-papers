@@ -45,8 +45,13 @@ def _record_state(directory: Path, state: str) -> None:
     os.replace(handle.name, directory / "STATE")
 
 
-def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *, image: str = DEFAULT_IMAGE) -> list[str]:
-    """The exact `docker run` argv. Pure function, so the isolation flags can be tested."""
+def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *, image: str = DEFAULT_IMAGE,
+                  python_entrypoint: bool = False) -> list[str]:
+    """The exact `docker run` argv. Pure function, so the isolation flags can be tested.
+
+    ``python_entrypoint`` replaces the image's own entry point with `python`: needed for an
+    image that starts another program by default (the project's image starts its CLI).
+    """
     command = [
         "docker", "run",
         "--name", _name(idempotency_key),
@@ -69,7 +74,10 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     ]
     if spec.data_dir:
         command += ["--volume", f"{Path(spec.data_dir).resolve().as_posix()}:/work/data:ro"]
-    command += [image, "python", f"/work/code/{spec.entrypoint}", *spec.args]
+    if python_entrypoint:
+        command += ["--entrypoint", "python", image, f"/work/code/{spec.entrypoint}", *spec.args]
+    else:
+        command += [image, "python", f"/work/code/{spec.entrypoint}", *spec.args]
     return command
 
 

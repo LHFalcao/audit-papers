@@ -7,9 +7,10 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from _util import HUMAN, PROTOCOL_SHA, temp_home, world
+from _util import DRAFT_PROTOCOL_DIR, HUMAN, PROTOCOL_SHA, temp_home, world
+from test_agentjob import REPEAT
 
-from auditpapers import approvals, audit, flow, store
+from auditpapers import agentrun, approvals, audit, flow, store
 from auditpapers.orchestration import advance
 from auditpapers.orchestration.workers import Setup, build
 from auditpapers.providers.base import Capabilities, FakeProvider
@@ -204,7 +205,107 @@ class ProgrammingAndReviewing(WithWorkers):
         self.assertEqual(run["bundle"], approvals.get(self.db, code)["bundle"])
         self.approve()
         step = self.step()
-        self.assertIn("not built yet", step.note)
+        self.assertIn("without the cell", step.note)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class WholeCell(unittest.TestCase):
+    """Every worker in turn, on synthetic data, with the job run in-process."""
+
+    def setUp(self):
+        self.db, _, _ = world()
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name).resolve()
+        self.home, self.workspace, self.control = base / "home", base / "copy", base / "control"
+        self.home.mkdir()
+        (self.workspace / "analyses").mkdir(parents=True)
+        (self.workspace / "analyses" / "old.py").write_text("x = 1\n", encoding="utf-8")
+        for words in (["init", "-q"], ["add", "-A"],
+                      ["-c", "user.name=tests", "-c", "user.email=tests", "commit", "-q",
+                       "-m", "start"]):
+            subprocess.run(["git", "-C", str(self.workspace), *words], check=True,
+                           capture_output=True)
+        self.inputs = agentrun.load_inputs(
+            DRAFT_PROTOCOL_DIR, self.home, data="synthetic", synthetic_rows=800,
+            overrides={"lookback": 24, "horizon": 12, "seeds": [1, 2]})
+        self.project = agentrun.setup_project(self.db, "cell-agents", self.inputs)["project_id"]
+        self.script = []
+        self.provider = FakeProvider(capabilities=SUBSCRIPTION, script=self.script)
+        self.workers = build(Setup(
+            db=self.db, home=self.home, project="cell-agents", project_id=self.project,
+            workspace=self.workspace, control=self.control, request="reproduce the cell",
+            branch="exp/cell", providers=[self.provider], run_ref="run_test",
+            session=self.session, inputs=self.inputs, runner=agentrun.in_process,
+            executor_name="in-process"))
+
+    def session(self, db, contract, inputs, **options):
+        folder = self.workspace / agentrun.MODEL_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "model.py").write_text(REPEAT, encoding="utf-8")
+        return SimpleNamespace(status="ok", session_id="ses_1")
+
+    def step(self):
+        return advance(self.db, self.project, self.home, self.workers)
+
+    def approve(self):
+        waiting = self.db.one("SELECT id FROM approval WHERE state = 'waiting' "
+                              "ORDER BY created_at DESC, id DESC LIMIT 1")
+        approvals.decide(self.db, waiting["id"], verdict="approved", prov=HUMAN,
+                         review_seconds=5, rationale="ok")
+
+    def test_from_a_request_to_conclusions_waiting_at_gate_four(self):
+        self.script.append(spec_json(protocol_sha256=self.inputs.protocol_sha256))
+        self.assertEqual(self.step().after.next, flow.OWNER)             # gate 1
+        self.approve()
+        self.assertEqual(self.step().did, "program")
+        self.script.append(review_json())
+        review = self.step()
+        self.assertEqual((review.did, review.after.next), ("review", flow.OWNER), review.note)
+        self.approve()                                                   # gate 2
+        self.assertEqual(self.step().did, "request_execution")
+        self.approve()                                                   # gate 3
+        ran = self.step()
+        self.assertEqual((ran.did, ran.note, ran.after.phase), ("execute", None, "conclusions"))
+        runs = self.db.query("SELECT status, executor FROM run WHERE project_id = ?",
+                             (self.project,))
+        self.assertEqual([(row["status"], row["executor"]) for row in runs],
+                         [("completed", "in-process")] * 2)
+        concluded = self.step()
+        self.assertEqual((concluded.did, concluded.note, concluded.after.next),
+                         ("conclude", None, flow.OWNER))
+        gate = approvals.get(self.db, concluded.after.ids["conclusions"])
+        self.assertEqual((gate["gate"], gate["state"]), (4, "waiting"))
+        claims = self.db.query("SELECT text, assessment FROM claim WHERE project_id = ?",
+                               (self.project,))
+        self.assertTrue(claims)
+        for claim in claims:
+            self.assertIn("written by an agent", claim["text"])
+            self.assertIn("not comparable", claim["text"])               # synthetic data
+            self.assertNotEqual(claim["assessment"], "proposed")         # it was challenged
+        self.approve()
+        self.assertEqual(self.step().after.phase, "done")
+        self.assertEqual(audit.verify(self.db), (True, None))
+
+    def test_a_model_that_breaks_in_the_job_ends_the_execution_as_failed_for_the_owner(self):
+        self.script.append(spec_json(protocol_sha256=self.inputs.protocol_sha256))
+        self.step()
+        self.approve()
+        self.step()
+        self.script.append(review_json())
+        self.step()
+        self.approve()
+        self.step()
+        self.approve()
+        self.workers = build(Setup(
+            db=self.db, home=self.home, project="cell-agents", project_id=self.project,
+            workspace=self.workspace, control=self.control, request="x", branch="exp/cell",
+            providers=[self.provider], run_ref="run_test", session=self.session,
+            inputs=self.inputs, runner=lambda code, data, out: False))
+        failed = self.step()
+        self.assertIn("did not complete", failed.note)
+        self.assertEqual((failed.after.phase, failed.after.next), ("execution", flow.OWNER))
+        self.assertIsNotNone(failed.after.blocked)
 
 
 if __name__ == "__main__":

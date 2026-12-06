@@ -174,5 +174,42 @@ class Refusing(WithExecution):
                                  overrides={"max_epochs": 1})
 
 
+class Container(unittest.TestCase):
+    def test_the_job_is_started_with_no_network_as_nobody_and_with_python_as_entry_point(self):
+        from auditpapers.executors.base import JobSpec
+        from auditpapers.executors.local_docker import build_command
+
+        spec = JobSpec(run_id="job_1", code_dir="/jobs/code", entrypoint="run_job.py",
+                       code_sha256="c" * 64, data_dir="/jobs/data")
+        words = build_command(spec, "/jobs/out", "job_1", image=agentrun.JOB_IMAGE,
+                              python_entrypoint=True)
+        self.assertEqual(words[words.index("--network") + 1], "none")
+        self.assertIn("--read-only", words)
+        self.assertEqual(words[words.index("--cap-drop") + 1], "ALL")
+        self.assertEqual(words[words.index("--user") + 1], "65534:65534")
+        self.assertEqual(words[-4:], ["--entrypoint", "python", agentrun.JOB_IMAGE,
+                                      "/work/code/run_job.py"])
+        mounts = [words[i + 1] for i, word in enumerate(words) if word == "--volume"]
+        self.assertTrue(mounts[0].endswith(":/work/code:ro"))
+        self.assertTrue(mounts[1].endswith(":/work/out:rw"))
+        self.assertTrue(mounts[2].endswith(":/work/data:ro"))
+        plain = build_command(spec, "/jobs/out", "job_1")
+        self.assertNotIn("--entrypoint", plain)
+
+    def test_a_docker_that_is_not_there_fails_the_job_and_says_why(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "out"
+            out.mkdir()
+            with mock.patch("auditpapers.agentrun.subprocess.run",
+                            side_effect=OSError("no docker")):
+                done = agentrun.docker_runner()(Path(folder), Path(folder), out)
+            self.assertFalse(done)
+            said = json.loads((out / "error.json").read_text(encoding="utf-8"))
+            self.assertIn("docker could not be started", said["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

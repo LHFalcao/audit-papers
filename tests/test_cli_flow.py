@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from _flow_world import FlowWorld
-from _util import HUMAN, temp_home
+from _util import DRAFT_PROTOCOL_DIR, HUMAN, temp_home
 from click.testing import CliRunner
 
 from auditpapers import flow, store
@@ -52,6 +52,25 @@ class Status(WithHome):
         self.world.decide(plan)
         self.assertIn("agent:programmer", self.status())
 
+    def test_init_creates_the_project_with_its_protocol_and_dataset_once(self):
+        words = ["flow", "init", "--project", "cell-agents", "--protocol-dir",
+                 str(DRAFT_PROTOCOL_DIR), "--data", "synthetic"]
+        first = self.runner.invoke(main, words)
+        self.assertEqual(first.exit_code, 0, first.output)
+        again = self.runner.invoke(main, words)
+        self.assertEqual(again.output, first.output)
+        counts = [self.db.one(f"SELECT COUNT(*) AS n FROM {table} t JOIN project p "  # nosec B608
+                              f"ON p.id = t.project_id WHERE p.name = 'cell-agents'")["n"]
+                  for table in ("protocol", "dataset")]
+        self.assertEqual(counts, [1, 1])
+        real = self.runner.invoke(main, words[:-1] + ["real"])
+        self.assertNotEqual(real.exit_code, 0)                   # the draft is not signed
+        refused = self.runner.invoke(main, [
+            "flow", "run", "--project", "cell-agents", "--workspace", str(self.workspace),
+            "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--job", "in-process",
+            "--request", "x"])
+        self.assertIn("runs in the container", refused.output)
+
     def test_what_is_blocked_is_said_and_an_unknown_project_is_an_error(self):
         plan = self.world.ask(1, "session:s", "agent:planner")
         self.world.decide(plan)
@@ -72,7 +91,8 @@ class Running(WithHome):
         with mock.patch.object(workers, "build", lambda setup: self.world.workers()):
             return self.runner.invoke(main, [
                 "flow", "run", "--project", "alpha", "--workspace", str(self.workspace),
-                "--request", "reproduce the cell"])
+                "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--data", "synthetic",
+                "--job", "in-process", "--request", "reproduce the cell"])
 
     def test_each_run_goes_to_the_next_gate_and_the_last_one_says_done(self):
         phases = []

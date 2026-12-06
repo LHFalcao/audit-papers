@@ -12,6 +12,7 @@ from pathlib import Path
 import click
 
 from . import (
+    agentrun,
     approvals,
     audit,
     charter,
@@ -1201,8 +1202,39 @@ def flow_status(project: str) -> None:
     _show_position(found.to_dict())
 
 
+@flow_group.command("init")
+@click.option("--project", required=True, help="Name of the project to create or complete.")
+@click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False))
+@click.option("--data", "data_kind", default="real", show_default=True,
+              type=click.Choice(["real", "synthetic"]))
+def flow_init(project: str, protocol_dir: str, data_kind: str) -> None:
+    """Create the project of an agents' experiment, with its protocol and dataset.
+
+    Real data needs the signed protocol and the dataset already fetched. Running it again
+    changes nothing.
+    """
+    db = _db()
+    try:
+        inputs = agentrun.load_inputs(protocol_dir, _home(), data=data_kind)
+        ids = agentrun.setup_project(db, project, inputs)
+    except agentrun.AgentRunError as error:
+        raise click.ClickException(str(error)) from error
+    finally:
+        db.close()
+    click.echo(f"project {project}: {ids['project_id']}")
+    click.echo(f"    protocol {inputs.protocol_sha256[:16]}  signed={inputs.protocol_signed}")
+    click.echo(f"    dataset  {inputs.dataset_sha256[:16]}  {inputs.dataset_row['name']}")
+
+
 @flow_group.command("run")
 @click.option("--project", required=True, help="Project name.")
+@click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False),
+              help="The protocol the project was created with ('flow init').")
+@click.option("--data", "data_kind", default="real", show_default=True,
+              type=click.Choice(["real", "synthetic"]))
+@click.option("--job", "job_runner", default="docker", show_default=True,
+              type=click.Choice(["docker", "in-process"]),
+              help="Where an approved model runs. 'in-process' is for synthetic trials only.")
 @click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
               help="The working copy the programmer writes in (made with 'session workspace').")
 @click.option("--request", "request_text", required=True,
@@ -1213,13 +1245,16 @@ def flow_status(project: str) -> None:
 @click.option("--conductor", "with_conductor", is_flag=True,
               help="Ask the conductor agent after a stall or a failed review. Without it "
                    "the edges are fixed and a stall stops the flow.")
-def flow_run(project: str, workspace: str, request_text: str, branch: str,
-             reviewer_cli: str, with_conductor: bool) -> None:
+def flow_run(project: str, protocol_dir: str, data_kind: str, job_runner: str,
+             workspace: str, request_text: str, branch: str, reviewer_cli: str,
+             with_conductor: bool) -> None:
     """Run the flow until the next move is the owner's, then stop and say what waits.
 
     Run it again after deciding: the decision is read from the database. Real agents are
     called on the subscription logins. Nothing here approves anything.
     """
+    if job_runner == "in-process" and data_kind == "real":
+        raise click.ClickException("on real data an agent-written model runs in the container")
     try:
         from .orchestration import conductor as flow_conductor
         from .orchestration import graph as flow_graph
@@ -1234,7 +1269,14 @@ def flow_run(project: str, workspace: str, request_text: str, branch: str,
         if flow.position(db, project_id, home).phase == "done":
             click.echo("The flow of this project is done.")
             return
+        try:
+            inputs = agentrun.load_inputs(protocol_dir, home, data=data_kind)
+        except agentrun.AgentRunError as error:
+            raise click.ClickException(str(error)) from error
         setup = flow_workers.Setup(
+            inputs=inputs, executor_name=job_runner,
+            runner=agentrun.docker_runner() if job_runner == "docker" else agentrun.in_process,
+            reference_project=inputs.body["id"] if inputs.body["id"] != project else None,
             db=db, home=home, project=project, project_id=project_id,
             workspace=Path(workspace).resolve(), control=home / "control",
             request=request_text, branch=branch, providers=[ClaudeCodeProvider()],

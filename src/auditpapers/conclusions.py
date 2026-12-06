@@ -109,8 +109,13 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
 
 def request_gate(
     db: Database, project_id: str, experiment_id: str, challenges: list[dict], protocol_sha256: str, run_ref: str,
+    source: str | None = None,
 ) -> str:
-    """Send the conclusions to gate 4. Refused when a claim comes without its counter-arguments."""
+    """Send the conclusions to gate 4. Refused when a claim comes without its counter-arguments.
+
+    ``source`` names what the conclusions follow from, when it is not the experiment alone
+    (the flow of an agents' experiment names the execution: `execution:<approval id>`).
+    """
     if not challenges:
         raise ValueError("no conclusions to approve")
     missing = [c["claim_id"] for c in challenges if "counterarguments" not in c or c.get("assessment") is None]
@@ -120,7 +125,7 @@ def request_gate(
         "SELECT metric_id, metric_value FROM v_claim_lineage WHERE project_id = ? AND experiment_id = ? "
         "ORDER BY metric_id", (project_id, experiment_id),
     )
-    prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=run_ref)
+    prov = Provenance(ACTOR, source or f"experiment:{experiment_id}", run_ref=run_ref)
     return approvals.request(
         db, project_id=project_id, gate=4, action="approve_conclusions", subject_type="experiment",
         subject_id=experiment_id,
