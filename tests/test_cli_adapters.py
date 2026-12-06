@@ -27,6 +27,7 @@ from auditpapers.providers.cli_adapters import (
     ClaudeCodeProvider,
     CodexProvider,
     Launcher,
+    claude_input_tokens,
     resolve_launcher,
 )
 from auditpapers.providers.router import generate_structured
@@ -72,6 +73,10 @@ class ClaudeCode(Scripted):
         raw, usage = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
         self.assertEqual(json.loads(raw), {"answer": "yes"})
         self.assertEqual((usage.tokens_in, usage.tokens_out, usage.usd), (11, 7, 0.0))
+        self.assertEqual(claude_input_tokens({"input_tokens": 2, "cache_read_input_tokens": 500,
+                                              "cache_creation_input_tokens": 40,
+                                              "output_tokens": 9}), 542)
+        self.assertEqual(claude_input_tokens({}), 0)
 
     def test_the_prompt_goes_in_on_standard_input_and_never_on_the_command_line(self):
         self.script(stdout=envelope(structured_output={"answer": "yes"}))

@@ -141,6 +141,17 @@ def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
     return done.stdout
 
 
+def claude_input_tokens(usage: dict) -> int:
+    """All the input a Claude Code call processed.
+
+    Its `input_tokens` counts only what was not cached. A session reads most of its input
+    from the cache (first real programmer session, 2026-12-06: 14 uncached, 48,695 written
+    to the cache, 223,098 read from it), so the three are added up here.
+    """
+    return sum(int(usage.get(name) or 0) for name in
+               ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+
+
 def envelope_message(stdout: str) -> str:
     """What a harness said went wrong, when it failed and still printed its JSON envelope.
 
@@ -225,7 +236,7 @@ class ClaudeCodeProvider:
         if envelope.get("is_error"):
             raise _fail("claude", str(envelope.get("result") or envelope.get("subtype") or ""))
         usage = envelope.get("usage") or {}
-        spent = Usage(int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)))
+        spent = Usage(claude_input_tokens(usage), int(usage.get("output_tokens", 0)))
         if "structured_output" in envelope:
             return json.dumps(envelope["structured_output"]), spent
         # No structured output: the run ended without one (the model declined, for

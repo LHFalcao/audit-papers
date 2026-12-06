@@ -14,12 +14,13 @@ inputs:
     - name: specification
       what: The experiment specification approved at gate 1.
 do_not_load:
+  - the project's own implementations of forecasting models (src/auditpapers/models/)
   - the reviewer's instructions or checklist
   - results or metrics of earlier runs
   - the official code of the paper being reproduced
   - anything under private/, notes/ or var/
 process:
-  - Read AGENTS.md and the specification.
+  - Read AGENTS.md and the specification. The harness that will call your model is src/auditpapers/agentjob.py; read it if you need the exact interface.
   - "Write the model in analyses/agents/model.py. It defines make_model(lookback, horizon, channels, seed), which returns an object with two methods: fit(x_train, y_train, x_val, y_val) and predict(x)."
   - "The arrays are already scaled and windowed: inputs are [windows, lookback, channels], targets and predictions are [windows, horizon, channels]. fit returns None or a small dict about the training; predict returns one prediction per input window."
   - Use numpy only. Fix every source of randomness from the seed you are given. Helpers may go in other files of analyses/agents/.

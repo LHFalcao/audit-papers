@@ -69,6 +69,10 @@ SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*",
                 "*.kdbx", "credentials*", "auth.json", ".netrc", ".npmrc", ".pypirc")
 READ_ONLY = ("tests", "src/auditpapers", "benchmarks", "protocols", ".claude", ".codex",
              ".github", ".semgrep", "skills")
+# Code an agent must not see: the project's own implementations of the models an agent is
+# asked to write. A programmer that can read the reference is not redoing anything (seen in
+# the first real trial, 2026-12-06: the working copy is a clone and held the pilot's model).
+REFERENCE_CODE = ("src/auditpapers/models",)
 READ_ONLY_FILES = ("pyproject.toml", "uv.lock", "AGENTS.md", "CLAUDE.md", "SECURITY.md",
                    "Dockerfile", "docker-compose.yml", ".gitignore", ".gitleaks.toml",
                    ".pre-commit-config.yaml", ".mcp.json", "budget.yaml")
@@ -191,7 +195,7 @@ class Policy:
         root = Path(self.workspace).resolve()
         begin = (root / start).resolve()
         return any((root / name).exists() and (root / name).resolve().is_relative_to(begin)
-                   for name in _SEARCH_SHIELDED)
+                   for name in (*_SEARCH_SHIELDED, *REFERENCE_CODE))
 
     def path_rule(self, value, *, write: bool) -> tuple[str | None, str]:
         """The rule that refuses this path (None when none does), and the path as recorded."""
@@ -222,6 +226,8 @@ class Policy:
                 return PROTECTED_DIRS[part], relative
         if any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in SECRET_NAMES):
             return "deny:secret-file", relative
+        if any(_holds(parts, area.lower().split("/")) for area in REFERENCE_CODE):
+            return "deny:reference-code", relative
         if write:
             if any(_holds(parts, area.lower().split("/")) for area in READ_ONLY):
                 return "deny:read-only", relative

@@ -58,8 +58,9 @@ class Recording(WithExecution):
         approval_id = self.approved()
         summary = self.execute(approval_id)
         self.assertEqual(self.state(approval_id), "completed")
-        runs = self.db.query("SELECT * FROM run WHERE project_id = ? ORDER BY seed",
-                             (self.project,))
+        runs = self.db.query(
+            "SELECT r.* FROM run r JOIN model m ON m.id = r.model_id WHERE r.project_id = ? "
+            "AND m.name = ? ORDER BY r.seed", (self.project, agentrun.MODEL_NAME))
         self.assertEqual([(row["seed"], row["status"]) for row in runs],
                          [(1, "completed"), (2, "completed")])
         for row, recorded in zip(runs, summary["runs"]):
@@ -73,6 +74,43 @@ class Recording(WithExecution):
         self.assertTrue(summary["leak"]["passed"], summary["leak"])
         self.assertIn("predictions", summary["leak"]["checks_run"])
         self.assertEqual(audit.verify(self.db), (True, None))
+
+    def test_the_baseline_is_run_by_code_and_the_comparison_is_recorded_as_exploratory(self):
+        summary = self.execute(self.approved())
+        row = self.db.one(
+            "SELECT r.*, m.role FROM run r JOIN model m ON m.id = r.model_id WHERE r.id = ?",
+            (summary["baseline"]["run_id"],))
+        config = json.loads(row["config_json"])
+        self.assertEqual((row["role"], row["executor"], row["status"], config["assisted"]),
+                         ("baseline", "host", "completed", False))
+        # The example model IS the baseline: the two must agree to the last digit.
+        self.assertEqual(summary["baseline"]["metrics"], summary["runs"][0]["metrics"])
+        (analysis,) = self.db.query("SELECT * FROM analysis WHERE project_id = ?",
+                                    (self.project,))
+        self.assertEqual(analysis["kind"], "exploratory")
+        self.assertIn("written by an agent", analysis["deviation"])
+        self.assertEqual(summary["analysis"]["kind"], "exploratory")
+        self.assertNotIn("design", summary["analysis"])
+
+    def test_conclusions_cover_the_model_and_the_baseline_and_are_challenged(self):
+        approval_id = self.approved()
+        self.execute(approval_id)
+        gate = agentrun.conclude(self.db, self.home, self.project, approval_id, self.inputs)
+        self.assertEqual(approvals.get(self.db, gate)["gate"], 4)
+        claims = self.db.query("SELECT text, assessment FROM claim WHERE project_id = ?",
+                               (self.project,))
+        targets = self.inputs.body["targets"]
+        self.assertEqual(len(claims), len(targets))
+        agent = [c for c in claims if c["text"].startswith(agentrun.MODEL_NAME)]
+        naive = [c for c in claims if c["text"].startswith(agentrun.BASELINE_NAME)]
+        self.assertEqual(len(agent), sum(t["model"] == "DLinear" for t in targets))
+        self.assertEqual(len(agent) + len(naive), len(claims))
+        for claim in claims:
+            self.assertIn("not comparable", claim["text"])
+            self.assertEqual(claim["assessment"], "refuted")        # synthetic data
+        again = agentrun.conclude(self.db, self.home, self.project, approval_id, self.inputs)
+        self.assertEqual(again, gate)                                # nothing written twice
+        self.assertEqual(len(self.db.query("SELECT id FROM claim")), len(claims))
 
     def test_a_metric_of_a_run_traces_back_to_its_saved_predictions(self):
         summary = self.execute(self.approved())
@@ -203,6 +241,7 @@ class Refusing(WithExecution):
         rows = self.db.query("SELECT status FROM run ORDER BY seed")
         statuses = [row["status"] for row in rows]
         self.assertEqual((statuses, self.state(approval_id)), (["completed", "failed"], "failed"))
+        self.assertEqual(self.db.query("SELECT id FROM analysis"), [])
 
     def test_real_data_needs_a_signed_protocol_and_refuses_overrides(self):
         with self.assertRaises(agentrun.AgentRunError):

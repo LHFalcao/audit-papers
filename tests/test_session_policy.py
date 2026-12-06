@@ -344,5 +344,45 @@ class OtherTools(WithWorkspace):
         self.assertEqual(sorted(str(p) for p in self.outside.rglob("*")), before)
 
 
+class ReferenceCode(unittest.TestCase):
+    """The project's own models are not to be read by an agent asked to write one."""
+
+    def setUp(self):
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        self.workspace = Path(self._tmp.name).resolve()
+        (self.workspace / "src" / "auditpapers" / "models").mkdir(parents=True)
+        (self.workspace / "analyses" / "agents").mkdir(parents=True)
+
+    def decide(self, tool, tool_input, role="agent:programmer"):
+        return Policy(self.workspace, role).decide(tool, tool_input)
+
+    def test_the_project_s_models_cannot_be_read_by_any_agent_role(self):
+        for role in ("agent:programmer", "agent:reviewer", "agent:planner"):
+            for path in ("src/auditpapers/models/dlinear.py", "src/auditpapers/models/"):
+                found = self.decide("Read", {"file_path": path}, role)
+                self.assertEqual((found.allowed, found.rule), (False, "deny:reference-code"))
+        found = self.decide("Bash", {"command": "git show HEAD:src/auditpapers/models/dlinear.py"})
+        self.assertFalse(found.allowed)
+
+    def test_a_search_cannot_start_above_them_or_inside_them(self):
+        for tool_input in ({"pattern": "class DLinear"}, {"pattern": "x", "glob": "**/*.py"},
+                           {"pattern": "x", "path": "src"},
+                           {"pattern": "x", "path": "src/auditpapers"}):
+            self.assertFalse(self.decide("Grep", tool_input).allowed, tool_input)
+        self.assertFalse(self.decide("Glob", {"pattern": "src/auditpapers/models/*"}).allowed)
+        self.assertFalse(self.decide("Glob", {"pattern": "**/*.py"}).allowed)
+
+    def test_the_harness_and_the_agent_s_own_folder_stay_readable(self):
+        for path in ("src/auditpapers/agentjob.py", "AGENTS.md", "analyses/agents/model.py"):
+            self.assertTrue(self.decide("Read", {"file_path": path}).allowed, path)
+        self.assertTrue(self.decide("Grep", {"pattern": "x", "path": "analyses"}).allowed)
+        self.assertTrue(self.decide("Glob", {"pattern": "analyses/**/*.py"}).allowed)
+        self.assertTrue(self.decide(
+            "Write", {"file_path": "analyses/agents/model.py", "content": "x"}).allowed)
+        # A folder of the agent's own that happens to be called "models" is not the reference.
+        self.assertTrue(self.decide("Read", {"file_path": "analyses/agents/models/a.py"}).allowed)
+
+
 if __name__ == "__main__":
     unittest.main()

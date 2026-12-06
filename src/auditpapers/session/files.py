@@ -94,6 +94,7 @@ def permission_rules(role: str) -> list[str]:
     # A `Read` rule also covers searching and writing the same path.
     rules += [f"Read({name}/**)" for name in policy.PROTECTED_DIRS]
     rules += [f"Read({name})" for name in policy.SECRET_NAMES]
+    rules += [f"Read({area}/**)" for area in policy.REFERENCE_CODE]
     rules += [f"Edit({area}/**)" for area in policy.READ_ONLY]
     rules += [f"Edit({name})" for name in policy.READ_ONLY_FILES]
     return rules

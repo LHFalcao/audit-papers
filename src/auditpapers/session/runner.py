@@ -47,6 +47,7 @@ from ..providers.cli_adapters import (
     _QUOTA_HINTS,
     Launcher,
     _check_batch_safe,
+    claude_input_tokens,
     envelope_message,
     resolve_launcher,
 )
@@ -227,7 +228,7 @@ def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
     if not isinstance(envelope, dict):
         return "error", None, Usage(), "the harness did not answer with its JSON envelope"
     counted = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-    usage = Usage(int(counted.get("input_tokens", 0)), int(counted.get("output_tokens", 0)))
+    usage = Usage(claude_input_tokens(counted), int(counted.get("output_tokens", 0)))
     answer = str(envelope.get("result", ""))
     if envelope.get("is_error"):
         return ("quota" if quota else "error"), None, usage, answer[:300] or "reported an error"

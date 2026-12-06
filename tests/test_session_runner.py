@@ -85,6 +85,11 @@ class Finished(WithHarness):
         row = self.task(result.task_id)
         self.assertEqual((row["status"], row["role"], row["provider"], row["mode"]),
                          ("ok", PROGRAMMER, "claude-code", "fresh"))
+        self.plan(stdout=envelope(usage={"input_tokens": 14, "output_tokens": 30,
+                                         "cache_creation_input_tokens": 1000,
+                                         "cache_read_input_tokens": 20000}))
+        again = self.run_session()
+        self.assertEqual(self.task(again.task_id)["tokens_in"], 21014)   # the cache counts
         self.assertEqual((row["session_id"], row["prompt_sha256"], row["tokens_in"]),
                          (result.session_id, PROMPT_VERSION, 120))
         self.assertEqual(json.loads(row["output_json"])["result"], "Plan written.")

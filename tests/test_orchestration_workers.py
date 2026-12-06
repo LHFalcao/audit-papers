@@ -271,8 +271,8 @@ class WholeCell(unittest.TestCase):
         self.assertEqual((ran.did, ran.note, ran.after.phase), ("execute", None, "conclusions"))
         runs = self.db.query("SELECT status, executor FROM run WHERE project_id = ?",
                              (self.project,))
-        self.assertEqual([(row["status"], row["executor"]) for row in runs],
-                         [("completed", "in-process")] * 2)
+        self.assertEqual(sorted((row["status"], row["executor"]) for row in runs),
+                         [("completed", "host")] + [("completed", "in-process")] * 2)
         concluded = self.step()
         self.assertEqual((concluded.did, concluded.note, concluded.after.next),
                          ("conclude", None, flow.OWNER))
@@ -281,8 +281,9 @@ class WholeCell(unittest.TestCase):
         claims = self.db.query("SELECT text, assessment FROM claim WHERE project_id = ?",
                                (self.project,))
         self.assertTrue(claims)
+        self.assertTrue(any("written by an agent" in claim["text"] for claim in claims))
+        self.assertTrue(any("naive baseline" in claim["text"] for claim in claims))
         for claim in claims:
-            self.assertIn("written by an agent", claim["text"])
             self.assertIn("not comparable", claim["text"])               # synthetic data
             self.assertNotEqual(claim["assessment"], "proposed")         # it was challenged
         self.approve()

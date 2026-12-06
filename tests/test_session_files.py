@@ -85,6 +85,8 @@ class Permissions(WithSpec):
             self.assertIn(f"Read({name})", rules)
         for area in policy.READ_ONLY:
             self.assertIn(f"Edit({area}/**)", rules)
+        for area in policy.REFERENCE_CODE:
+            self.assertIn(f"Read({area}/**)", rules)
         for name in policy.READ_ONLY_FILES:
             self.assertIn(f"Edit({name})", rules)
         self.assertEqual(len(rules), len(files.permission_rules(PROGRAMMER)))

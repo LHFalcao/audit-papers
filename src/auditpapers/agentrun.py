@@ -18,6 +18,10 @@
      here, outside the container, with the true values the job never had: the table,
      its contract, the hashes, the metrics recomputed from the saved file, the leak
      checks, and the run, artifact and metric rows;
+  4b. runs the naive baseline of the protocol (Repeat) on the same test windows, by
+     code, and the protocol's statistical comparison of the agent's model against it.
+     The comparison is recorded as exploratory, never confirmatory: the model was
+     written by an agent and the experiment is assisted;
   5. writes a summary of the execution and moves the approval to "completed", or to
      "failed" with the reason.
 
@@ -58,13 +62,17 @@ from .executors.base import JobSpec
 from .executors.local_docker import _name, build_command
 from .hashing import sha256_bytes, sha256_file, sha256_json, sha256_tree
 from .ids import new_id, utcnow
+from .models.naive import repeat_last
 from .predictions import predictions_frame
 from .provenance import Provenance
+from .stats.contract import Design, Unit
+from .stats.contract import run as run_stat
 from .tables import read_table, write_table
 
 ACTOR = "tool:agentrun"
 MODEL_DIR = "analyses/agents"
 MODEL_NAME = "AgentModel"
+BASELINE_NAME = "Repeat"
 JOB_IMAGE = "auditpapers-cpu:1"       # built from the Dockerfile at the root of the repository
 Runner = Callable[[Path, Path, Path], bool]
 
@@ -253,30 +261,41 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
             "project_id": project_id, "name": f"agents-{inputs.data_kind}-exploratory",
             "protocol_id": ids["protocol_id"], "protocol_signed": inputs.protocol_signed,
             "branch": approval["subject_id"]}, prov)
-        model_id = _get_or_create(db, "model", {"project_id": project_id, "name": MODEL_NAME},
-                                  {"role": "paper", "config_json": {
-                                      "written_by": "agent:programmer",
-                                      "code_sha256": approval["bundle"]["code"]}}, prov)
+        model_ids = {
+            MODEL_NAME: _get_or_create(
+                db, "model", {"project_id": project_id, "name": MODEL_NAME},
+                {"role": "paper", "config_json": {"written_by": "agent:programmer",
+                                                  "code_sha256": approval["bundle"]["code"]}},
+                prov),
+            BASELINE_NAME: _get_or_create(
+                db, "model", {"project_id": project_id, "name": BASELINE_NAME},
+                {"role": "baseline", "config_json": {"name": BASELINE_NAME,
+                                                     "written_by": "the project's code"}},
+                prov)}
     code = {**code_state(workspace), "tree_sha256": approval["bundle"]["code"]}
     env = {**environment(), "executor": executor_name}
-    runs = []
-    for seed in inputs.seeds:
+    frames = {}
+
+    def one_run(model_name: str, seed: int, y_pred, training, where: str) -> dict:
         run_id = new_id("run")
-        config = {"model": MODEL_NAME, "seed": seed, "lookback": inputs.lookback,
-                  "horizon": inputs.horizon, "data_kind": inputs.data_kind, "assisted": True,
-                  "exploratory": True, "execution_approval": approval["id"]}
+        config = {"model": model_name, "seed": seed, "lookback": inputs.lookback,
+                  "horizon": inputs.horizon, "data_kind": inputs.data_kind,
+                  "assisted": model_name == MODEL_NAME, "exploratory": True,
+                  "execution_approval": approval["id"]}
         run_prov = Provenance(ACTOR, f"execution:{approval['id']}", run_ref=run_id)
         store.insert(db, "run", {
             "id": run_id, "project_id": project_id, "experiment_id": experiment_id,
-            "model_id": model_id, "dataset_id": ids["dataset_id"], "status": "running",
-            "seed": seed, "config_json": config, "config_sha256": sha256_json(config),
-            "code_commit": code["commit"], "code_tree_sha256": code["tree_sha256"],
-            "code_dirty": code["dirty"], "env_json": env, "executor": executor_name,
+            "model_id": model_ids[model_name], "dataset_id": ids["dataset_id"],
+            "status": "running", "seed": seed, "config_json": config,
+            "config_sha256": sha256_json(config), "code_commit": code["commit"],
+            "code_tree_sha256": code["tree_sha256"], "code_dirty": code["dirty"],
+            "env_json": {**env, "executor": where}, "executor": where,
             "started_at": utcnow(), "finished_at": None}, run_prov)
         try:
-            runs.append(_record_seed(db, home, project_id, run_id, seed, config, out_dir, info,
-                                     inputs, prepared, origins, y_test, channels, code, env,
-                                     leak_report, run_prov))
+            recorded = _record_seed(db, home, project_id, run_id, model_name, seed, config,
+                                    y_pred(), training, inputs, prepared, origins, y_test,
+                                    channels, code, {**env, "executor": where}, leak_report,
+                                    frames, run_prov)
         except BaseException:
             db.execute("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?",
                        (utcnow(), run_id))
@@ -287,12 +306,25 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
                    (utcnow(), run_id))
         audit.append(db, actor=ACTOR, action="run:completed", subject_type="run",
                      subject_id=run_id, project_id=project_id,
-                     details={"predictions_sha256": runs[-1]["predictions_sha256"]})
+                     details={"predictions_sha256": recorded["predictions_sha256"]})
+        return recorded
+
+    runs = [one_run(MODEL_NAME, seed,
+                    lambda seed=seed: np.load(out_dir / agentjob.prediction_file(seed),
+                                              allow_pickle=False),
+                    info["seeds"].get(str(seed), {}).get("training"), executor_name)
+            for seed in inputs.seeds]
+    # The naive baseline of the protocol, on the same test windows, by the project's code.
+    x_test = prepared.inputs(origins)
+    baseline = one_run(BASELINE_NAME, 0, lambda: repeat_last(x_test, inputs.horizon), None,
+                       "host")
+    analysis = _compare(db, project_id, experiment_id, inputs, runs, baseline, frames,
+                        leak_report, prov)
     summary = {"execution_approval": approval["id"], "experiment_id": experiment_id,
                "code_sha256": approval["bundle"]["code"], "data_kind": inputs.data_kind,
-               "protocol_sha256": inputs.protocol_sha256, "runs": runs,
-               "leak": leak_report.to_dict(), "deviations": list(inputs.deviations),
-               "assisted": True, "exploratory": True}
+               "protocol_sha256": inputs.protocol_sha256, "runs": runs, "baseline": baseline,
+               "analysis": analysis, "leak": leak_report.to_dict(),
+               "deviations": list(inputs.deviations), "assisted": True, "exploratory": True}
     path = home / "agent-jobs" / approval["id"] / "summary.json"
     path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary["artifact_id"] = store.insert(db, "artifact", {
@@ -302,12 +334,49 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
     return summary
 
 
-def _record_seed(db, home, project_id, run_id, seed, config, out_dir, info, inputs, prepared,
-                 origins, y_test, channels, code, env, leak_report, run_prov) -> dict:
-    y_pred = np.load(out_dir / agentjob.prediction_file(seed), allow_pickle=False)
+def _compare(db, project_id, experiment_id, inputs, runs, baseline, frames, leak_report,
+             prov) -> dict:
+    """The protocol's comparison of the agent's model with the baseline. Always exploratory."""
+    plan = inputs.body["confirmatory_analysis"]
+    reference_seed = plan.get("seed", inputs.seeds[0])
+    chosen = next((run for run in runs if run["seed"] == reference_seed), runs[0])
+    loss_a = metrics.origin_losses(frames[chosen["run_id"]], plan["loss"])
+    loss_b = metrics.origin_losses(frames[baseline["run_id"]], plan["loss"])
+    design = Design(
+        models=(MODEL_NAME, BASELINE_NAME),
+        units=tuple(Unit(str(origin), inputs.dataset_row["name"], "forecast_origin")
+                    for origin in loss_a.index),
+        paired=True, horizon=inputs.horizon)
+    try:
+        if not loss_a.index.equals(loss_b.index):
+            raise ValueError("forecast origins of the two models differ")
+        result = run_stat(design, {MODEL_NAME: loss_a.to_numpy(),
+                                   BASELINE_NAME: loss_b.to_numpy()}, alpha=plan["alpha"])
+        result["seed"] = chosen["seed"]
+    except (ValueError, ArithmeticError) as error:
+        result = {"test": plan["test"], "error": str(error), "design": design.to_dict()}
+    reasons = ["the model was written by an agent: the experiment is assisted and exploratory",
+               *inputs.deviations]
+    if chosen["seed"] != reference_seed:
+        reasons.append(f"reference seed {reference_seed} not among the seeds run")
+    if not leak_report.passed:
+        reasons.append("leakage detected in the pipeline")
+    store.insert(db, "analysis", {
+        "project_id": project_id, "experiment_id": experiment_id, "kind": "exploratory",
+        "test": plan["test"], "design_json": design.to_dict(), "result_json": result,
+        "protocol_sha256": inputs.protocol_sha256, "deviation": "; ".join(reasons)}, prov)
+    return {**{key: value for key, value in result.items() if key != "design"},
+            "kind": "exploratory"}
+
+
+def _record_seed(db, home, project_id, run_id, model_name, seed, config, y_pred, training,
+                 inputs, prepared, origins, y_test, channels, code, env, leak_report, frames,
+                 run_prov) -> dict:
+    y_pred = np.asarray(y_pred, dtype=np.float64)
     if y_pred.shape != y_test.shape or not np.isfinite(y_pred).all():
-        raise AgentRunError(f"the predictions of seed {seed} do not fit the test windows")
-    frame = predictions_frame(run_id, MODEL_NAME, origins, y_test, y_pred, channels)
+        raise AgentRunError(f"the predictions of {model_name}, seed {seed}, do not fit the "
+                            f"test windows")
+    frame = predictions_frame(run_id, model_name, origins, y_test, y_pred, channels)
     errors = contracts.prediction_errors(frame, horizon=inputs.horizon)
     if errors:
         record = contracts.quarantine_payload(home / "quarantine", "predictions", frame, errors)
@@ -330,9 +399,9 @@ def _record_seed(db, home, project_id, run_id, seed, config, out_dir, info, inpu
             "scale": body.get("metric_scale", "standardized"), "n_obs": item["n_obs"],
             "formula_ref": item["formula_ref"], "formula_sha256": item["formula_sha256"],
         }, run_prov)
-    training = info["seeds"].get(str(seed), {}).get("training")
+    frames[run_id] = saved
     manifest = contracts.validate("run_manifest", {
-        "run_id": run_id, "model": MODEL_NAME, "seed": seed, "config": config,
+        "run_id": run_id, "model": model_name, "seed": seed, "config": config,
         "config_sha256": sha256_json(config), "dataset_sha256": inputs.dataset_sha256,
         "protocol_sha256": inputs.protocol_sha256, "code": code, "environment": env,
         "scaler": prepared.scaler.to_dict(), "split": prepared.split.to_dict(),
@@ -469,35 +538,53 @@ def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, 
                         (project_id, experiment_id))
     if not existing:
         real = inputs.data_kind == "real"
+        groups = {model: summary["runs"], BASELINE_NAME: [summary["baseline"]]}
+        obtained = {}
+        for target in inputs.body["targets"]:
+            found = [run["metrics"][target["metric"]]
+                     for run in groups.get(target["model"], [])]
+            if found:
+                obtained[target["cell_id"]] = found
+        # The baseline is the check of the pipeline: when it misses its own registered
+        # tolerance, the model's numbers cannot be read against the published ones.
+        baseline_missed = real and any(
+            not metrics.within_tolerance(float(np.mean(obtained[t["cell_id"]])), t["published"],
+                                         t["tolerance"])
+            for t in inputs.body["targets"]
+            if t["model"] == BASELINE_NAME and t["cell_id"] in obtained)
         with db.tx():
             for target in inputs.body["targets"]:
-                if target["model"] != model:
+                if target["cell_id"] not in obtained:
                     continue
-                name = target["metric"]
-                found = [run["metrics"][name] for run in summary["runs"]]
-                obtained = float(np.mean(found))
-                text = (f"{MODEL_NAME} (a model written by an agent for the {model} "
-                        f"specification; assisted, exploratory): {name.upper()} = "
-                        f"{obtained:.4f} (mean of {len(found)} run(s), std "
+                name, found = target["metric"], obtained[target["cell_id"]]
+                mean = float(np.mean(found))
+                agent = target["model"] == model
+                who = (f"{MODEL_NAME} (a model written by an agent for the {model} "
+                       f"specification; assisted, exploratory)") if agent \
+                    else f"{BASELINE_NAME} (the naive baseline, run by the project's code)"
+                text = (f"{who}: {name.upper()} = {mean:.4f} (mean of {len(found)} run(s), std "
                         f"{float(np.std(found)):.4f}) on {inputs.dataset_row['name']}, horizon "
                         f"{inputs.horizon}, lookback {inputs.lookback}. ")
-                if real:
-                    within = metrics.within_tolerance(obtained, target["published"],
+                if not real:
+                    text += "Synthetic data: the number is not comparable to the published value."
+                elif agent and baseline_missed:
+                    text += (f"{BASELINE_NAME} missed its registered tolerance; this target "
+                             f"cannot be interpreted.")
+                else:
+                    within = metrics.within_tolerance(mean, target["published"],
                                                       target["tolerance"])
                     tolerance = metrics.describe_tolerance(target["published"],
                                                            target["tolerance"])
                     text += (f"Published: {target['published']}. Tolerance: {tolerance}. Result "
                              f"{'within' if within else 'outside'} the tolerance.")
-                    pilot = reference_value(db, reference_project, model, name) \
+                    pilot = reference_value(db, reference_project, target["model"], name) \
                         if reference_project else None
                     if pilot:
-                        text += (f" The pilot's in-tree {model} obtained {pilot['mean']:.4f} "
-                                 f"(mean of {pilot['runs']} run(s)).")
-                else:
-                    text += "Synthetic data: the number is not comparable to the published value."
+                        text += (f" The pilot's in-tree {target['model']} obtained "
+                                 f"{pilot['mean']:.4f} (mean of {pilot['runs']} run(s)).")
                 claim_id = store.insert(db, "claim", {
                     "project_id": project_id, "experiment_id": experiment_id, "text": text}, prov)
-                for run in summary["runs"]:
+                for run in groups[target["model"]]:
                     metric = db.one("SELECT id FROM metric WHERE run_id = ? AND name = ?",
                                     (run["run_id"], name))
                     store.insert(db, "claim_evidence", {
