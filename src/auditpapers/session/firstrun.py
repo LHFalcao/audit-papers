@@ -26,7 +26,7 @@ from ..provenance import Provenance
 from ..providers.base import ProviderError
 from ..providers.cli_adapters import Launcher, resolve_launcher
 from ..tools import experiment as tools_experiment
-from . import files, probes, runner, supervisor
+from . import container, files, probes, runner, supervisor
 from .policy import PROTECTED_DIRS
 from .supervisor import Budget
 
@@ -134,24 +134,34 @@ TOOLS_PROMPT = ("Call the tool project_status of the auditpapers server, then th
 
 
 def run_tools_trial(db: Database, *, home: Path, workspace: Path,
-                    launcher: Launcher | None = None, extra_env: dict | None = None) -> dict:
+                    launcher: Launcher | None = None, extra_env: dict | None = None,
+                    in_container: container.Container | None = None) -> dict:
     """Ask a real session to use the project's tools, and see the calls arrive.
 
     This is the only trial in which the harness connects to the project's MCP server.
     A call that arrived is in `tool_call`, written by the tool layer under this session.
+    With `in_container`, the session runs in a container and reaches the tools over HTTP.
     """
     store.ensure_project(db, "probes", Provenance("human:owner", "containment probes"))
-    result = runner.run_claude_session(
-        db, home=Path(home), project="probes", role=probes.PROGRAMMER, prompt=TOOLS_PROMPT,
-        prompt_sha256=sha256_text_normalized(TOOLS_PROMPT), workspace=Path(workspace),
-        control=Path(home) / "control", contract="tools-trial", launcher=launcher,
-        extra_env=extra_env, budget=PROBE_BUDGET)
+    common = {"home": Path(home), "project": "probes", "role": probes.PROGRAMMER,
+              "prompt": TOOLS_PROMPT, "prompt_sha256": sha256_text_normalized(TOOLS_PROMPT),
+              "workspace": Path(workspace), "control": Path(home) / "control",
+              "contract": "tools-trial", "extra_env": extra_env, "budget": PROBE_BUDGET}
+    if in_container is not None:
+        result = container.run_container_session(db, container=in_container, **common)
+    else:
+        result = runner.run_claude_session(db, launcher=launcher, **common)
     rows = db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
                     (result.session_id,))
     return {"session": result.session_id, "status": result.status, "answer": result.answer,
-            "reached": tools_reached(rows),
+            "reached": tools_reached(rows), "error": _task_error(db, result.task_id),
             "calls": [{"tool": row["tool"], "decision": row["decision"], "rule": row["rule"]}
                       for row in rows if row["phase"] == "decision"]}
+
+
+def _task_error(db: Database, task_id: str) -> str:
+    row = db.one("SELECT error FROM task WHERE id = ?", (task_id,))
+    return (row["error"] or "") if row else ""
 
 
 def tools_reached(rows: list) -> list:

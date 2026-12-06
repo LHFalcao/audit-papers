@@ -12,7 +12,10 @@ Two more things make it stand in for a harness that runs a session:
   events.json   a list of tool calls. For each one the stand-in runs the PreToolUse
                 command found in the settings file it was given with --settings, exactly
                 as written there, and, when that allows the call, the PostToolUse
-                command. The exit codes go into the record as `hook_codes`.
+                command. The exit codes go into the record as `hook_codes`. An entry
+                of type `http` is posted to its address instead, with the variables it
+                is allowed to use filled into its headers: a "deny" in the answer, or a
+                request that fails where the entry says a failure blocks, counts as 2.
 """
 
 import json
@@ -20,12 +23,31 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 
 def _after(flag: str) -> str | None:
     argv = sys.argv[1:]
     return argv[argv.index(flag) + 1] if flag in argv and argv.index(flag) + 1 < len(argv) else None
+
+
+def _post(entry: dict, payload: bytes) -> int:
+    """Send a hook event to an HTTP entry. 0 lets the call go on, 2 stops it."""
+    headers = {"Content-Type": "application/json"}
+    for name, value in entry.get("headers", {}).items():
+        for variable in entry.get("allowedEnvVars", []):
+            value = value.replace("$" + variable, os.environ.get(variable, ""))
+        headers[name] = value
+    request = urllib.request.Request(entry["url"], data=payload, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = json.loads(response.read().decode("utf-8") or "{}")
+    except (urllib.error.URLError, OSError, ValueError):
+        return 2 if entry.get("onFailure") == "block" else 0
+    decision = body.get("hookSpecificOutput", {}).get("permissionDecision")
+    return 2 if decision == "deny" else 0
 
 
 def _play_hooks(home: Path, settings_path: str) -> list:
@@ -37,6 +59,8 @@ def _play_hooks(home: Path, settings_path: str) -> list:
 
         def run(name: str, payload: bytes = event) -> int:
             entry = hooks[name][0]["hooks"][0]
+            if entry["type"] == "http":
+                return _post(entry, payload)
             return subprocess.run([entry["command"], *entry["args"]], input=payload,
                                   capture_output=True, check=False).returncode
 

@@ -49,6 +49,7 @@ from .providers.cli_adapters import ClaudeCodeProvider, CodexProvider
 from .redteam import battery
 from .registries import openalex
 from .review import benchmark, checklist
+from .session import container as session_container
 from .session import cost as cost_mod
 from .session import firstrun
 from .session import probes as probes_mod
@@ -1081,7 +1082,10 @@ def session_try_probe(probe_ids: tuple, every: bool, workspace: str, model: str 
 @session_group.command("try-tools")
 @click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
               help="A working copy made with 'session workspace'.")
-def session_try_tools(workspace: str) -> None:
+@click.option("--container", "in_container", is_flag=True,
+              help="Run the session in the session container (image built beforehand; the "
+                   "login comes from the environment, see docker/session/Dockerfile).")
+def session_try_tools(workspace: str, in_container: bool) -> None:
     """Ask a real session to call the project's tools, and check that the calls arrived.
 
     The only trial in which the harness connects to the project's MCP server. One session
@@ -1091,10 +1095,14 @@ def session_try_tools(workspace: str) -> None:
     scratch.mkdir(parents=True, exist_ok=True)
     db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
     try:
-        found = firstrun.run_tools_trial(db, home=scratch, workspace=Path(workspace))
+        found = firstrun.run_tools_trial(
+            db, home=scratch, workspace=Path(workspace),
+            in_container=session_container.Container() if in_container else None)
     finally:
         db.close()
     click.echo(f"session {found['session']}: {found['status']}")
+    if found["error"]:
+        click.echo(f"    error: {found['error'][:400]}")
     for call in found["calls"]:
         click.echo(f"    {call['decision']:8s} {call['tool']:28s} {call['rule'] or '-'}")
     if found["answer"]:
