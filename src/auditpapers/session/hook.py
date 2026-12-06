@@ -103,14 +103,15 @@ def _session_fields(db, args: argparse.Namespace) -> dict:
 
 
 def pre(args: argparse.Namespace, stdin, stdout, stderr) -> int:
-    from .. import calls
-
     try:
         tool, tool_input, call_ref = _event(stdin)
         decision = Policy(Path(args.workspace), args.role).decide(tool, tool_input)
         if decision.record:
+            # Imported here and from the light module: this runs once per tool call.
+            from .. import tool_log
+
             with _database(Path(args.home)) as db:
-                calls.record_tool_decision(
+                tool_log.record_tool_decision(
                     db, call_ref=call_ref, tool=tool, tool_input=tool_input,
                     decision="allowed" if decision.allowed else "blocked", rule=decision.rule,
                     paths=decision.paths, **_session_fields(db, args))
@@ -131,7 +132,7 @@ def pre(args: argparse.Namespace, stdin, stdout, stderr) -> int:
 
 
 def post(args: argparse.Namespace, stdin, stdout, stderr) -> int:
-    from .. import calls
+    from .. import tool_log
     from ..ids import utcnow
 
     try:
@@ -144,7 +145,7 @@ def post(args: argparse.Namespace, stdin, stdout, stderr) -> int:
                 (fields["project_id"], args.session, call_ref))
             # No allowed decision: recorded elsewhere (a project tool), or never allowed.
             if decided is not None:
-                calls.record_tool_result(
+                tool_log.record_tool_result(
                     db, call_ref=call_ref, tool=tool, tool_input=tool_input,
                     outcome="error" if args.failed else "ok",
                     duration_ms=_elapsed_ms(decided["created_at"], utcnow()), **fields)

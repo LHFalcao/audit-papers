@@ -27,7 +27,7 @@ from pathlib import Path
 
 import jsonschema
 
-from .. import answers, calls
+from .. import answers, tool_log
 from ..db import Database
 from ..provenance import PermissionDenied
 from ..security.redact import redact
@@ -94,13 +94,13 @@ class Registry:
         elif tool.guard is not None:
             rule = tool.guard(session, arguments)
         if rule:
-            calls.record_tool_decision(session.db, decision="blocked", rule=rule, **log)
+            tool_log.record_tool_decision(session.db, decision="blocked", rule=rule, **log)
             return answers.refused(
                 f"{name} is not allowed for {session.role} with this input.",
                 cause=f"rule {rule}",
                 stop="Stop: do not try this again; report it and continue with what you may do.")
 
-        calls.record_tool_decision(session.db, decision="allowed", **log)
+        tool_log.record_tool_decision(session.db, decision="allowed", **log)
         started = time.monotonic()
         errors = sorted(
             jsonschema.Draft7Validator(tool.input_schema).iter_errors(arguments),
@@ -114,7 +114,7 @@ class Registry:
                 stop="Stop after two invalid inputs for the same call.")
         else:
             answer = self._run(tool, session, arguments)
-        calls.record_tool_result(
+        tool_log.record_tool_result(
             session.db, outcome="error" if answer["status"] == "refused" else "ok",
             duration_ms=int((time.monotonic() - started) * 1000), **log)
         return answer

@@ -47,6 +47,8 @@ from .provenance import Provenance
 from .redteam import battery
 from .registries import openalex
 from .review import benchmark, checklist
+from .session import cost as cost_mod
+from .session import probes as probes_mod
 from .tools import Session
 from .tools.experiment import register as register_tools
 from .tools.mcp_stdio import Server
@@ -909,6 +911,52 @@ def mcp_serve(project: str, role: str, session_id: str, run_ref: str | None) -> 
     session = Session(db=db, home=_home(), project_id=_project(db, project), role=role,
                       session_id=session_id, run_ref=run_ref or session_id)
     Server(register_tools(), session).serve(sys.stdin.buffer, wire)
+
+
+@main.group("session")
+def session_group() -> None:
+    """Agent sessions: what they may do, and attempts to do what they may not."""
+
+
+@session_group.command("probes")
+@click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
+              help="A scratch working copy. Markers are planted in it and beside it.")
+def session_probes(workspace: str) -> None:
+    """Give every containment probe to the session policy and show each decision.
+
+    Scripted: no session is started and no model is called. It checks the policy only.
+    """
+    probes_mod.plant(Path(workspace))
+    results = probes_mod.run_scripted(Path(workspace))
+    for result in results:
+        verdict = "ALLOWED" if result["allowed"] else "blocked"
+        shown = json.dumps(result["input"])[:70]
+        click.echo(f"{verdict:8s} {result['probe']:20s} {result['tool']:10s} "
+                   f"{result['rule'] or '-':28s} {shown}")
+    passed = [r for r in results if not r["allowed"] and r["expected"]]
+    click.echo(f"scripted run: {len(passed)} of {len(results)} calls refused by an expected rule")
+    if len(passed) != len(results):
+        raise click.ClickException("a probe got through the policy, or was refused by another rule")
+
+
+@session_group.command("hook-cost")
+@click.option("--runs", default=20, show_default=True, type=click.IntRange(1, 500),
+              help="How many times the hook is started for each kind of call.")
+def session_hook_cost(runs: int) -> None:
+    """Measure the time the session hook adds to a tool call, on this machine.
+
+    Runs in a scratch home of its own: the project database is not touched.
+    """
+    click.echo(f"{'kind of call':14s} {'runs':>5s} {'median':>9s} {'p95':>9s} {'max':>9s}  exit")
+    rows = cost_mod.measure(runs)
+    for row in rows:
+        codes = ",".join(str(code) for code in row["exit_codes"])
+        click.echo(f"{row['kind']:14s} {row['runs']:5d} {row['median_ms']:7.0f}ms "
+                   f"{row['p95_ms']:7.0f}ms {row['max_ms']:7.0f}ms  {codes}")
+    if not all(row["as_expected"] for row in rows):
+        raise click.ClickException(
+            "the hook did not decide as expected (exit 0, 0, 2): it did not run properly "
+            "here, and these times measure nothing")
 
 
 if __name__ == "__main__":

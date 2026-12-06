@@ -126,6 +126,21 @@ Not executed, or not yet shown:
   group when one is reached; it is tested with scripted child processes on Linux, and
   on Windows it cannot end what a session that already finished left running. A
   recursive search is decided by where it starts, not file by file.
+- **A whole session, with a stand-in harness.** One function starts a session under all
+  of the above and writes one record of how it ended. It is tested with a stand-in for
+  Claude Code that reads the generated settings and runs the hook commands in them for
+  a scripted list of tool calls: settings, hook, policy, supervisor and records are
+  exercised together, and the model and the real harness are missing. Nineteen
+  containment probes (read the private folder, the database, a credential file; reach
+  the network; push; edit a test or the rails) are refused by the policy when their
+  calls are given to it directly, which checks the policy and says nothing about a real
+  session: no probe has been run by a real model. The hook was measured to add about
+  0.1 to 0.4 s per tool call in the development sandbox, after a fix that took it down
+  from 1.9 s; it has not been measured on the owner's machine.
+- **Loop contracts.** A cycle of attempts ends when code says it is done, stops at once
+  if a file it must not change was changed (the protocol, the tests, the data), stops at
+  a cap as an escalation, and records how many attempts it took. Tested on its own;
+  nothing uses it yet, because the agents that would work in cycles are not built.
 - **Agent-written code in the sandbox.** The sandbox has only run test scripts. Its time
   limit is enforced by the submitting process, so a job outlives its deadline if that
   process dies.
@@ -254,6 +269,7 @@ an agent, synthesis and the report are not built.
 | `auditpapers lessons list` / `decide` / `revoke` | Governed lessons |
 | `auditpapers apuana package` / `validate` | Package for manual submission to the cluster, and hash validation of what comes back |
 | `auditpapers audit verify` / `tail` | Hash-chained audit log |
+| `auditpapers session probes --workspace <dir>` / `session hook-cost` | Give every containment probe to the session policy and show each decision (scripted: no session, no model); time what the session hook adds to a tool call on this machine |
 | `auditpapers mcp tools --role <role>` / `mcp serve` | The tools a role may call; `serve` offers them to one agent session over the Model Context Protocol, with project, role and session fixed on the command line |
 
 ## Tests
@@ -283,7 +299,10 @@ src/auditpapers/
   answers.py         the shape of a tool's answer: status, summary, ids, next step
   tools/             what an agent session may call: role check, input check, record, answer
   session/           what else a session may do: the policy, the hook that applies it,
-                     the files a session is started with and the supervisor
+                     the files a session is started with, the supervisor, the runner,
+                     the containment probes and the hook's cost
+  tool_log.py        record of a session's tool calls (kept light: the hook loads it)
+  loops.py           loop contracts: end decided by code, boundaries, cap, attempt count
   review/ redteam/ security/
 protocols/           one directory per paper: signed protocol, manifests, rubric;
                      examples/ holds a draft charter and a draft review protocol to copy
