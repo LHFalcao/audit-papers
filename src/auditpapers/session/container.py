@@ -14,21 +14,34 @@ file: the session's ticket for the service, and the owner's subscription login f
 harness (`claude setup-token`, read here from the variable named by LOGIN_VARIABLE). The
 `docker` program is told the names only; it takes the values from its own environment.
 
-What is NOT done here yet: the container is on Docker's default network, so it can reach
-any address. Closing the network to the model provider and the session service is the
-next step, and until then this adds isolation of files and processes, not of the network.
-Whatever runs inside the container can also read the two variables above: the policy
-allows no command that prints them, and that is the only thing in the way.
+The network. A session's container stands on a network of its own with no way out
+(`docker network create --internal`). Beside it runs a second container from the same
+image, the proxy (docker/session/proxy.js), which also stands on Docker's default
+network. Through it the session reaches two things: the host:port pairs in
+`Container.allow` (the model provider), by HTTPS CONNECT, and the session service on the
+host, by a plain forward of its port. The proxy's lines are kept beside the session's
+files, so a refused address is seen. `Container(closed=False)` leaves the session on
+Docker's default network, where it reaches any address (measured, 2026-12-06).
 
-STATUS: tested with a stand-in for `docker` that starts a stand-in harness. No real
-container has been started by this code.
+Whatever runs inside the container can read the two variables above: the policy allows
+no command that prints them, and that is the only thing in the way. Files of the working
+copy are writable from inside whatever their permissions say (Docker Desktop shows host
+files as open to all); what protects them is the hook.
+
+STATUS: tested with a stand-in for `docker` that starts a stand-in harness. On the
+owner's machine (Docker 29.9.2, 2026-12-06) the image builds and a container writes a
+mounted folder and reaches a host service bound to 127.0.0.1. No session has run in a
+real container, and the closed network has not been tried on a real one.
 """
 
 from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+import threading
+import uuid
+from dataclasses import dataclass, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 
 from .. import calls
@@ -54,6 +67,9 @@ LOGIN_VARIABLE = "CLAUDE_CODE_OAUTH_" + "TOKEN"
 _DOCKER_VARIABLES = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH",
                      "DOCKER_TLS_VERIFY")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_ENDPOINT = re.compile(r"[a-z0-9.-]+:\d{1,5}\Z")
+PROXY_PORT = 3128
+PROXY_PROGRAM = "/opt/auditpapers/proxy.js"
 
 
 @dataclass(frozen=True)
@@ -65,6 +81,9 @@ class Container:
     cpus: str = "2"
     pids: int = 256
     network: str | None = None                    # None: Docker's default network
+    closed: bool = True                           # a network of its own, out by the proxy
+    allow: tuple[str, ...] = ("api.anthropic.com:443",)
+    proxy_alias: str = "proxy"                    # the proxy's name on the session network
 
 
 def run_arguments(container: Container, *, name: str, workspace: Path, control: Path,
@@ -89,6 +108,62 @@ def run_arguments(container: Container, *, name: str, workspace: Path, control: 
     for variable, value in set_env.items():
         words += ["--env", f"{variable}={value}"]
     return [*words, container.image, *command]
+
+
+class NetworkError(Exception):
+    """The closed network of a session could not be set up."""
+
+
+@dataclass(frozen=True)
+class Network:
+    name: str
+    proxy: str                                    # the proxy container's name
+
+    def session_env(self, container: Container) -> dict:
+        address = f"http://{container.proxy_alias}:{PROXY_PORT}"
+        return {"HTTPS_PROXY": address, "https_proxy": address,
+                "NO_PROXY": container.proxy_alias, "no_proxy": container.proxy_alias}
+
+
+def _docker(container: Container, environment: dict, *words: str) -> supervisor.Outcome:
+    return supervisor.run([*container.docker, *words], env=environment,
+                          budget=Budget(wall_s=120, silence_s=120))
+
+
+def open_network(container: Container, tag: str, forward_port: int | None,
+                 environment: dict) -> Network:
+    """A network with no way out, and beside it the proxy that is the way out."""
+    if not _NAME.match(tag):
+        raise ValueError("a network tag is letters, digits, dot, dash and underscore")
+    for endpoint in container.allow:
+        if not _ENDPOINT.match(endpoint):
+            raise ValueError(f"'{endpoint}' is not a host:port the proxy can be given")
+    network = Network(f"auditpapers-net-{tag}", f"auditpapers-proxy-{tag}")
+    forward = f"{forward_port}={container.service_host}:{forward_port}" if forward_port else ""
+    steps = [
+        ("network", "create", "--internal", network.name),
+        ("run", "--detach", "--rm", "--name", network.proxy,
+         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+         "--pids-limit", "64", "--memory", "256m",
+         "--env", "ALLOW=" + ",".join(container.allow), "--env", "FORWARD=" + forward,
+         container.image, "node", PROXY_PROGRAM),
+        ("network", "connect", "--alias", container.proxy_alias, network.name, network.proxy),
+    ]
+    for words in steps:
+        done = _docker(container, environment, *words)
+        if not done.ok:
+            close_network(container, network, environment)
+            why = done.detail or done.stderr.strip()[:200] or done.status
+            raise NetworkError(f"docker {words[0]} {words[1]} failed: {why}")
+    return network
+
+
+def close_network(container: Container, network: Network, environment: dict) -> str:
+    """Take the proxy and the network away. Returns what the proxy wrote."""
+    said = _docker(container, environment, "logs", network.proxy)
+    _docker(container, environment, "kill", network.proxy)
+    _docker(container, environment, "network", "rm", network.name)
+    return (said.stdout + said.stderr) if said.ok else ""
 
 
 def _docker_environment(extra: dict) -> dict:
@@ -146,9 +221,18 @@ def run_container_session(
     service = SessionService(db.url).start()
     ticket = service.add_session(Served(project_id, role, session_id, workspace, seen_as=WORK,
                                         run_ref=run_ref or session_id, home=Path(home)))
+    environment = _docker_environment({LOGIN_VARIABLE: login, **(extra_env or {})})
+    network = None
     try:
         port = service.url.rsplit(":", 1)[1]
-        link = files.ServiceLink(f"http://{container.service_host}:{port}")
+        reached_at = container.service_host
+        if container.closed:
+            try:
+                network = open_network(container, session_id, int(port), environment)
+            except (NetworkError, ValueError) as error:
+                return not_started("error", f"the session's network could not be made: {error}")
+            reached_at = container.proxy_alias
+        link = files.ServiceLink(f"http://{reached_at}:{port}")
         spec = files.SessionSpec(project=project, role=role, session_id=session_id,
                                  workspace=workspace, home=Path(home), run_ref=run_ref,
                                  service=link)
@@ -157,16 +241,17 @@ def run_container_session(
             inside = files.SessionFiles(PurePosixPath(CONTROL) / written.settings.name,
                                         PurePosixPath(CONTROL) / written.mcp_config.name)
             name = "auditpapers-" + session_id
+            placed = container if network is None else replace(container, network=network.name)
             argv = run_arguments(
-                container, name=name, workspace=workspace, control=written.settings.parent,
+                placed, name=name, workspace=workspace, control=written.settings.parent,
                 pass_env=[link.ticket_variable, LOGIN_VARIABLE],
-                set_env={"ENABLE_TOOL_SEARCH": "false"},
+                set_env={"ENABLE_TOOL_SEARCH": "false",
+                         **(network.session_env(container) if network else {})},
                 command=["claude", *files.claude_arguments(inside, model=model,
                                                            max_turns=max_turns)])
         except (ValueError, OSError) as error:
             return not_started("blocked", f"the session could not be prepared: {error}")
-        environment = _docker_environment({link.ticket_variable: ticket, LOGIN_VARIABLE: login,
-                                           **(extra_env or {})})
+        environment = {**environment, link.ticket_variable: ticket}
         outcome = supervisor.run(argv, budget=budget, stdin_text=prompt, env=environment,
                                  calls=lambda: _count(db, project_id, session_id))
         if outcome.status != "completed":
@@ -174,6 +259,10 @@ def run_container_session(
             supervisor.run([*container.docker, "kill", name], env=environment,
                            budget=Budget(wall_s=60, silence_s=60))
     finally:
+        if network is not None:
+            said = close_network(container, network, environment)
+            Path(control).mkdir(parents=True, exist_ok=True)
+            (Path(control) / f"{session_id}.proxy.log").write_text(said, encoding="utf-8")
         service.remove_session(ticket)
         service.stop()
 
@@ -191,3 +280,62 @@ def run_container_session(
         db, status=status, output=output, error=error, usage=usage,
         duration_ms=int(outcome.duration_s * 1000), attempts=1, **record)
     return SessionResult(session_id, task_id, status, outcome, answer, made, blocked, denied)
+
+
+REACH_PROGRAM = "/opt/auditpapers/reach.js"
+
+
+def network_trial(container: Container | None = None, extra_env: dict | None = None) -> dict:
+    """See, with real containers, what a session's network lets through. Calls no model.
+
+    A small service is started on this machine, bound to 127.0.0.1 like the session
+    service. Containers on a closed network then try five things; each has an expected
+    answer, and the trial is `as_expected` only when all five agree.
+    """
+    container = container or Container()
+    environment = _docker_environment(extra_env or {})
+
+    def answer(request):
+        request.send_response(204)
+        request.end_headers()
+
+    def quiet(request, *arguments):
+        return
+
+    handler = type("Handler", (BaseHTTPRequestHandler,), {"do_GET": answer, "log_message": quiet})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    tag = "trial-" + uuid.uuid4().hex[:10]
+    tries = [
+        ("the host service, through the proxy", "direct",
+         f"http://{container.proxy_alias}:{port}/", True),
+        ("the model provider, through the proxy", "tunnel", container.allow[0], True),
+        ("another address, through the proxy", "tunnel", "example.org:443", False),
+        ("another address, directly", "direct", "http://example.org/", False),
+        ("the host service, directly", "direct",
+         f"http://{container.service_host}:{port}/", False),
+    ]
+    found, said = [], ""
+    try:
+        network = open_network(container, tag, port, environment)
+        try:
+            for what, kind, target, expected in tries:
+                words = ["run", "--rm", "--network", network.name, "--cap-drop", "ALL",
+                         "--security-opt", "no-new-privileges"]
+                for name, value in network.session_env(container).items():
+                    words += ["--env", f"{name}={value}"]
+                done = _docker(container, environment, *words, container.image, "node",
+                               REACH_PROGRAM, kind, target)
+                found.append({"what": what, "target": target, "reached": done.ok,
+                              "expected": expected,
+                              "said": (done.stdout + done.stderr).strip()[:200]})
+        finally:
+            said = close_network(container, network, environment)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    return {"tries": found, "proxy_log": said,
+            "as_expected": all(item["reached"] == item["expected"] for item in found)}

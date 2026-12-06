@@ -1138,5 +1138,29 @@ def session_try_limit(workspace: str, seconds: float) -> None:
     click.echo("as expected: the supervisor ended the session at its limit")
 
 
+@session_group.command("try-network")
+def session_try_network() -> None:
+    """See what a session container's network lets through. Calls no model, needs no login.
+
+    Needs Docker running and the session image built (docker/session/Dockerfile). Starts
+    a closed network and its proxy, tries five addresses from inside, and takes it all down.
+    """
+    try:
+        found = session_container.network_trial()
+    except (session_container.NetworkError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    for item in found["tries"]:
+        verdict = "as expected" if item["reached"] == item["expected"] else "NOT AS EXPECTED"
+        click.echo(f"{'reached' if item['reached'] else 'not reached':12s} {item['what']:40s} "
+                   f"{verdict}")
+        click.echo(f"    {item['said']}")
+    click.echo("what the proxy wrote:")
+    for line in found["proxy_log"].splitlines():
+        click.echo(f"    {line}")
+    if not found["as_expected"]:
+        raise click.ClickException("the network did not behave as designed")
+    click.echo("as expected: out only through the proxy, and only to what it allows")
+
+
 if __name__ == "__main__":
     main()

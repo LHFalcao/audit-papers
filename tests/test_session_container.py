@@ -52,7 +52,9 @@ class WithDocker(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         os.environ.pop("AUDITPAPERS_DB_URL", None)
-        self.container = Container(docker=(sys.executable, FAKE), service_host="127.0.0.1")
+        # The stand-in has no network of its own: the proxy's name is this machine.
+        self.container = Container(docker=(sys.executable, FAKE), service_host="127.0.0.1",
+                                   proxy_alias="127.0.0.1")
 
     def plan(self, **texts):
         for name, value in texts.items():
@@ -72,6 +74,10 @@ class WithDocker(unittest.TestCase):
     def docker_calls(self):
         log = self.script / "docker.json"
         return json.loads(log.read_text(encoding="utf-8")) if log.is_file() else []
+
+    def session_call(self):
+        (call,) = [call for call in self.docker_calls() if "--interactive" in call["argv"]]
+        return call
 
     def harness(self):
         return json.loads((self.script / "record.json").read_text(encoding="utf-8"))
@@ -144,9 +150,8 @@ class Finished(WithDocker):
     def test_the_harness_sees_its_files_by_their_names_inside_the_container(self):
         self.plan(stdout=envelope())
         result = self.run_session(prompt="the whole prompt")
-        version, session = self.docker_calls()
-        self.assertEqual(version["argv"][-2:], ["claude", "--version"])
-        argv = session["argv"]
+        self.assertEqual(self.docker_calls()[0]["argv"][-2:], ["claude", "--version"])
+        argv = self.session_call()["argv"]
         claude = argv[argv.index(container.IMAGE) + 1:]
         self.assertEqual(claude[claude.index("--settings") + 1],
                          f"/control/{result.session_id}.settings.json")
@@ -160,7 +165,7 @@ class Finished(WithDocker):
     def test_the_ticket_and_the_login_are_in_no_command_line_and_in_no_file(self):
         self.plan(stdout=envelope())
         self.run_session()
-        session = self.docker_calls()[1]
+        session = self.session_call()
         self.assertIn(TICKET_VARIABLE, session["env_names"])
         self.assertIn(LOGIN_VARIABLE, session["env_names"])
         self.assertNotIn(LOGIN, json.dumps(session["argv"]))
@@ -185,6 +190,82 @@ class Finished(WithDocker):
             self.assertNotEqual(probe.connect_ex(("127.0.0.1", port)), 0)
 
 
+class ClosedNetwork(WithDocker):
+    def test_the_session_stands_on_a_network_with_no_way_out_but_the_proxy(self):
+        self.plan(stdout=envelope())
+        result = self.run_session()
+        self.assertTrue(result.ok, result)
+        net = "auditpapers-net-" + result.session_id
+        proxy = "auditpapers-proxy-" + result.session_id
+        every = [call["argv"] for call in self.docker_calls()]
+        self.assertEqual(every[1], ["network", "create", "--internal", net])
+        started = every[2]
+        self.assertEqual((started[:2], started[-2:]),
+                         (["run", "--detach"], ["node", container.PROXY_PROGRAM]))
+        self.assertIn("ALLOW=api.anthropic.com:443", started)
+        self.assertNotIn("--network", started)                 # the proxy starts outside
+        self.assertNotIn("--mount", started)
+        self.assertEqual(every[3], ["network", "connect", "--alias", "127.0.0.1", net, proxy])
+        session = self.session_call()["argv"]
+        self.assertEqual(session[session.index("--network") + 1], net)
+        given = [session[i + 1] for i, word in enumerate(session) if word == "--env"]
+        self.assertIn(f"HTTPS_PROXY=http://127.0.0.1:{container.PROXY_PORT}", given)
+        self.assertEqual(every[-3:], [["logs", proxy], ["kill", proxy], ["network", "rm", net]])
+
+    def test_the_service_is_reached_through_the_proxy_and_its_port_is_the_one_forwarded(self):
+        self.plan(stdout=envelope())
+        result = self.run_session()
+        settings = json.loads(
+            (self.control / f"{result.session_id}.settings.json").read_text(encoding="utf-8"))
+        address = settings["hooks"]["PreToolUse"][0]["hooks"][0]["url"]
+        port = address.split(":")[2].split("/")[0]
+        started = self.docker_calls()[2]["argv"]
+        self.assertIn(f"FORWARD={port}=127.0.0.1:{port}", started)
+        self.assertTrue(address.startswith("http://127.0.0.1:"))
+
+    def test_what_the_proxy_wrote_is_kept_beside_the_session_files(self):
+        self.plan(stdout=envelope())
+        result = self.run_session()
+        kept = (self.control / f"{result.session_id}.proxy.log").read_text(encoding="utf-8")
+        self.assertIn("allow api.anthropic.com:443", kept)
+
+    def test_an_open_network_is_asked_for_by_name_and_starts_no_proxy(self):
+        self.container = Container(docker=(sys.executable, FAKE), service_host="127.0.0.1",
+                                   closed=False)
+        self.plan(stdout=envelope())
+        self.assertTrue(self.run_session().ok)
+        every = [call["argv"] for call in self.docker_calls()]
+        self.assertEqual(len(every), 2)
+        self.assertNotIn("--network", every[1])
+
+    def test_an_address_the_proxy_cannot_be_given_stops_the_session_before_it_starts(self):
+        self.container = Container(docker=(sys.executable, FAKE), service_host="127.0.0.1",
+                                   allow=("api.anthropic.com:443,evil.example:443",))
+        result = self.run_session()
+        self.assertEqual(result.status, "error")
+        self.assertEqual(len(self.docker_calls()), 1)          # the version only
+
+
+    def test_the_network_trial_tries_five_things_and_takes_everything_down(self):
+        # The stand-in reaches everything, so the trial must say the network is not as designed.
+        with mock.patch.dict(os.environ, {"FAKE_CLI_DIR": str(self.script)}):
+            found = container.network_trial(self.container,
+                                            extra_env={"FAKE_CLI_DIR": str(self.script)})
+        self.assertEqual([item["expected"] for item in found["tries"]],
+                         [True, True, False, False, False])
+        self.assertFalse(found["as_expected"])
+        every = [call["argv"] for call in self.docker_calls()]
+        self.assertEqual([words[:2] for words in every[:3]],
+                         [["network", "create"], ["run", "--detach"], ["network", "connect"]])
+        tried = [words for words in every if container.REACH_PROGRAM in words]
+        self.assertEqual(len(tried), 5)
+        for words in tried:
+            self.assertEqual(words[words.index("--network") + 1], every[0][-1])
+            self.assertNotIn("--mount", words)
+        self.assertEqual([words[0] for words in every[-3:]], ["logs", "kill", "network"])
+        self.assertIn("allow api.anthropic.com:443", found["proxy_log"])
+
+
 class NotStarted(WithDocker):
     def test_without_a_login_nothing_is_started(self):
         with mock.patch.dict(os.environ):
@@ -203,7 +284,7 @@ class NotStarted(WithDocker):
         self.assertEqual(len(self.docker_calls()), 1)          # the version, and no session
 
     def test_a_docker_program_that_is_not_there_is_an_error_with_its_reason(self):
-        self.container = Container(docker=("no-such-docker-program",), service_host="127.0.0.1")
+        self.container = Container(docker=("no-such-docker-program",))
         result = self.run_session()
         self.assertEqual(result.status, "error")
         self.assertIn("could not be started", self.task(result.task_id)["error"])
@@ -214,8 +295,9 @@ class Ended(WithDocker):
         self.plan(stdout=envelope(), sleep="60")
         result = self.run_session(budget=Budget(wall_s=3, silence_s=60))
         self.assertEqual(result.status, "timeout")
-        last = self.docker_calls()[-1]["argv"]
-        self.assertEqual(last, ["kill", "auditpapers-" + result.session_id])
+        every = [call["argv"] for call in self.docker_calls()]
+        self.assertIn(["kill", "auditpapers-" + result.session_id], every)
+        self.assertEqual(every[-1], ["network", "rm", "auditpapers-net-" + result.session_id])
         self.assertEqual(self.task(result.task_id)["status"], "timeout")
 
 

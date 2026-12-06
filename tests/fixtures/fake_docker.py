@@ -5,7 +5,8 @@
                                        working directory, with only the environment
                                        variables named with --env, and with paths under a
                                        mount translated to the folder mounted there;
-    kill NAME                          is written down.
+    run --detach ... IMAGE node ...    (the proxy) is written down and answers at once;
+    network ..., logs NAME, kill NAME  are written down; `logs` prints one proxy line.
 
 Every call is appended to `docker.json` in the directory named by FAKE_CLI_DIR.
 """
@@ -30,6 +31,8 @@ def main() -> int:
     argv = sys.argv[1:]
     seen.append({"argv": argv, "env_names": sorted(os.environ)})
     log.write_text(json.dumps(seen), encoding="utf-8")
+    if argv and argv[0] == "logs":
+        sys.stdout.write("2026-01-01T00:00:00Z allow api.anthropic.com:443\n")
     if not argv or argv[0] != "run":
         return 0
     mounts, environment, workdir, position = {}, {}, None, 1
@@ -52,8 +55,10 @@ def main() -> int:
             elif name in os.environ:
                 environment[name] = os.environ[name]
     command = argv[position + 1:]                      # after the image
-    if not command or command[0] != "claude":
+    if not command:
         return 125
+    if command[0] != "claude":
+        return 0                                       # the proxy: nothing to stand in for
 
     def translated(word: str) -> str:
         for inside, outside in mounts.items():
