@@ -1,6 +1,7 @@
 """The session service: the policy and the records over HTTP, with scripted requests."""
 
 import base64
+import io
 import json
 import os
 import unittest
@@ -37,6 +38,24 @@ def legacy(method, request_id=1, **params):
 def event(tool, tool_input, call_ref="toolu_1"):
     return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input,
             "tool_use_id": call_ref, "session_id": "harness", "cwd": "/work"}
+
+
+class _Wire:
+    """A request as the handler sees it, without a socket: what is left unread can be counted."""
+
+    def __init__(self, path, body, headers):
+        self.path, self.rfile, self.wfile = path, io.BytesIO(body), io.BytesIO()
+        self.headers = {"Content-Length": str(len(body)), **headers}
+        self.status = None
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, name, value):
+        pass
+
+    def end_headers(self):
+        pass
 
 
 class WithService(unittest.TestCase):
@@ -177,6 +196,20 @@ class FailingClosed(WithService):
         big = json.dumps({**good, "tool_input": {"content": "x" * (MAX_BODY + 10)}}).encode()
         self.assertEqual(self.post("/hook/pre", None, raw=big)[0], 413)
         self.assertEqual(self.rows(), [])
+
+    def test_a_refused_request_is_read_to_its_end_before_it_is_answered(self):
+        """Unread bytes at close reset the connection on some systems: the status is lost."""
+        body = json.dumps(event("Read", {"file_path": "/work/analyses/" + "a" * 5000})).encode()
+        cases = [("/hook/pre", {"Authorization": "Bearer wrong-ticket"}, 401),
+                 ("/mcp", {"Authorization": "Bearer " + self.ticket, "Origin": "https://example.org"}, 403),
+                 ("/nowhere", {"Authorization": "Bearer " + self.ticket}, 404)]
+        for path, headers, expected in cases:
+            request = _Wire(path, body, headers)
+            self.service.handle(request)
+            self.assertEqual((request.status, request.rfile.read()), (expected, b""), path)
+        request = _Wire("/hook/pre", body, {})
+        self.service.answer(request, 405, {"error": "POST only"})
+        self.assertEqual(request.rfile.read(), b"")
 
     def test_a_call_that_cannot_be_recorded_is_an_error_not_an_allowance(self):
         first = self.post("/hook/pre", event("Read", {"file_path": "/work/analyses/a.md"}, "same"))

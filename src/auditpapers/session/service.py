@@ -164,6 +164,7 @@ class SessionService:
 
     @staticmethod
     def answer(request: BaseHTTPRequestHandler, status: int, body: dict | None) -> None:
+        _drain(request)
         data = b"" if body is None else json.dumps(body).encode("utf-8")
         request.send_response(status)
         if body is not None:
@@ -227,14 +228,8 @@ class SessionService:
         except ValueError as error:
             raise _Refused(411, "a request needs its length") from error
         if length < 0 or length > MAX_BODY:
-            # Take what was sent off the wire (up to a bound) so that the answer can be read.
-            left = min(max(length, 0), 16 * MAX_BODY)
-            while left > 0:
-                chunk = request.rfile.read(min(left, 65536))
-                if not chunk:
-                    break
-                left -= len(chunk)
             raise _Refused(413, "the request is too large")
+        request.body_taken = True
         try:
             return json.loads(request.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -289,6 +284,28 @@ class SessionService:
         finally:
             db.close()
         return {}
+
+
+def _drain(request: BaseHTTPRequestHandler) -> None:
+    """Take a request body nobody read off the wire, up to a bound, before answering.
+
+    A request refused early (unknown ticket, foreign origin, too large, wrong method) is
+    answered without its body being read. A connection closed with unread bytes is reset by
+    some systems, and the caller then sees a broken connection where it should see the
+    status. Seen on Windows as an intermittent ``ConnectionAbortedError`` on a 401.
+    """
+    if getattr(request, "body_taken", False):
+        return
+    request.body_taken = True
+    try:
+        left = min(max(int(request.headers.get("Content-Length", "0")), 0), 16 * MAX_BODY)
+    except ValueError:
+        return
+    while left > 0:
+        chunk = request.rfile.read(min(left, 65536))
+        if not chunk:
+            break
+        left -= len(chunk)
 
 
 def _header_fault(request: BaseHTTPRequestHandler, message: dict) -> tuple[int, str] | None:
