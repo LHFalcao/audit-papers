@@ -393,6 +393,10 @@ memory**. What is in place:
   with the owner's own judgment.
 - How much a statement rests on is counted, not judged: papers cited on each side, and
   how many citations the owner confirmed.
+- The owner decides first and blind: `literature next` shows the next paper, or the next
+  citation, with no model's opinion, and starts a clock; `decide` or `judge` stops it and
+  only then says what the model had proposed. The owner's decisions are what the models
+  are measured against, and the owner's minutes per kind of item are recorded.
 - A screening decision or an extracted value written by an agent is a proposal. Only a
   human's decision binds, and an exclusion names a criterion of the protocol.
 - An extracted value and a citation carry the passage and the exact words. A paraphrase,
@@ -418,6 +422,9 @@ auditpapers literature leads  --dir <your review>      # per channel: real, new,
 auditpapers literature resolve --dir <your review>     # ask again about leads no registry could be asked about
 auditpapers literature screen --dir <your review>                   # one model's proposals, title and abstract
 auditpapers literature screen --dir <your review> --provider codex  # a second family, apart from the first
+auditpapers literature next --dir <your review>                     # the next paper for you, no proposal shown; starts the clock
+auditpapers literature next --dir <your review> --citations         # the next citation for you to judge
+auditpapers literature minutes --dir <your review>                  # your timed decisions and what they cost
 auditpapers literature papers --dir <your review> --pending         # with both proposals and where they differ
 auditpapers literature decide <paper id> exclude --dir <your review> --criterion E2
 auditpapers literature extract --dir <your review>                  # what each included paper reports, with the words

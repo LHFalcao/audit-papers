@@ -1130,12 +1130,90 @@ def literature_judge(citation_id: str, verdict: str, directory: str, note: str |
     proto = _review(directory)
     db = _db()
     project_id = _project(db, proto.body["id"])
+    seconds = _review_clock_stop(citation_id)
+    earlier = synthesis.fourth_check(db, citation_id)
     try:
         row_id = synthesis.judge(db, project_id, citation_id, supports=verdict == "supports",
-                                 prov=_human(), note=note)
+                                 prov=_human(), note=note, review_seconds=seconds)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"recorded {row_id}: {verdict}")
+    click.echo(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
+    if earlier and earlier["by"] != "owner":
+        click.echo(f"the second reader had said: {earlier['verdict']}")
+
+
+def _review_clock() -> Path:
+    return _home() / "literature_timer.json"
+
+
+def _review_clock_start(item_id: str) -> None:
+    _review_clock().parent.mkdir(parents=True, exist_ok=True)
+    _review_clock().write_text(json.dumps({"item": item_id, "started": time.time()}), encoding="utf-8")
+
+
+def _review_clock_stop(item_id: str) -> float | None:
+    """Seconds since `literature next` showed this item, or None if it was not the item shown."""
+    if not _review_clock().exists():
+        return None
+    timer = json.loads(_review_clock().read_text(encoding="utf-8"))
+    _review_clock().unlink()
+    if timer.get("item") != item_id:
+        return None
+    return max(0.0, time.time() - float(timer["started"]))
+
+
+@literature_group.command("next")
+@click.option("--dir", "directory", required=True)
+@click.option("--citations", is_flag=True, help="the next citation to judge instead of the next paper to screen")
+def literature_next(directory: str, citations: bool) -> None:
+    """Show the next item waiting for you and start the clock. No model's opinion is shown.
+
+    Your decision is what the models are measured against, so you make it first:
+    `literature decide` or `literature judge` then says what the model had proposed.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    if citations:
+        item = synthesis.next_for_owner(db, project_id, protocol_id)
+        if item is None:
+            click.echo("no citation is waiting for your judgment")
+            return
+        click.echo(f"citation {item['claim_passage_id']}   ({item['left']} waiting)")
+        click.echo(f"statement  {item['statement']}")
+        click.echo(f"paper      {item['paper']}, page {item['page'] or '?'}")
+        click.echo(f"quoted     \"{item['quote']}\"")
+        click.echo(f"sentence   {item['sentence']}")
+        if item["left_out"]:
+            click.echo(f"CAUTION    the sentence also has: {', '.join(item['left_out'])}")
+        click.echo(f"passage    {item['passage']}")
+        click.echo(f"then: auditpapers literature judge {item['claim_passage_id']} supports|does-not-support "
+                   f"--dir {directory}")
+        _review_clock_start(item["claim_passage_id"])
+        return
+    item = screening.next_for_owner(db, project_id, protocol_id)
+    if item is None:
+        click.echo("no paper is waiting for your decision")
+        return
+    click.echo(f"paper {item['paper_id']}   ({item['left']} waiting)")
+    click.echo(item["criteria"])
+    click.echo("")
+    click.echo(item["paper"])
+    click.echo(f"then: auditpapers literature decide {item['paper_id']} include|exclude|unsure --dir {directory}")
+    _review_clock_start(item["paper_id"])
+
+
+@literature_group.command("minutes")
+@click.option("--dir", "directory", required=True)
+def literature_minutes(directory: str) -> None:
+    """Your timed decisions in this review: how many of each kind, and the minutes they took."""
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    for name, found in (("screening", screening.owner_minutes(db, project_id, protocol_id)),
+                        ("citations", synthesis.owner_minutes(db, project_id, protocol_id))):
+        each = f", {found['minutes'] / found['decisions']:.1f} min each" if found["decisions"] else ""
+        click.echo(f"{name:10s} {found['decisions']} timed decision(s), {found['minutes']:.1f} min{each}")
 
 
 @literature_group.command("status")
@@ -1221,13 +1299,18 @@ def literature_decide(paper_id: str, verdict: str, directory: str, stage: str, c
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
+    seconds = _review_clock_stop(paper_id)
     try:
         row_id = literature.screen(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id,
                                    stage=stage, verdict=verdict, prov=_human(), criterion=criterion,
-                                   rationale=reason)
+                                   rationale=reason, review_seconds=seconds)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"recorded {row_id}: {verdict}")
+    click.echo(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
+    if stage == screening.STAGE:
+        for name, answer in sorted(screening.proposals(db, project_id, protocol_id).get(paper_id, {}).items()):
+            named = f" ({answer['criterion']})" if answer["criterion"] else ""
+            click.echo(f"{name.split(':', 1)[1]} had proposed: {answer['verdict']}{named}")
 
 
 @literature_group.command("trace")

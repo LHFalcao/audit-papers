@@ -104,6 +104,31 @@ def propose(
             "instruction_like": hits}
 
 
+def next_for_owner(db: Database, project_id: str, protocol_id: str) -> dict | None:
+    """The next paper the owner has not decided, as a screener sees it: no proposal shown.
+
+    The owner's decisions are what the screeners are measured against, so they are made
+    before the owner sees what a model proposed for the paper.
+    """
+    _, body = literature._review_protocol(db, project_id, protocol_id)
+    listed = literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=STAGE)
+    left = [row["paper_id"] for row in listed if not row["verdict"]]
+    if not left:
+        return None
+    paper = literature._require(db, "paper", left[0], project_id)
+    return {"paper_id": left[0], "left": len(left), "paper": paper_text(paper),
+            "criteria": criteria_text(body)}
+
+
+def owner_minutes(db: Database, project_id: str, protocol_id: str) -> dict:
+    """The owner's timed screening decisions: how many, and the minutes they took."""
+    row = db.one(
+        "SELECT COUNT(*) AS decisions, COALESCE(SUM(review_seconds), 0) / 60.0 AS minutes "
+        "FROM screening_decision WHERE project_id = ? AND protocol_id = ? AND stage = ? "
+        "AND actor LIKE 'human:%' AND review_seconds IS NOT NULL", (project_id, protocol_id, STAGE))
+    return {"decisions": row["decisions"], "minutes": row["minutes"]}
+
+
 def waiting(db: Database, project_id: str, protocol_id: str, screener: str) -> list[str]:
     """Papers this screener has not given a proposal for, in a stable order.
 

@@ -507,8 +507,14 @@ def add_document(
 def screen(
     db: Database, *, project_id: str, protocol_id: str, paper_id: str, stage: str, verdict: str,
     prov: Provenance, criterion: str | None = None, rationale: str | None = None,
+    review_seconds: float | None = None,
 ) -> str:
-    """Record one screening decision. From an agent it is a proposal; only a human's row binds."""
+    """Record one screening decision. From an agent it is a proposal; only a human's row binds.
+
+    ``review_seconds`` is the owner's time over the decision, when it was timed.
+    """
+    if review_seconds is not None and prov.kind != "human":
+        raise LiteratureError("only the owner's decisions are timed")
     payload = {"paper_id": paper_id, "stage": stage, "verdict": verdict}
     if criterion is not None:
         payload["criterion"] = criterion
@@ -531,6 +537,7 @@ def screen(
     return store.insert(db, "screening_decision", {
         "project_id": project_id, "protocol_id": protocol_id, "paper_id": paper_id, "stage": stage,
         "verdict": verdict, "criterion": criterion, "rationale": rationale,
+        "review_seconds": review_seconds,
     }, prov)
 
 

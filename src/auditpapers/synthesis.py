@@ -308,13 +308,53 @@ def challenge(
 
 
 def judge(db: Database, project_id: str, claim_passage_id: str, *, supports: bool, prov: Provenance,
-          note: str | None = None) -> str:
+          note: str | None = None, review_seconds: float | None = None) -> str:
     """The owner's own judgment of one citation: the fourth check, the one that counts."""
     if prov.kind != "human":
         raise literature.LiteratureError("whether a passage supports a statement is judged by a human")
+    details = {key: value for key, value in (("note", note), ("review_seconds", review_seconds))
+               if value is not None}
     return literature.check(db, project_id=project_id, claim_passage_id=claim_passage_id, level=4,
                             outcome="pass" if supports else "fail", method="human-judgment", prov=prov,
-                            details={"note": note} if note else {})
+                            details=details)
+
+
+def next_for_owner(db: Database, project_id: str, protocol_id: str) -> dict | None:
+    """The next citation the owner has not judged, without the second reader's verdict.
+
+    Shown: the statement, the key of the paper, the words quoted, the whole sentence they sit
+    in, what the quote leaves out of it, and the whole passage.
+    """
+    keys = cite_keys(_included(db, project_id, protocol_id))
+    left = []
+    for claim in statements(db, project_id, protocol_id):
+        for link in literature.citation_status(db, project_id=project_id, claim_id=claim["id"]):
+            found = fourth_check(db, link["claim_passage_id"])
+            if not found or found["by"] != "owner":
+                left.append((claim, link))
+    if not left:
+        return None
+    claim, link = left[0]
+    row = db.one("SELECT cp.quote, ps.text, ps.page FROM claim_passage cp JOIN passage ps "
+                 "ON ps.id = cp.passage_id WHERE cp.id = ?", (link["claim_passage_id"],))
+    return {"claim_passage_id": link["claim_passage_id"], "claim_id": claim["id"], "left": len(left),
+            "statement": claim["text"], "paper": keys.get(link["paper_id"], link["paper_id"]),
+            "relation": link["relation"], "quote": row["quote"], "page": row["page"],
+            "sentence": link["context"]["sentence"], "passage": row["text"],
+            "left_out": link["context"]["negations"] + link["context"]["hedges"]}
+
+
+def owner_minutes(db: Database, project_id: str, protocol_id: str) -> dict:
+    """The owner's timed citation judgments: how many, and the minutes they took."""
+    seconds = []
+    for claim in statements(db, project_id, protocol_id, every_run=True):
+        for row in db.query(
+            "SELECT k.details_json FROM citation_check k JOIN claim_passage cp ON cp.id = k.claim_passage_id "
+            "WHERE cp.claim_id = ? AND k.method = 'human-judgment'", (claim["id"],)):
+            taken = json.loads(row["details_json"]).get("review_seconds")
+            if taken is not None:
+                seconds.append(float(taken))
+    return {"decisions": len(seconds), "minutes": sum(seconds) / 60.0}
 
 
 def strength(db: Database, project_id: str, claim_id: str) -> dict:
