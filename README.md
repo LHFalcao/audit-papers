@@ -366,6 +366,12 @@ memory**. What is in place:
   recorded property of a paper and an appraisal input, never a reason to exclude; a
   workshop does not count as its conference, and a venue that matches two tiers gets none.
 - A paper added by hand is screened like one a search found.
+- A screener is a model asked about one paper at a time, in a call with no tools, given
+  the protocol's criteria and the registry's record of the paper and nothing else: not the
+  other screener's proposal, not the owner's decisions, not where the paper came from. Two
+  screeners of different families read the same papers apart. An exclusion that names no
+  criterion of the protocol, or a record that carries instruction-like text, is recorded
+  as "unsure" whatever the model said.
 - A screening decision or an extracted value written by an agent is a proposal. Only a
   human's decision binds, and an exclusion names a criterion of the protocol.
 - An extracted value and a citation carry the passage and the exact words. A paraphrase,
@@ -389,14 +395,17 @@ docker build -t auditpapers-extract:1 docker/extract                # once: the 
 auditpapers literature read --all --dir <your review>               # stored PDFs into passages, in a container
 auditpapers literature leads  --dir <your review>      # per channel: real, new, named nothing; then the open ones
 auditpapers literature resolve --dir <your review>     # ask again about leads no registry could be asked about
-auditpapers literature papers --dir <your review> --pending
+auditpapers literature screen --dir <your review>                   # one model's proposals, title and abstract
+auditpapers literature screen --dir <your review> --provider codex  # a second family, apart from the first
+auditpapers literature papers --dir <your review> --pending         # with both proposals and where they differ
 auditpapers literature decide <paper id> exclude --dir <your review> --criterion E2
 auditpapers literature status --dir <your review>
 auditpapers literature trace  <claim id> --project <review id>
 ```
 
 Searching, adding a paper by hand, fetching its PDF and reading it into passages are the
-steps that run today. Screening and extraction by an agent, synthesis and the report are
+steps that run today, and a model can propose a screening verdict from title and
+abstract. Full-text screening and extraction by an agent, synthesis and the report are
 not built.
 
 ## Other commands

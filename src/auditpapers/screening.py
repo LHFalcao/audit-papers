@@ -1,0 +1,200 @@
+"""Screening by a model: one paper, one question, one proposal.
+
+A screener is asked about one paper at a time, in a call with no tools. It is given the
+criteria of the signed protocol and the registry's record of the paper (title, year, venue,
+abstract), and nothing else: not what another screener proposed, not what the owner
+decided, not where the paper came from. Two screeners of different model families read
+the same papers apart from each other; where they disagree is where the owner looks first.
+
+What code does with the answer:
+
+- an exclusion that names no exclusion criterion of the protocol is recorded as ``unsure``;
+- a record that carries instruction-like text gets ``unsure`` whatever the model said, with
+  the reason, so a poisoned abstract cannot argue its own way in or out;
+- the proposal is written as the screener's row (``source`` names the provider and the
+  model). It binds nothing: ``literature.screening_status`` reports the owner's decision
+  as the verdict and everything else as proposals.
+
+Full-text screening is not here: it needs passages and goes with extraction.
+"""
+
+from __future__ import annotations
+
+from . import literature, roles
+from .db import Database
+from .provenance import Provenance
+from .providers.base import QuotaExceeded, RunContext, StructuredProvider
+
+ROLE = "agent:screener"
+STAGE = "title_abstract"
+_SOURCE = "screener:"
+
+
+def _source(provider: str, model: str) -> str:
+    """Who proposed: the provider, the model and the version of the screener's contract."""
+    return f"{_SOURCE}{provider}/{model}@{roles.load('screener').sha256[:12]}"
+
+
+def label(provider: StructuredProvider) -> str:
+    """The source a proposal of this provider is written with, under the current contract."""
+    return _source(provider.name, provider.model)
+
+
+def family(source: str) -> str:
+    """The screener without the contract version: ``screener:<provider>/<model>``."""
+    return source.split("@", 1)[0]
+
+
+def criteria_text(body: dict) -> str:
+    """The protocol's question and criteria as the screener reads them."""
+    lines = [f"Review question: {' '.join(body['question'].split())}",
+             f"Kind of review: {body.get('review_kind') or 'not stated'}",
+             f"Publication window: {body['window']['from_year']} to {body['window']['to_year']}",
+             "", "Inclusion criteria (all must hold):"]
+    lines += [f"  {item['id']}: {item['text']}" for item in body["inclusion_criteria"]]
+    lines += ["", "Exclusion criteria (any one excludes):"]
+    lines += [f"  {item['id']}: {item['text']}" for item in body["exclusion_criteria"]]
+    return "\n".join(lines)
+
+
+def paper_text(paper: dict) -> str:
+    """The registry's record of a paper as the screener reads it. No identifier, no source."""
+    return "\n".join([
+        f"Title: {paper['title']}",
+        f"Year: {paper['year'] or 'not recorded'}",
+        f"Venue: {paper['venue'] or 'not recorded'}",
+        f"Abstract: {paper['abstract'] or '(the record has no abstract)'}",
+    ])
+
+
+def propose(
+    db: Database, project_id: str, protocol_id: str, paper_id: str, *,
+    providers: list[StructuredProvider], run_ref: str, fresh: bool = True,
+) -> dict:
+    """Ask a screener about one paper and record its proposal. Returns what was recorded."""
+    _, body = literature._review_protocol(db, project_id, protocol_id)
+    paper = literature._require(db, "paper", paper_id, project_id)
+    contract = roles.load("screener")
+    ctx = RunContext(db=db, run_id=run_ref, project_id=project_id, agent=ROLE)
+    generation, hits = roles.run_structured(
+        ctx, providers, contract, {"criteria": criteria_text(body), "paper": paper_text(paper)},
+        fresh=fresh)
+    answer = generation.data
+    verdict, criterion, reason = answer["verdict"], answer.get("criterion"), answer["reason"].strip()
+    changed = None
+    allowed = {item["id"] for item in body["exclusion_criteria"]}
+    if hits:
+        changed = (f"recorded as unsure: the record carries instruction-like text "
+                   f"({', '.join(sorted({hit['pattern'] for hit in hits}))}); the screener said {verdict}")
+        verdict = "unsure"
+    elif verdict == "exclude" and criterion not in allowed:
+        changed = (f"recorded as unsure: the screener excluded on '{criterion}', which is not an "
+                   f"exclusion criterion of the protocol")
+        verdict = "unsure"
+    if verdict != "exclude":
+        criterion = None
+    source = _source(generation.provider, generation.model)
+    decision_id = literature.screen(
+        db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id, stage=STAGE,
+        verdict=verdict, criterion=criterion,
+        rationale=(f"[{changed}] {reason}" if changed else reason)[:1000],
+        prov=Provenance(ROLE, source, run_ref=run_ref))
+    return {"decision_id": decision_id, "paper_id": paper_id, "verdict": verdict, "criterion": criterion,
+            "screener": source, "changed": changed, "said": answer, "call_id": generation.call_id,
+            "instruction_like": hits}
+
+
+def waiting(db: Database, project_id: str, protocol_id: str, screener: str) -> list[str]:
+    """Papers this screener has not given a proposal for, in a stable order.
+
+    ``screener`` carries the contract's version, so a proposal made under an earlier wording
+    of the contract does not count: after a change, every paper waits again.
+    """
+    done = {row["paper_id"] for row in db.query(
+        "SELECT DISTINCT paper_id FROM screening_decision WHERE project_id = ? AND protocol_id = ? "
+        "AND stage = ? AND actor = ? AND source = ?", (project_id, protocol_id, STAGE, ROLE, screener))}
+    listed = literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=STAGE)
+    return [row["paper_id"] for row in listed if row["paper_id"] not in done]
+
+
+def screen_waiting(
+    db: Database, project_id: str, protocol_id: str, *, providers: list[StructuredProvider],
+    run_ref: str, limit: int | None = None,
+) -> list[dict]:
+    """One proposal for each waiting paper. A paper whose call fails is reported and skipped.
+
+    A usage limit ends the run at once: asking about the next paper would fail the same way.
+    """
+    out = []
+    for paper_id in waiting(db, project_id, protocol_id, label(providers[0]))[:limit]:
+        try:
+            out.append(propose(db, project_id, protocol_id, paper_id, providers=providers,
+                               run_ref=run_ref))
+        except QuotaExceeded as error:
+            out.append({"paper_id": paper_id, "verdict": None, "stopped": True,
+                        "error": f"usage limit reached, stopped here: {error}"[:300]})
+            break
+        except (literature.LiteratureError, RuntimeError, ValueError) as error:
+            out.append({"paper_id": paper_id, "verdict": None, "error": f"{type(error).__name__}: {error}"[:300]})
+    return out
+
+
+def proposals(db: Database, project_id: str, protocol_id: str) -> dict[str, dict[str, dict]]:
+    """``{paper: {screener: {"verdict", "criterion", "rationale", "current"}}}``: the latest of each.
+
+    A screener here is a provider and a model, whatever the version of the contract: a
+    proposal under a newer version replaces the earlier one of the same screener.
+    ``current`` says whether the proposal was made under the contract as it is now; one
+    made under an earlier wording answers a different question and is not compared.
+    """
+    now = "@" + roles.load("screener").sha256[:12]
+    out: dict[str, dict[str, dict]] = {}
+    for row in db.query(
+        "SELECT paper_id, source, verdict, criterion, rationale FROM screening_decision "
+        "WHERE project_id = ? AND protocol_id = ? AND stage = ? AND actor = ? ORDER BY id",
+        (project_id, protocol_id, STAGE, ROLE)):
+        out.setdefault(row["paper_id"], {})[family(row["source"])] = {
+            "verdict": row["verdict"], "criterion": row["criterion"], "rationale": row["rationale"],
+            "current": row["source"].endswith(now)}
+    return out
+
+
+def agreement(db: Database, project_id: str, protocol_id: str) -> dict:
+    """Where the screeners stand against each other and against the owner.
+
+    ``disagree`` lists the papers on which two screeners gave different verdicts. For each
+    screener, ``against_owner`` counts its proposals on papers the owner decided: the same
+    verdict, a different one, and the two that matter most apart: a paper the owner
+    included that the screener would have excluded (``missed``), and the reverse.
+    Only proposals made under the current wording of the contract are counted;
+    ``earlier_wording`` says how many of each screener were left out for that.
+    """
+    everything = proposals(db, project_id, protocol_id)
+    found = {paper: {name: answer for name, answer in by.items() if answer["current"]}
+             for paper, by in everything.items()}
+    found = {paper: by for paper, by in found.items() if by}
+    earlier: dict[str, int] = {}
+    for by in everything.values():
+        for name, answer in by.items():
+            if not answer["current"]:
+                earlier[name] = earlier.get(name, 0) + 1
+    owner = {row["paper_id"]: row["verdict"] for row in literature.screening_status(
+        db, project_id=project_id, protocol_id=protocol_id, stage=STAGE) if row["verdict"]}
+    disagree = sorted(paper for paper, by in found.items()
+                      if len({answer["verdict"] for answer in by.values()}) > 1)
+    against: dict[str, dict] = {}
+    for paper, by in found.items():
+        for screener, answer in by.items():
+            counts = against.setdefault(screener, {"proposed": 0, "decided": 0, "same": 0,
+                                                   "different": 0, "missed": 0, "let_in": 0})
+            counts["proposed"] += 1
+            if paper not in owner:
+                continue
+            counts["decided"] += 1
+            counts["same" if answer["verdict"] == owner[paper] else "different"] += 1
+            counts["missed"] += owner[paper] == "include" and answer["verdict"] == "exclude"
+            counts["let_in"] += owner[paper] == "exclude" and answer["verdict"] == "include"
+    both = sum(1 for by in found.values() if len(by) > 1)
+    return {"papers": len(found), "read_by_two": both, "disagree": disagree, "against_owner": against,
+            "earlier_wording": earlier}
+

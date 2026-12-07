@@ -27,6 +27,7 @@ from . import (
     lineage,
     literature,
     measure,
+    screening,
     store,
 )
 from . import (
@@ -937,6 +938,39 @@ def literature_add_pdf(paper_id: str, pdf: str, directory: str) -> None:
                f"{out['bytes']} bytes")
 
 
+@literature_group.command("screen")
+@click.option("--dir", "directory", required=True)
+@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True,
+              help="which family reads the papers; run once with each for two screeners")
+@click.option("--limit", type=click.IntRange(1), default=None, help="at most this many papers now")
+def literature_screen(directory: str, provider: str, limit: int | None) -> None:
+    """Ask a model for a screening proposal on each paper it has not seen (title and abstract).
+
+    One short call per paper, with no tools, on the subscription login. The answer is a
+    proposal: only `literature decide` binds. The model is not shown the other screener's
+    proposals or your decisions.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    found = screening.screen_waiting(db, project_id, protocol_id, providers=[adapter],
+                                     run_ref=new_id("lit"), limit=limit)
+    if not found:
+        click.echo(f"no paper is waiting for {screening.family(screening.label(adapter))}")
+    for row in found:
+        if row["verdict"] is None:
+            click.echo(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['paper_id']}  {row['error']}")
+            continue
+        named = f" ({row['criterion']})" if row["criterion"] else ""
+        click.echo(f"proposed {row['paper_id']}  {row['verdict']}{named}"
+                   f"{'  CHANGED BY CODE: ' + row['changed'] if row['changed'] else ''}")
+    counts = {v: sum(1 for row in found if row["verdict"] == v) for v in ("include", "exclude", "unsure")}
+    if found:
+        click.echo(f"{screening.family(screening.label(adapter))}: include {counts['include']}, exclude {counts['exclude']}, "
+                   f"unsure {counts['unsure']}, failed {sum(1 for row in found if row['verdict'] is None)}")
+
+
 @literature_group.command("status")
 @click.option("--dir", "directory", required=True)
 def literature_status(directory: str) -> None:
@@ -957,6 +991,19 @@ def literature_status(directory: str) -> None:
         click.echo(f"{stage:15s} papers {len(rows)}: decided include {counts['include']}, exclude "
                    f"{counts['exclude']}, unsure {counts['unsure']}; proposed only {proposed}; "
                    f"untouched {len(rows) - len(decided) - proposed}")
+        if stage == screening.STAGE:
+            agreed = screening.agreement(db, project_id, protocol_id)
+            for name, counts in sorted(agreed["against_owner"].items()):
+                click.echo(f"{'':15s} {name}: {counts['proposed']} proposals; on the {counts['decided']} "
+                           f"you decided: same {counts['same']}, different {counts['different']} "
+                           f"(would have excluded a paper you included: {counts['missed']}; "
+                           f"would have included one you excluded: {counts['let_in']})")
+            if len(agreed["against_owner"]) > 1:
+                click.echo(f"{'':15s} screeners disagree on {len(agreed['disagree'])} of the "
+                           f"{agreed['read_by_two']} papers both read")
+            for name, count in sorted(agreed["earlier_wording"].items()):
+                click.echo(f"{'':15s} {name}: {count} proposals made under an earlier wording of the "
+                           f"screener's contract are not counted; run `literature screen` for it again")
         if proto.body.get("venue_tiers"):
             tiers = literature.tier_counts(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
             for group in ("all", "included"):
@@ -973,14 +1020,25 @@ def literature_papers(directory: str, stage: str, pending: bool) -> None:
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
+    proposed = screening.proposals(db, project_id, protocol_id) if stage == screening.STAGE else {}
     for row in literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage):
         if pending and row["verdict"]:
             continue
         paper = db.one("SELECT title, year, venue, arxiv_id FROM paper WHERE id = ?", (row["paper_id"],))
-        state = row["verdict"] or (f"proposed {row['proposed']}" if row["proposed"] else "untouched")
+        by = proposed.get(row["paper_id"], {})
+        state = row["verdict"] or ("no decision" if by else
+                                   f"proposed {row['proposed']}" if row["proposed"] else "untouched")
         tier = literature.venue_tier(proto.body, paper)["tier"] if proto.body.get("venue_tiers") else None
         click.echo(f"{row['paper_id']}  {paper['year'] or '----'}  [{state}]  "
                    f"{'[' + tier + ']  ' if tier else ''}{paper['title'][:90]}")
+        if by:
+            verdicts = {answer["verdict"] for answer in by.values() if answer["current"]}
+            click.echo("    " + "; ".join(
+                f"{name.split(':', 1)[1]}: {answer['verdict']}"
+                f"{' (' + answer['criterion'] + ')' if answer['criterion'] else ''}"
+                f"{'' if answer['current'] else ' [earlier wording, not compared]'}"
+                for name, answer in sorted(by.items()))
+                + ("   <- they disagree" if len(verdicts) > 1 else ""))
 
 
 @literature_group.command("decide")
