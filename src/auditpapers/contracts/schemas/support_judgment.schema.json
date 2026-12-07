@@ -1,0 +1,12 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "support_judgment",
+  "description": "A second reader's judgment of one citation: does the passage say what the statement attributes to the paper?",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "reason"],
+  "properties": {
+    "verdict": {"enum": ["supports", "supports_part", "contradicts", "does_not_support", "unclear"]},
+    "reason": {"type": "string", "minLength": 3, "maxLength": 600}
+  }
+}

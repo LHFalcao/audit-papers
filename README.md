@@ -379,6 +379,20 @@ memory**. What is in place:
   item must be written in the quote. An answer that fails is not recorded; the extractor
   is asked once more, told only which check failed, and what fails again is listed as
   unresolved for the owner.
+- A synthesizer is a model given the review question and only the passages a recorded
+  extraction points to. It writes one-sentence statements about what named papers report,
+  each with its passages and words. Code refuses a statement whose quote is not in the
+  passage, that names a paper it does not quote, that cites two passages of one paper
+  (one passage has to carry what the statement says of a paper), or that has a number
+  written in none of its quotes: the model does no arithmetic here either. The
+  synthesizer is asked once more about what failed. What passes becomes a proposed claim
+  with citation links, and the first three checks of each link are recorded by code.
+- A challenger is a second model given one statement, one passage, whole, and which paper
+  the passage comes from; not the relation the synthesizer claimed. Its verdict is
+  recorded as a model's judgment and shows as "proposed". A citation becomes usable only
+  with the owner's own judgment.
+- How much a statement rests on is counted, not judged: papers cited on each side, and
+  how many citations the owner confirmed.
 - A screening decision or an extracted value written by an agent is a proposal. Only a
   human's decision binds, and an exclusion names a criterion of the protocol.
 - An extracted value and a citation carry the passage and the exact words. A paraphrase,
@@ -408,14 +422,19 @@ auditpapers literature papers --dir <your review> --pending         # with both 
 auditpapers literature decide <paper id> exclude --dir <your review> --criterion E2
 auditpapers literature extract --dir <your review>                  # what each included paper reports, with the words
 auditpapers literature fields <paper id> --dir <your review>        # the answers for one paper
+auditpapers literature synthesize --dir <your review>               # statements about what the papers report
+auditpapers literature challenge --dir <your review> --provider codex   # a second reader for each citation
+auditpapers literature claims --dir <your review>                   # statements, their strength, their citations
+auditpapers literature judge <citation id> supports --dir <your review>  # your judgment: the fourth check
 auditpapers literature status --dir <your review>
 auditpapers literature trace  <claim id> --project <review id>
 ```
 
 Searching, adding a paper by hand, fetching its PDF and reading it into passages are the
 steps that run today, and a model can propose a screening verdict from title and
-abstract and extract the protocol's fields from a paper that was read. Full-text
-screening, synthesis and the report are not built.
+abstract, extract the protocol's fields from a paper that was read, write statements
+from what was extracted and give a second reading of each citation. Full-text screening
+and the report are not built.
 
 ## Other commands
 

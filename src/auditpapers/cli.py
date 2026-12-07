@@ -30,6 +30,7 @@ from . import (
     measure,
     screening,
     store,
+    synthesis,
 )
 from . import (
     figures as figures_mod,
@@ -1021,6 +1022,120 @@ def literature_fields(paper_id: str, directory: str) -> None:
             continue
         click.echo(f"{row['field']}: {row['value_json']}  [{who}]")
         click.echo(f"    page {row['page'] or '?'}, passage {row['passage']}: \"{row['quote'][:300]}\"")
+
+
+@literature_group.command("synthesize")
+@click.option("--dir", "directory", required=True)
+@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True)
+def literature_synthesize(directory: str, provider: str) -> None:
+    """Ask a model for statements about what the included papers report, each with its words.
+
+    One call with no tools. The model sees only passages a recorded extraction points to.
+    A statement whose quote, paper or number fails a check is not recorded.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    try:
+        out = synthesis.synthesize(db, project_id, protocol_id, providers=[adapter],
+                                   run_ref=new_id("lit"), home=_home())
+    except (literature.LiteratureError, ProviderError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"shown    {out['passages_shown']} passages of {out['papers_shown']} papers")
+    for row in out["recorded"]:
+        click.echo(f"recorded {row['claim_id']}  ({len(row['citations'])} citation(s))  {row['text'][:150]}")
+    for row in out["refused"]:
+        click.echo(f"refused  (call {row['round']}) {row['why']}")
+        click.echo(f"         {row['text'][:150]}")
+    click.echo(f"{len(out['recorded'])} statement(s) recorded in {out['rounds']} call(s); "
+               f"{len(out['refused'])} refused by the checks along the way, "
+               f"{len(out['refused_at_the_end'])} still refused at the end")
+
+
+@literature_group.command("challenge")
+@click.option("--dir", "directory", required=True)
+@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True,
+              help="the second reader; a different family from the synthesizer is the better test")
+@click.option("--limit", type=click.IntRange(1), default=None, help="at most this many citations now")
+def literature_challenge(directory: str, provider: str, limit: int | None) -> None:
+    """A second reader judges whether each cited passage supports its statement.
+
+    One short call per citation, with no tools. The judgment is a proposal: a citation is
+    usable only after `literature judge`.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    found = synthesis.challenge(db, project_id, protocol_id, providers=[adapter], run_ref=new_id("lit"),
+                                limit=limit)
+    if not found:
+        click.echo("no citation is waiting for this second reader")
+    for row in found:
+        if "error" in row:
+            click.echo(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['claim_passage_id']}  {row['error']}")
+            continue
+        mark = "agrees" if row["agrees"] else "DISAGREES"
+        click.echo(f"{mark:9s} {row['claim_passage_id']}  says {row['verdict']} (claimed {row['claimed']}): "
+                   f"{row['reason'][:200]}")
+    judged = [row for row in found if "error" not in row]
+    if judged:
+        click.echo(f"{sum(1 for row in judged if row['agrees'])} of {len(judged)} citations: the second "
+                   f"reader agrees with the relation claimed")
+
+
+@literature_group.command("claims")
+@click.option("--dir", "directory", required=True)
+def literature_claims(directory: str) -> None:
+    """The recorded statements, how much each rests on, and the state of each citation."""
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    rows = synthesis.statements(db, project_id, protocol_id)
+    if not rows:
+        click.echo("no statement recorded")
+    for row in rows:
+        found = synthesis.strength(db, project_id, row["id"])
+        click.echo(f"{row['id']}  [{found['label']}: {found['papers_supporting']} supporting, "
+                   f"{found['papers_contradicting']} contradicting; {found['usable']} of "
+                   f"{found['citations']} citations usable]")
+        click.echo(f"    {row['text']}")
+        for link in literature.citation_status(db, project_id=project_id, claim_id=row["id"]):
+            found = synthesis.fourth_check(db, link["claim_passage_id"])
+            if found is None:
+                state = "waiting for a judgment"
+            elif found["by"] == "owner":
+                state = "confirmed by you" if found["outcome"] == "pass" else "refused by you"
+            elif found["outcome"] == "pass":
+                state = "second reader agrees, waiting for you"
+            else:
+                state = f"second reader says {found['verdict']}, waiting for you"
+            left_out = link["context"]["negations"] + link["context"]["hedges"]
+            click.echo(f"    {link['claim_passage_id']}  {link['relation']}: {state}"
+                       f"{'  CAUTION, the sentence also has: ' + ', '.join(left_out) if left_out else ''}")
+
+
+@literature_group.command("judge")
+@click.argument("citation_id")
+@click.argument("verdict", type=click.Choice(["supports", "does-not-support"]))
+@click.option("--dir", "directory", required=True)
+@click.option("--note", default=None)
+def literature_judge(citation_id: str, verdict: str, directory: str, note: str | None) -> None:
+    """Your judgment of one citation: does the passage say what the statement claims it says?
+
+    This is the fourth check, and the only one that makes a citation usable. Read the whole
+    sentence first: `literature trace <claim id> --project <review id>`.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id = _project(db, proto.body["id"])
+    try:
+        row_id = synthesis.judge(db, project_id, citation_id, supports=verdict == "supports",
+                                 prov=_human(), note=note)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"recorded {row_id}: {verdict}")
 
 
 @literature_group.command("status")

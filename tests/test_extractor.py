@@ -155,8 +155,8 @@ class Extracting(World):
         second = given.calls[1]
         self.assertIn("Answer only these fields again", second)
         self.assertIn("mse: the number is not written in the quote", second)
-        self.assertNotIn("0.357", second.split("UNTRUSTED-DATA")[0])
-        self.assertNotIn("dataset:", second.split("UNTRUSTED-DATA")[0])
+        self.assertNotIn("0.357", second.split("<<<UNTRUSTED-DATA")[0])
+        self.assertNotIn("dataset:", second.split("<<<UNTRUSTED-DATA")[0])
         self.assertEqual(json.loads(self.rows()["mse"]["value_json"]), 0.375)
         self.assertEqual([row["attempt_no"] for row in self.db.query("SELECT attempt_no FROM task ORDER BY id")],
                          [1, 2])

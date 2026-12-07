@@ -95,6 +95,11 @@ _AGENT_WRITES = {
     # An extractor proposes what a paper reports for each field of the protocol, with the
     # passage and the words. It writes no passage, no claim and no citation link.
     "agent:extractor": frozenset({"extraction", "cost_entry"}),
+    # The synthesizer proposes statements about what papers report. The links to passages
+    # and the checks on them are written by code; the challenger's judgment is written by a
+    # tool as a model's judgment. Neither writes a citation link or a check itself.
+    "agent:synthesizer": frozenset({"claim", "cost_entry"}),
+    "agent:challenger": frozenset({"cost_entry"}),
     # The conductor chooses among moves code allows. The cost of its own calls is the only
     # thing recorded in its name: it proposes nothing and decides nothing.
     "agent:conductor": frozenset({"cost_entry"}),
@@ -109,6 +114,9 @@ _AGENT_READS = {
     "agent:screener": frozenset({"project", "protocol", "paper"}),
     # An extractor reads the protocol and the text of the paper: no decision, no other answer.
     "agent:extractor": frozenset({"project", "protocol", "paper", "document", "passage"}),
+    "agent:synthesizer": frozenset({"project", "protocol", "paper", "passage", "extraction"}),
+    # The challenger is given one statement and one passage, and reads nothing else.
+    "agent:challenger": frozenset({"project"}),
     # Screening is blind: the librarian does not read earlier decisions or extractions.
     "agent:librarian": frozenset(
         {"project", "protocol", "paper", "search_run", "search_hit", "document", "passage"}
