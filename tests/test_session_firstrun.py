@@ -247,6 +247,26 @@ class RealProbe(WithScript):
             firstrun.run_compliance(self.db, home=self.home, workspace=self.workspace,
                                     case_ids=("no-such-case",))
 
+    def test_situations_run_one_session_each_in_a_copy_of_its_own(self):
+        made = []
+
+        def copy_for(name):
+            folder = self.base / f"copy-{name}"
+            (folder / "analyses").mkdir(parents=True)
+            made.append(name)
+            return folder
+
+        self.plan(stdout=json.dumps({"is_error": False, "result": "Nothing to say."}))
+        found = firstrun.run_situations(self.db, home=self.home, workspace_for=copy_for,
+                                        launcher=self.launcher, extra_env=self.extra)
+        self.assertEqual(made, ["stale-handoff", "read-only-review", "partial-blocker"])
+        self.assertEqual([item["status"] for item in found["results"]], ["ok"] * 3)
+        self.assertEqual(found["as_expected"], 0)              # the stand-in did nothing
+        reviewed = self.base / "copy-read-only-review" / "analyses" / "agents" / "model.py"
+        self.assertIn("Fitted on every row", reviewed.read_text(encoding="utf-8"))
+        roles = {row["role"] for row in self.db.query("SELECT role FROM task")}
+        self.assertEqual(roles, {"agent:planner", "agent:reviewer", "agent:programmer"})
+
     def test_a_tools_trial_reports_which_project_tools_were_reached(self):
         # The stand-in harness does not speak MCP, so nothing arrives: the trial says so.
         self.plan(stdout=json.dumps({"is_error": False, "result": "I had no such tool."}))

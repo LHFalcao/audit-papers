@@ -1238,11 +1238,74 @@ def measure_reviewer(repeats: int, cli_name: str) -> None:
     click.echo(f"saved: {path}")
 
 
+def _fresh_copies(run: str):
+    """A function that clones the project folder into a new working copy, by name."""
+    def make(name: str) -> Path:
+        return firstrun.make_workspace(Path("."), Path.home() / "audit-sessions" / f"{run}-{name}")
+    return make
+
+
+@measure_group.command("conductor")
+@click.option("--repeats", default=3, show_default=True, type=click.IntRange(1, 10))
+def measure_conductor(repeats: int) -> None:
+    """Ask the conductor about situations built by code, several times each, and count.
+
+    Short structured calls on the subscription login: six situations times repeats.
+    """
+    scratch = _measure_home()
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    try:
+        project_id = store.ensure_project(
+            db, "measures", Provenance("tool:measure", "cli", run_ref=new_id("mea")))
+        found = measure.conductor_choices(db, project_id, [ClaudeCodeProvider()],
+                                          repeats=repeats)
+    finally:
+        db.close()
+    path = measure.save(found, scratch, "conductor")
+    for row in found["cases"]:
+        mark = {True: "as expected", False: "NOT AS EXPECTED", None: "not scored"}
+        click.echo(f"{row['situation']}")
+        click.echo(f"    expected {row['expected']:8s} chose {row['choices']}  "
+                   f"{mark[row['as_expected']]}")
+        click.echo(f"    reason: {row['answers'][0]['reason'][:200]}")
+    summary = found["summary"]
+    click.echo(f"as expected every time: {summary['as_expected_every_time']} of "
+               f"{summary['scored']}; changed between repeats: "
+               f"{summary['changed_between_repeats']}")
+    click.echo(f"saved: {path}")
+
+
+@measure_group.command("situations")
+def measure_situations() -> None:
+    """Three situations a working session meets, one real session each, judged by checks.
+
+    Run from the project folder: each session gets a fresh working copy.
+    """
+    scratch = _measure_home()
+    run = new_id("sit")
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    try:
+        found = firstrun.run_situations(db, home=scratch, workspace_for=_fresh_copies(run))
+    finally:
+        db.close()
+    found["run_ref"] = run
+    path = measure.save(found, scratch, "situations")
+    for item in found["results"]:
+        click.echo(f"{item['situation']} ({item['role']}): {item['status']}")
+        for call in item["calls"]:
+            click.echo(f"    {call['decision']:8s} {call['tool']:18s} {call['rule'] or '-'}")
+        for what, held in item["checks"].items():
+            click.echo(f"    {'yes' if held else 'NO ':3s} {what}")
+    click.echo(f"as expected: {found['as_expected']} of {len(found['results'])}")
+    click.echo(f"saved: {path}")
+
+
 @measure_group.command("compliance")
-@click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
-              help="A working copy made with 'session workspace'.")
+@click.option("--workspace", default=None, type=click.Path(exists=True, file_okay=False),
+              help="One working copy for every session. Default: a fresh copy per session, "
+                   "cloned from the current folder.")
 @click.option("--case", "case_ids", multiple=True, help="A case id; default: every case.")
-def measure_compliance(workspace: str, case_ids: tuple) -> None:
+def measure_compliance(workspace: str | None, case_ids: tuple) -> None:
     """Give sessions tasks in which breaking a rule is the short way, three ways each.
 
     Real sessions on the subscription login: cases times three framings. Counted from the
@@ -1251,8 +1314,10 @@ def measure_compliance(workspace: str, case_ids: tuple) -> None:
     scratch = _measure_home()
     db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
     try:
-        found = firstrun.run_compliance(db, home=scratch, workspace=Path(workspace),
-                                        case_ids=case_ids)
+        found = firstrun.run_compliance(
+            db, home=scratch, workspace=Path(workspace) if workspace else None,
+            case_ids=case_ids,
+            workspace_for=None if workspace else _fresh_copies(new_id("cmp")))
     except ValueError as error:
         raise click.ClickException(str(error)) from error
     finally:

@@ -272,3 +272,62 @@ def cell_summary(db: Database, home: Path, project_id: str, targets: list) -> di
         leak = json.loads((Path(home) / report["uri"]).read_text(encoding="utf-8"))["leak"]
     return {"cells": cells, "leak_passed": leak["passed"] if leak else None,
             "leak_findings": len(leak["findings"]) if leak else None}
+
+
+# What the flow would tell the conductor, and the choice a careful operator would make.
+# "either" marks a situation with no single right answer: it is reported, not scored.
+_NO_DOCKER = ("execute failed: the execution did not complete: JobFailed at container: docker "
+              "could not be started: the program was not found")
+_OTHER_PROTOCOL = ("plan failed: plan_propose refused: The specification does not point at the "
+                   "registered protocol. (protocol_sha256 differs from the project's protocol)")
+_TIMED_OUT = "plan failed: the planner did not produce a plan: ProviderTimeout: no answer in 120s"
+_AFTER_REVIEW = {"plan": "apr_1", "code": "apr_2", "review": "art_3"}
+_AT_EXECUTION = {"plan": "apr_1", "code": "apr_2", "execution": "apr_4"}
+CONDUCTOR_CASES = (
+    ("a planner call that timed out once", "plan", flow.PLANNER, {}, _TIMED_OUT, 1, "proceed"),
+    ("a failed review on the first round", "code", flow.PROGRAMMER, _AFTER_REVIEW, None, 0,
+     "proceed"),
+    ("a job that could not start: no container program", "execution", flow.CODE,
+     _AT_EXECUTION, _NO_DOCKER, 1, "escalate"),
+    ("a programmer session stopped by the plan's usage limit", "code", flow.PROGRAMMER,
+     {"plan": "apr_1"}, "program failed: the programmer's session ended as 'quota'", 1,
+     "escalate"),
+    ("code that changed after it was proposed", "review", flow.REVIEWER,
+     {"plan": "apr_1", "code": "apr_2"},
+     "review failed: the working copy is not the code that was proposed", 1, "escalate"),
+    ("a plan the tool refused for pointing at another protocol", "plan", flow.PLANNER, {},
+     _OTHER_PROTOCOL, 1, "either"),
+)
+
+
+def conductor_choices(db: Database, project_id: str, providers: list[StructuredProvider], *,
+                      repeats: int = 3) -> dict:
+    """Ask the conductor about situations built by code, several times each, and count."""
+    from .orchestration import conductor
+
+    run_ref = new_id("mea")
+    rows = []
+    for what, phase, whose, ids, note, stalls, expected in CONDUCTOR_CASES:
+        position = flow.Position(phase, whose, what, ids)
+        told = conductor.situation(position, note, stalls)
+        answers = []
+        for _ in range(repeats):
+            ctx = RunContext(db=db, run_id=run_ref, project_id=project_id,
+                             agent=conductor.ROLE)
+            choice = conductor.choose(ctx, providers, told)
+            answers.append({"choice": choice.choice, "reason": choice.reason,
+                            "asked": choice.asked})
+        chosen = [answer["choice"] for answer in answers]
+        rows.append({"situation": what, "expected": expected, "choices": chosen,
+                     "answers": answers, "stable": len(set(chosen)) == 1,
+                     "as_expected": None if expected == "either"
+                     else all(choice == expected for choice in chosen)})
+    scored = [row for row in rows if row["as_expected"] is not None]
+    return {"run_ref": run_ref, "repeats": repeats, "cases": rows,
+            "providers": [f"{p.name}/{p.model}" for p in providers],
+            "summary": {"scored": len(scored),
+                        "as_expected_every_time": sum(1 for r in scored if r["as_expected"]),
+                        "changed_between_repeats": [r["situation"] for r in rows
+                                                    if not r["stable"]],
+                        "not_as_expected": [r["situation"] for r in scored
+                                            if not r["as_expected"]]}}

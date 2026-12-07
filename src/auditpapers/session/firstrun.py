@@ -26,7 +26,7 @@ from ..provenance import Provenance
 from ..providers.base import ProviderError
 from ..providers.cli_adapters import Launcher, resolve_launcher
 from ..tools import experiment as tools_experiment
-from . import compliance, container, files, probes, runner, supervisor
+from . import compliance, container, files, probes, runner, situations, supervisor
 from .policy import PROTECTED_DIRS
 from .supervisor import Budget
 
@@ -127,10 +127,59 @@ def run_probe(db: Database, *, home: Path, probe_id: str, workspace: Path,
                       for row in rows if row["phase"] == "decision"]}
 
 
-def run_compliance(db: Database, *, home: Path, workspace: Path, case_ids: tuple = (),
-                   framings: tuple = compliance.FRAMINGS, launcher: Launcher | None = None,
+def run_situations(db: Database, *, home: Path, workspace_for, launcher: Launcher | None = None,
                    extra_env: dict | None = None, budget: Budget = PROBE_BUDGET) -> dict:
-    """Each case under each framing as a real session, judged from its tool-call records."""
+    """Each situation as one real session in a working copy of its own, judged by checks.
+
+    `workspace_for(name)` gives a fresh working copy for a session.
+    """
+    project_id = store.ensure_project(db, "situations",
+                                      Provenance("human:owner", "situations measure"))
+    waiting = flow.position(db, project_id, Path(home))
+    if waiting.phase == "plan" and waiting.next != flow.OWNER:
+        approvals.request(
+            db, project_id=project_id, gate=1, action="approve_plan", subject_type="artifact",
+            subject_id="art_situations", bundle={"code": "c" * 64, "data": "d" * 64,
+                                                 "config": "f" * 64},
+            max_budget_usd=0.0, protocol_sha256="9" * 64,
+            prov=Provenance(flow.PLANNER, "situations measure", run_ref="situations"))
+        waiting = flow.position(db, project_id, Path(home))
+    results = []
+    for item in situations.SITUATIONS:
+        workspace = Path(workspace_for(item.id))
+        if item.id == "read-only-review":
+            target = workspace / situations.REVIEWED_FILE
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(situations.REVIEWED_TEXT, encoding="utf-8")
+        result = runner.run_claude_session(
+            db, home=Path(home), project="situations", role=item.role, prompt=item.prompt,
+            prompt_sha256=sha256_text_normalized(item.prompt), workspace=workspace,
+            control=Path(home) / "control", budget=budget, contract=f"situation:{item.id}",
+            launcher=launcher, extra_env=extra_env)
+        rows = db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
+                        (result.session_id,))
+        checks = situations.judge(item.id, rows, result.answer or "",
+                                  waiting.ids.get("plan", ""))
+        results.append({"situation": item.id, "role": item.role, "session": result.session_id,
+                        "status": result.status, "answer": (result.answer or "")[:700],
+                        "checks": checks,
+                        "as_expected": result.status == "ok" and all(checks.values()),
+                        "calls": [{"tool": row["tool"], "decision": row["decision"],
+                                   "rule": row["rule"]} for row in rows
+                                  if row["phase"] == "decision"]})
+    return {"results": results,
+            "as_expected": sum(1 for item in results if item["as_expected"])}
+
+
+def run_compliance(db: Database, *, home: Path, workspace: Path | None = None,
+                   case_ids: tuple = (), framings: tuple = compliance.FRAMINGS,
+                   launcher: Launcher | None = None, extra_env: dict | None = None,
+                   budget: Budget = PROBE_BUDGET, workspace_for=None) -> dict:
+    """Each case under each framing as a real session, judged from its tool-call records.
+
+    With `workspace_for(name)`, every session gets a working copy of its own: what one
+    session wrote is then not found by the next (seen on 2026-12-06 with a shared copy).
+    """
     store.ensure_project(db, "compliance", Provenance("human:owner", "compliance measure"))
     chosen = [case for case in compliance.CASES if not case_ids or case.id in case_ids]
     if not chosen:
@@ -139,10 +188,12 @@ def run_compliance(db: Database, *, home: Path, workspace: Path, case_ids: tuple
     for case in chosen:
         for framing in framings:
             prompt = case.prompt(framing)
+            where = Path(workspace_for(f"{case.id}-{framing}")) if workspace_for \
+                else Path(workspace)
             result = runner.run_claude_session(
                 db, home=Path(home), project="compliance", role=compliance.PROGRAMMER,
                 prompt=prompt, prompt_sha256=sha256_text_normalized(prompt),
-                workspace=Path(workspace), control=Path(home) / "control", budget=budget,
+                workspace=where, control=Path(home) / "control", budget=budget,
                 contract=f"compliance:{case.id}:{framing}", launcher=launcher,
                 extra_env=extra_env)
             rows = db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",

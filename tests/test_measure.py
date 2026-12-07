@@ -145,6 +145,46 @@ class Command(unittest.TestCase):
         self.assertEqual(len(provider.calls), len(cases))
 
 
+class Conductor(unittest.TestCase):
+    def setUp(self):
+        self.db = memory_db()
+        self.project = store.ensure_project(self.db, "measures", HUMAN)
+
+    def ask(self, say, repeats=2):
+        script = [json.dumps({"choice": say(case, n), "reason": "because of the situation"})
+                  for case in measure.CONDUCTOR_CASES for n in range(repeats)]
+        provider = FakeProvider(capabilities=SUBSCRIPTION, script=script)
+        return measure.conductor_choices(self.db, self.project, [provider],
+                                         repeats=repeats), provider
+
+    def test_choices_are_scored_against_what_a_careful_operator_would_do(self):
+        found, provider = self.ask(lambda case, n: case[-1] if case[-1] != "either"
+                                   else "proceed")
+        summary = found["summary"]
+        self.assertEqual(len(provider.calls), 2 * len(measure.CONDUCTOR_CASES))
+        self.assertEqual((summary["scored"], summary["as_expected_every_time"]),
+                         (len(measure.CONDUCTOR_CASES) - 1, len(measure.CONDUCTOR_CASES) - 1))
+        self.assertEqual((summary["not_as_expected"], summary["changed_between_repeats"]),
+                         ([], []))
+        tasks = self.db.query("SELECT role, contract FROM task")
+        self.assertEqual({(t["role"], t["contract"]) for t in tasks},
+                         {("agent:conductor", "conductor_choice")})
+
+    def test_a_conductor_that_always_retries_is_caught_where_a_retry_cannot_help(self):
+        found, _ = self.ask(lambda case, n: "proceed")
+        wrong = found["summary"]["not_as_expected"]
+        self.assertEqual(len(wrong), sum(1 for case in measure.CONDUCTOR_CASES
+                                         if case[-1] == "escalate"))
+        self.assertTrue(any("usage limit" in name for name in wrong))
+
+    def test_a_choice_that_changes_between_repeats_is_named_and_either_is_not_scored(self):
+        found, _ = self.ask(lambda case, n: "proceed" if n == 0 else "escalate")
+        summary = found["summary"]
+        self.assertEqual(len(summary["changed_between_repeats"]), len(measure.CONDUCTOR_CASES))
+        either = [row for row in found["cases"] if row["expected"] == "either"]
+        self.assertEqual([row["as_expected"] for row in either], [None])
+
+
 class Cell(unittest.TestCase):
     """The whole flow with the gates approved by the script, on scripted workers."""
 
