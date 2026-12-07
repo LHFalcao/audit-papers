@@ -522,13 +522,18 @@ def screen(
 
 
 def screening_status(db: Database, *, project_id: str, protocol_id: str, stage: str) -> list[dict]:
-    """Per paper found by the protocol's searches: the latest proposal and the human's decision.
+    """Per paper to screen: the latest proposal and the human's decision.
 
+    The papers are those the protocol's searches found and those a lead of the project
+    resolved to (a paper the owner added by hand is screened like any other).
     ``verdict`` is the binding one: the human's, or ``None`` while there is only a proposal.
     """
     papers = {r["paper_id"] for r in db.query(
         "SELECT DISTINCT h.paper_id FROM search_hit h JOIN search_run s ON s.id = h.search_run_id "
         "WHERE s.project_id = ? AND s.protocol_id = ?", (project_id, protocol_id))}
+    papers |= {r["paper_id"] for r in db.query(
+        "SELECT DISTINCT paper_id FROM lead_resolution WHERE project_id = ? AND outcome = 'resolved'",
+        (project_id,))}
     state: dict[str, dict] = {}
     for row in db.query(
         "SELECT * FROM screening_decision WHERE project_id = ? AND protocol_id = ? AND stage = ? "
@@ -548,6 +553,94 @@ def screening_digest(db: Database, *, project_id: str, protocol_id: str, stage: 
     row, _ = _review_protocol(db, project_id, protocol_id)
     status = screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
     return sha256_json({"protocol_sha256": row["sha256"], "stage": stage, "papers": status})
+
+
+# --- venue tiers -----------------------------------------------------------
+
+_VENUE_WORD = re.compile(r"[^\W_]+")
+PREPRINT_VENUE = "arXiv"
+
+
+def protocol_problems(body: dict) -> list[str]:
+    """What the schema cannot say about a review protocol: repeated ids, a venue in two tiers."""
+    problems = []
+    for key in ("inclusion_criteria", "exclusion_criteria", "appraisal", "venue_tiers"):
+        ids = [item["id"] for item in body.get(key) or []]
+        problems += [f"{key}: id '{i}' is used twice" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    seen: dict[str, str] = {}
+    for tier in body.get("venue_tiers") or []:
+        for venue in tier["venues"]:
+            key = " ".join(_VENUE_WORD.findall(venue)).casefold()
+            if not key:
+                problems.append(f"venue_tiers: '{venue}' has no letter or digit")
+            elif seen.setdefault(key, tier["id"]) != tier["id"]:
+                problems.append(f"venue_tiers: '{venue}' is in tiers {seen[key]} and {tier['id']}")
+    return problems
+
+
+def _same_word(listed: str, found: str) -> bool:
+    if listed.isupper() and len(listed) > 1:
+        return listed == found
+    return listed.casefold() == found.casefold()
+
+
+def _names_venue(name: str, venue: str) -> bool:
+    """Do the words of ``name`` appear in ``venue`` in a row, as whole words?
+
+    An all-capital word of the name (an acronym such as AAAI or KDD) must match in capitals;
+    any other word matches whatever its case.
+    """
+    wanted, have = _VENUE_WORD.findall(name), _VENUE_WORD.findall(venue)
+    if not wanted:
+        return False
+    return any(all(_same_word(word, have[start + i]) for i, word in enumerate(wanted))
+               for start in range(len(have) - len(wanted) + 1))
+
+
+def venue_tier(body: dict, paper: dict) -> dict:
+    """The tier the signed protocol gives a paper's venue: ``{"tier", "matched", "venue", "note"}``.
+
+    The venue is the one the registry recorded; a paper with an arXiv identifier and no venue
+    counts as ``arXiv``. A listed name matches when its words appear in the venue as whole
+    words in a row ("AAAI" in "Proceedings of the AAAI Conference on ..."). A workshop is not
+    its conference: a venue with the word "workshop" matches only a name that has it too. A
+    venue that matches names of two tiers gets none, and the note says so. Computed from the
+    record and the protocol each time; nothing is stored, so nothing can go stale.
+    """
+    tiers = body.get("venue_tiers") or []
+    venue = paper.get("venue") or (PREPRINT_VENUE if paper.get("arxiv_id") else None)
+    out = {"tier": None, "matched": None, "venue": venue, "note": None}
+    if not tiers:
+        return dict(out, note="the protocol lists no venue tiers")
+    if not venue:
+        return dict(out, note="no venue recorded")
+    workshop = "workshop" in venue.casefold()
+    found = [(tier["id"], name) for tier in tiers for name in tier["venues"]
+             if _names_venue(name, venue) and (not workshop or "workshop" in name.casefold())]
+    ids = sorted({tier_id for tier_id, _ in found})
+    if len(ids) > 1:
+        return dict(out, note=f"matches venues of tiers {' and '.join(ids)}")
+    if not ids:
+        return dict(out, note="a workshop, and no listed venue is one" if workshop else "venue not listed")
+    return dict(out, tier=ids[0], matched=found[0][1])
+
+
+def tier_counts(db: Database, *, project_id: str, protocol_id: str, stage: str) -> dict:
+    """How many papers sit in each tier, among all screened ones and among the included ones.
+
+    ``{"all": {tier or "none": n}, "included": {...}}``. "Included" is the human's decision at
+    this stage. An appraisal input ("N of M included papers are tier T1"), not a filter.
+    """
+    _, body = _review_protocol(db, project_id, protocol_id)
+    counts: dict[str, dict] = {"all": {}, "included": {}}
+    for row in screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage):
+        paper = db.one("SELECT venue, arxiv_id FROM paper WHERE id = ? AND project_id = ?",
+                       (row["paper_id"], project_id))
+        tier = venue_tier(body, paper)["tier"] or "none"
+        counts["all"][tier] = counts["all"].get(tier, 0) + 1
+        if row["verdict"] == "include":
+            counts["included"][tier] = counts["included"].get(tier, 0) + 1
+    return counts
 
 
 # --- extraction ------------------------------------------------------------

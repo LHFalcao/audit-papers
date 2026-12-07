@@ -13,6 +13,10 @@ question: >-
   linear baseline on public benchmarks, and how often does the baseline win?
 scope_note: >-
   Illustration only. The queries below were not tuned and the criteria were not piloted.
+# What the review claims to be: targeted (the work relevant to one question, no claim of
+# completeness), scoping (a map of a topic) or systematic (every eligible study sought:
+# more than one registry and a second screener). The report repeats this word.
+review_kind: targeted
 
 searches:
   # scope: all (title, abstract, full text, keywords), title_abstract or title_abstract_keywords.
@@ -81,6 +85,23 @@ appraisal:
     text: Are results reported over more than one seed, with dispersion?
   - id: Q3
     text: Is the data split stated precisely enough to be reproduced?
+
+# Venues in tiers, best first. A tier is a recorded property of a paper and an appraisal
+# input ("N of M included papers are T1"); it is never a reason to exclude: in machine
+# learning a result is often on arXiv a year before its conference version. A name matches
+# when its words appear in the registry's venue as whole words ("AAAI" in "Proceedings of
+# the AAAI Conference on Artificial Intelligence"); a workshop does not count as its
+# conference. This list is an illustration, not a ranking anyone endorsed: write your own.
+venue_tiers:
+  - id: T1
+    label: main machine learning and data mining conferences
+    venues: [NeurIPS, Neural Information Processing Systems, ICML, ICLR, KDD, AAAI, IJCAI]
+  - id: T2
+    label: journals
+    venues: [JMLR, TMLR, International Journal of Forecasting]
+  - id: T3
+    label: not peer reviewed
+    venues: [arXiv]
 
 limits:
   # Without an OpenAlex key a search reads one page: at most 100 works.

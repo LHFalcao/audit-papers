@@ -382,6 +382,42 @@ class CommandLine(unittest.TestCase):
         self.assertEqual([row["actor"] for row in db.query("SELECT actor FROM lead")], ["human:owner"] * 3)
         self.assertEqual({row["actor"] for row in db.query("SELECT actor FROM paper")}, {RESOLVER})
 
+    def test_a_paper_added_by_hand_is_screened_under_the_signed_protocol(self):
+        tiers = [{"id": "T1", "label": "conferences", "venues": ["AAAI"]},
+                 {"id": "T3", "label": "not peer reviewed", "venues": ["arXiv"]}]
+        review = dict(REVIEW, review_kind="targeted", venue_tiers=tiers)
+        (self.dir / "protocol.yaml").write_text(yaml.safe_dump(review), encoding="utf-8")
+        shown = self.run_cli("show")
+        self.assertIn("kind      targeted", shown.output)
+        self.assertIn("tier      T1 (conferences): AAAI", shown.output)
+        self.assertEqual(self.run_cli("add", "2205.13504").exit_code, 0)
+        unsigned = self.run_cli("papers")
+        self.assertNotEqual(unsigned.exit_code, 0)
+        self.assertIn("not signed", unsigned.output)
+        self.assertEqual(self.run_cli("sign", "--yes").exit_code, 0)
+        self.assertEqual(self.run_cli("add", "10.1609/aaai.v37i9.26317",
+                                      crossref_wire=Wire({"/works": WORK})).exit_code, 0)
+        listed = self.run_cli("papers", "--pending")
+        self.assertEqual(listed.exit_code, 0, listed.output)
+        self.assertEqual(listed.output.count("[untouched]"), 2)
+        self.assertIn("[T3]", listed.output)
+        self.assertIn("[T1]", listed.output)
+        published = next(line.split()[0] for line in listed.output.splitlines() if "[T1]" in line)
+        decided = CliRunner().invoke(main, ["literature", "decide", published, "include", "--dir", str(self.dir)],
+                                     env=self.env)
+        self.assertEqual(decided.exit_code, 0, decided.output)
+        status = self.run_cli("status")
+        self.assertIn("venue tiers, all: T1 1, T3 1", status.output)
+        self.assertIn("venue tiers, included: T1 1", status.output)
+
+    def test_a_protocol_with_a_venue_in_two_tiers_is_not_signed(self):
+        tiers = [{"id": "T1", "label": "a", "venues": ["AAAI"]}, {"id": "T2", "label": "b", "venues": ["aaai"]}]
+        (self.dir / "protocol.yaml").write_text(yaml.safe_dump(dict(REVIEW, venue_tiers=tiers)), encoding="utf-8")
+        self.assertIn("PROBLEM", self.run_cli("show").output)
+        refused = self.run_cli("sign", "--yes")
+        self.assertNotEqual(refused.exit_code, 0)
+        self.assertIn("is in tiers T1 and T2", refused.output)
+
     def test_resolve_asks_again_about_what_could_not_be_asked(self):
         down = Wire({"api/query": RegistryError("arXiv could not be reached")})
         self.assertIn("registry-error", self.run_cli("add", "2205.13504", arxiv_wire=down).output)

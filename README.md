@@ -350,6 +350,11 @@ memory**. What is in place:
 - A review protocol (question, queries, publication window, criteria, extraction fields)
   is signed before the first search. A search is recorded only if the signed protocol
   lists it, and the raw response is kept under its hash.
+- The protocol states what kind of review it is (targeted, scoping or systematic), so a
+  report cannot claim more than was planned, and may group venues in tiers. A tier is a
+  recorded property of a paper and an appraisal input, never a reason to exclude; a
+  workshop does not count as its conference, and a venue that matches two tiers gets none.
+- A paper added by hand is screened like one a search found.
 - A screening decision or an extracted value written by an agent is a proposal. Only a
   human's decision binds, and an exclusion names a criterion of the protocol.
 - An extracted value and a citation carry the passage and the exact words. A paraphrase,

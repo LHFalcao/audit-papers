@@ -669,9 +669,12 @@ def _review(directory: str):
 def _review_ids(db, proto) -> tuple[str, str]:
     project_id = _project(db, proto.body["id"])
     row = db.one("SELECT id FROM protocol WHERE project_id = ? AND sha256 = ?", (project_id, proto.sha256))
-    if row is None:
-        raise click.ClickException("this version of the protocol has no recorded search yet")
-    return project_id, row["id"]
+    if row is not None:
+        return project_id, row["id"]
+    if not proto.signed:
+        raise click.ClickException("this version of the protocol is not signed and has no recorded search")
+    # A signed version with papers added by hand and no search yet: record the version itself.
+    return project_id, literature.register_protocol(db, project_id, proto, _human())
 
 
 @main.group("literature")
@@ -689,6 +692,7 @@ def literature_show(directory: str) -> None:
     click.echo(f"sha256    {proto.sha256}")
     click.echo(f"signed    {'yes, by ' + str(proto.signed_by) if proto.signed else 'NO (draft)'}")
     click.echo(f"question  {body['question']}")
+    click.echo(f"kind      {body.get('review_kind') or 'not stated'}")
     click.echo(f"window    {body['window']['from_year']} to {body['window']['to_year']}")
     for search in body["searches"]:
         click.echo(f"search    {search['registry']} [{search.get('scope', 'all')}] {search['query']}"
@@ -697,6 +701,10 @@ def literature_show(directory: str) -> None:
         for criterion in body[kind]:
             click.echo(f"{kind[:9]} {criterion['id']}: {criterion['text']}")
     click.echo(f"fields    {', '.join(f['name'] for f in body['extraction_fields'])}")
+    for tier in body.get("venue_tiers") or []:
+        click.echo(f"tier      {tier['id']} ({tier['label']}): {', '.join(tier['venues'])}")
+    for problem in literature.protocol_problems(body):
+        click.echo(f"PROBLEM   {problem}")
     click.echo(f"limit     {body['limits']['max_records_per_search']} records per search")
 
 
@@ -706,6 +714,9 @@ def literature_show(directory: str) -> None:
 def literature_sign(directory: str, yes: bool) -> None:
     """Freeze the review protocol. After this, a new query or criterion is a new version."""
     proto = _review(directory)
+    problems = literature.protocol_problems(proto.body)
+    if problems:
+        raise click.ClickException("the protocol cannot be signed: " + "; ".join(problems))
     if not yes:
         click.confirm(
             f"Sign review protocol {proto.body['id']} ({proto.sha256[:16]}...)? After signing, any edit "
@@ -852,6 +863,11 @@ def literature_status(directory: str) -> None:
         click.echo(f"{stage:15s} papers {len(rows)}: decided include {counts['include']}, exclude "
                    f"{counts['exclude']}, unsure {counts['unsure']}; proposed only {proposed}; "
                    f"untouched {len(rows) - len(decided) - proposed}")
+        if proto.body.get("venue_tiers"):
+            tiers = literature.tier_counts(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
+            for group in ("all", "included"):
+                listed = ", ".join(f"{tier} {n}" for tier, n in sorted(tiers[group].items())) or "none yet"
+                click.echo(f"{'':15s} venue tiers, {group}: {listed}")
 
 
 @literature_group.command("papers")
@@ -866,9 +882,11 @@ def literature_papers(directory: str, stage: str, pending: bool) -> None:
     for row in literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage):
         if pending and row["verdict"]:
             continue
-        paper = db.one("SELECT title, year FROM paper WHERE id = ?", (row["paper_id"],))
+        paper = db.one("SELECT title, year, venue, arxiv_id FROM paper WHERE id = ?", (row["paper_id"],))
         state = row["verdict"] or (f"proposed {row['proposed']}" if row["proposed"] else "untouched")
-        click.echo(f"{row['paper_id']}  {paper['year'] or '----'}  [{state}]  {paper['title'][:90]}")
+        tier = literature.venue_tier(proto.body, paper)["tier"] if proto.body.get("venue_tiers") else None
+        click.echo(f"{row['paper_id']}  {paper['year'] or '----'}  [{state}]  "
+                   f"{'[' + tier + ']  ' if tier else ''}{paper['title'][:90]}")
 
 
 @literature_group.command("decide")

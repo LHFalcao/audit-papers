@@ -592,5 +592,65 @@ class ExperimentSide(World):
         self.assertEqual(lit.trace(self.db, claim, project_id=self.a), [])
 
 
+TIERS = [
+    {"id": "T1", "label": "main conferences", "venues": ["NeurIPS", "ICLR", "AAAI", "KDD"]},
+    {"id": "T2", "label": "journals", "venues": ["International Journal of Forecasting", "TMLR"]},
+    {"id": "T3", "label": "not peer reviewed", "venues": ["arXiv"]},
+]
+
+
+class VenueTiers(unittest.TestCase):
+    def tier(self, venue, arxiv_id=None, tiers=TIERS):
+        return lit.venue_tier({"venue_tiers": tiers}, {"venue": venue, "arxiv_id": arxiv_id})
+
+    def test_a_listed_name_matches_as_whole_words(self):
+        cases = {
+            "Proceedings of the AAAI Conference on Artificial Intelligence": "T1",
+            "ICLR 2024": "T1",
+            "international journal of forecasting": "T2",
+            "arXiv (Cornell University)": "T3",
+            "Journal of Forecasting": None,
+            "KDDI Research Reports": None,
+            "Proceedings of the aaai fan club": None,
+            "Pattern Recognition": None,
+        }
+        for venue, expected in cases.items():
+            self.assertEqual(self.tier(venue)["tier"], expected, venue)
+        self.assertEqual(self.tier("ICLR 2024")["matched"], "ICLR")
+
+    def test_a_preprint_without_a_venue_counts_as_arxiv_and_nothing_else_is_guessed(self):
+        self.assertEqual(self.tier(None, arxiv_id="2205.13504v3")["tier"], "T3")
+        self.assertEqual(self.tier(None)["note"], "no venue recorded")
+        self.assertEqual(self.tier("AAAI", tiers=[])["note"], "the protocol lists no venue tiers")
+
+    def test_a_workshop_is_not_its_conference(self):
+        venue = "NeurIPS 2023 Workshop on Time Series in the Age of Large Models"
+        self.assertEqual((self.tier(venue)["tier"], self.tier(venue)["note"]),
+                         (None, "a workshop, and no listed venue is one"))
+        with_workshops = [*TIERS, {"id": "T4", "label": "workshops", "venues": ["NeurIPS Workshop"]}]
+        self.assertIsNone(self.tier(venue, tiers=with_workshops)["tier"])  # words not in a row
+        named = [*TIERS, {"id": "T4", "label": "workshops", "venues": ["Workshop on Time Series"]}]
+        self.assertEqual(self.tier(venue, tiers=named)["tier"], "T4")
+
+    def test_a_venue_of_two_tiers_gets_none(self):
+        out = self.tier("ICLR 2024, extended in TMLR")
+        self.assertEqual((out["tier"], out["note"]), (None, "matches venues of tiers T1 and T2"))
+
+    def test_the_schema_takes_the_new_fields_and_the_old_protocol(self):
+        self.assertEqual(errors_for("review_protocol", REVIEW), [])
+        full = dict(REVIEW, review_kind="targeted", venue_tiers=TIERS)
+        self.assertEqual(errors_for("review_protocol", full), [])
+        self.assertTrue(errors_for("review_protocol", dict(full, review_kind="complete")))
+        self.assertTrue(errors_for("review_protocol", dict(full, venue_tiers=[{"id": "T1", "venues": ["X"]}])))
+
+    def test_what_the_schema_cannot_say_is_reported(self):
+        self.assertEqual(lit.protocol_problems(dict(REVIEW, venue_tiers=TIERS)), [])
+        twice = [*TIERS, {"id": "T3", "label": "again", "venues": ["aaai"]}]
+        self.assertEqual(lit.protocol_problems(dict(REVIEW, venue_tiers=twice)),
+                         ["venue_tiers: id 'T3' is used twice", "venue_tiers: 'aaai' is in tiers T1 and T3"])
+        repeated = dict(REVIEW, exclusion_criteria=[{"id": "E1", "text": "a"}, {"id": "E1", "text": "b"}])
+        self.assertEqual(lit.protocol_problems(repeated), ["exclusion_criteria: id 'E1' is used twice"])
+
+
 if __name__ == "__main__":
     unittest.main()

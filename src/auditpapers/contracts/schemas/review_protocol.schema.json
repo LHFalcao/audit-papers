@@ -41,6 +41,14 @@
     "scope_note": {
       "type": "string"
     },
+    "review_kind": {
+      "enum": [
+        "targeted",
+        "scoping",
+        "systematic"
+      ],
+      "description": "What the review claims to be. targeted: finds the work relevant to one question, with no claim of completeness. scoping: maps what exists on a topic. systematic: claims every eligible study was sought, which needs more than one registry and a second screener. A report repeats this word and may not claim more."
+    },
     "searches": {
       "type": "array",
       "minItems": 1,
@@ -238,6 +246,39 @@
           "text": {
             "type": "string",
             "minLength": 1
+          }
+        }
+      }
+    },
+    "venue_tiers": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Venues grouped in tiers, best first. A recorded property of each paper and an input to appraisal; never a reason to exclude.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label",
+          "venues"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9]{0,7}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "venues": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 2
+            }
           }
         }
       }
