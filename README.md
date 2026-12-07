@@ -372,6 +372,13 @@ memory**. What is in place:
   screeners of different families read the same papers apart. An exclusion that names no
   criterion of the protocol, or a record that carries instruction-like text, is recorded
   as "unsure" whatever the model said.
+- An extractor is a model asked about one paper, in a call with no tools, given the
+  protocol's fields and the paper's numbered passages. For each field it answers "not
+  reported" or a value with the passage and the words it copied. Code checks every
+  answer: the quote must be in that passage character for character, a number or a list
+  item must be written in the quote. An answer that fails is not recorded; the extractor
+  is asked once more, told only which check failed, and what fails again is listed as
+  unresolved for the owner.
 - A screening decision or an extracted value written by an agent is a proposal. Only a
   human's decision binds, and an exclusion names a criterion of the protocol.
 - An extracted value and a citation carry the passage and the exact words. A paraphrase,
@@ -399,14 +406,16 @@ auditpapers literature screen --dir <your review>                   # one model'
 auditpapers literature screen --dir <your review> --provider codex  # a second family, apart from the first
 auditpapers literature papers --dir <your review> --pending         # with both proposals and where they differ
 auditpapers literature decide <paper id> exclude --dir <your review> --criterion E2
+auditpapers literature extract --dir <your review>                  # what each included paper reports, with the words
+auditpapers literature fields <paper id> --dir <your review>        # the answers for one paper
 auditpapers literature status --dir <your review>
 auditpapers literature trace  <claim id> --project <review id>
 ```
 
 Searching, adding a paper by hand, fetching its PDF and reading it into passages are the
 steps that run today, and a model can propose a screening verdict from title and
-abstract. Full-text screening and extraction by an agent, synthesis and the report are
-not built.
+abstract and extract the protocol's fields from a paper that was read. Full-text
+screening, synthesis and the report are not built.
 
 ## Other commands
 

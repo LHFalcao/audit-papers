@@ -153,6 +153,7 @@ def run_structured(ctx: RunContext, providers: list[StructuredProvider],
         ctx, providers, prompt, contract.output, prompt_sha256=contract.sha256, fresh=fresh,
         cycle=cycle, attempt_no=attempt_no,
         max_attempts=contract.budget.get("max_attempts", 2),
+        timeout_s=contract.budget.get("wall_s", 120),
         # The prompt has a random boundary around untrusted text: the inputs are the key.
         input_sha256=sha256_json(inputs))
     return generation, hits

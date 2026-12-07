@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "extraction_proposal",
+  "description": "What an extractor answers about one paper: one proposal per field, each with the passage and the exact words.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["fields"],
+  "properties": {
+    "fields": {
+      "type": "array",
+      "maxItems": 60,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "reported", "value", "passage", "quote"],
+        "properties": {
+          "field": {"type": "string", "minLength": 1, "maxLength": 63},
+          "reported": {"type": "boolean"},
+          "value": {"type": ["string", "number", "boolean", "array", "null"], "items": {"type": "string"}},
+          "passage": {"type": ["integer", "null"], "minimum": 0},
+          "quote": {"type": ["string", "null"], "maxLength": 2000}
+        }
+      }
+    }
+  }
+}

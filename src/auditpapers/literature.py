@@ -245,11 +245,24 @@ def quote_context(quote: str, passage_text: str) -> dict:
     }
 
 
+_NUMBER_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                 "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+                 "nineteen", "twenty")
+
+
 def _number_in(value: float, quote: str) -> bool:
-    """Is the number written in the quote, as a number and not as part of another one?"""
+    """Is the number written in the quote, as a number and not as part of another one?
+
+    A whole number up to twenty also counts when it is written as its English word ("five
+    runs" for 5): papers write small counts that way. Seen on 2026-12-07: without this, a
+    count stated in words was refused and the extractor then answered "not reported".
+    """
     literal = repr(value)
     plain = re.sub(r"(?<=\d),(?=\d{3})", "", quote)
     if isinstance(value, int):
+        if 0 <= value < len(_NUMBER_WORDS) and re.search(
+                r"(?<![^\W\d_])" + _NUMBER_WORDS[value] + r"(?![^\W\d_])", quote, re.IGNORECASE):
+            return True
         pattern = r"(?<![\d.])" + re.escape(literal) + r"(?!\d)(?!\.\d)"
     else:
         if "e" in literal or "n" in literal:  # exponent form, nan, inf: not comparable as written

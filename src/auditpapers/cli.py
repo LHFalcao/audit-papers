@@ -19,6 +19,7 @@ from . import (
     conclusions,
     documents,
     extraction,
+    extractor,
     flow,
     invalidation,
     leads,
@@ -969,6 +970,57 @@ def literature_screen(directory: str, provider: str, limit: int | None) -> None:
     if found:
         click.echo(f"{screening.family(screening.label(adapter))}: include {counts['include']}, exclude {counts['exclude']}, "
                    f"unsure {counts['unsure']}, failed {sum(1 for row in found if row['verdict'] is None)}")
+
+
+@literature_group.command("extract")
+@click.option("--dir", "directory", required=True)
+@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True)
+@click.option("--limit", type=click.IntRange(1), default=None, help="at most this many papers now")
+def literature_extract(directory: str, provider: str, limit: int | None) -> None:
+    """Ask a model what each included paper reports for the protocol's fields.
+
+    One call per paper (two when an answer fails a check), with no tools, on the
+    subscription login. The papers are those you included by title and abstract whose PDF
+    was read. Every quote is checked against the passage; what fails is not recorded.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    found = extractor.extract_waiting(db, project_id, protocol_id, providers=[adapter],
+                                      run_ref=new_id("lit"), home=_home(), limit=limit)
+    if not found:
+        click.echo(f"no included paper with a text is waiting for {extractor.family(extractor.label(adapter))}")
+    for row in found:
+        if "error" in row:
+            click.echo(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['paper_id']}  {row['error']}")
+            continue
+        click.echo(f"extracted {row['paper_id']}  {row['reported']} reported, {row['not_reported']} not "
+                   f"reported, {len(row['unresolved'])} unresolved of {row['fields']} fields; "
+                   f"{row['rounds']} call(s), {len(row['defects'])} answer(s) refused by the checks")
+        for name in row["unresolved"]:
+            why = next((d["why"] for d in reversed(row["defects"]) if d["field"] == name), "no usable answer")
+            click.echo(f"          unresolved {name}: {why}")
+
+
+@literature_group.command("fields")
+@click.argument("paper_id")
+@click.option("--dir", "directory", required=True)
+def literature_fields(paper_id: str, directory: str) -> None:
+    """What was recorded for one paper, field by field, with the words and the page."""
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    rows = extractor.answers(db, project_id, protocol_id, paper_id)
+    if not rows:
+        click.echo("nothing recorded for this paper")
+    for row in rows:
+        who = row["source"].split(":", 1)[1].split("@", 1)[0] if row["actor"].startswith("agent:") else row["actor"]
+        if not row["reported"]:
+            click.echo(f"{row['field']}: not reported  [{who}]")
+            continue
+        click.echo(f"{row['field']}: {row['value_json']}  [{who}]")
+        click.echo(f"    page {row['page'] or '?'}, passage {row['passage']}: \"{row['quote'][:300]}\"")
 
 
 @literature_group.command("status")
