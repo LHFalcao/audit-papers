@@ -36,6 +36,8 @@ PAUSE_S = 3.0
 USER_AGENT = "auditpapers/0.0.1"
 
 Download = Callable[[str, Path], None]
+Versions = Callable[[str], int | None]
+"""Asks the archive which version of an identifier is current. ``None``: it has none."""
 
 
 class NotOpen(LiteratureError):
@@ -65,14 +67,21 @@ def _http_download(url: str, target: Path, timeout: int = 120) -> None:
             out.write(chunk)
 
 
-def open_pdf(paper: dict) -> tuple[str, str]:
-    """``(address, version)`` of the open PDF of a paper, from its registry record."""
+def open_pdf(paper: dict, versions: Versions | None = None) -> tuple[str, str]:
+    """``(address, version)`` of the open PDF of a paper, from its registry record.
+
+    A record that names an arXiv identifier without a version (a registry other than arXiv
+    usually does) is completed by asking arXiv which version is current: the file fetched
+    is then that version, by number, and no "latest" is ever stored.
+    """
     if not paper.get("arxiv_id"):
         raise NotOpen("no open archive holds this paper under an identifier the record has: "
                       "download the PDF by hand and register it with `literature add-pdf`")
     base, version = normalize_arxiv_id(paper["arxiv_id"])
+    if version is None and versions is not None:
+        version = versions(base)
     if version is None:
-        raise NotOpen("the record names no arXiv version; add the paper again with one, as in 2205.13504v3")
+        raise NotOpen("the record names no arXiv version and the archive was not asked, or knows none")
     return f"https://arxiv.org/pdf/{base}v{version}", f"arxiv:{base}v{version}"
 
 
@@ -120,7 +129,7 @@ def _intact(home: str | Path, kept: dict) -> dict:
 
 def fetch_pdf(
     db: Database, project_id: str, paper_id: str, *, home: str | Path, prov: Provenance,
-    download: Download | None = None,
+    download: Download | None = None, versions: Versions | None = None,
 ) -> dict:
     """Fetch the open PDF of a paper once and tie it to the paper. Returns where it is."""
     if prov.kind == "agent":
@@ -128,10 +137,12 @@ def fetch_pdf(
     paper = db.one("SELECT * FROM paper WHERE id = ? AND project_id = ?", (paper_id, project_id))
     if not paper:
         raise LiteratureError(f"no paper {paper_id} in this project")
-    url, version = open_pdf(paper)
+    base = normalize_arxiv_id(paper["arxiv_id"])[0] if paper.get("arxiv_id") else None
     for kept in stored(db, project_id, paper_id):
-        if kept["version"] == version:
-            return _intact(home, kept)
+        if base and kept["version"].startswith(f"arxiv:{base}v") and normalize_arxiv_id(paper["arxiv_id"])[1] in (
+                None, int(kept["version"].rsplit("v", 1)[1])):
+            return _intact(home, kept)             # already fetched: the archive is not asked again
+    url, version = open_pdf(paper, versions)
     with tempfile.TemporaryDirectory() as tmp:
         staged = Path(tmp) / "download.pdf"
         (download or _http_download)(url, staged)
@@ -164,10 +175,14 @@ def waiting(db: Database, project_id: str) -> list[str]:
     out = []
     for paper in db.query("SELECT id, arxiv_id FROM paper WHERE project_id = ? ORDER BY created_at, id",
                           (project_id,)):
+        if not paper["arxiv_id"]:
+            continue
         try:
-            _, version = open_pdf(paper)
+            base, version = normalize_arxiv_id(paper["arxiv_id"])
         except LiteratureError:
             continue
-        if all(kept["version"] != version for kept in stored(db, project_id, paper["id"])):
+        have = [kept["version"] for kept in stored(db, project_id, paper["id"])
+                if kept["version"].startswith(f"arxiv:{base}v")]
+        if not have or (version is not None and f"arxiv:{base}v{version}" not in have):
             out.append(paper["id"])
     return out

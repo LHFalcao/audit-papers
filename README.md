@@ -423,6 +423,7 @@ auditpapers literature resolve --dir <your review>     # ask again about leads n
 auditpapers literature screen --dir <your review>                   # one model's proposals, title and abstract
 auditpapers literature screen --dir <your review> --provider codex  # a second family, apart from the first
 auditpapers literature next --dir <your review>                     # the next paper for you, no proposal shown; starts the clock
+auditpapers literature triage --dir <your review>                   # screen paper after paper at the keyboard: i, e, u or q
 auditpapers literature next --dir <your review> --citations         # the next citation for you to judge
 auditpapers literature minutes --dir <your review>                  # your timed decisions and what they cost
 auditpapers literature papers --dir <your review> --pending         # with both proposals and where they differ
@@ -436,6 +437,29 @@ auditpapers literature judge <citation id> supports --dir <your review>  # your 
 auditpapers literature status --dir <your review>
 auditpapers literature trace  <claim id> --project <review id>
 ```
+
+### The literature flow, end to end: first run
+
+On 2026-12-07 the whole flow ran once, unattended, in a scratch home, on a copy of a signed
+targeted-review protocol: two OpenAlex searches (100 papers), 8 papers added by hand, 108
+screened by two model families, 38 PDFs fetched from arXiv and read in the container
+(11,936 passages), 12 papers extracted, 30 statements written and their 31 citations given
+a second reading by both families. It took 59 minutes. **A script stood in for the owner**
+(`measure review-standin`, refused outside a scratch home, every row labelled): the run
+shows that the flow works and how the models agree with each other, and nothing about
+accuracy against a person. The numbers are in `benchmarks/literature_v0/baseline.json`.
+
+| Step | Observed |
+|---|---|
+| Screening, 108 papers | Claude Code: 73 include, 9 exclude, 26 unsure. Codex: 72, 6, 30. They differ on 4 papers, never include against exclude. No proposal changed by code |
+| Extraction, 12 papers x 9 fields | 87 reported, 21 not reported, none unresolved, no answer refused by the checks |
+| Synthesis | 30 statements recorded; 1 refused for a number in no quote, rewritten and passed |
+| Second reading, 31 citations | Claude Code agrees with the relation claimed on 25, Codex on 21. Among the disagreements: a statement that names a model where the passage says "our model", one that drops a qualifier, one whose passage is a bare table row |
+| Instruction-like text | 1 hit in 11,936 passages, a false alarm ("designed to act as a proxy"); the pattern was narrowed |
+
+Found by the run and fixed after it, so not yet seen working on real papers: a statement
+whose passages were all labelled "contradicts" (now refused), and the false alarm above.
+Codex reads about three times the input of Claude Code for the same call.
 
 Searching, adding a paper by hand, fetching its PDF and reading it into passages are the
 steps that run today, and a model can propose a screening verdict from title and

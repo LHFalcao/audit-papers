@@ -145,6 +145,9 @@ def check_statement(statement: dict, shown: dict) -> str | None:
                     f"paper; write two statements")
         quoted_keys.add(passage["key"])
         quotes.append(quote)
+    if not any(item["relation"] == "supports" for item in statement["evidence"]):
+        return ("no passage is cited in support: 'contradicts' is for a passage that says the opposite "
+                "of the statement; a statement that two papers differ is supported by each paper's passage")
     named = {key for key in keys if re.search(r"(?<![\w])" + re.escape(key) + r"(?![\w])", text)}
     if not named:
         return "the statement names no paper of the evidence by its key"

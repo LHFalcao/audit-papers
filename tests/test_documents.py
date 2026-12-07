@@ -68,7 +68,30 @@ class Files(unittest.TestCase):
         with self.assertRaises(documents.NotOpen):
             self.fetch(unversioned, download)
         self.assertEqual(download.urls, [])
-        self.assertEqual(documents.waiting(self.db, self.a), [self.preprint])
+        self.assertEqual(documents.waiting(self.db, self.a), [self.preprint, unversioned])
+
+    def test_a_record_without_a_version_is_completed_by_asking_the_archive_once(self):
+        unversioned = literature.register_paper(
+            self.db, self.a, record(doi=None, arxiv_id="2310.06625", openalex_id=None, title="Another work"),
+            tool(name="tool:openalex"))
+        self.assertIn(unversioned, documents.waiting(self.db, self.a))
+        asked, download = [], Downloader()
+        def versions(base):
+            asked.append(base)
+            return 4
+        out = self.fetch(unversioned, download, versions=versions)
+        self.assertEqual((out["version"], download.urls, asked),
+                         ("arxiv:2310.06625v4", ["https://arxiv.org/pdf/2310.06625v4"], ["2310.06625"]))
+        again = self.fetch(unversioned, download, versions=versions)
+        self.assertEqual((again["new"], asked, len(download.urls)), (False, ["2310.06625"], 1))
+        self.assertNotIn(unversioned, documents.waiting(self.db, self.a))
+        with self.assertRaises(documents.NotOpen):
+            self.fetch(self.published, download, versions=versions)
+        unknown = literature.register_paper(
+            self.db, self.a, record(doi=None, arxiv_id="2401.00001", openalex_id=None, title="A third work"),
+            tool(name="tool:openalex"))
+        with self.assertRaises(documents.NotOpen):
+            self.fetch(unknown, download, versions=lambda base: None)
 
     def test_what_is_not_a_pdf_is_not_stored(self):
         for content in (b"<html><body>Sign in to continue</body></html>", b""):

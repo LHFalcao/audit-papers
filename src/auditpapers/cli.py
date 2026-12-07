@@ -848,6 +848,16 @@ def literature_leads(directory: str) -> None:
                        f"{row['reason'] or 'not asked yet'}")
 
 
+def _arxiv_version(base: str) -> int | None:
+    """The current version of an arXiv identifier, asked of arXiv, with its pause."""
+    time.sleep(documents.PAUSE_S)
+    try:
+        found = arxiv.Arxiv().lookup(base, retrieved_at=utcnow()).record
+    except arxiv.RegistryError:
+        return None
+    return literature.normalize_arxiv_id(found["arxiv_id"])[1] if found else None
+
+
 @literature_group.command("fetch-pdf")
 @click.argument("paper_id", required=False)
 @click.option("--dir", "directory", required=True)
@@ -871,7 +881,8 @@ def literature_fetch_pdf(paper_id: str | None, directory: str, every: bool) -> N
         if number:
             time.sleep(documents.PAUSE_S)
         try:
-            out = documents.fetch_pdf(db, project_id, wanted_id, home=_home(), prov=prov)
+            out = documents.fetch_pdf(db, project_id, wanted_id, home=_home(), prov=prov,
+                                      versions=_arxiv_version)
         except (literature.LiteratureError, OSError) as error:
             if not every:
                 raise click.ClickException(str(error)) from error
@@ -1201,6 +1212,56 @@ def literature_next(directory: str, citations: bool) -> None:
     click.echo(item["paper"])
     click.echo(f"then: auditpapers literature decide {item['paper_id']} include|exclude|unsure --dir {directory}")
     _review_clock_start(item["paper_id"])
+
+
+@literature_group.command("triage")
+@click.option("--dir", "directory", required=True)
+def literature_triage(directory: str) -> None:
+    """Screen the waiting papers one after the other, answering at the keyboard.
+
+    For each paper: the criteria once, then its record with no model's opinion, then one
+    question. i = include, e = exclude (it then asks which criterion), u = unsure,
+    q = stop for now. Each decision is timed from the moment the paper is shown, and what
+    the models had proposed is printed only after you answered.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    allowed = [item["id"] for item in proto.body["exclusion_criteria"]]
+    shown_criteria = False
+    done = 0
+    while True:
+        item = screening.next_for_owner(db, project_id, protocol_id)
+        if item is None:
+            click.echo("no paper is waiting for your decision")
+            break
+        if not shown_criteria:
+            click.echo(item["criteria"])
+            shown_criteria = True
+        click.echo("")
+        click.echo(f"--- {item['left']} waiting --- {item['paper_id']}")
+        click.echo(item["paper"])
+        began = time.time()
+        answer = click.prompt("i = include, e = exclude, u = unsure, q = stop",
+                              type=click.Choice(["i", "e", "u", "q"]), show_choices=False)
+        if answer == "q":
+            break
+        criterion = None
+        if answer == "e":
+            criterion = click.prompt(f"which criterion ({', '.join(allowed)})", type=click.Choice(allowed),
+                                     show_choices=False)
+        verdict = {"i": "include", "e": "exclude", "u": "unsure"}[answer]
+        seconds = max(0.0, time.time() - began)
+        row_id = literature.screen(db, project_id=project_id, protocol_id=protocol_id,
+                                   paper_id=item["paper_id"], stage=screening.STAGE, verdict=verdict,
+                                   prov=_human(), criterion=criterion, review_seconds=seconds)
+        done += 1
+        click.echo(f"recorded {row_id}: {verdict}{' (' + criterion + ')' if criterion else ''}  "
+                   f"({seconds / 60:.1f} min)")
+        for name, said in sorted(screening.proposals(db, project_id, protocol_id).get(item["paper_id"], {}).items()):
+            named = f" ({said['criterion']})" if said["criterion"] else ""
+            click.echo(f"    {name.split(':', 1)[1]} had proposed: {said['verdict']}{named}")
+    click.echo(f"{done} decision(s) recorded in this sitting")
 
 
 @literature_group.command("minutes")
@@ -1767,6 +1828,27 @@ def _fresh_copies(run: str):
     def make(name: str) -> Path:
         return firstrun.make_workspace(Path("."), Path.home() / "audit-sessions" / f"{run}-{name}")
     return make
+
+
+@measure_group.command("review-standin")
+@click.argument("what", type=click.Choice(["screening", "citations"]))
+@click.option("--dir", "directory", required=True)
+@click.option("--family", default="screener:claude-code/default", show_default=True,
+              help="whose screening proposals stand in for the owner's decisions")
+def measure_review_standin(what: str, directory: str, family: str) -> None:
+    """SCRATCH ONLY. Write, in the owner's place, what a model proposed, so a review runs to its end.
+
+    Refused unless the home is a folder whose name starts with 'scratch-'. Every row says
+    that a script wrote it. It tests the flow; it is not a review and measures no accuracy.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    try:
+        found = measure.review_standin(db, _home(), project_id, protocol_id, what=what, family=family)
+    except PermissionError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{what}: written by the script in the owner's place: {found['written_by_script'] or 'nothing'}")
 
 
 @measure_group.command("conductor")

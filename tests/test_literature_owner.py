@@ -10,7 +10,7 @@ from click.testing import CliRunner
 from test_literature import World
 from test_synthesis import ZENG_MSE, build, provider, statement
 
-from auditpapers import cli, screening, store, synthesis
+from auditpapers import cli, leads, measure, screening, store, synthesis
 from auditpapers import literature as lit
 from auditpapers.cli import main
 from auditpapers.db import connect
@@ -60,6 +60,65 @@ class Owner(World):
         self.assertIn("no paper is waiting", self.run_cli("next").output)
         found = screening.owner_minutes(self.file_db, self.project, self.pid)
         self.assertEqual((found["decisions"], round(found["minutes"], 1)), (1, 1.5))
+
+    def test_triage_asks_at_the_keyboard_and_records_each_answer_timed(self):
+        for paper in (self.zeng, self.nie):       # undo the fixture's decisions: latest human row binds
+            lit.screen(self.file_db, project_id=self.project, protocol_id=self.pid, paper_id=paper,
+                       stage="title_abstract", verdict="unsure", prov=HUMAN)
+        third = lit.register_paper(self.file_db, self.project, {
+            "registry": "manual", "title": "A paper not yet decided", "authors": ["Someone"], "year": 2024,
+            "abstract": None, "retrieved_at": "2026-12-07T00:00:00.000Z"}, HUMAN)
+        lead_id = leads.add(self.file_db, self.project, channel="owner", given="A paper not yet decided at all",
+                            prov=HUMAN)
+        store.insert(self.file_db, "lead_resolution", {
+            "project_id": self.project, "lead_id": lead_id, "outcome": "resolved", "paper_id": third,
+            "is_new": True, "resolver": "manual"}, Provenance("tool:resolver", "tests", run_ref="run_test"))
+        out = CliRunner().invoke(main, ["literature", "triage", "--dir", str(self.dir)], env=self.env,
+                                 input="x\ne\nE9\nE2\nq\n")
+        self.assertEqual(out.exit_code, 0, out.output)
+        self.assertEqual(out.output.count("Inclusion criteria"), 1)
+        self.assertIn("recorded", out.output)
+        self.assertIn("exclude (E2)", out.output)
+        self.assertIn("1 decision(s) recorded in this sitting", out.output)
+        row = self.file_db.one("SELECT verdict, criterion, review_seconds, actor FROM screening_decision "
+                               "ORDER BY id DESC")
+        self.assertEqual((row["verdict"], row["criterion"], row["actor"]), ("exclude", "E2", "human:owner"))
+        self.assertIsNotNone(row["review_seconds"])
+
+    def test_a_script_stands_in_for_the_owner_only_in_a_scratch_home_and_says_so(self):
+        third = lit.register_paper(self.file_db, self.project, {
+            "registry": "manual", "title": "A paper not yet decided", "authors": ["Someone"], "year": 2024,
+            "abstract": "We forecast.", "retrieved_at": "2026-12-07T00:00:00.000Z"}, HUMAN)
+        lit.screen(self.file_db, project_id=self.project, protocol_id=self.pid, paper_id=third,
+                   stage="title_abstract", verdict="exclude", criterion="E2",
+                   prov=Provenance("agent:screener", screening._source("claude-code", "default"), run_ref="r"))
+        refused = CliRunner().invoke(main, ["measure", "review-standin", "screening", "--dir", str(self.dir)],
+                                     env=self.env)
+        self.assertNotEqual(refused.exit_code, 0)
+        self.assertIn("scratch", refused.output)
+        with self.assertRaises(PermissionError):
+            measure.review_standin(self.file_db, self.home, self.project, self.pid, what="screening",
+                                   family="screener:claude-code/default")
+        scratch = self.home.parent / "scratch-review"
+        found = measure.review_standin(self.file_db, scratch, self.project, self.pid, what="screening",
+                                       family="screener:claude-code/default")
+        self.assertEqual(found["written_by_script"], {"exclude": 1})
+        row = self.file_db.one("SELECT verdict, criterion, rationale, actor, source, review_seconds "
+                               "FROM screening_decision ORDER BY id DESC")
+        self.assertEqual((row["verdict"], row["criterion"], row["actor"], row["review_seconds"]),
+                         ("exclude", "E2", "human:owner", None))
+        self.assertIn("not reviewed by a person", row["rationale"])
+        self.assertIn("script", row["source"])
+        synthesis.synthesize(self.file_db, self.project, self.pid, run_ref="run_test", providers=[provider(
+            {"statements": [statement("Zeng2023 reports an MSE of 0.375 on ETTh1.", ZENG_MSE)]})])
+        synthesis.challenge(self.file_db, self.project, self.pid, run_ref="run_test", providers=[provider(
+            {"verdict": "supports_part", "reason": "only the MSE"})])
+        found = measure.review_standin(self.file_db, scratch, self.project, self.pid, what="citations", family="")
+        self.assertEqual(found["written_by_script"], {"does not support": 1})
+        link = self.file_db.one("SELECT id FROM claim_passage")["id"]
+        self.assertEqual(synthesis.fourth_check(self.file_db, link)["by"], "owner")
+        again = measure.review_standin(self.file_db, scratch, self.project, self.pid, what="citations", family="")
+        self.assertEqual(again["written_by_script"], {})
 
     def test_a_decision_made_without_the_clock_or_for_another_item_is_not_timed(self):
         self.run_cli("next", "--citations")

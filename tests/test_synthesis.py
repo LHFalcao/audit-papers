@@ -94,6 +94,8 @@ class Checks(World):
                 "Zeng2023 reports an MSE of 0.375, 24 percent below the Transformers.", ZENG_MSE),
             "the number 2 is not written in any quote": statement(
                 "Zeng2023 reports 0.375, which makes 2 papers on ETTh1.", ZENG_MSE),
+            "no passage is cited in support": statement(
+                "Zeng2023 reports an MSE of 0.375.", dict(ZENG_MSE, relation="contradicts")),
             "two passages of Zeng2023 are cited": statement(
                 "Zeng2023 reports an MSE of 0.375 and that the linear model wins in all cases.", ZENG_MSE,
                 {"ref": "Zeng2023:1", "relation": "supports",

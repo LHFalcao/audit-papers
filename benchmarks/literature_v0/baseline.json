@@ -1,0 +1,30 @@
+{
+  "what": "First end-to-end run of the literature flow, 2026-12-07, in a scratch home, on a copy of a signed targeted-review protocol. A script stood in for the owner: these numbers say that the flow runs and how the models agree with each other. They say nothing about accuracy against a person.",
+  "scale": {"searches": 2, "papers_from_searches": 100, "papers_added_by_hand": 8, "papers_screened": 108,
+            "pdfs_fetched_from_arxiv": 38, "documents_read": 38, "passages": 11936,
+            "papers_extracted": 12, "wall_minutes": 59},
+  "screening": {
+    "claude-code/default": {"include": 73, "exclude": 9, "unsure": 26, "failed": 0, "changed_by_code": 0,
+                            "tokens_in": 821221, "seconds": 699},
+    "codex/default": {"include": 72, "exclude": 6, "unsure": 30, "failed": 0, "changed_by_code": 0,
+                      "tokens_in": 2430831, "seconds": 836},
+    "both_read": 108, "disagree": 4,
+    "disagreements": "one include against unsure; three exclude (E3) against unsure; never include against exclude"
+  },
+  "reading": {"documents_with_an_instruction_like_hit": 1, "true_instructions": 0,
+              "note": "the one hit was 'designed to act as a proxy'; the pattern was narrowed after this run"},
+  "extraction": {"provider": "claude-code/default", "papers": 12, "fields_per_paper": 9, "reported": 87,
+                 "not_reported": 21, "unresolved": 0, "answers_refused_by_checks": 0, "second_calls": 0,
+                 "tokens_in": 388250, "seconds": 199},
+  "synthesis": {"provider": "claude-code/default", "passages_shown": 62, "papers_shown": 12,
+                "statements_recorded": 30, "citations": 31, "refused_along_the_way": 1,
+                "refused_at_the_end": 0, "calls": 2},
+  "second_reading": {
+    "claude-code/default": {"citations": 31, "agrees_with_relation_claimed": 25, "tokens_in": 226982},
+    "codex/default": {"citations": 31, "agrees_with_relation_claimed": 21, "tokens_in": 667355},
+    "note": "two of the disagreements of each reader were one statement whose two passages were labelled 'contradicts' though each supports what the statement says of its paper; such a statement is refused by a check added after this run"
+  },
+  "not_measured": ["accuracy of any role against the owner's decisions", "the owner's minutes per item",
+                   "verdicts that change when the same paper is asked again, at this scale",
+                   "extraction and synthesis by the second family"]
+}
