@@ -271,13 +271,15 @@ Not executed, or not yet shown:
   stand-ins written for the test, not against real models.
 - **Generality.** One paper, one dataset, one cell. A recent, little-known paper has not
   been tried.
-- **Literature review.** The data model, its deterministic checks and one registry
-  client exist (see [Literature review](#literature-review)). The OpenAlex client was
-  written from the API documentation and tested against a trimmed copy of a live
-  response; the request it builds was accepted by the live API when sent by hand, but
-  the code itself has never called the network. Nothing downloads or reads a PDF,
-  screens or writes a synthesis yet, and no review has been run. The PostgreSQL guards
-  of this layer were written and not executed.
+- **Literature review.** The data model, its deterministic checks, three registry
+  clients and the resolution of leads exist (see [Literature review](#literature-review)).
+  The OpenAlex client has run one real search. The arXiv and Crossref clients have
+  each resolved a handful of real identifiers and titles (an arXiv id with and without a
+  version, a DOI, an exact title, an invented DOI and an invented title, which stayed
+  leads). The arXiv search of a protocol query and the doi.org check for a DOI of another
+  agency have not run against the network; the arXiv test feed is hand-built. Nothing downloads or
+  reads a PDF, screens or writes a synthesis yet, and no review has been run. The
+  PostgreSQL guards of this layer were written and not executed.
 
 ## The pilot
 
@@ -338,6 +340,13 @@ memory**. What is in place:
 
 - A paper exists only as a row written from a registry response, with its hash, or by a
   human. An agent cannot create one; the database refuses it as well.
+- Anything else that says a paper exists is a **lead**: the owner's own find, a
+  professor's list, a reference in another paper, an AI search assistant, a model's
+  memory. Code asks the party that issued the identifier (arXiv for an arXiv id, Crossref
+  for a DOI) and registers the paper from that answer, never from what the channel said.
+  A title resolves only on an exact match to exactly one work. A lead that names nothing
+  stays a lead with the reason, and is counted against its channel: from a model, that is
+  a fabricated reference caught. An agent may write a lead and nothing more.
 - A review protocol (question, queries, publication window, criteria, extraction fields)
   is signed before the first search. A search is recorded only if the signed protocol
   lists it, and the raw response is kept under its hash.
@@ -356,15 +365,18 @@ memory**. What is in place:
 ```
 auditpapers literature show   --dir protocols/examples/literature-review
 auditpapers literature sign   --dir <your review>      # after rewriting the example
-auditpapers literature search --dir <your review>      # OpenAlex; set OPENALEX_API_KEY to read past 100 works
+auditpapers literature search --dir <your review>      # OpenAlex (set OPENALEX_API_KEY to read past 100 works) and arXiv
+auditpapers literature add    2205.13504 --dir <your review>   # a DOI, an arXiv id, a link to either, or an exact title
+auditpapers literature leads  --dir <your review>      # per channel: real, new, named nothing; then the open ones
+auditpapers literature resolve --dir <your review>     # ask again about leads no registry could be asked about
 auditpapers literature papers --dir <your review> --pending
 auditpapers literature decide <paper id> exclude --dir <your review> --criterion E2
 auditpapers literature status --dir <your review>
 auditpapers literature trace  <claim id> --project <review id>
 ```
 
-Searching is the only step that runs today. Reading PDFs, screening and extraction by
-an agent, synthesis and the report are not built.
+Searching and adding a paper by hand are the steps that run today. Reading PDFs,
+screening and extraction by an agent, synthesis and the report are not built.
 
 ## Other commands
 
@@ -408,7 +420,8 @@ src/auditpapers/
   stats/             Diebold–Mariano, Friedman + Nemenyi, design contract
   charter.py         one article: its type, venue, constraints; signed by the owner
   literature.py      sources, screening, extraction and the four citation checks
-  registries/        bibliographic registry clients (OpenAlex)
+  leads.py           a suggestion that a paper exists, and the issuer's answer
+  registries/        bibliographic registry clients (OpenAlex, arXiv, Crossref, doi.org)
   executors/         executor contract, local Docker, manual cluster package, Kaggle
   providers/ agents/ provider layer and the three agents
   calls.py           record of every agent call (also a cache) and of every tool call

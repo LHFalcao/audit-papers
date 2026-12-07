@@ -68,6 +68,8 @@ _EVIDENCE_TABLES = frozenset(
         # (or by a human); the database refuses an agent on those tables as well.
         "paper", "search_run", "search_hit", "screening_decision", "document", "passage",
         "extraction", "claim_passage", "citation_check",
+        # A lead is a suggestion that a paper exists; its resolution is the registry's answer.
+        "lead", "lead_resolution",
         # Evidence about the system itself: agent calls and what their sessions did with tools.
         # Written by the runner and the session hooks; the database refuses an agent here too.
         "task", "tool_call",
@@ -82,9 +84,10 @@ _AGENT_WRITES = {
     "agent:programmer": frozenset({"observation", "artifact", "approval", "cost_entry"}),
     "agent:reviewer": frozenset({"observation", "artifact", "claim", "cost_entry"}),
     # The librarian proposes: which papers to keep, what each one reports, what follows from
-    # them. It cannot create a paper, a passage or a citation link.
+    # them. It cannot create a paper, a passage or a citation link. A paper it remembers
+    # or finds mentioned is a lead: code asks a registry whether it exists.
     "agent:librarian": frozenset(
-        {"observation", "screening_decision", "extraction", "claim", "cost_entry"}
+        {"observation", "screening_decision", "extraction", "claim", "cost_entry", "lead"}
     ),
     # The conductor chooses among moves code allows. The cost of its own calls is the only
     # thing recorded in its name: it proposes nothing and decides nothing.

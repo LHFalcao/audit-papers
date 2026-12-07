@@ -24,7 +24,7 @@ _PREFIX = {
     "quarantine_item": "qua", "queue_item": "que",
     "paper": "pap", "search_run": "sea", "search_hit": "hit", "screening_decision": "scr",
     "document": "doc", "passage": "psg", "extraction": "ext", "claim_passage": "cps",
-    "citation_check": "chk",
+    "citation_check": "chk", "lead": "led", "lead_resolution": "lrs",
     "task": "tsk", "tool_call": "tcl",
 }
 

@@ -19,6 +19,7 @@ from . import (
     conclusions,
     flow,
     invalidation,
+    leads,
     ledger,
     lessons,
     lineage,
@@ -50,7 +51,8 @@ from .provenance import Provenance
 from .providers.base import ProviderError, RunContext
 from .providers.cli_adapters import ClaudeCodeProvider, CodexProvider
 from .redteam import battery
-from .registries import openalex
+from .registries import arxiv, crossref, openalex
+from .registries import doi as doi_registry
 from .review import benchmark, checklist
 from .session import container as session_container
 from .session import cost as cost_mod
@@ -726,13 +728,17 @@ def literature_search(directory: str) -> None:
     if not proto.signed:
         raise click.ClickException("the review protocol is not signed: run `auditpapers literature sign` first")
     db = _db()
-    client = openalex.OpenAlex(credential=os.environ.get(openalex.KEY_ENV))
-    prov = Provenance(f"tool:{client.name}", f"protocol:{proto.sha256}", run_ref=new_id("lit"))
-    project_id = store.ensure_project(db, proto.body["id"], prov)
+    clients = {openalex.NAME: openalex.OpenAlex(credential=os.environ.get(openalex.KEY_ENV)),
+               arxiv.NAME: arxiv.Arxiv()}
+    run_ref = new_id("lit")
+    project_id = None
     for search in proto.body["searches"]:
-        if search["registry"] != client.name:
+        client = clients.get(search["registry"])
+        if client is None:
             click.echo(f"skipped  {search['registry']}: no client for this registry yet")
             continue
+        prov = Provenance(f"tool:{client.name}", f"protocol:{proto.sha256}", run_ref=run_ref)
+        project_id = project_id or store.ensure_project(db, proto.body["id"], prov)
         try:
             out = literature.run_search(db, project_id=project_id, protocol=proto, registry=client.name,
                                         query=search["query"], client=client, home=_home(), prov=prov)
@@ -745,6 +751,85 @@ def literature_search(directory: str) -> None:
             click.echo(f"         {len(out['skipped'])} returned works had no title and were not recorded")
         if out["note"]:
             click.echo(f"note     {out['note']}")
+
+
+def _resolvers() -> dict:
+    return {arxiv.NAME: arxiv.Arxiv(), crossref.NAME: crossref.Crossref(),
+            doi_registry.NAME: doi_registry.DoiResolver()}
+
+
+def _echo_resolution(out: dict) -> None:
+    if out["outcome"] == "resolved":
+        state = "new paper" if out["is_new"] else "already known"
+        click.echo(f"resolved  {out['paper_id']}  ({state}, from {out['resolver']})")
+        click.echo(f"          {out['title']}")
+        if out["same_title"]:
+            click.echo(f"note      same title as {', '.join(out['same_title'])}: another version of this "
+                       "work, kept as its own paper")
+    else:
+        click.echo(f"unresolved  {out['lead_id']}  {out['reason']}")
+
+
+@literature_group.command("add")
+@click.argument("identifier")
+@click.option("--dir", "directory", required=True)
+def literature_add(identifier: str, directory: str) -> None:
+    """Add a paper you found yourself: a DOI, an arXiv id, a link to either, or an exact title.
+
+    What you type is recorded as a lead in the owner's channel. The record of the paper is
+    then read from arXiv or Crossref, never from what was typed.
+    """
+    proto = _review(directory)
+    db = _db()
+    owner = _human()
+    project_id = store.ensure_project(db, proto.body["id"], owner)
+    try:
+        lead_id = leads.add(db, project_id, channel=leads.OWNER_CHANNEL, given=identifier, prov=owner)
+        out = leads.resolve(db, project_id, lead_id, clients=_resolvers(), home=_home(),
+                            prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=new_id("lit")))
+    except literature.LiteratureError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"lead      {lead_id}")
+    _echo_resolution(out)
+
+
+@literature_group.command("resolve")
+@click.option("--dir", "directory", required=True)
+def literature_resolve(directory: str) -> None:
+    """Ask the registries about every lead not asked about yet, or not reachable last time."""
+    proto = _review(directory)
+    db = _db()
+    project_id = _project(db, proto.body["id"])
+    waiting = leads.pending(db, project_id)
+    if not waiting:
+        click.echo("no lead is waiting")
+        return
+    clients, run_ref = _resolvers(), new_id("lit")
+    for lead_id in waiting:
+        _echo_resolution(leads.resolve(db, project_id, lead_id, clients=clients, home=_home(),
+                                       prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=run_ref)))
+
+
+@literature_group.command("leads")
+@click.option("--dir", "directory", required=True)
+def literature_leads(directory: str) -> None:
+    """Per channel: how many suggestions were real, new, or named nothing; then the open ones."""
+    proto = _review(directory)
+    db = _db()
+    project_id = _project(db, proto.body["id"])
+    report = leads.channel_report(db, project_id)
+    if not report:
+        click.echo("no lead recorded")
+        return
+    for row in report:
+        click.echo(f"channel  {row['channel']}: {row['leads']} leads, {row['resolved']} resolved "
+                   f"({row['new_papers']} new, {row['only_here']} found by no other channel or search), "
+                   f"{row['named_nothing']} named nothing, {row['other_unresolved']} other unresolved, "
+                   f"{row['not_asked']} not asked yet")
+    for row in leads.latest(db, project_id):
+        if row["outcome"] != "resolved":
+            click.echo(f"open     {row['id']}  [{row['channel']}] {row['given'][:70]}  "
+                       f"{row['reason'] or 'not asked yet'}")
 
 
 @literature_group.command("status")
