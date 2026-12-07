@@ -28,7 +28,9 @@ from auditpapers.providers.cli_adapters import (
     CodexProvider,
     Launcher,
     claude_input_tokens,
+    drop_nulls,
     resolve_launcher,
+    strict_schema,
 )
 from auditpapers.providers.router import generate_structured
 
@@ -380,6 +382,56 @@ class Launchers(unittest.TestCase):
         cli_adapters._check_batch_safe(ClaudeCodeProvider(model="sonnet").command({}, batch))
         cli_adapters._check_batch_safe(
             CodexProvider(model="m").command(batch, "schema.json", "answer.txt"))
+
+
+class StrictSchema(unittest.TestCase):
+    """The shape strict structured output asks for, and the way back."""
+
+    def test_every_property_is_required_and_an_optional_one_may_be_null(self):
+        from auditpapers import contracts
+
+        report = contracts.schema("review_report")
+        strict = strict_schema(report)
+        item = strict["properties"]["findings"]["items"]
+        self.assertEqual(sorted(item["required"]), sorted(item["properties"]))
+        self.assertEqual(item["properties"]["category"]["type"], ["string", "null"])
+        self.assertEqual(item["properties"]["rule"]["type"], "string")       # was required
+        self.assertNotIn(None, item["properties"]["severity"]["enum"])       # was required
+        self.assertFalse(item["additionalProperties"])
+        self.assertNotIn("minimum", json.dumps(strict))
+        self.assertIn("minimum", json.dumps(report))                         # the contract is whole
+
+    def test_every_contract_of_a_role_can_be_made_strict(self):
+        from auditpapers import contracts
+
+        for name in ("experiment_spec", "review_report", "conductor_choice"):
+            strict = strict_schema(contracts.schema(name))
+
+            def walk(node):
+                if isinstance(node, dict):
+                    if isinstance(node.get("properties"), dict):
+                        self.assertEqual(sorted(node["required"]), sorted(node["properties"]))
+                    for value in node.values():
+                        walk(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        walk(value)
+
+            walk(strict)
+
+    def test_nulls_of_optional_properties_are_taken_out_and_the_answer_is_valid_again(self):
+        from auditpapers import contracts
+
+        report = contracts.schema("review_report")
+        said = {"verdict": "fail", "findings": [
+            {"rule": "R1", "severity": "critical", "line": 3, "message": "m", "category": None},
+            {"rule": "R2", "severity": "minor", "line": 9, "message": "n", "category": "x"}]}
+        self.assertTrue(contracts.errors_for("review_report", said))         # null is not a string
+        clean = drop_nulls(said, report)
+        self.assertEqual(contracts.errors_for("review_report", clean), [])
+        self.assertNotIn("category", clean["findings"][0])
+        self.assertEqual(clean["findings"][1]["category"], "x")
+        self.assertEqual(drop_nulls({"a": None}, {"type": "object"}), {"a": None})
 
 
 if __name__ == "__main__":

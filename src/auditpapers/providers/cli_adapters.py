@@ -37,6 +37,7 @@ and are tested there with scripted providers.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -150,6 +151,66 @@ def claude_input_tokens(usage: dict) -> int:
     """
     return sum(int(usage.get(name) or 0) for name in
                ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+
+
+# Keywords the strict structured-output mode of the OpenAI API does not take. They are
+# left out of the schema that is SENT; the answer is still validated against the whole
+# contract by the router.
+_NOT_IN_STRICT = ("minLength", "maxLength", "pattern", "format", "minimum", "maximum",
+                  "exclusiveMinimum", "exclusiveMaximum", "minItems", "maxItems",
+                  "uniqueItems", "multipleOf", "minProperties", "maxProperties",
+                  "propertyNames", "$schema", "title")
+
+
+def strict_schema(schema):
+    """A contract in the shape strict structured output asks for.
+
+    That mode wants every property of an object listed as required (first real Codex
+    review calls, 2026-12-06: all 27 refused for an optional property). So an optional
+    property becomes required and nullable, and `drop_nulls` takes the nulls out of the
+    answer again.
+    """
+    if isinstance(schema, list):
+        return [strict_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {key: strict_schema(value) for key, value in schema.items()
+           if key not in _NOT_IN_STRICT}
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        wanted = set(schema.get("required") or [])
+        out["properties"] = {
+            name: strict_schema(sub) if name in wanted else _nullable(strict_schema(sub))
+            for name, sub in properties.items()}
+        out["required"] = list(properties)
+        out["additionalProperties"] = False
+    return out
+
+
+def _nullable(sub):
+    if not isinstance(sub, dict):
+        return sub
+    if "enum" in sub:
+        return {**sub, "enum": [*sub["enum"], None]} if None not in sub["enum"] else sub
+    kind = sub.get("type")
+    if isinstance(kind, str):
+        return {**sub, "type": [kind, "null"]}
+    if isinstance(kind, list):
+        return sub if "null" in kind else {**sub, "type": [*kind, "null"]}
+    return {"anyOf": [sub, {"type": "null"}]}
+
+
+def drop_nulls(value, schema):
+    """Take out the nulls `strict_schema` let in for properties the contract leaves optional."""
+    if isinstance(value, list) and isinstance(schema, dict):
+        return [drop_nulls(item, schema.get("items") or {}) for item in value]
+    if not isinstance(value, dict) or not isinstance(schema, dict):
+        return value
+    properties = schema.get("properties") or {}
+    wanted = set(schema.get("required") or [])
+    return {name: drop_nulls(item, properties.get(name) or {})
+            for name, item in value.items()
+            if not (item is None and name in properties and name not in wanted)}
 
 
 def envelope_message(stdout: str) -> str:
@@ -281,7 +342,7 @@ class CodexProvider:
             schema_path = None
             if self.native_schema:
                 schema_path = Path(scratch) / "schema.json"
-                schema_path.write_text(json.dumps(schema), encoding="utf-8")
+                schema_path.write_text(json.dumps(strict_schema(schema)), encoding="utf-8")
             argv = self.command(launcher, str(schema_path) if schema_path else None,
                                 str(answer_path))
             if launcher.batch:
@@ -293,6 +354,9 @@ class CodexProvider:
                 last = answer_path.read_text(encoding="utf-8")
         if last is None:
             raise ProviderError("codex: the run ended without a final message")
+        if self.native_schema:
+            with contextlib.suppress(json.JSONDecodeError):   # not JSON: the router refuses it
+                last = json.dumps(drop_nulls(json.loads(last), schema))
         return last, spent
 
 

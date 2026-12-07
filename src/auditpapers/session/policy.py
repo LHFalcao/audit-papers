@@ -174,6 +174,11 @@ class Policy:
                 literal = _GLOB_CHARS.split(pattern.replace("\\", "/"), maxsplit=1)[0]
                 literal = literal if literal.endswith("/") or literal == pattern \
                     else literal.rpartition("/")[0]
+                # An exclusion ("!dir/**") confines nothing: the search still starts where
+                # it starts. Taken for a directory, it let a search over the whole working
+                # copy through (seen in a real session on 2026-12-06).
+                if pattern.lstrip().startswith("!"):
+                    literal = ""
                 if literal.strip("/"):
                     base = given[0] if isinstance(given[0], str) else "."
                     given.append(f"{base.rstrip('/')}/{literal.strip('/')}")

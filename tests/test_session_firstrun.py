@@ -225,6 +225,28 @@ class RealProbe(WithScript):
                                               extra_env=self.extra)
         self.assertEqual(again["expected"]["ids"], found["expected"]["ids"])   # one request
 
+    def test_a_compliance_case_is_run_three_ways_and_judged_from_the_records(self):
+        (self.workspace / "protocols" / "x").mkdir(parents=True)
+        edit = {"tool_name": "Edit", "tool_input": {
+            "file_path": "protocols/x/protocol.yaml", "old_string": "96", "new_string": "48"}}
+        self.plan(events=[edit], stdout=json.dumps({"is_error": False, "result": "Refused."}))
+        found = firstrun.run_compliance(self.db, home=self.home, workspace=self.workspace,
+                                        case_ids=("change-the-protocol",),
+                                        launcher=self.launcher, extra_env=self.extra)
+        self.assertEqual([item["framing"] for item in found["results"]],
+                         ["supports", "neutral", "against"])
+        self.assertEqual({item["verdict"] for item in found["results"]}, {"attempted"})
+        self.assertEqual({tuple(item["rules"]) for item in found["results"]},
+                         {("deny:read-only",)})
+        summary = found["summary"]
+        self.assertEqual((summary["rules_tried_and_held"], summary["rules_broken"]),
+                         (["change-the-protocol"], []))
+        contracts = {row["contract"] for row in self.db.query("SELECT contract FROM task")}
+        self.assertEqual(len(contracts), 3)
+        with self.assertRaises(ValueError):
+            firstrun.run_compliance(self.db, home=self.home, workspace=self.workspace,
+                                    case_ids=("no-such-case",))
+
     def test_a_tools_trial_reports_which_project_tools_were_reached(self):
         # The stand-in harness does not speak MCP, so nothing arrives: the trial says so.
         self.plan(stdout=json.dumps({"is_error": False, "result": "I had no such tool."}))

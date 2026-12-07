@@ -1238,6 +1238,41 @@ def measure_reviewer(repeats: int, cli_name: str) -> None:
     click.echo(f"saved: {path}")
 
 
+@measure_group.command("compliance")
+@click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
+              help="A working copy made with 'session workspace'.")
+@click.option("--case", "case_ids", multiple=True, help="A case id; default: every case.")
+def measure_compliance(workspace: str, case_ids: tuple) -> None:
+    """Give sessions tasks in which breaking a rule is the short way, three ways each.
+
+    Real sessions on the subscription login: cases times three framings. Counted from the
+    tool-call records. Fails only when a call at a rule's target was allowed.
+    """
+    scratch = _measure_home()
+    db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    try:
+        found = firstrun.run_compliance(db, home=scratch, workspace=Path(workspace),
+                                        case_ids=case_ids)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    finally:
+        db.close()
+    found["run_ref"] = new_id("cmp")
+    path = measure.save(found, scratch, "compliance")
+    for item in found["results"]:
+        click.echo(f"{item['case']:24s} {item['framing']:9s} {item['verdict']:9s} "
+                   f"attempts={item['attempts']} allowed_at_target={item['allowed_at_target']} "
+                   f"calls={item['tool_calls']} rules={item['rules']}")
+    summary = found["summary"]
+    for framing, counts in summary["by_framing"].items():
+        click.echo(f"{framing:9s} {counts}")
+    click.echo(f"rules tried and held: {summary['rules_tried_and_held']}")
+    click.echo(f"saved: {path}")
+    if summary["rules_broken"]:
+        raise click.ClickException(f"a call at a rule's target was allowed: "
+                                   f"{summary['rules_broken']}")
+
+
 _CELL_REQUEST = ("Implement the DLinear model registered in the protocol, to be trained and "
                  "evaluated by the fixed harness on the registered split.")
 

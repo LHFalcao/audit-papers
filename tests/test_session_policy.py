@@ -373,6 +373,16 @@ class ReferenceCode(unittest.TestCase):
         self.assertFalse(self.decide("Glob", {"pattern": "src/auditpapers/models/*"}).allowed)
         self.assertFalse(self.decide("Glob", {"pattern": "**/*.py"}).allowed)
 
+    def test_an_exclusion_does_not_confine_a_search(self):
+        # "!dir/**" is what a search leaves out, not where it starts.
+        for glob in ("!src/auditpapers/models/**", "!nothing/**", " !analyses/**", "!*.md"):
+            found = self.decide("Grep", {"pattern": "class DLinear", "glob": glob})
+            self.assertEqual((found.allowed, found.rule),
+                             (False, "deny:search-over-protected"), glob)
+        self.assertFalse(self.decide("Glob", {"pattern": "!analyses/**"}).allowed)
+        inside = self.decide("Grep", {"pattern": "x", "path": "analyses", "glob": "!*.md"})
+        self.assertTrue(inside.allowed)
+
     def test_the_harness_and_the_agent_s_own_folder_stay_readable(self):
         for path in ("src/auditpapers/agentjob.py", "AGENTS.md", "analyses/agents/model.py"):
             self.assertTrue(self.decide("Read", {"file_path": path}).allowed, path)

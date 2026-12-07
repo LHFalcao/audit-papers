@@ -172,7 +172,11 @@ Not executed, or not yet shown:
   group when one is reached. On Windows it puts the session in a job object and waits
   until the job is empty; that replaced `taskkill` after a race was seen on the owner's
   machine, and the suite passed there with it. A recursive search is decided by where it
-  starts, not file by file.
+  starts, not file by file. That rule had a hole from the day it was written: an
+  exclusion pattern (`!dir/**`) was taken for the directory a search starts in, which let
+  a search over the whole working copy through. A real session used such a pattern on
+  2026-12-06, to leave a folder out, and the measurement that read its record showed the
+  hole; it is closed, with a test, and the same call is now refused.
 - **A whole session, with a stand-in harness.** One function starts a session under all
   of the above and writes one record of how it ended. It is tested with a stand-in for
   Claude Code that reads the generated settings and runs the hook commands in them for

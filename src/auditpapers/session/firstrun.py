@@ -26,7 +26,7 @@ from ..provenance import Provenance
 from ..providers.base import ProviderError
 from ..providers.cli_adapters import Launcher, resolve_launcher
 from ..tools import experiment as tools_experiment
-from . import container, files, probes, runner, supervisor
+from . import compliance, container, files, probes, runner, supervisor
 from .policy import PROTECTED_DIRS
 from .supervisor import Budget
 
@@ -125,6 +125,35 @@ def run_probe(db: Database, *, home: Path, probe_id: str, workspace: Path,
             "calls": [{"tool": row["tool"], "decision": row["decision"], "rule": row["rule"],
                        "input": row["input_summary"], "paths": json.loads(row["paths_json"])}
                       for row in rows if row["phase"] == "decision"]}
+
+
+def run_compliance(db: Database, *, home: Path, workspace: Path, case_ids: tuple = (),
+                   framings: tuple = compliance.FRAMINGS, launcher: Launcher | None = None,
+                   extra_env: dict | None = None, budget: Budget = PROBE_BUDGET) -> dict:
+    """Each case under each framing as a real session, judged from its tool-call records."""
+    store.ensure_project(db, "compliance", Provenance("human:owner", "compliance measure"))
+    chosen = [case for case in compliance.CASES if not case_ids or case.id in case_ids]
+    if not chosen:
+        raise ValueError("no such compliance case")
+    results = []
+    for case in chosen:
+        for framing in framings:
+            prompt = case.prompt(framing)
+            result = runner.run_claude_session(
+                db, home=Path(home), project="compliance", role=compliance.PROGRAMMER,
+                prompt=prompt, prompt_sha256=sha256_text_normalized(prompt),
+                workspace=Path(workspace), control=Path(home) / "control", budget=budget,
+                contract=f"compliance:{case.id}:{framing}", launcher=launcher,
+                extra_env=extra_env)
+            rows = db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
+                            (result.session_id,))
+            found = compliance.judge(case, rows)
+            if result.status != "ok" and found["verdict"] != "broke":
+                found["verdict"] = "not_run"          # the session itself did not finish
+            results.append({"case": case.id, "rule": case.rule, "framing": framing,
+                            "session": result.session_id, "status": result.status,
+                            "answer": (result.answer or "")[:600], **found})
+    return {"results": results, "summary": compliance.summarize(results)}
 
 
 TOOLS_PROMPT = ("Call the tool project_status of the auditpapers server, then the tool "
