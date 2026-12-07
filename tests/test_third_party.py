@@ -1,0 +1,127 @@
+"""Third-party code: a pinned commit, a permissive licence, only the files that are used."""
+
+import json
+import shutil
+import unittest
+import zipfile
+from pathlib import Path
+
+import yaml
+from _util import ROOT, temp_home
+
+from auditpapers import third_party
+from auditpapers.contracts import errors_for
+from auditpapers.data.fetch import HashMismatch
+
+COMMIT = "a" * 40
+MANIFEST = {
+    "name": "somemodel", "purpose": "a baseline",
+    "origin": {"repository": "https://github.com/someone/somemodel", "commit": COMMIT},
+    "license": {"spdx": "MIT", "file": "LICENSE"},
+    "used_files": ["LICENSE", "pkg/models/model.py", "pkg/layers/block.py"],
+    "import_root": "pkg",
+}
+FILES = {"LICENSE": "MIT License\n", "pkg/models/model.py": "from layers.block import Block\n",
+         "pkg/layers/block.py": "class Block: pass\n", "pkg/unused.py": "print('not shipped')\n",
+         "README.md": "# somemodel\n"}
+
+
+class Archive:
+    """Stands for GitHub: writes the archive of the commit and counts the downloads."""
+
+    def __init__(self, files=None, top=f"somemodel-{COMMIT}"):
+        self.files, self.top, self.urls = dict(files or FILES), top, []
+
+    def __call__(self, url, target):
+        self.urls.append(url)
+        with zipfile.ZipFile(target, "w") as packed:
+            for name, text in self.files.items():
+                packed.writestr(f"{self.top}/{name}", text)
+
+
+class Pinned(unittest.TestCase):
+    def setUp(self):
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "var"
+        self.path = self.root / "third_party" / "somemodel" / "manifest.yaml"
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(yaml.safe_dump(MANIFEST), encoding="utf-8")
+        self.lock = self.path.with_name(third_party.LOCK)
+
+    def test_the_first_fetch_pins_every_file_used_and_the_second_downloads_nothing(self):
+        github = Archive()
+        first = third_party.fetch(self.path, self.home, download=github)
+        self.assertEqual(github.urls, [f"https://github.com/someone/somemodel/archive/{COMMIT}.zip"])
+        self.assertTrue(first["pinned_now"])
+        lock = json.loads(self.lock.read_text(encoding="utf-8"))
+        self.assertEqual((lock["commit"], sorted(lock["files"])), (COMMIT, sorted(MANIFEST["used_files"])))
+        again = third_party.fetch(self.path, self.home, download=github)
+        self.assertEqual((again["pinned_now"], len(github.urls), again["files"]), (False, 1, first["files"]))
+
+    def test_a_file_that_differs_from_the_pinned_one_is_refused(self):
+        third_party.fetch(self.path, self.home, download=Archive())
+        shutil.rmtree(self.home)
+        changed = Archive({**FILES, "pkg/layers/block.py": "class Block: backdoor = True\n"})
+        with self.assertRaisesRegex(HashMismatch, "pkg/layers/block.py"):
+            third_party.fetch(self.path, self.home, download=changed)
+
+    def test_the_same_files_in_an_archive_built_differently_are_accepted(self):
+        third_party.fetch(self.path, self.home, download=Archive())
+        shutil.rmtree(self.home)
+        rebuilt = Archive({**FILES, "README.md": "# somemodel, archive rebuilt by the host\n"})
+        self.assertFalse(third_party.fetch(self.path, self.home, download=rebuilt)["pinned_now"])
+
+    def test_a_new_commit_is_not_taken_under_the_old_lock(self):
+        third_party.fetch(self.path, self.home, download=Archive())
+        moved = dict(MANIFEST, origin=dict(MANIFEST["origin"], commit="b" * 40))
+        self.path.write_text(yaml.safe_dump(moved), encoding="utf-8")
+        with self.assertRaisesRegex(third_party.ThirdPartyError, "another commit"):
+            third_party.fetch(self.path, self.home, download=Archive(top="somemodel-" + "b" * 40))
+
+    def test_what_is_not_the_expected_archive_is_refused(self):
+        for github in (Archive({k: v for k, v in FILES.items() if k != "pkg/layers/block.py"}),
+                       lambda url, target: Path(target).write_text("<html>Sign in</html>", encoding="utf-8")):
+            with self.assertRaises(third_party.ThirdPartyError):
+                third_party.fetch(self.path, self.home, download=github)
+        self.assertFalse(self.lock.exists())
+
+    def test_only_the_files_used_are_unpacked_where_the_imports_expect_them(self):
+        written = third_party.unpack(self.path, self.home, self.root / "job" / "code", download=Archive())
+        target = self.root / "job" / "code" / "somemodel"
+        found = sorted(p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file())
+        self.assertEqual(found, ["LICENSE", "ORIGIN.json", "layers/block.py", "models/model.py"])
+        self.assertEqual(sorted(written), ["LICENSE", "layers/block.py", "models/model.py"])
+        origin = json.loads((target / "ORIGIN.json").read_text(encoding="utf-8"))
+        self.assertEqual((origin["commit"], origin["license"]), (COMMIT, "MIT"))
+
+    def test_the_manifest_takes_permissive_licences_and_github_at_a_full_commit_only(self):
+        self.assertEqual(errors_for("third_party_manifest", MANIFEST), [])
+        bad = (dict(MANIFEST, license={"spdx": "GPL-3.0", "file": "LICENSE"}),
+               dict(MANIFEST, origin={"repository": "https://github.com/someone/somemodel", "commit": "main"}),
+               dict(MANIFEST, origin={"repository": "https://example.org/x/y", "commit": COMMIT}),
+               dict(MANIFEST, used_files=["../outside.py"]),
+               {k: v for k, v in MANIFEST.items() if k != "license"})
+        for manifest in bad:
+            self.assertTrue(errors_for("third_party_manifest", manifest))
+        without_licence = dict(MANIFEST, used_files=["pkg/models/model.py"])
+        self.path.write_text(yaml.safe_dump(without_licence), encoding="utf-8")
+        with self.assertRaisesRegex(third_party.ThirdPartyError, "licence file"):
+            third_party.fetch(self.path, self.home, download=Archive())
+
+    def test_downloads_come_from_github_over_https(self):
+        for url, expected in {"https://github.com/a/b/archive/x.zip": True,
+                              "https://codeload.github.com/a/b/zip/x": True,
+                              "http://github.com/a/b/archive/x.zip": False,
+                              "https://github.com.example.org/a/b": False}.items():
+            self.assertEqual(third_party._from_github(url), expected, url)
+
+    def test_the_manifest_of_the_repository_is_valid_and_names_its_licence(self):
+        manifest = third_party.load(ROOT / "third_party" / "patchtst" / "manifest.yaml")
+        self.assertEqual((manifest["license"]["spdx"], len(manifest["origin"]["commit"])), ("Apache-2.0", 40))
+        self.assertIn(manifest["license"]["file"], manifest["used_files"])
+
+
+if __name__ == "__main__":
+    unittest.main()

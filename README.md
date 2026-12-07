@@ -268,6 +268,12 @@ Not executed, or not yet shown:
   equal, value for value, to the ones computed locally on 457 windows, and the metrics
   were computed here. Not run: a training job, a job that fails. The package for the university cluster has never been
   submitted.
+- **Third-party code.** A manifest per project used (`third_party/<name>/manifest.yaml`)
+  names the repository, a full commit, a permissive licence and the files used. The code
+  is fetched at that commit into the local store, never copied into this repository; the
+  hashes of the files used are pinned at the first fetch and a file that differs later is
+  refused. The first manifest is the official PatchTST. It has not been fetched yet, and
+  no model from it has run.
 - **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was
   validated, never started.
 - **The reviewer.** The deterministic checklist finds every planted bug in the public
@@ -525,6 +531,8 @@ src/auditpapers/
   extraction.py      a stored PDF read into passages, in a container
   registries/        bibliographic registry clients (OpenAlex, arXiv, Crossref, doi.org)
   executors/         executor contract, local Docker, manual cluster package, Kaggle
+  remote.py          a first job on a remote executor, whose answer is known
+  third_party.py     someone else's code used by a job: pinned commit, licence, files used
   providers/ agents/ provider layer and the three agents
   calls.py           record of every agent call (also a cache) and of every tool call
   answers.py         the shape of a tool's answer: status, summary, ids, next step

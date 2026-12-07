@@ -32,6 +32,7 @@ from . import (
     screening,
     store,
     synthesis,
+    third_party,
 )
 from . import (
     figures as figures_mod,
@@ -1407,6 +1408,55 @@ def literature_trace(claim_id: str, project: str) -> None:
             click.echo(f"PROBLEM  {problem}")
         raise click.ClickException("the claim cannot be cited as it stands")
     click.echo("usable: every citation passed the four checks")
+
+
+# ---------------------------------------------------------------- third-party code
+@main.group("third-party")
+def third_party_group() -> None:
+    """Code of someone else used by a job: pinned commit, licence, files used."""
+
+
+def _third_party_manifest(name: str) -> Path:
+    path = Path("third_party") / name / "manifest.yaml"
+    if not path.is_file():
+        raise click.ClickException(f"no manifest at {path.as_posix()}")
+    return path
+
+
+@third_party_group.command("show")
+@click.argument("name")
+def third_party_show(name: str) -> None:
+    """Print where the code comes from, its licence and the files used."""
+    try:
+        manifest = third_party.load(_third_party_manifest(name))
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"name     {manifest['name']}")
+    click.echo(f"origin   {manifest['origin']['repository']} at {manifest['origin']['commit']}")
+    click.echo(f"licence  {manifest['license']['spdx']} ({manifest['license']['file']})")
+    for path in manifest["used_files"]:
+        click.echo(f"file     {path}")
+    lock = _third_party_manifest(name).with_name(third_party.LOCK)
+    click.echo(f"pinned   {'yes' if lock.is_file() else 'NO: run `third-party fetch` once'}")
+
+
+@third_party_group.command("fetch")
+@click.argument("name")
+def third_party_fetch(name: str) -> None:
+    """Download the pinned commit from GitHub and check the files used against the lock.
+
+    The first time, the hash of every file used is written beside the manifest
+    (manifest.lock.json): commit that file. Afterwards a file that differs is refused.
+    """
+    try:
+        out = third_party.fetch(_third_party_manifest(name), _home())
+    except (ValueError, OSError, RuntimeError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"archive  sha256 {out['archive_sha256']}")
+    for path, digest in sorted(out["files"].items()):
+        click.echo(f"file     {digest[:16]}...  {path}")
+    click.echo("pinned now: commit third_party/" + name + "/" + third_party.LOCK if out["pinned_now"]
+               else "matches the pinned files")
 
 
 # ---------------------------------------------------------------- remote

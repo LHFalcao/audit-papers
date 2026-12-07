@@ -1,0 +1,48 @@
+# Third-party code used by a job: where it comes from, at which commit, under which
+# licence, and which of its files are used. The code itself is NOT in this repository: it
+# is fetched at the pinned commit into the local evidence store and shipped with the job.
+# The hashes of the files used are pinned at the first fetch in manifest.lock.json; a file
+# that differs later is refused.
+name: patchtst
+purpose: >-
+  The official PatchTST model, as a deep baseline of the reproduction and extension study
+  of DLinear. Chosen by the owner on 2026-12-07.
+paper:
+  title: "A Time Series is Worth 64 Words: Long-term Forecasting with Transformers"
+  arxiv_id: "2211.14730"
+origin:
+  repository: https://github.com/yuqinie98/PatchTST
+  # Head of the default branch when read on 2026-12-07 (GitHub API). Dated 2023-08-11.
+  commit: 204c21efe0b39603ad6e2ca640ef5896646ab1a9
+license:
+  # As GitHub reports it for the repository, read on 2026-12-07; the file is shipped too.
+  spdx: Apache-2.0
+  file: LICENSE
+# Paths in the repository. The model file was read on 2026-12-07; the three layer files
+# are the ones it imports, by name; what they import in turn is checked when the job runs.
+used_files:
+  - LICENSE
+  - PatchTST_supervised/models/PatchTST.py
+  - PatchTST_supervised/layers/PatchTST_backbone.py
+  - PatchTST_supervised/layers/PatchTST_layers.py
+  - PatchTST_supervised/layers/RevIN.py
+# The folder the model's own imports are relative to (`from layers... import ...`).
+import_root: PatchTST_supervised
+# From the repository's script for this cell (PatchTST_supervised/scripts/PatchTST/etth1.sh,
+# read on 2026-12-07). Recorded as the authors' configuration, not as a result.
+reference_configuration:
+  cell: ETTh1, look-back 336, horizons 96 192 336 720
+  seq_len: 336
+  e_layers: 3
+  n_heads: 4
+  d_model: 16
+  d_ff: 128
+  dropout: 0.3
+  fc_dropout: 0.3
+  head_dropout: 0
+  patch_len: 16
+  stride: 8
+  train_epochs: 100
+  batch_size: 128
+  learning_rate: 0.0001
+  random_seed: 2021

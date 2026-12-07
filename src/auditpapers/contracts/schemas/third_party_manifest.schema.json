@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "third_party_manifest",
+  "description": "Code of someone else used by a job: origin, pinned commit, licence, files used.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "purpose", "origin", "license", "used_files"],
+  "properties": {
+    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,40}$"},
+    "purpose": {"type": "string", "minLength": 1},
+    "paper": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"title": {"type": "string"}, "arxiv_id": {"type": "string"}, "doi": {"type": "string"}}
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "commit"],
+      "properties": {
+        "repository": {"type": "string", "pattern": "^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+      }
+    },
+    "license": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spdx", "file"],
+      "properties": {
+        "spdx": {"enum": ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause"]},
+        "file": {"type": "string", "minLength": 1}
+      }
+    },
+    "used_files": {"type": "array", "minItems": 1, "uniqueItems": true,
+                   "items": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./-]*$"}},
+    "import_root": {"type": "string"},
+    "reference_configuration": {"type": "object"}
+  }
+}
