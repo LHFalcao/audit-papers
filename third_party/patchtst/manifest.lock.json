@@ -1,0 +1,13 @@
+{
+  "archive_sha256": "1107abb451cd2a244973409421a6856874b4d8c1b6a13d38c5ccf9349d5dcebf",
+  "commit": "204c21efe0b39603ad6e2ca640ef5896646ab1a9",
+  "files": {
+    "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "PatchTST_supervised/layers/PatchTST_backbone.py": "df67173153787c2356bdfb6491159cd754332ef7382986efe879e1fbea8ebf26",
+    "PatchTST_supervised/layers/PatchTST_layers.py": "21c06c70a90c60ee2a269b5c600c702834dea22cdfd72915e6b0f8b4a28db3f6",
+    "PatchTST_supervised/layers/RevIN.py": "e64c0ccded9228b347134e7368420d3fb10f70c75145b5ff2d8bdd8c3af59df6",
+    "PatchTST_supervised/models/PatchTST.py": "49d8bb865e1226d6338842f4b33c4bc6992cefb048dc2a4a5a8c410ca708586b"
+  },
+  "name": "patchtst",
+  "pinned_at": "2026-12-07T23:17:25.175Z"
+}
