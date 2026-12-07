@@ -19,7 +19,8 @@ license:
   spdx: Apache-2.0
   file: LICENSE
 # Paths in the repository. The model file was read on 2026-12-07; the three layer files
-# are the ones it imports, by name; what they import in turn is checked when the job runs.
+# are the ones it imports; their own imports were read from the fetched archive: torch, numpy
+# and each other only.
 used_files:
   - LICENSE
   - PatchTST_supervised/models/PatchTST.py
@@ -46,3 +47,17 @@ reference_configuration:
   batch_size: 128
   learning_rate: 0.0001
   random_seed: 2021
+  # Not set by the script: the defaults of run_longExp.py and of exp/exp_main.py at the
+  # pinned commit, read from the fetched archive on 2026-12-07.
+  enc_in: 7
+  individual: 0
+  padding_patch: end
+  revin: 1
+  affine: 0
+  subtract_last: 0
+  decomposition: 0
+  kernel_size: 25
+  patience: 100
+  lradj: type3
+  optimizer: Adam
+  loss: mse

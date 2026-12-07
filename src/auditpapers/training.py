@@ -1,0 +1,148 @@
+"""A training job for a remote machine: the authors' model, this project's data code.
+
+`patchtst_package` writes the two folders an executor sends: code (the training script,
+the project's loading, scaling and windowing code copied unchanged, the authors' model at
+its pinned commit) and data (the dataset file as published, and `job.json`, which fixes
+the cell, the seed, the model's configuration and the training settings).
+
+`patchtst_check` reads what came back. The job computes no test metric: here the same
+windows are cut again from the local copy of the dataset, their hash is compared with the
+one the job recorded, and the metrics are computed from the returned predictions.
+
+This is a trial of the path, kept outside the database: it registers no run, and its
+numbers are not results of a protocol.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+from . import metrics, third_party
+from .data import fetch
+from .data.ett import load_ett
+from .data.windows import Split, prepare
+from .executors.base import ExecutorError, JobSpec
+from .hashing import sha256_file, sha256_tree
+from .jobs import train_patchtst as job_script
+from .models.naive import repeat_last
+
+ENTRY = "train_patchtst.py"
+OUTPUTS = job_script.OUTPUTS
+_HERE = Path(__file__).resolve().parent
+_MODEL_FIELDS = ("enc_in", "seq_len", "e_layers", "n_heads", "d_model", "d_ff", "dropout", "fc_dropout",
+                 "head_dropout", "individual", "patch_len", "stride", "padding_patch", "revin", "affine",
+                 "subtract_last", "decomposition", "kernel_size")
+
+
+def _dataset(home: str | Path, dataset_manifest: str | Path) -> tuple[dict, Path]:
+    manifest = yaml.safe_load(Path(dataset_manifest).read_text(encoding="utf-8"))
+    path = fetch.locate(home, manifest)
+    if path is None:
+        raise ExecutorError("dataset not found in the bronze layer: run `auditpapers data fetch` first")
+    return manifest, path
+
+
+def _split(manifest: dict) -> Split:
+    return Split.from_dict({name: manifest["split"][name] for name in ("train", "val", "test")})
+
+
+def job_description(code_manifest: dict, dataset_manifest: dict, *, lookback: int, horizon: int, seed: int,
+                    epochs: int, gpu: bool) -> dict:
+    """What `job.json` says: everything the remote script needs, and nothing it must guess."""
+    reference = code_manifest["reference_configuration"]
+    if lookback != reference["seq_len"]:
+        raise ExecutorError(f"the authors' configuration is for a look-back of {reference['seq_len']}")
+    model = {name: reference[name] for name in _MODEL_FIELDS}
+    model["pred_len"] = horizon
+    return {
+        "cell": {"dataset": dataset_manifest["name"], "lookback": lookback, "horizon": horizon},
+        "dataset": {"file": dataset_manifest["name"] + ".csv", "sha256": dataset_manifest["sha256"],
+                    "rows": dataset_manifest["shape"]["rows"]},
+        "split": _split(dataset_manifest).to_dict(), "lookback": lookback, "horizon": horizon,
+        "seed": seed, "gpu": gpu, "model": model,
+        "training": {"epochs": epochs, "batch_size": reference["batch_size"],
+                     "learning_rate": reference["learning_rate"], "patience": reference["patience"]},
+        "third_party": {"folder": code_manifest["name"], "repository": code_manifest["origin"]["repository"],
+                        "commit": code_manifest["origin"]["commit"]},
+    }
+
+
+def patchtst_package(root: str | Path, home: str | Path, *, code_manifest: str | Path,
+                     dataset_manifest: str | Path, lookback: int = 336, horizon: int = 96,
+                     seed: int | None = None, epochs: int | None = None, gpu: bool = True,
+                     timeout_s: int = 3 * 3600, download: third_party.Download | None = None) -> JobSpec:
+    """Write the code and data folders of the training job under ``root`` and describe the job."""
+    root = Path(root)
+    code, data = root / "code", root / "data"
+    for folder in (code, data):
+        if folder.exists():
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True)
+    manifest = third_party.load(code_manifest)
+    dataset, dataset_path = _dataset(home, dataset_manifest)
+    reference = manifest["reference_configuration"]
+    description = job_description(
+        manifest, dataset, lookback=lookback, horizon=horizon, gpu=gpu,
+        seed=reference["random_seed"] if seed is None else seed,
+        epochs=reference["train_epochs"] if epochs is None else epochs)
+    shutil.copyfile(_HERE / "jobs" / ENTRY, code / ENTRY)
+    (code / "apdata").mkdir()
+    (code / "apdata" / "__init__.py").write_text(
+        '"""The loading, scaling and windowing code of audit.papers, copied unchanged."""\n',
+        encoding="utf-8", newline="\n")
+    for name in ("windows.py", "ett.py"):
+        shutil.copyfile(_HERE / "data" / name, code / "apdata" / name)
+    third_party.unpack(code_manifest, home, code, download=download)
+    shutil.copyfile(dataset_path, data / description["dataset"]["file"])
+    if sha256_file(data / description["dataset"]["file"]) != dataset["sha256"]:
+        raise ExecutorError("the stored dataset file does not have the hash of its manifest")
+    (data / "job.json").write_text(json.dumps(description, indent=1, sort_keys=True), encoding="utf-8",
+                                   newline="\n")
+    return JobSpec(run_id=f"patchtst-{dataset['name'].lower()}-{lookback}-{horizon}-s{description['seed']}",
+                   code_dir=str(code), entrypoint=ENTRY, code_sha256=sha256_tree(code, patterns=("**/*.py",)),
+                   data_dir=str(data), expected_outputs=OUTPUTS, timeout_s=timeout_s, gpu=gpu)
+
+
+def patchtst_check(returned_dir: str | Path, package_root: str | Path, home: str | Path, *,
+                   dataset_manifest: str | Path) -> dict:
+    """Check the returned predictions against the local windows and compute the metrics here.
+
+    Raises ``ExecutorError`` when the job did not train on the windows cut here, or when
+    the predictions have another shape or hold a value that is not a number.
+    """
+    returned_dir = Path(returned_dir)
+    description = json.loads((Path(package_root) / "data" / "job.json").read_text(encoding="utf-8"))
+    dataset, dataset_path = _dataset(home, dataset_manifest)
+    if dataset["sha256"] != description["dataset"]["sha256"]:
+        raise ExecutorError("the job was written for another dataset file")
+    _, values = load_ett(dataset_path)
+    prepared = prepare(values, _split(dataset), description["lookback"], description["horizon"])
+    origins = prepared.origins("test")
+    inputs, targets = prepared.inputs(origins), prepared.targets(origins)
+    try:
+        returned = np.load(returned_dir / "predictions.npy", allow_pickle=False)
+        log = json.loads((returned_dir / "train_log.json").read_text(encoding="utf-8"))
+        machine = json.loads((returned_dir / "environment.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ExecutorError(f"the training job's outputs cannot be read: {error}") from error
+    if log.get("test_inputs_sha256") != job_script.array_sha256(inputs):
+        raise ExecutorError("the job's test windows are not the ones cut here from the same file")
+    if returned.shape != targets.shape:
+        raise ExecutorError(f"predictions of shape {returned.shape}, expected {targets.shape}")
+    if not np.isfinite(returned).all():
+        raise ExecutorError("the returned predictions hold NaN or infinity")
+    epochs = log.get("epochs") or []
+    return {
+        "cell": description["cell"], "seed": description["seed"], "windows": int(targets.shape[0]),
+        "mse": metrics.mse(targets, returned), "mae": metrics.mae(targets, returned),
+        "repeat_mse": metrics.mse(targets, repeat_last(inputs, description["horizon"])),
+        "epochs_asked": description["training"]["epochs"], "epochs_run": len(epochs),
+        "best_epoch": log.get("best_epoch"), "best_val_loss": log.get("best_val_loss"),
+        "stopped_early": bool(log.get("stopped_early")), "seconds": log.get("seconds"),
+        "parameters": log.get("parameters"), "machine": machine,
+    }

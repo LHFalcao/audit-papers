@@ -33,6 +33,7 @@ from . import (
     store,
     synthesis,
     third_party,
+    training,
 )
 from . import (
     figures as figures_mod,
@@ -1508,6 +1509,75 @@ def remote_try_kaggle(step: str, user: str, gpu: bool, attempt: int) -> None:
     click.echo(f"metrics computed here from the returned predictions: MSE {found['mse']:.6f}, "
                f"MAE {found['mae']:.6f}")
     click.echo(f"machine: {json.dumps(found['machine'], sort_keys=True)}")
+
+
+@remote_group.command("train-patchtst")
+@click.argument("step", type=click.Choice(["submit", "status", "collect"]))
+@click.option("--user", required=True, help="your Kaggle username (kept in var/ only)")
+@click.option("--epochs", type=click.IntRange(1, 1000), default=None,
+              help="default: the authors' number; a small number tries the path first")
+@click.option("--seed", type=int, default=None, help="default: the authors' seed")
+@click.option("--cpu", is_flag=True, help="train without a GPU (slow: for a trial of a few epochs)")
+@click.option("--attempt", default=1, show_default=True, type=click.IntRange(1, 99),
+              help="a new number sends a new job; the same number never sends twice")
+def remote_train_patchtst(step: str, user: str, epochs: int | None, seed: int | None, cpu: bool,
+                          attempt: int) -> None:
+    """Train the official PatchTST on ETTh1 (look-back 336, horizon 96) on Kaggle.
+
+    The model is the authors', at the commit pinned in third_party/patchtst; the windows
+    are cut by this project's code, shipped with the job; the dataset file goes, as
+    published, into a private dataset of your account. The job returns predictions and
+    computes no test metric: collect checks them and computes the metrics here. A trial of
+    the path: nothing is written to the database. Give status and collect the same
+    --epochs, --seed, --cpu and --attempt as submit.
+    """
+    work = _home() / "remote"
+    code_manifest = _third_party_manifest("patchtst")
+    dataset_manifest = Path("protocols") / "dlinear-etth1-h96" / "dataset_manifest.yaml"
+    if not dataset_manifest.is_file():
+        raise click.ClickException(f"no dataset manifest at {dataset_manifest.as_posix()}")
+    reference = third_party.load(code_manifest)["reference_configuration"]
+    epochs = reference["train_epochs"] if epochs is None else epochs
+    seed = reference["random_seed"] if seed is None else seed
+    key = f"patchtst-etth1-336-96-e{epochs}-s{seed}-{'cpu' if cpu else 'gpu'}-{attempt}"
+    package = work / "patchtst-package" / key
+    try:
+        executor = kaggle_executor.KaggleExecutor(user, work)
+        if step == "submit":
+            if executor.find(key) is not None:
+                raise click.ClickException("this job was already sent: use status, or a new --attempt")
+            spec = training.patchtst_package(package, _home(), code_manifest=code_manifest,
+                                             dataset_manifest=dataset_manifest, seed=seed, epochs=epochs,
+                                             gpu=not cpu)
+            job = executor.submit(spec, key)
+            click.echo(f"submitted {job}: {epochs} epoch(s), seed {seed}, {'CPU' if cpu else 'GPU'}")
+            click.echo("then: the same command with status, and with collect once it says completed")
+            return
+        job = executor.find(key)
+        if job is None:
+            raise click.ClickException("this job was not submitted from here: run submit first")
+        if step == "status":
+            found = executor.status(job)
+            click.echo(f"{job}: {found.state}")
+            click.echo(f"said: {found.detail}")
+            return
+        returned = work / kaggle_executor.slug(key) / "returned"
+        collected = executor.collect(job, returned)
+        for item in collected:
+            click.echo(f"returned {item.name}  {item.bytes} bytes  sha256 {item.sha256[:16]}...")
+        found = training.patchtst_check(returned, package, _home(), dataset_manifest=dataset_manifest)
+    except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    (work / kaggle_executor.slug(key) / "checked.json").write_text(
+        json.dumps(found, indent=1, sort_keys=True), encoding="utf-8")
+    click.echo(f"test windows equal to the local ones: {found['windows']}")
+    click.echo(f"epochs run {found['epochs_run']} of {found['epochs_asked']}, best at {found['best_epoch']} "
+               f"(validation loss {found['best_val_loss']:.6f}), {found['seconds']} s, "
+               f"{found['parameters']} parameters")
+    click.echo(f"metrics computed here from the returned predictions: MSE {found['mse']:.6f}, "
+               f"MAE {found['mae']:.6f}  (Repeat on the same windows: MSE {found['repeat_mse']:.6f})")
+    click.echo(f"machine: {json.dumps(found['machine'], sort_keys=True)}")
+    click.echo("a trial of the path: not a result of a protocol, nothing written to the database")
 
 
 # ---------------------------------------------------------------- apuana

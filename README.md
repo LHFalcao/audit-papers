@@ -272,8 +272,19 @@ Not executed, or not yet shown:
   names the repository, a full commit, a permissive licence and the files used. The code
   is fetched at that commit into the local store, never copied into this repository; the
   hashes of the files used are pinned at the first fetch and a file that differs later is
-  refused. The first manifest is the official PatchTST. It has not been fetched yet, and
-  no model from it has run.
+  refused. The first manifest is the official PatchTST, fetched and pinned on 2026-12-07.
+- **Training job.** `auditpapers remote train-patchtst` sends one job to Kaggle: the
+  authors' PatchTST with the configuration of their script for ETTh1 (look-back 336,
+  horizon 96), trained by a loop of this project written after reading theirs, on windows
+  cut by this project's own code, which is shipped with the job. The differences from
+  the authors' loop are listed at the top of `jobs/train_patchtst.py`. The dataset file
+  goes up as published, into a private dataset of the owner's account (the owner's
+  decision of 2026-12-07; the file is CC BY-ND and is shared with no one). The job
+  computes no test metric: predictions come back, the test windows are cut again here
+  and compared by hash, and the metrics are computed here. It is a trial of the path:
+  nothing is written to the database and its numbers are not results of a protocol.
+  **Written and not run: the training loop has never been executed**, here or anywhere;
+  the tests cover the package, the windows and the check of the return.
 - **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was
   validated, never started.
 - **The reviewer.** The deterministic checklist finds every planted bug in the public
@@ -533,6 +544,8 @@ src/auditpapers/
   executors/         executor contract, local Docker, manual cluster package, Kaggle
   remote.py          a first job on a remote executor, whose answer is known
   third_party.py     someone else's code used by a job: pinned commit, licence, files used
+  training.py        a training job for a remote machine, and the check of what it returns
+  jobs/              scripts that run on the remote machine and stand alone there
   providers/ agents/ provider layer and the three agents
   calls.py           record of every agent call (also a cache) and of every tool call
   answers.py         the shape of a tool's answer: status, summary, ids, next step
