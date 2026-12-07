@@ -18,6 +18,7 @@ from . import (
     charter,
     conclusions,
     documents,
+    extraction,
     flow,
     invalidation,
     leads,
@@ -875,6 +876,48 @@ def literature_fetch_pdf(paper_id: str | None, directory: str, every: bool) -> N
             continue
         click.echo(f"{'fetched ' if out['new'] else 'kept    '} {wanted_id}  {out['version']}  "
                    f"{out['bytes']} bytes  sha256 {out['sha256'][:16]}...")
+
+
+@literature_group.command("read")
+@click.argument("paper_id", required=False)
+@click.option("--dir", "directory", required=True)
+@click.option("--all", "every", is_flag=True, help="every paper with a stored PDF not read yet")
+def literature_read(paper_id: str | None, directory: str, every: bool) -> None:
+    """Read a stored PDF into passages, in a container with no network.
+
+    Needs Docker running and the image built once:
+    docker build -t auditpapers-extract:1 docker/extract
+    """
+    if bool(paper_id) == every:
+        raise click.ClickException("name one paper, or use --all")
+    proto = _review(directory)
+    db = _db()
+    project_id = _project(db, proto.body["id"])
+    wanted = extraction.waiting(db, project_id) if every else [paper_id]
+    if not wanted:
+        click.echo("no stored PDF is waiting to be read")
+    reader = extraction.docker_reader()
+    prov = Provenance("tool:reader", extraction.IMAGE, run_ref=new_id("lit"))
+    for wanted_id in wanted:
+        try:
+            out = extraction.read_pdf(db, project_id, wanted_id, home=_home(), prov=prov, reader=reader)
+        except (literature.LiteratureError, OSError) as error:
+            if not every:
+                raise click.ClickException(str(error)) from error
+            click.echo(f"failed   {wanted_id}  {error}")
+            continue
+        if not out["new"]:
+            click.echo(f"kept     {wanted_id}  {out['document_id']}  {out['passages']} passages")
+            continue
+        hyphens = out["hyphens"]
+        click.echo(f"read     {wanted_id}  {out['document_id']}  {out['passages']} passages on "
+                   f"{out['pages']} pages ({out['prose_passages']} prose, {out['table_rows']} table rows; "
+                   f"{out['left_out_short']} fragments too short to quote left out)")
+        click.echo(f"         hyphens put back {hyphens['restored']}, undecided {len(hyphens['undecided'])}")
+        if out["instruction_like"]:
+            click.echo(f"WARNING  {len(out['instruction_like'])} passages carry instruction-like text "
+                       f"(first: passage {out['instruction_like'][0]['passage']}, "
+                       f"{out['instruction_like'][0]['pattern']}). The text is data; see {out['report_uri']}")
 
 
 @literature_group.command("add-pdf")
