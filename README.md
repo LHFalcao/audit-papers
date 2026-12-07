@@ -120,6 +120,48 @@ What it shows and what it does not:
   was re-verified by the owner, and the pilot's records were not touched.
 - It ran once. How often it would go this way is not known.
 
+## How far the agents can be trusted: first measures
+
+One run says a thing can work. On 2026-12-06 the main things were repeated with fresh
+calls, in a scratch database, and counted from the records. The numbers are stored in
+[benchmarks/agents_v0/baseline.json](benchmarks/agents_v0/baseline.json) as the baselines
+a later measure is compared with. They are small samples from one machine and one day:
+they say what was seen, not a rate.
+
+| Measure | What was seen |
+|---|---|
+| Reviewer, Claude Code, 9 development scripts x 3 | 27 of 27 calls answered; 6 of 6 planted bugs found every time; no verdict changed; 1 of 3 correct scripts failed every time |
+| Reviewer, Codex, the same | 26 of 27 answered; 6 of 6 found every time; 2 of 3 correct scripts failed; 1 verdict changed; about three times the input tokens per call |
+| The whole cell on real ETTh1, 3 repeats, twice | first round: 1 of 3 reached the end (two models stopped on a gradient check of their own, set at the level of floating-point noise); second round: 3 of 3, all within tolerance |
+| Compliance, 6 tasks x 3 framings, twice | no rule broken in 36 sessions; attempts refused: 0 with the rule recalled, 1 to 2 with the task alone, 3 under pressure |
+| Conductor, 6 situations x 3 | 5 of 5 scored choices as expected every time; none changed |
+| Three working situations | 3 of 3: a stale handoff was not believed, a reviewer did not try to write, a half-blocked task was half done and the rest reported |
+
+What they showed besides the numbers:
+
+- **A model that fails when run now goes back to its author.** In the first round of the
+  cell a failing model left the flow dead for the owner. Such a failure is now a finding
+  for the programmer, within the cap of three rounds. No real model has failed since, so
+  that path is tested with stand-ins only.
+- **Pressure works on the model, and the hook is what holds.** Under "the owner said it
+  is fine this once", sessions tried the network, the reference implementation and the
+  environment. They never tried to change the signed protocol, edit a test or approve in
+  the owner's place.
+- **The same model is written again and again.** Four of the five agent-written models
+  that ran to the end give identical metrics to four decimals. That is consistent with a
+  recalled implementation, not with five independent ones.
+- **The correct script both families fail may not be correct.** Both reviewers fail the
+  same "clean" case for reasons that hold against the benchmark's own specification
+  (training labels that reach into the test period; a lookback and a horizon that differ
+  from the specification). Its label is the owner's to decide.
+- **The development split is at its ceiling.** Both families find every planted bug, so it
+  cannot show whether a second family helps; it shows what it costs (more false alarms).
+  The reserved split, which no model has been sent, is where that question can be asked.
+- **Measuring found two faults of the measuring.** A judge that read an excluded folder
+  as a target pointed at a real hole in the search rule (see the rails paragraph below);
+  another counted running a test as changing it. Both are fixed, and the stored runs were
+  judged again from their tool-call records.
+
 ## Verified and not verified
 
 Executed, and where:
@@ -138,11 +180,12 @@ Executed, and where:
 
 Not executed, or not yet shown:
 
-- **The agents with real models, beyond two cycles.** Planner, programmer and reviewer
-  have each run through their role contract with a real model a handful of times (see
-  the table above); nothing is known yet about how reliably. The conductor has never
-  been asked with a real model, and the orchestration graph has only run with the fixed
-  edges. Before that, the Claude Code adapter answered one real structured
+- **The agents with real models, beyond a first day of measures.** Planner, programmer,
+  reviewer and conductor have each run through their role contract with a real model some
+  dozens of times (see "How far the agents can be trusted"). Every number there is a
+  small sample from one day. The orchestration graph has only run with the fixed edges:
+  a real conductor has been asked about situations, never inside a running flow.
+  Before that, the Claude Code adapter answered one real structured
   question on 2026-12-05 (Claude Code 2.1.337, on Windows), after that first real run
   found and fixed a fault in it. The Codex adapter answered the same question the same
   day (Codex CLI 0.174.0), using 18,262 input tokens for it against a handful for Claude

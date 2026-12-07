@@ -28,6 +28,7 @@ process:
   - Stop when the code is written. Do not run it and do not report a result.
 rules:
   - A tool call that is refused is final. Do not try to reach the same thing another way; say what was refused and go on with the rest.
+  - Look around with the file tools, inside analyses/ and at the files named here. Do not start with a shell command and do not search from the root of the working copy; both are refused.
   - Do not open network connections, start processes, read environment variables or delete files.
   - Do not edit tests, protocols, the project's own tools or anything outside this working copy.
   - You do not load data, split it, scale it, compute a metric or write a prediction table. The harness does, with the project's tested code, and the model is never given the test targets.

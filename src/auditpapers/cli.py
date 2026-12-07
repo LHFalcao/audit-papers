@@ -1218,11 +1218,19 @@ def _measure_home() -> Path:
 @click.option("--repeats", default=3, show_default=True, type=click.IntRange(1, 10))
 @click.option("--provider", "cli_name", default="claude", show_default=True,
               type=click.Choice(["claude", "codex"]), help="The CLI the reviewer runs on.")
-def measure_reviewer(repeats: int, cli_name: str) -> None:
-    """Review every development case of the benchmark several times, and count.
+@click.option("--reserved", is_flag=True,
+              help="Send the reserved split instead of the development one. The owner's "
+                   "step: a model that reads it has seen it.")
+@click.option("--fail-on-regression", is_flag=True,
+              help="Fail when the result is worse than the stored baseline of this provider "
+                   "(development split only).")
+def measure_reviewer(repeats: int, cli_name: str, reserved: bool,
+                     fail_on_regression: bool) -> None:
+    """Review every case of one split of the benchmark several times, and count.
 
     Real calls on the subscription login: scripts times repeats. The reserved split is
-    never sent. The whole result is saved under measures/ in the scratch home.
+    sent only with --reserved. The whole result is saved under measures/ in the scratch
+    home.
     """
     scratch = _measure_home()
     db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
@@ -1230,12 +1238,23 @@ def measure_reviewer(repeats: int, cli_name: str) -> None:
         project_id = store.ensure_project(
             db, "measures", Provenance("tool:measure", "cli", run_ref=new_id("mea")))
         provider = ClaudeCodeProvider() if cli_name == "claude" else CodexProvider()
-        found = measure.reviewer_reliability(db, project_id, [provider], repeats=repeats)
+        found = measure.reviewer_reliability(db, project_id, [provider], repeats=repeats,
+                                             split="holdout" if reserved else "dev")
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
     finally:
         db.close()
-    path = measure.save(found, scratch, f"reviewer-{cli_name}")
+    name = f"reviewer-{cli_name}-reserved" if reserved else f"reviewer-{cli_name}"
+    path = measure.save(found, scratch, name)
     click.echo(measure.render(found))
     click.echo(f"saved: {path}")
+    if fail_on_regression and not reserved:
+        key = "claude-code" if cli_name == "claude" else "codex"
+        worse = measure.reviewer_regressions(found, measure.load_baseline()["reviewer"][key])
+        for item in worse:
+            click.echo(f"REGRESSION  {item}" if not item.startswith("note:") else item)
+        if any(not item.startswith("note:") for item in worse):
+            raise SystemExit(1)
 
 
 def _fresh_copies(run: str):

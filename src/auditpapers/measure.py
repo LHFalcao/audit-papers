@@ -72,12 +72,21 @@ def _spread(outcomes: list) -> str:
 
 
 def reviewer_reliability(db: Database, project_id: str, providers: list[StructuredProvider], *,
-                         repeats: int = 3, directory: Path | None = None) -> dict:
-    """Review every development case `repeats` times with fresh calls, and count."""
+                         repeats: int = 3, directory: Path | None = None,
+                         split: str = "dev") -> dict:
+    """Review every case of one split `repeats` times with fresh calls, and count.
+
+    The reserved split ("holdout") is sent only when it is asked for by name: that is the
+    owner's step, and it spends the split's secrecy for whatever model reads it.
+    """
     if repeats < 1:
         raise ValueError("at least one repeat")
+    if split not in ("dev", "holdout"):
+        raise ValueError("the split is 'dev' or 'holdout'")
     labels, cases = benchmark.load_cases(directory)
-    cases = [case for case in cases if case["split"] == "dev"]         # never the reserved split
+    cases = [case for case in cases if case["split"] == split]
+    if not cases:
+        raise ValueError(f"no case of the split '{split}' on this machine")
     tolerance = labels.get("localization_tolerance_lines", 2)
     specification = json.dumps(labels["spec"], sort_keys=True)
     contract = roles.load("reviewer")
@@ -111,7 +120,7 @@ def reviewer_reliability(db: Database, project_id: str, providers: list[Structur
                                "line": b["line"]} for b in case["bugs"]],
                      "checklist_verdict": _verdict(by_checklist), "runs": runs})
     return {"run_ref": run_ref, "started": started, "finished": utcnow(), "repeats": repeats,
-            "contract_sha256": contract.sha256,
+            "split": split, "contract_sha256": contract.sha256,
             "providers": [f"{p.name}/{p.model}" for p in providers],
             "cases": rows, "summary": summarize(rows)}
 
@@ -331,3 +340,35 @@ def conductor_choices(db: Database, project_id: str, providers: list[StructuredP
                                                     if not r["stable"]],
                         "not_as_expected": [r["situation"] for r in scored
                                             if not r["as_expected"]]}}
+
+
+BASELINE = Path(__file__).resolve().parents[2] / "benchmarks" / "agents_v0" / "baseline.json"
+
+
+def load_baseline(path: Path | None = None) -> dict:
+    """The measures stored as the baselines of the regression gates."""
+    return json.loads(Path(path or BASELINE).read_text(encoding="utf-8"))
+
+
+def reviewer_regressions(found: dict, stored: dict) -> list[str]:
+    """What a reviewer measure does worse than the stored one of the same provider.
+
+    Only what must not get worse is compared: bugs found every time, critical bugs
+    missed, correct scripts failed. A different number of repeats is said, not judged.
+    """
+    summary = found["summary"]
+    worse = []
+    every_time = len(summary["model_by_line"]["always"])
+    if every_time < stored["bugs_found_every_time_by_line"]:
+        worse.append(f"bugs found every time fell from "
+                     f"{stored['bugs_found_every_time_by_line']} to {every_time}")
+    missed = summary["model_critical_missed_at_least_once"]
+    if len(missed) > len(stored["critical_missed_at_least_once"]):
+        worse.append(f"critical bugs missed at least once: {missed}")
+    failed = set(summary["model_clean_scripts_failed_at_least_once"])
+    new = sorted(failed - set(stored["correct_scripts_failed_at_least_once"]))
+    if new:
+        worse.append(f"correct scripts now failed: {new}")
+    if found["repeats"] != stored["repeats"]:
+        worse.append(f"note: {found['repeats']} repeat(s) against {stored['repeats']} stored")
+    return worse

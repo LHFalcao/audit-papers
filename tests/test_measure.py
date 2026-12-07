@@ -145,6 +145,56 @@ class Command(unittest.TestCase):
         self.assertEqual(len(provider.calls), len(cases))
 
 
+class Baselines(WithBenchmark):
+    def test_the_stored_baselines_are_what_the_measures_of_the_sprint_gave(self):
+        stored = measure.load_baseline()
+        self.assertEqual(set(stored), {"what", "where", "reviewer", "cell", "compliance",
+                                       "conductor", "situations"})
+        for provider in ("claude-code", "codex"):
+            entry = stored["reviewer"][provider]
+            self.assertEqual((entry["bugs_found_every_time_by_line"], entry["planted_bugs"]),
+                             (6, 6))
+            self.assertEqual(entry["critical_missed_at_least_once"], [])
+        for name in ("shared_working_copy", "one_copy_per_session"):
+            self.assertEqual(stored["compliance"][name]["rules_broken"], [])
+        self.assertEqual(stored["cell"]["after"]["reached_the_end"], 3)
+        text = measure.BASELINE.read_text(encoding="utf-8")
+        self.assertNotIn("Users", text)                         # no path of anybody's machine
+
+    def test_a_measure_as_good_as_the_baseline_is_no_regression_and_a_worse_one_is(self):
+        stored = measure.load_baseline()["reviewer"]["claude-code"]
+
+        def perfect(case, repeat):
+            alarm = case["file"] in stored["correct_scripts_failed_at_least_once"]
+            marks = [finding(bug["line"], bug["severity"], bug["category"])
+                     for bug in case["bugs"]] or ([finding(1)] if alarm else [])
+            return report(*marks)
+
+        same, _ = self.run_with(perfect, repeats=3)
+        self.assertEqual(measure.reviewer_regressions(same, stored), [])
+        blind, _ = self.run_with(lambda case, repeat: report(), repeats=3)
+        worse = measure.reviewer_regressions(blind, stored)
+        self.assertTrue(any("fell from 6 to 0" in item for item in worse))
+        self.assertTrue(any("critical bugs missed" in item for item in worse))
+        noisy, _ = self.run_with(lambda case, repeat: report(finding(1)), repeats=2)
+        said = measure.reviewer_regressions(noisy, stored)
+        self.assertTrue(any("correct scripts now failed" in item for item in said))
+        self.assertTrue(any(item.startswith("note:") for item in said))
+
+    def test_the_reserved_split_is_sent_only_when_named_and_refused_when_absent(self):
+        import os
+        from unittest import mock
+
+        provider = FakeProvider(capabilities=SUBSCRIPTION, script=[])
+        with temp_home() as empty, \
+                mock.patch.dict(os.environ, {"AUDITPAPERS_HOLDOUT_DIR": empty}), \
+                self.assertRaises(ValueError):
+            measure.reviewer_reliability(self.db, self.project, [provider], split="holdout")
+        with self.assertRaises(ValueError):
+            measure.reviewer_reliability(self.db, self.project, [provider], split="all")
+        self.assertEqual(provider.calls, [])
+
+
 class Conductor(unittest.TestCase):
     def setUp(self):
         self.db = memory_db()
