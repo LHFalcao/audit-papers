@@ -1,30 +1,134 @@
 {
   "what": "First end-to-end run of the literature flow, 2026-12-07, in a scratch home, on a copy of a signed targeted-review protocol. A script stood in for the owner: these numbers say that the flow runs and how the models agree with each other. They say nothing about accuracy against a person.",
-  "scale": {"searches": 2, "papers_from_searches": 100, "papers_added_by_hand": 8, "papers_screened": 108,
-            "pdfs_fetched_from_arxiv": 38, "documents_read": 38, "passages": 11936,
-            "papers_extracted": 12, "wall_minutes": 59},
+  "scale": {
+    "searches": 2,
+    "papers_from_searches": 100,
+    "papers_added_by_hand": 8,
+    "papers_screened": 108,
+    "pdfs_fetched_from_arxiv": 38,
+    "documents_read": 38,
+    "passages": 11936,
+    "papers_extracted": 12,
+    "wall_minutes": 59
+  },
   "screening": {
-    "claude-code/default": {"include": 73, "exclude": 9, "unsure": 26, "failed": 0, "changed_by_code": 0,
-                            "tokens_in": 821221, "seconds": 699},
-    "codex/default": {"include": 72, "exclude": 6, "unsure": 30, "failed": 0, "changed_by_code": 0,
-                      "tokens_in": 2430831, "seconds": 836},
-    "both_read": 108, "disagree": 4,
+    "claude-code/default": {
+      "include": 73,
+      "exclude": 9,
+      "unsure": 26,
+      "failed": 0,
+      "changed_by_code": 0,
+      "tokens_in": 821221,
+      "seconds": 699
+    },
+    "codex/default": {
+      "include": 72,
+      "exclude": 6,
+      "unsure": 30,
+      "failed": 0,
+      "changed_by_code": 0,
+      "tokens_in": 2430831,
+      "seconds": 836
+    },
+    "both_read": 108,
+    "disagree": 4,
     "disagreements": "one include against unsure; three exclude (E3) against unsure; never include against exclude"
   },
-  "reading": {"documents_with_an_instruction_like_hit": 1, "true_instructions": 0,
-              "note": "the one hit was 'designed to act as a proxy'; the pattern was narrowed after this run"},
-  "extraction": {"provider": "claude-code/default", "papers": 12, "fields_per_paper": 9, "reported": 87,
-                 "not_reported": 21, "unresolved": 0, "answers_refused_by_checks": 0, "second_calls": 0,
-                 "tokens_in": 388250, "seconds": 199},
-  "synthesis": {"provider": "claude-code/default", "passages_shown": 62, "papers_shown": 12,
-                "statements_recorded": 30, "citations": 31, "refused_along_the_way": 1,
-                "refused_at_the_end": 0, "calls": 2},
+  "reading": {
+    "documents_with_an_instruction_like_hit": 1,
+    "true_instructions": 0,
+    "note": "the one hit was 'designed to act as a proxy'; the pattern was narrowed after this run"
+  },
+  "extraction": {
+    "provider": "claude-code/default",
+    "papers": 12,
+    "fields_per_paper": 9,
+    "reported": 87,
+    "not_reported": 21,
+    "unresolved": 0,
+    "answers_refused_by_checks": 0,
+    "second_calls": 0,
+    "tokens_in": 388250,
+    "seconds": 199
+  },
+  "synthesis": {
+    "provider": "claude-code/default",
+    "passages_shown": 62,
+    "papers_shown": 12,
+    "statements_recorded": 30,
+    "citations": 31,
+    "refused_along_the_way": 1,
+    "refused_at_the_end": 0,
+    "calls": 2
+  },
   "second_reading": {
-    "claude-code/default": {"citations": 31, "agrees_with_relation_claimed": 25, "tokens_in": 226982},
-    "codex/default": {"citations": 31, "agrees_with_relation_claimed": 21, "tokens_in": 667355},
+    "claude-code/default": {
+      "citations": 31,
+      "agrees_with_relation_claimed": 25,
+      "tokens_in": 226982
+    },
+    "codex/default": {
+      "citations": 31,
+      "agrees_with_relation_claimed": 21,
+      "tokens_in": 667355
+    },
     "note": "two of the disagreements of each reader were one statement whose two passages were labelled 'contradicts' though each supports what the statement says of its paper; such a statement is refused by a check added after this run"
   },
-  "not_measured": ["accuracy of any role against the owner's decisions", "the owner's minutes per item",
-                   "verdicts that change when the same paper is asked again, at this scale",
-                   "extraction and synthesis by the second family"]
+  "not_measured": [
+    "accuracy of any role against the owner's decisions",
+    "the owner's minutes per item",
+    "verdicts that change when the same paper is asked again, at this scale",
+    "extraction and synthesis by the second family"
+  ],
+  "second_run_2026-12-07": {
+    "what": "Same scratch home, after two fixes (a statement needs a supporting passage; 'act as' counts only as a command). The second family extracts and synthesizes.",
+    "extraction_two_families": {
+      "papers": 6,
+      "fields": 54,
+      "same_reported_or_not": 50,
+      "both_reported": 39,
+      "same_value": 35,
+      "same_passage": 34,
+      "agree_per_field_of_6": {
+        "datasets": 5,
+        "linear_baselines": 6,
+        "lookback_lengths": 4,
+        "horizons": 6,
+        "baseline_results_source": 6,
+        "seeds": 5,
+        "code_url": 6,
+        "linear_comparison_statement": 5,
+        "stated_limitations": 3
+      },
+      "codex": {
+        "refused_by_checks": 0,
+        "unresolved": 0,
+        "tokens_in": 218983,
+        "seconds": 140
+      }
+    },
+    "synthesis_claude": {
+      "statements_recorded": 30,
+      "citations": 31,
+      "refused_along_the_way": 4,
+      "refused_at_the_end": 2,
+      "second_reading_agrees": {
+        "claude-code/default": 26,
+        "codex/default": 23
+      },
+      "statements_with_no_supporting_passage": 0
+    },
+    "synthesis_codex": {
+      "statements_recorded": 23,
+      "citations": 23,
+      "refused_along_the_way": 0,
+      "calls": 1,
+      "second_reading_agrees": {
+        "claude-code/default": 22
+      }
+    },
+    "not_measured": [
+      "accuracy against a person, as before"
+    ]
+  }
 }

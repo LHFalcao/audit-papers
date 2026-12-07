@@ -28,6 +28,7 @@ from . import (
     lineage,
     literature,
     measure,
+    remote,
     screening,
     store,
     synthesis,
@@ -47,6 +48,7 @@ from . import (
 from .data import fetch as fetch_mod
 from .db import connect, database_url
 from .executors import apuana
+from .executors import kaggle as kaggle_executor
 from .executors.base import JobSpec
 from .hashing import sha256_file, sha256_tree
 from .ids import month_of, new_id, utcnow
@@ -1405,6 +1407,57 @@ def literature_trace(claim_id: str, project: str) -> None:
             click.echo(f"PROBLEM  {problem}")
         raise click.ClickException("the claim cannot be cited as it stands")
     click.echo("usable: every citation passed the four checks")
+
+
+# ---------------------------------------------------------------- remote
+@main.group("remote")
+def remote_group() -> None:
+    """Jobs that run on someone else's machine and come back as files."""
+
+
+@remote_group.command("try-kaggle")
+@click.argument("step", type=click.Choice(["submit", "status", "collect"]))
+@click.option("--user", required=True, help="your Kaggle username (kept in var/ only)")
+@click.option("--gpu", is_flag=True, help="ask for a GPU (the T4) instead of a CPU machine")
+@click.option("--attempt", default=1, show_default=True, type=click.IntRange(1, 99),
+              help="a new number sends a new job; the same number never sends twice")
+def remote_try_kaggle(step: str, user: str, gpu: bool, attempt: int) -> None:
+    """A first job on Kaggle whose answer is known: the Repeat baseline on a synthetic series.
+
+    submit stages the job, uploads its inputs as a private dataset and starts it; status
+    asks Kaggle where it stands; collect downloads what it left, checks it against the
+    hashes the job recorded and against the same computation made here. The token is read
+    by the `kaggle` program from your home or your environment, never by this project.
+    """
+    work = _home() / "remote"
+    key = f"smoke-{'gpu' if gpu else 'cpu'}-{attempt}"
+    try:
+        executor = kaggle_executor.KaggleExecutor(user, work)
+        if step == "submit":
+            spec = remote.smoke_package(work / "smoke-package" / key, gpu=gpu)
+            job = executor.submit(spec, key)
+            click.echo(f"submitted {job}")
+            click.echo("then: the same command with status, and with collect once it says completed")
+            return
+        job = executor.find(key)
+        if job is None:
+            raise click.ClickException("this job was not submitted from here: run submit first")
+        if step == "status":
+            found = executor.status(job)
+            click.echo(f"{job}: {found.state}")
+            click.echo(f"said: {found.detail}")
+            return
+        returned = work / kaggle_executor.slug(key) / "returned"
+        collected = executor.collect(job, returned)
+        for item in collected:
+            click.echo(f"returned {item.name}  {item.bytes} bytes  sha256 {item.sha256[:16]}...")
+        found = remote.smoke_check(returned)
+    except kaggle_executor.ExecutorError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"predictions equal to the local ones on {found['windows']} windows")
+    click.echo(f"metrics computed here from the returned predictions: MSE {found['mse']:.6f}, "
+               f"MAE {found['mae']:.6f}")
+    click.echo(f"machine: {json.dumps(found['machine'], sort_keys=True)}")
 
 
 # ---------------------------------------------------------------- apuana

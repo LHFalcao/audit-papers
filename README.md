@@ -259,8 +259,15 @@ Not executed, or not yet shown:
   the entry point), after a job was seen to outlive a submitter that had been killed;
   that has been tested for the command it builds, not yet by letting a job run out its
   time. The older executor path still relies on the submitting process alone.
-- **Remote execution.** The Kaggle executor is a skeleton. The package for the university
-  cluster was generated and validated locally, never submitted.
+- **Remote execution.** The Kaggle executor was rewritten from the CLI's documentation:
+  code and data go up as a private dataset, the job is a generated script that checks
+  their hashes, runs the entry point and records the hash of every file it leaves, and a
+  return that does not match is refused. Two real jobs ran on 2026-12-07
+  (`auditpapers remote try-kaggle`, the Repeat baseline on a synthetic series), one on a
+  CPU machine and one on a Tesla T4: both times the predictions that came back were
+  equal, value for value, to the ones computed locally on 457 windows, and the metrics
+  were computed here. Not run: a training job, a job that fails. The package for the university cluster has never been
+  submitted.
 - **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was
   validated, never started.
 - **The reviewer.** The deterministic checklist finds every planted bug in the public
@@ -457,9 +464,13 @@ accuracy against a person. The numbers are in `benchmarks/literature_v0/baseline
 | Second reading, 31 citations | Claude Code agrees with the relation claimed on 25, Codex on 21. Among the disagreements: a statement that names a model where the passage says "our model", one that drops a qualifier, one whose passage is a bare table row |
 | Instruction-like text | 1 hit in 11,936 passages, a false alarm ("designed to act as a proxy"); the pattern was narrowed |
 
-Found by the run and fixed after it, so not yet seen working on real papers: a statement
-whose passages were all labelled "contradicts" (now refused), and the false alarm above.
-Codex reads about three times the input of Claude Code for the same call.
+Found by the run and fixed after it: a statement whose passages were all labelled
+"contradicts" (now refused), and the false alarm above. A second run the same day, on the
+same scratch home, saw both fixes hold and let the second family extract and synthesize.
+On 6 papers and 54 fields the two families agree on "reported or not" for 50; where both
+report a value, it is the same for 35 of 39. They agree least on the authors' stated
+limitations (3 of 6 papers). Codex reads about three times the input of Claude Code for
+the same call.
 
 Searching, adding a paper by hand, fetching its PDF and reading it into passages are the
 steps that run today, and a model can propose a screening verdict from title and

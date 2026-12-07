@@ -319,8 +319,9 @@ class ApuanaPackage(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
 
 
-class KaggleSkeleton(unittest.TestCase):
-    def test_it_is_marked_as_not_verified(self):
+class KaggleState(unittest.TestCase):
+    def test_it_says_what_was_and_was_not_run_for_real(self):
+        self.assertIn("two real jobs", kaggle.__doc__)
         self.assertIn("NOT VERIFIED", kaggle.__doc__)
 
 
