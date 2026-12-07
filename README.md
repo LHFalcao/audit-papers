@@ -347,6 +347,10 @@ memory**. What is in place:
   A title resolves only on an exact match to exactly one work. A lead that names nothing
   stays a lead with the reason, and is counted against its channel: from a model, that is
   a fabricated reference caught. An agent may write a lead and nothing more.
+- The PDF of a paper is fetched automatically only from an open archive (arXiv today),
+  one file at a time, from the address its registry record gives. Any other file is
+  downloaded by the owner and registered from disk. What arrives must be a PDF; it is kept
+  under its hash, tied to the paper and to the version fetched.
 - A review protocol (question, queries, publication window, criteria, extraction fields)
   is signed before the first search. A search is recorded only if the signed protocol
   lists it, and the raw response is kept under its hash.
@@ -372,6 +376,8 @@ auditpapers literature show   --dir protocols/examples/literature-review
 auditpapers literature sign   --dir <your review>      # after rewriting the example
 auditpapers literature search --dir <your review>      # OpenAlex (set OPENALEX_API_KEY to read past 100 works) and arXiv
 auditpapers literature add    2205.13504 --dir <your review>   # a DOI, an arXiv id, a link to either, or an exact title
+auditpapers literature fetch-pdf --all --dir <your review>          # open PDFs (arXiv), one at a time
+auditpapers literature add-pdf <paper id> <file.pdf> --dir <your review>   # a PDF you downloaded yourself
 auditpapers literature leads  --dir <your review>      # per channel: real, new, named nothing; then the open ones
 auditpapers literature resolve --dir <your review>     # ask again about leads no registry could be asked about
 auditpapers literature papers --dir <your review> --pending
@@ -426,6 +432,7 @@ src/auditpapers/
   charter.py         one article: its type, venue, constraints; signed by the owner
   literature.py      sources, screening, extraction and the four citation checks
   leads.py           a suggestion that a paper exists, and the issuer's answer
+  documents.py       the PDF of a paper: fetched when open, registered by hand when not
   registries/        bibliographic registry clients (OpenAlex, arXiv, Crossref, doi.org)
   executors/         executor contract, local Docker, manual cluster package, Kaggle
   providers/ agents/ provider layer and the three agents

@@ -17,6 +17,7 @@ from . import (
     audit,
     charter,
     conclusions,
+    documents,
     flow,
     invalidation,
     leads,
@@ -841,6 +842,56 @@ def literature_leads(directory: str) -> None:
         if row["outcome"] != "resolved":
             click.echo(f"open     {row['id']}  [{row['channel']}] {row['given'][:70]}  "
                        f"{row['reason'] or 'not asked yet'}")
+
+
+@literature_group.command("fetch-pdf")
+@click.argument("paper_id", required=False)
+@click.option("--dir", "directory", required=True)
+@click.option("--all", "every", is_flag=True, help="every paper with an open copy and no file kept yet")
+def literature_fetch_pdf(paper_id: str | None, directory: str, every: bool) -> None:
+    """Fetch the open PDF of a paper (arXiv only) and keep it under its hash.
+
+    One file at a time, with a pause between files. A paper with no open copy is not
+    fetched: download it yourself and use `literature add-pdf`.
+    """
+    if bool(paper_id) == every:
+        raise click.ClickException("name one paper, or use --all")
+    proto = _review(directory)
+    db = _db()
+    project_id = _project(db, proto.body["id"])
+    wanted = documents.waiting(db, project_id) if every else [paper_id]
+    if not wanted:
+        click.echo("no paper is waiting for its file")
+    prov = Provenance("tool:fetch", "open-archive", run_ref=new_id("lit"))
+    for number, wanted_id in enumerate(wanted):
+        if number:
+            time.sleep(documents.PAUSE_S)
+        try:
+            out = documents.fetch_pdf(db, project_id, wanted_id, home=_home(), prov=prov)
+        except (literature.LiteratureError, OSError) as error:
+            if not every:
+                raise click.ClickException(str(error)) from error
+            click.echo(f"failed   {wanted_id}  {error}")
+            continue
+        click.echo(f"{'fetched ' if out['new'] else 'kept    '} {wanted_id}  {out['version']}  "
+                   f"{out['bytes']} bytes  sha256 {out['sha256'][:16]}...")
+
+
+@literature_group.command("add-pdf")
+@click.argument("paper_id")
+@click.argument("pdf", type=click.Path(exists=True, dir_okay=False))
+@click.option("--dir", "directory", required=True)
+def literature_add_pdf(paper_id: str, pdf: str, directory: str) -> None:
+    """Tie a PDF you downloaded by hand to a paper. The file is copied into the local store."""
+    proto = _review(directory)
+    db = _db()
+    project_id = _project(db, proto.body["id"])
+    try:
+        out = documents.register_pdf(db, project_id, paper_id, pdf, home=_home(), prov=_human())
+    except (literature.LiteratureError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{'stored  ' if out['new'] else 'kept    '} {paper_id}  {out['version'][:21]}...  "
+               f"{out['bytes']} bytes")
 
 
 @literature_group.command("status")

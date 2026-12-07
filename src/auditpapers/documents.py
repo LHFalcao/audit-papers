@@ -1,0 +1,173 @@
+"""The file of a paper: fetched when it is open, registered by hand when it is not.
+
+- A PDF is fetched automatically only from a host on a short list of open archives, one
+  file at a time, with a pause between files. Today the list is arXiv. Anything else
+  (a publisher's site, a paywalled journal, a link someone gave) is downloaded by the
+  owner and registered from the local file. Nothing here logs in anywhere.
+- The address is built from the paper's registry record, never taken from a channel.
+- What arrives must be a PDF and under a size limit; it is stored in the bronze layer
+  under its hash, and an ``artifact`` row ties the file to the paper and to the version
+  that was fetched (``arxiv:<id>v<N>``) or to the file itself (``file:<sha256>``).
+- Fetching twice stores nothing twice. A stored file whose hash no longer matches is an
+  error, never a silent re-download.
+
+Reading the PDF (turning it into text and passages) is another step: see ``literature``.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+
+from . import store
+from .data.fetch import HashMismatch, store_bronze
+from .db import Database
+from .hashing import sha256_file
+from .literature import LiteratureError, normalize_arxiv_id
+from .provenance import Provenance
+
+OPEN_HOSTS = ("arxiv.org",)
+PDF_MAGIC = b"%PDF-"
+MAX_PDF_BYTES = 80_000_000
+PAUSE_S = 3.0
+USER_AGENT = "auditpapers/0.0.1"
+
+Download = Callable[[str, Path], None]
+
+
+class NotOpen(LiteratureError):
+    """No open copy can be fetched automatically: the owner downloads the file by hand."""
+
+
+def _open_host(url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and any(host == h or host.endswith("." + h) for h in OPEN_HOSTS)
+
+
+def _http_download(url: str, target: Path, timeout: int = 120) -> None:
+    """One https GET to a file, refused past the size limit or if it lands on another host."""
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:  # nosec B310
+        if not _open_host(response.geturl()):
+            raise NotOpen(f"the download was redirected off the open archive: {response.geturl()}")
+        taken = 0
+        while True:
+            chunk = response.read(1 << 16)
+            if not chunk:
+                break
+            taken += len(chunk)
+            if taken > MAX_PDF_BYTES:
+                raise LiteratureError(f"the file is over {MAX_PDF_BYTES} bytes: not stored")
+            out.write(chunk)
+
+
+def open_pdf(paper: dict) -> tuple[str, str]:
+    """``(address, version)`` of the open PDF of a paper, from its registry record."""
+    if not paper.get("arxiv_id"):
+        raise NotOpen("no open archive holds this paper under an identifier the record has: "
+                      "download the PDF by hand and register it with `literature add-pdf`")
+    base, version = normalize_arxiv_id(paper["arxiv_id"])
+    if version is None:
+        raise NotOpen("the record names no arXiv version; add the paper again with one, as in 2205.13504v3")
+    return f"https://arxiv.org/pdf/{base}v{version}", f"arxiv:{base}v{version}"
+
+
+def _source(paper_id: str, version: str) -> str:
+    return f"paper:{paper_id}@{version}"
+
+
+def stored(db: Database, project_id: str, paper_id: str) -> list[dict]:
+    """The PDFs kept for a paper, oldest first: artifact id, version, hash, location."""
+    rows = db.query(
+        "SELECT id, uri, sha256, bytes, source, created_at FROM artifact "
+        "WHERE project_id = ? AND kind = 'paper' AND source LIKE ? ORDER BY created_at, id",
+        (project_id, f"paper:{paper_id}@%"))
+    return [{"artifact_id": row["id"], "version": row["source"].split("@", 1)[1], "uri": row["uri"],
+             "sha256": row["sha256"], "bytes": row["bytes"]} for row in rows]
+
+
+def _check_pdf(path: Path) -> None:
+    with open(path, "rb") as handle:
+        head = handle.read(1024)
+    if PDF_MAGIC not in head:
+        raise LiteratureError("what arrived is not a PDF (a login or an error page, perhaps): not stored")
+    if path.stat().st_size > MAX_PDF_BYTES:
+        raise LiteratureError(f"the file is over {MAX_PDF_BYTES} bytes: not stored")
+
+
+def _keep(db: Database, project_id: str, paper_id: str, version: str, staged: Path,
+          home: str | Path, actor_prov: Provenance) -> dict:
+    final, digest = store_bronze(home, staged, f"{paper_id}.pdf")
+    prov = Provenance(actor_prov.actor, _source(paper_id, version), run_ref=actor_prov.run_ref)
+    artifact_id = store.insert(db, "artifact", {
+        "project_id": project_id, "run_id": None, "kind": "paper",
+        "uri": final.relative_to(Path(home)).as_posix(), "sha256": digest, "format": "pdf",
+        "bytes": final.stat().st_size}, prov)
+    return {"artifact_id": artifact_id, "version": version, "sha256": digest,
+            "uri": final.relative_to(Path(home)).as_posix(), "bytes": final.stat().st_size, "new": True}
+
+
+def _intact(home: str | Path, kept: dict) -> dict:
+    path = Path(home) / kept["uri"]
+    if not path.exists() or sha256_file(path) != kept["sha256"]:
+        raise HashMismatch(f"the stored PDF {kept['uri']} is missing or no longer matches its hash")
+    return dict(kept, new=False)
+
+
+def fetch_pdf(
+    db: Database, project_id: str, paper_id: str, *, home: str | Path, prov: Provenance,
+    download: Download | None = None,
+) -> dict:
+    """Fetch the open PDF of a paper once and tie it to the paper. Returns where it is."""
+    if prov.kind == "agent":
+        raise LiteratureError("a file is fetched by a tool or registered by a human, never by an agent")
+    paper = db.one("SELECT * FROM paper WHERE id = ? AND project_id = ?", (paper_id, project_id))
+    if not paper:
+        raise LiteratureError(f"no paper {paper_id} in this project")
+    url, version = open_pdf(paper)
+    for kept in stored(db, project_id, paper_id):
+        if kept["version"] == version:
+            return _intact(home, kept)
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / "download.pdf"
+        (download or _http_download)(url, staged)
+        _check_pdf(staged)
+        return dict(_keep(db, project_id, paper_id, version, staged, home, prov), url=url)
+
+
+def register_pdf(
+    db: Database, project_id: str, paper_id: str, path: str | Path, *, home: str | Path,
+    prov: Provenance,
+) -> dict:
+    """Tie a PDF the owner downloaded by hand to a paper. The file is copied, never moved."""
+    if prov.kind != "human":
+        raise LiteratureError("a file downloaded by hand is registered by a human")
+    if not db.one("SELECT id FROM paper WHERE id = ? AND project_id = ?", (paper_id, project_id)):
+        raise LiteratureError(f"no paper {paper_id} in this project")
+    path = Path(path)
+    if not path.is_file():
+        raise LiteratureError(f"no such file: {path.name}")
+    _check_pdf(path)
+    version = f"file:{sha256_file(path)}"
+    for kept in stored(db, project_id, paper_id):
+        if kept["version"] == version:
+            return _intact(home, kept)
+    return _keep(db, project_id, paper_id, version, path, home, prov)
+
+
+def waiting(db: Database, project_id: str) -> list[str]:
+    """Papers with an open copy to fetch and none kept yet, in the order they were added."""
+    out = []
+    for paper in db.query("SELECT id, arxiv_id FROM paper WHERE project_id = ? ORDER BY created_at, id",
+                          (project_id,)):
+        try:
+            _, version = open_pdf(paper)
+        except LiteratureError:
+            continue
+        if all(kept["version"] != version for kept in stored(db, project_id, paper["id"])):
+            out.append(paper["id"])
+    return out
