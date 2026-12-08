@@ -294,6 +294,18 @@ Not executed, or not yet shown:
   of the use of AI tools, and terms of a keep-out list. It is a filter for mistakes, not a
   proof (a number spelled in words passes). **There is no manuscript yet, no table of
   statements and bindings, and no build**: the check was tested on made-up text only.
+- **Locks against asking without end.** Each loop has a cap kept by code, not by an
+  instruction: attempts per call and seconds per call (the role's contract), three rounds
+  of write and review, the attempts of a loop contract, one retry of the conductor, forty
+  steps of the graph, the time, the silence and the tool calls of a session, and money
+  through paid APIs (refused while no ceiling is set). `callguard.py` adds the outer lock,
+  checked before every fresh call and every session: a call that failed three times in
+  a day is not asked a fourth, a run stops at 300 calls, a project at ten million tokens a
+  day. A refusal is recorded once and is never retried or routed to another provider.
+  Tested with scripted providers and the stand-in harness; **no real runaway has been
+  provoked**, the numbers were set from the largest use seen (one day: 386 calls, 6.2
+  million tokens), and the process that calls the agents can raise them by environment
+  variables.
 - **When an agent fails.** Every agent call leaves a row however it ends. `failures.py`
   adds a pure function that names one action for a failed call (try again, let another
   provider take over, use the role's deterministic stand-in, ask the owner, stop the role
@@ -590,6 +602,7 @@ src/auditpapers/
   remote.py          a first job on a remote executor, whose answer is known
   third_party.py     someone else's code used by a job: pinned commit, licence, files used
   design.py          a study's design: the checks the schema cannot make, the grid, the run keys
+  callguard.py       the outer locks on agent calls: the same failing call, a run, a day
   failures.py        what to do when an agent call fails, and how often each role does
   manuscript_lint.py checks on a manuscript's LaTeX text: numbers, citations, quotations
   results_table.py   a table from metric rows, each number traceable to its rows

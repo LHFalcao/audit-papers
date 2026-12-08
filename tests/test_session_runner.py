@@ -248,11 +248,13 @@ class NotFinished(WithHarness):
                  ({"stdout": envelope(is_error=True, result="Not logged in"), "exit": 1}, "error"),
                  ({"stdout": "this is not the envelope"}, "error"),
                  ({"stdout": "[1, 2, 3]"}, "error")]
-        for script, expected in cases:
+        for number, (script, expected) in enumerate(cases):
             for name in ("stdout", "stderr", "exit"):
                 (self.script / f"{name}.txt").unlink(missing_ok=True)
             self.plan(**script)
-            result = self.run_session()
+            # A prompt of its own each time: the same prompt failing again and again is
+            # stopped by the outer lock, which has its own test below.
+            result = self.run_session(prompt=f"Add plan number {number} to analyses/plan.md")
             self.assertEqual(result.status, expected, script)
             row = self.task(result.task_id)
             self.assertIsNone(row["output_json"])
@@ -260,6 +262,20 @@ class NotFinished(WithHarness):
             if "Not logged in" in script.get("stdout", ""):
                 self.assertIn("Not logged in", row["error"])
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM task")["n"], len(cases))
+
+    def test_a_session_whose_same_prompt_failed_three_times_is_not_started_again(self):
+        self.plan(stdout="", stderr="segfault", exit=139)
+        for _ in range(3):
+            self.assertEqual(self.run_session().status, "error")
+        (self.script / "record.json").unlink(missing_ok=True)
+        refused = self.run_session()
+        self.assertEqual((refused.status, refused.outcome), ("blocked", None))
+        self.assertIn("failed 3 time", self.task(refused.task_id)["error"])
+        self.assertFalse((self.script / "record.json").exists(), "the harness was not started")
+        for name in ("stdout", "stderr", "exit"):
+            (self.script / f"{name}.txt").unlink(missing_ok=True)
+        self.plan(stdout=envelope())
+        self.assertEqual(self.run_session(prompt="Another task for the same role").status, "ok")
 
 
 if __name__ == "__main__":

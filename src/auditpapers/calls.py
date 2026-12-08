@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import contracts, ledger, store
+from . import callguard, contracts, ledger, store
 from .db import Database
 from .hashing import canonical_json, sha256_bytes, sha256_json, sha256_text_normalized
 from .provenance import Provenance
@@ -118,8 +118,9 @@ def dispatch(
 
     `prompt_sha256` is the version of the prompt: the hash of the role's contract or
     template, without the input. With `fresh=False` a stored answer for the same key is
-    returned without calling anything, and the reuse is itself recorded. Whatever
-    happens, one row is written; an exception from the router is recorded and raised
+    returned without calling anything, and the reuse is itself recorded. A fresh call
+    is first checked against the outer locks (callguard.py) and refused, with a row, when
+    one is reached. Whatever happens, one row is written; an exception from the router is recorded and raised
     again unchanged. `input_sha256` identifies the input; it defaults to the hash of the
     prompt, and a caller whose prompt carries something random (the boundary around
     untrusted text) gives the hash of the inputs themselves.
@@ -145,6 +146,17 @@ def dispatch(
             ctx.emit("cached", provider=provider.name, task=hit["id"])
             return Generation(hit["data"], Usage(), provider.name, provider.model,
                               hit["call_id"] or "", 0)
+
+    # The outer lock: the same failing call, the calls of this run, the tokens of the day.
+    try:
+        callguard.check(ctx.db, run_ref=ctx.run_id, limits=ctx.call_limits, **key)
+    except callguard.CallLimitReached as error:
+        if not callguard.already_refused(ctx.db, run_ref=ctx.run_id, **key):
+            record_task(ctx.db, provider=providers[0].name, model=providers[0].model,
+                        status="blocked", error=f"{type(error).__name__}: {error}", attempts=0,
+                        duration_ms=_elapsed_ms(started), **key, **place)
+        ctx.emit("call_limit", reason=str(error))
+        raise
 
     seen = len(ctx.events)
     try:

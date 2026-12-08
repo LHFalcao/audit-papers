@@ -70,6 +70,7 @@ class RunContext:
     agent: str                           # 'agent:planner', ...
     data_classification: str = "public"  # 'public' or 'private'
     estimated_usd: float = 0.0           # per-call estimate used for budget authorization
+    call_limits: object | None = None    # callguard.CallLimits; None: the process's own limits
     events: list = field(default_factory=list)
 
     def emit(self, kind: str, **details) -> None:
