@@ -292,8 +292,18 @@ Not executed, or not yet shown:
   computes no test metric: predictions come back, the test windows are cut again here
   and compared by hash, and the metrics are computed here. It is a trial of the path:
   nothing is written to the database and its numbers are not results of a protocol.
-  **Written and not run: the training loop has never been executed**, here or anywhere;
-  the tests cover the package, the windows and the check of the return.
+  First real run on 2026-12-07, on a Kaggle CPU machine, 2 epochs: the authors' code
+  imported and trained under torch 2.11, the test windows matched the local ones by hash,
+  and the metrics were computed here. A 2-epoch run says the path works; it is not a
+  result. Not seen yet: a full training, the GPU branch of the loop.
+- **Run by hand.** `auditpapers remote patchtst-by-hand package` writes the same job as
+  one zip to run on Colab or another machine (the same generated script checks the inputs
+  and records the outputs); `accept` refuses a return that does not name this package,
+  that reports a failure or whose files changed. `remote patchtst-compare` measures how
+  far apart the predictions of the same job are wherever it ran; it does not judge the
+  difference. Tested here with the smoke job and, for the refusal of a failed job, with
+  the real package on a machine without torch. **No job has been run by hand yet**, and
+  no two executors have been compared.
 - **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was
   validated, never started.
 - **The reviewer.** The deterministic checklist finds every planted bug in the public
@@ -550,7 +560,7 @@ src/auditpapers/
   documents.py       the PDF of a paper: fetched when open, registered by hand when not
   extraction.py      a stored PDF read into passages, in a container
   registries/        bibliographic registry clients (OpenAlex, arXiv, Crossref, doi.org)
-  executors/         executor contract, local Docker, manual cluster package, Kaggle
+  executors/         executor contract, local Docker, manual cluster package, Kaggle, run by hand
   remote.py          a first job on a remote executor, whose answer is known
   third_party.py     someone else's code used by a job: pinned commit, licence, files used
   design.py          a study's design: the checks the schema cannot make, the grid, the run keys

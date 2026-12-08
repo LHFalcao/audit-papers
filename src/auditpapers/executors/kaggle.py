@@ -124,10 +124,13 @@ def bring(name, job, inputs):
 
 
 def main():
-    out = Path(os.environ.get("AP_OUT_DIR", "/kaggle/working"))
-    job = Path(os.environ.get("AP_JOB_DIR", "/tmp/ap-job"))
-    inputs = Path(os.environ.get("AP_INPUT_DIR", "/kaggle/input"))
-    report = {"exit_code": None, "inputs": {}, "outputs": {}, "python": sys.version.split()[0]}
+    out = Path(os.environ.get("AP_OUT_DIR", "/kaggle/working")).resolve()
+    job = Path(os.environ.get("AP_JOB_DIR", "/tmp/ap-job")).resolve()
+    inputs = Path(os.environ.get("AP_INPUT_DIR", "/kaggle/input")).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    staged = hashlib.sha256(json.dumps(EXPECTED, sort_keys=True).encode("utf-8")).hexdigest()
+    report = {"exit_code": None, "inputs": {}, "outputs": {}, "python": sys.version.split()[0],
+              "staged_sha256": staged}
     try:
         if job.exists():
             shutil.rmtree(job)
@@ -224,12 +227,21 @@ def stage(spec: JobSpec, idempotency_key: str, username: str, root: str | Path) 
     return {"dataset_dir": dataset, "kernel_dir": kernel, "job_id": manifest["job"], "manifest": manifest}
 
 
-def validate_return(staged_dir: str | Path, returned_dir: str | Path) -> list[Collected]:
+def staged_sha256(files: dict) -> str:
+    """What a bootstrap says of the inputs it was written for: the hash of their file hashes."""
+    return sha256_bytes(json.dumps(files, sort_keys=True).encode("utf-8"))
+
+
+def validate_return(staged_dir: str | Path, returned_dir: str | Path, *,
+                    same_package: bool = False) -> list[Collected]:
     """Check what a job sent back against what was staged and what its bootstrap recorded.
 
-    Refused: no return file, a job that reported a failure, a file whose hash differs from
-    the one recorded where it was written, a declared output that is missing. Files the
-    job never recorded (Kaggle adds its own log) are returned but not trusted as outputs.
+    Refused: no return file, a job that reported a failure, a return that names other
+    inputs than the staged ones, a file whose hash differs from the one recorded where it
+    was written, a declared output that is missing. Files the job never recorded (Kaggle
+    adds its own log) are returned but not trusted as outputs. With ``same_package`` a
+    return that does not name its inputs at all is refused too: a return brought back by
+    hand has nothing else tying it to the package that was sent.
     """
     staged_dir, returned_dir = Path(staged_dir), Path(returned_dir)
     try:
@@ -237,6 +249,9 @@ def validate_return(staged_dir: str | Path, returned_dir: str | Path) -> list[Co
         report = json.loads((returned_dir / RETURN_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise ExecutorError(f"the return cannot be read: {error}") from error
+    named = report.get("staged_sha256")
+    if named != staged_sha256(manifest["files"]) and (named is not None or same_package):
+        raise ExecutorError("the return belongs to another package than the one staged here")
     if report.get("exit_code") != 0:
         raise ExecutorError(f"the job reported a failure: exit code {report.get('exit_code')}"
                             f"{', ' + str(report['error']) if report.get('error') else ''}")

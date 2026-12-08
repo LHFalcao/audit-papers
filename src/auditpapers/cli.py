@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -52,6 +53,7 @@ from .data import fetch as fetch_mod
 from .db import connect, database_url
 from .executors import apuana
 from .executors import kaggle as kaggle_executor
+from .executors import manual as manual_executor
 from .executors.base import JobSpec
 from .hashing import sha256_file, sha256_tree
 from .ids import month_of, new_id, utcnow
@@ -1638,6 +1640,12 @@ def remote_train_patchtst(step: str, user: str, epochs: int | None, seed: int | 
         found = training.patchtst_check(returned, package, _home(), dataset_manifest=dataset_manifest)
     except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, ValueError) as error:
         raise click.ClickException(str(error)) from error
+    _patchtst_checked(work, key, returned, found)
+
+
+def _patchtst_checked(work: Path, key: str, returned: Path, found: dict) -> None:
+    """Keep what the check found beside the job, and say it."""
+    found["returned_dir"] = returned.resolve().relative_to(work.resolve()).as_posix()
     (work / kaggle_executor.slug(key) / "checked.json").write_text(
         json.dumps(found, indent=1, sort_keys=True), encoding="utf-8")
     click.echo(f"test windows equal to the local ones: {found['windows']}")
@@ -1648,6 +1656,116 @@ def remote_train_patchtst(step: str, user: str, epochs: int | None, seed: int | 
                f"MAE {found['mae']:.6f}  (Repeat on the same windows: MSE {found['repeat_mse']:.6f})")
     click.echo(f"machine: {json.dumps(found['machine'], sort_keys=True)}")
     click.echo("a trial of the path: not a result of a protocol, nothing written to the database")
+
+
+def _patchtst_cell(epochs: int | None, seed: int | None) -> tuple[Path, Path, int, int]:
+    code_manifest = _third_party_manifest("patchtst")
+    dataset_manifest = Path("protocols") / "dlinear-etth1-h96" / "dataset_manifest.yaml"
+    if not dataset_manifest.is_file():
+        raise click.ClickException(f"no dataset manifest at {dataset_manifest.as_posix()}")
+    reference = third_party.load(code_manifest)["reference_configuration"]
+    return (code_manifest, dataset_manifest, reference["train_epochs"] if epochs is None else epochs,
+            reference["random_seed"] if seed is None else seed)
+
+
+def _patchtst_key(where: str, epochs: int, seed: int, cpu: bool, attempt: int) -> str:
+    middle = "" if where == "kaggle" else where + "-"
+    return f"patchtst-etth1-336-96-e{epochs}-s{seed}-{middle}{'cpu' if cpu else 'gpu'}-{attempt}"
+
+
+@remote_group.command("patchtst-by-hand")
+@click.argument("step", type=click.Choice(["package", "accept"]))
+@click.argument("returned", required=False, type=click.Path(exists=True))
+@click.option("--epochs", type=click.IntRange(1, 1000), default=None, help="default: the authors' number")
+@click.option("--seed", type=int, default=None, help="default: the authors' seed")
+@click.option("--cpu", is_flag=True, help="the machine it will run on has no GPU")
+@click.option("--attempt", default=1, show_default=True, type=click.IntRange(1, 99))
+def remote_patchtst_by_hand(step: str, returned: str | None, epochs: int | None, seed: int | None,
+                            cpu: bool, attempt: int) -> None:
+    """The same PatchTST job as `train-patchtst`, in a zip you run yourself (Colab, another machine).
+
+    package writes the zip and says where it is; its README says how to run it. accept
+    takes the folder `out` the job left (or a zip of it), refuses a return that is not of
+    this package or whose files changed, and checks the predictions as `collect` does.
+    Give accept the same --epochs, --seed, --cpu and --attempt as package.
+    """
+    work = _home() / "remote"
+    code_manifest, dataset_manifest, epochs, seed = _patchtst_cell(epochs, seed)
+    key = _patchtst_key("manual", epochs, seed, cpu, attempt)
+    package = work / "patchtst-package" / key
+    try:
+        if step == "package":
+            if manual_executor.find(key, work) is not None:
+                raise click.ClickException("this package was already written: use accept, or a new --attempt")
+            spec = training.patchtst_package(package, _home(), code_manifest=code_manifest,
+                                             dataset_manifest=dataset_manifest, seed=seed, epochs=epochs,
+                                             gpu=not cpu)
+            built = manual_executor.build_package(spec, key, work)
+            click.echo(f"package {built['archive']}")
+            click.echo(f"{epochs} epoch(s), seed {seed}, {'CPU' if cpu else 'GPU'}: how to run it is in "
+                       "README.txt inside the zip")
+            click.echo("it holds the dataset file as published: it is for you to run, not to pass on")
+            return
+        staged = manual_executor.find(key, work)
+        if staged is None:
+            raise click.ClickException("no package was written here with these options: run package first")
+        if returned is None:
+            raise click.ClickException("accept needs the returned folder or zip")
+        collected, folder = manual_executor.accept(staged, returned)
+        for item in collected:
+            click.echo(f"returned {item.name}  {item.bytes} bytes  sha256 {item.sha256[:16]}...")
+        if not Path(returned).is_file():
+            kept = staged / "returned"
+            if kept.exists():
+                shutil.rmtree(kept)
+            shutil.copytree(folder, kept)
+            folder = kept
+        found = training.patchtst_check(folder, package, _home(), dataset_manifest=dataset_manifest)
+    except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    _patchtst_checked(work, key, folder, found)
+
+
+@remote_group.command("patchtst-compare")
+@click.option("--epochs", type=click.IntRange(1, 1000), default=None, help="default: the authors' number")
+@click.option("--seed", type=int, default=None, help="default: the authors' seed")
+def remote_patchtst_compare(epochs: int | None, seed: int | None) -> None:
+    """Compare the predictions of the same PatchTST job wherever it ran and was checked.
+
+    Looks for checked returns with these epochs and this seed: Kaggle or by hand, CPU or
+    GPU, any attempt. Prints each one's metrics and, for every pair, how far apart the
+    predictions are. Whether a difference is acceptable is a tolerance for a protocol to
+    state: this command only measures.
+    """
+    work = _home() / "remote"
+    _, _, epochs, seed = _patchtst_cell(epochs, seed)
+    found, folders = {}, {}
+    for where in ("kaggle", "manual"):
+        for cpu in (True, False):
+            for attempt in range(1, 100):
+                key = _patchtst_key(where, epochs, seed, cpu, attempt)
+                checked = work / kaggle_executor.slug(key) / "checked.json"
+                if checked.is_file():
+                    label = f"{where}-{'cpu' if cpu else 'gpu'}-{attempt}"
+                    found[label] = json.loads(checked.read_text(encoding="utf-8"))
+                    folders[label] = work / found[label].get(
+                        "returned_dir", f"{kaggle_executor.slug(key)}/returned")
+    for label, row in sorted(found.items()):
+        click.echo(f"{label}: MSE {row['mse']:.6f}  MAE {row['mae']:.6f}  best epoch {row['best_epoch']} "
+                   f"of {row['epochs_run']}  torch {row['machine'].get('torch')}  "
+                   f"device {row['machine'].get('device') or 'cpu'}")
+    try:
+        compared = training.compare_returns(folders)
+    except kaggle_executor.ExecutorError as error:
+        raise click.ClickException(str(error)) from error
+    for pair in compared["pairs"]:
+        click.echo(f"{pair['first']} against {pair['second']}: "
+                   + ("identical" if pair["identical"] else
+                      f"largest difference {pair['max_abs_difference']:.3e}, "
+                      f"mean {pair['mean_abs_difference']:.3e}"))
+    (work / f"patchtst-compare-e{epochs}-s{seed}.json").write_text(
+        json.dumps({"runs": found, **compared}, indent=1, sort_keys=True), encoding="utf-8")
+    click.echo("measured, not judged: the tolerance is for a protocol to state")
 
 
 # ---------------------------------------------------------------- apuana

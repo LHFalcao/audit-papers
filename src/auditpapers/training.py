@@ -138,6 +138,7 @@ def patchtst_check(returned_dir: str | Path, package_root: str | Path, home: str
         raise ExecutorError("the returned predictions hold NaN or infinity")
     epochs = log.get("epochs") or []
     return {
+        "predictions_sha256": sha256_file(returned_dir / "predictions.npy"),
         "cell": description["cell"], "seed": description["seed"], "windows": int(targets.shape[0]),
         "mse": metrics.mse(targets, returned), "mae": metrics.mae(targets, returned),
         "repeat_mse": metrics.mse(targets, repeat_last(inputs, description["horizon"])),
@@ -146,3 +147,31 @@ def patchtst_check(returned_dir: str | Path, package_root: str | Path, home: str
         "stopped_early": bool(log.get("stopped_early")), "seconds": log.get("seconds"),
         "parameters": log.get("parameters"), "machine": machine,
     }
+
+
+def compare_returns(returned: dict[str, str | Path]) -> dict:
+    """Differences between the predictions of the same job run in several places.
+
+    ``returned`` maps a label to a folder holding ``predictions.npy``. The numbers are
+    reported as they are: whether a difference is small enough is decided by a tolerance
+    written in a protocol, not here.
+    """
+    arrays = {}
+    for label, folder in returned.items():
+        try:
+            arrays[label] = np.load(Path(folder) / "predictions.npy", allow_pickle=False).astype(np.float64)
+        except (OSError, ValueError) as error:
+            raise ExecutorError(f"the predictions of {label} cannot be read: {error}") from error
+    labels = sorted(arrays)
+    if len(labels) < 2:
+        raise ExecutorError("a comparison needs the predictions of at least two runs")
+    pairs = []
+    for index, first in enumerate(labels):
+        for second in labels[index + 1:]:
+            if arrays[first].shape != arrays[second].shape:
+                raise ExecutorError(f"{first} and {second} have predictions of different shapes")
+            gap = np.abs(arrays[first] - arrays[second])
+            pairs.append({"first": first, "second": second, "identical": bool(not gap.any()),
+                          "max_abs_difference": float(gap.max()), "mean_abs_difference": float(gap.mean()),
+                          "mse_between": float(np.mean(gap ** 2))})
+    return {"runs": labels, "pairs": pairs}

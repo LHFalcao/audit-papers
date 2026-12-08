@@ -1,0 +1,143 @@
+"""A job run by hand: one zip out, one folder back, accepted only if it is this package's."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+import zipfile
+from pathlib import Path
+
+import numpy as np
+from _util import temp_home
+
+from auditpapers import remote, training
+from auditpapers.executors import kaggle, manual
+from auditpapers.executors.base import ExecutorError
+
+
+class ByHand(unittest.TestCase):
+    def setUp(self):
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.spec = remote.smoke_package(self.root / "package")
+        self.built = manual.build_package(self.spec, "by-hand-key", self.root / "work")
+
+    def run_there(self, built=None, name="there") -> Path:
+        """Unpack the zip somewhere else and run it as its README says, with relative paths."""
+        there = self.root / name
+        with zipfile.ZipFile((built or self.built)["archive"]) as packed:
+            packed.extractall(there)
+        environment = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "PYTHONPATH") if k in os.environ}
+        environment.update(AP_INPUT_DIR="input", AP_OUT_DIR="out", AP_JOB_DIR="job")
+        done = subprocess.run([sys.executable, "run.py"], cwd=there, env=environment, capture_output=True,
+                              text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return there / "out"
+
+    def test_the_zip_holds_the_inputs_the_script_and_the_note_and_nothing_else(self):
+        with zipfile.ZipFile(self.built["archive"]) as packed:
+            self.assertEqual(sorted(packed.namelist()),
+                             ["README.txt", "input/code.zip", "input/data.zip", "run.py"])
+            self.assertIn("AP_INPUT_DIR=input", packed.read("README.txt").decode("utf-8"))
+        self.assertEqual(manual.find("by-hand-key", self.root / "work"), self.built["staged_dir"])
+        self.assertIsNone(manual.find("another-key", self.root / "work"))
+
+    def test_a_return_as_a_folder_or_as_a_zip_is_accepted_and_checked(self):
+        out = self.run_there()
+        collected, folder = manual.accept(self.built["staged_dir"], out)
+        self.assertEqual(sorted(item.name for item in collected), ["environment.json", "predictions.npy"])
+        self.assertTrue(remote.smoke_check(folder)["identical"])
+        packed = shutil.make_archive(str(self.root / "returned"), "zip", root_dir=out.parent, base_dir="out")
+        collected, folder = manual.accept(self.built["staged_dir"], packed)
+        self.assertEqual(len(collected), 2)
+        self.assertEqual(folder, self.built["staged_dir"] / "returned" / "out")
+        self.assertTrue(remote.smoke_check(folder)["identical"])
+
+    def test_a_file_changed_on_the_way_back_is_refused(self):
+        out = self.run_there()
+        predictions = np.load(out / "predictions.npy")
+        np.save(out / "predictions.npy", predictions + 1e-9)
+        with self.assertRaisesRegex(ExecutorError, "hash changed"):
+            manual.accept(self.built["staged_dir"], out)
+
+    def test_the_return_of_another_package_is_refused(self):
+        other_spec = remote.smoke_package(self.root / "other-package", timeout_s=60)
+        (Path(other_spec.data_dir) / "job.json").write_text(json.dumps({"horizon": 12, "lookback": 96}),
+                                                            encoding="utf-8")
+        other = manual.build_package(other_spec, "other-key", self.root / "work")
+        out = self.run_there(other, "elsewhere")
+        with self.assertRaisesRegex(ExecutorError, "another package"):
+            manual.accept(self.built["staged_dir"], out)
+        self.assertEqual(len(manual.accept(other["staged_dir"], out)[0]), 2)
+
+    def test_a_return_that_does_not_name_its_package_is_refused_when_brought_by_hand(self):
+        out = self.run_there()
+        report = json.loads((out / kaggle.RETURN_FILE).read_text(encoding="utf-8"))
+        del report["staged_sha256"]
+        (out / kaggle.RETURN_FILE).write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaisesRegex(ExecutorError, "another package"):
+            manual.accept(self.built["staged_dir"], out)
+        self.assertEqual(len(kaggle.validate_return(self.built["staged_dir"], out)), 2)
+
+    def test_a_job_that_failed_or_a_return_without_its_report_is_refused(self):
+        out = self.run_there()
+        report = json.loads((out / kaggle.RETURN_FILE).read_text(encoding="utf-8"))
+        (out / kaggle.RETURN_FILE).write_text(json.dumps({**report, "exit_code": 1}), encoding="utf-8")
+        with self.assertRaisesRegex(ExecutorError, "failure"):
+            manual.accept(self.built["staged_dir"], out)
+        (out / kaggle.RETURN_FILE).unlink()
+        with self.assertRaisesRegex(ExecutorError, "0 files named"):
+            manual.accept(self.built["staged_dir"], out)
+
+    def test_an_archive_that_writes_outside_itself_is_refused(self):
+        bad = self.root / "bad.zip"
+        with zipfile.ZipFile(bad, "w") as packed:
+            packed.writestr("../../escaped.txt", "x")
+        with self.assertRaisesRegex(ExecutorError, "outside itself"):
+            manual.accept(self.built["staged_dir"], bad)
+        self.assertFalse((self.root / "escaped.txt").exists())
+        with self.assertRaisesRegex(ExecutorError, "cannot be read"):
+            (self.root / "not.zip").write_text("not a zip", encoding="utf-8")
+            manual.accept(self.built["staged_dir"], self.root / "not.zip")
+
+
+class Compared(unittest.TestCase):
+    def setUp(self):
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def returned(self, label: str, values: np.ndarray) -> Path:
+        folder = self.root / label
+        folder.mkdir()
+        np.save(folder / "predictions.npy", values.astype(np.float32))
+        return folder
+
+    def test_the_distance_between_runs_is_measured_pair_by_pair(self):
+        base = np.zeros((4, 3, 2))
+        moved = base.copy()
+        moved[0, 0, 0] = 0.5
+        found = training.compare_returns({"a": self.returned("a", base), "b": self.returned("b", base),
+                                          "c": self.returned("c", moved)})
+        pairs = {(pair["first"], pair["second"]): pair for pair in found["pairs"]}
+        self.assertEqual(sorted(pairs), [("a", "b"), ("a", "c"), ("b", "c")])
+        self.assertTrue(pairs[("a", "b")]["identical"])
+        self.assertFalse(pairs[("a", "c")]["identical"])
+        self.assertAlmostEqual(pairs[("a", "c")]["max_abs_difference"], 0.5)
+        self.assertAlmostEqual(pairs[("a", "c")]["mean_abs_difference"], 0.5 / 24)
+
+    def test_one_run_or_two_shapes_cannot_be_compared(self):
+        only = {"a": self.returned("a", np.zeros((2, 2, 2)))}
+        with self.assertRaisesRegex(ExecutorError, "at least two"):
+            training.compare_returns(only)
+        with self.assertRaisesRegex(ExecutorError, "different shapes"):
+            training.compare_returns({**only, "b": self.returned("b", np.zeros((3, 2, 2)))})
+        with self.assertRaisesRegex(ExecutorError, "cannot be read"):
+            training.compare_returns({**only, "missing": self.root / "nowhere"})
+
+
+if __name__ == "__main__":
+    unittest.main()
