@@ -8,7 +8,7 @@ commit. The data folder holds the dataset file as published and `job.json`.
 What is the authors' and what is not. The model is theirs, built with the configuration
 of their script for this cell. The loop below is ours, written after reading theirs at the
 pinned commit: Adam, mean squared error, shuffled batches with the last incomplete one
-dropped, the learning rate kept for two epochs and then multiplied by 0.9 at each epoch
+dropped, the learning rate kept for four epochs and then multiplied by 0.9 at each epoch
 (their `type3`), the weights of the best validation epoch kept. It differs where theirs
 would not suit an audit: validation uses every window, in order (theirs shuffles and
 drops the last batch); nothing is computed on the test targets during training (theirs
@@ -74,7 +74,7 @@ def windows(job: dict, data_dir: Path, code_dir: Path) -> dict:
 
 
 def learning_rate(base: float, finished_epochs: int) -> float:
-    """The rate for the next epoch: the base for the first three, then 0.9 times at each one."""
+    """The rate for the epoch after ``finished_epochs``: the base up to the fourth epoch, then 0.9 times at each."""
     return base if finished_epochs < 3 else base * 0.9 ** (finished_epochs - 3)
 
 
