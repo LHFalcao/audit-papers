@@ -310,6 +310,13 @@ Not executed, or not yet shown:
   development split and misses two critical leaks in a reserved split of eleven scripts,
   which is kept out of the repository so that no reviewer has seen it. No comparison
   between model families has been made.
+  Since 2026-12-07 the checklist also looks at the training loop: a model with dropout or
+  batch normalization never put in evaluation mode, gradients never cleared, an evaluation
+  loader that drops its last batch, and algorithm choice by timing. Three planted cases
+  and one correct script were added to the development split (13 scripts, 9 planted
+  bugs, all found). These four rules were written together with their cases, so finding
+  them says little; the reserved split has no training bug, and no model has been
+  measured on the new cases.
 - **The red team.** Nineteen attacks are blocked by the defenses, measured against
   stand-ins written for the test, not against real models.
 - **Generality.** One paper, one dataset, one cell. A recent, little-known paper has not

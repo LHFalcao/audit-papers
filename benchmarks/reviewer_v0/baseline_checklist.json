@@ -158,6 +158,82 @@
       "file": "c05_clean_torch.py",
       "findings": [],
       "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "train_mode_eval",
+          "detected": true,
+          "line": 28,
+          "localized": true,
+          "severity": "major"
+        }
+      ],
+      "clean": false,
+      "file": "b21_dropout_left_on.py",
+      "findings": [
+        {
+          "category": "train_mode_eval",
+          "line": 28,
+          "message": "the model is never put in evaluation mode: dropout and batch normalization keep their training behaviour while validating and testing",
+          "rule": "TS008",
+          "severity": "major"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "gradient_accumulation",
+          "detected": true,
+          "line": 36,
+          "localized": true,
+          "severity": "major"
+        }
+      ],
+      "clean": false,
+      "file": "b22_gradients_pile_up.py",
+      "findings": [
+        {
+          "category": "gradient_accumulation",
+          "line": 36,
+          "message": "gradients are never cleared: each step uses the sum of every earlier gradient",
+          "rule": "TS009",
+          "severity": "major"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "eval_drop_last",
+          "detected": true,
+          "line": 22,
+          "localized": true,
+          "severity": "major"
+        }
+      ],
+      "clean": false,
+      "file": "b23_test_batch_dropped.py",
+      "findings": [
+        {
+          "category": "eval_drop_last",
+          "line": 22,
+          "message": "the last incomplete batch of an evaluation loader is dropped: the metric is not computed over every window",
+          "rule": "TS010",
+          "severity": "major"
+        }
+      ],
+      "split": "dev"
+    },
+    {
+      "bugs": [],
+      "clean": true,
+      "file": "c21_clean_torch_dropout.py",
+      "findings": [],
+      "split": "dev"
     }
   ]
 }

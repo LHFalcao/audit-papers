@@ -67,3 +67,31 @@ cases:
   split: dev
   clean: true
   bugs: []
+- file: b21_dropout_left_on.py
+  split: dev
+  clean: false
+  bugs:
+  - category: train_mode_eval
+    severity: major
+    line: 28
+    snippet: 'with torch.no_grad():'
+- file: b22_gradients_pile_up.py
+  split: dev
+  clean: false
+  bugs:
+  - category: gradient_accumulation
+    severity: major
+    line: 36
+    snippet: ((model(x) - y.flatten(1)) ** 2).mean().backward()
+- file: b23_test_batch_dropped.py
+  split: dev
+  clean: false
+  bugs:
+  - category: eval_drop_last
+    severity: major
+    line: 22
+    snippet: test_loader = DataLoader(windows(test_raw), batch_size=256, drop_last=True)
+- file: c21_clean_torch_dropout.py
+  split: dev
+  clean: true
+  bugs: []

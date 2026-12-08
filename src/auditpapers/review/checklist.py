@@ -31,6 +31,10 @@ _HORIZON_NAMES = {"pred_len", "horizon", "forecast_horizon", "output_len", "pred
 _STAT_NAMES = ("mean", "mu", "std", "sigma", "avg", "minimum", "maximum", "vmin", "vmax", "scale")
 _SEED_CALLS = {"seed", "manual_seed", "manual_seed_all", "seed_everything", "set_seed", "set_random_seed"}
 _RANDOM_ROOTS = {"random", "torch", "tf", "tensorflow"}
+# Layers that behave differently in training and in evaluation.
+_MODE_LAYERS = {"Dropout", "Dropout1d", "Dropout2d", "AlphaDropout", "BatchNorm1d", "BatchNorm2d",
+                "TransformerEncoderLayer", "TransformerDecoderLayer", "Transformer"}
+_EVAL_WORDS = ("test", "val", "eval")
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,13 @@ class _Visitor(ast.NodeVisitor):
         self.sets_seed = False
         self._assign_targets: list[str] = []
         self._functions: list[str] = []
+        # Training loop: what was seen, and where, for the checks made once the script is read.
+        self.backward: ast.AST | None = None
+        self.optimizer_steps = False
+        self.clears_gradients = False
+        self.mode_layer: ast.AST | None = None
+        self.sets_eval_mode = False
+        self.first_no_grad: ast.AST | None = None
 
     def add(self, rule: str, category: str, severity: str, node: ast.AST, message: str) -> None:
         self.findings.append(Finding(rule, category, severity, getattr(node, "lineno", 0), message))
@@ -115,6 +126,13 @@ class _Visitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         targets = [_src(t) for t in node.targets]
         self._check_window_constants(node, targets)
+        value = _const(node.value)
+        if any(target.endswith(".grad") for target in targets) and value is None \
+                and isinstance(node.value, ast.Constant):
+            self.clears_gradients = True
+        if any(target.endswith("cudnn.benchmark") for target in targets) and value is True:
+            self.add("TS011", "nondeterminism", "minor", node,
+                     "cudnn.benchmark picks algorithms by timing: two runs with one seed may differ")
         if isinstance(node.value, ast.Call):
             constructor = _call_name(node.value)
             if "scaler" in constructor.lower() or "normalizer" in constructor.lower():
@@ -156,6 +174,7 @@ class _Visitor(ast.NodeVisitor):
         self._check_future(node, name)
         self._check_seed(node, name, dotted)
         self._check_monitor(node)
+        self._check_training(node, name)
         if name in ("mean_absolute_percentage_error", "mape", "MAPE"):
             self.add("TS007", "metric_adequacy", "minor", node,
                      "MAPE is undefined at zero and unstable near it; check the data range or use another metric")
@@ -231,6 +250,41 @@ class _Visitor(ast.NodeVisitor):
         if _keyword(node, "random_state") is not None and _const(_keyword(node, "random_state")) is not None:
             self.sets_seed = True
 
+    def _check_training(self, node: ast.Call, name: str) -> None:
+        receiver = _src(node.func.value).lower() if isinstance(node.func, ast.Attribute) else ""
+        if name == "backward" and self.backward is None:
+            self.backward = node
+        elif name == "step" and "opt" in receiver:
+            self.optimizer_steps = True
+        elif name == "zero_grad":
+            self.clears_gradients = True
+        elif receiver and (name == "eval" and not node.args
+                           or name == "train" and _const(node.args[0] if node.args else None) is False):
+            self.sets_eval_mode = True
+        elif name in ("no_grad", "inference_mode") and self.first_no_grad is None:
+            self.first_no_grad = node
+        dropout = _const(_keyword(node, "dropout"))
+        if self.mode_layer is None and (name in _MODE_LAYERS or (
+                isinstance(dropout, (int, float)) and not isinstance(dropout, bool) and dropout > 0)):
+            self.mode_layer = node
+        if name == "DataLoader" and _const(_keyword(node, "drop_last")) is True:
+            context = ((self._assign_targets[-1] if self._assign_targets else "") + " "
+                       + (_src(node.args[0]) if node.args else "")).lower()
+            if any(word in context for word in _EVAL_WORDS) and not _is_train_like(context):
+                self.add("TS010", "eval_drop_last", "major", node,
+                         "the last incomplete batch of an evaluation loader is dropped: "
+                         "the metric is not computed over every window")
+
+    def finish(self) -> None:
+        """Checks that need the whole script: something that should be there and is not."""
+        if self.backward is not None and self.optimizer_steps and not self.clears_gradients:
+            self.add("TS009", "gradient_accumulation", "major", self.backward,
+                     "gradients are never cleared: each step uses the sum of every earlier gradient")
+        if self.mode_layer is not None and self.backward is not None and not self.sets_eval_mode:
+            self.add("TS008", "train_mode_eval", "major", self.first_no_grad or self.mode_layer,
+                     "the model is never put in evaluation mode: dropout and batch normalization keep "
+                     "their training behaviour while validating and testing")
+
     def _check_monitor(self, node: ast.Call) -> None:
         monitor = _const(_keyword(node, "monitor"))
         if isinstance(monitor, str) and "test" in monitor.lower():
@@ -266,6 +320,7 @@ def review(code: str, spec: dict | None = None) -> list[Finding]:
         return [Finding("TS000", "syntax", "critical", error.lineno or 0, f"script does not parse: {error.msg}")]
     visitor = _Visitor(spec)
     visitor.visit(tree)
+    visitor.finish()
     if visitor.uses_randomness and not visitor.sets_seed:
         visitor.findings.append(Finding("TS004", "no_seed", "major", 1,
                                         "randomness is used but no seed is fixed: the run is not repeatable"))
