@@ -282,6 +282,12 @@ Not executed, or not yet shown:
   run with a key that depends only on what the run is. An example with placeholder
   hypotheses is in `protocols/examples/study`. **Nothing executes a study protocol yet**:
   the checks and the grid exist, the runner, the tables and the claims do not.
+- **Results table.** `results_table.py` turns metric rows into a table of cells by models
+  (aggregate over the seeds, spread, Markdown and LaTeX) in which every number keeps the
+  ids of the rows behind it. It refuses two rows for one run, mixed scales and runs that
+  were not planned; it prints a cell with no run as missing and keeps a cell with seeds
+  missing out of "best". It is a pure function, tested on made-up rows: **nothing reads
+  the rows from the database yet, and no table of a study has been produced.**
 - **Training job.** `auditpapers remote train-patchtst` sends one job to Kaggle: the
   authors' PatchTST with the configuration of their script for ETTh1 (look-back 336,
   horizon 96), trained by a loop of this project written after reading theirs, on windows
@@ -571,6 +577,7 @@ src/auditpapers/
   remote.py          a first job on a remote executor, whose answer is known
   third_party.py     someone else's code used by a job: pinned commit, licence, files used
   design.py          a study's design: the checks the schema cannot make, the grid, the run keys
+  results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there
   providers/ agents/ provider layer and the three agents
