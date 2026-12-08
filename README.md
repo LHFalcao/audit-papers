@@ -294,6 +294,13 @@ Not executed, or not yet shown:
   of the use of AI tools, and terms of a keep-out list. It is a filter for mistakes, not a
   proof (a number spelled in words passes). **There is no manuscript yet, no table of
   statements and bindings, and no build**: the check was tested on made-up text only.
+- **When an agent fails.** Every agent call leaves a row however it ends. `failures.py`
+  adds a pure function that names one action for a failed call (try again, let another
+  provider take over, use the role's deterministic stand-in, ask the owner, stop the role
+  for the run) and a report of failure rates per role, provider and model. A stop by the
+  budget or the data policy is never retried or routed around. **Nothing calls the
+  decision yet**: the flows still make one bounded second attempt and stop a batch at the
+  first usage limit, and no failure has been injected into a whole run.
 - **Training job.** `auditpapers remote train-patchtst` sends one job to Kaggle: the
   authors' PatchTST with the configuration of their script for ETTh1 (look-back 336,
   horizon 96), trained by a loop of this project written after reading theirs, on windows
@@ -583,6 +590,7 @@ src/auditpapers/
   remote.py          a first job on a remote executor, whose answer is known
   third_party.py     someone else's code used by a job: pinned commit, licence, files used
   design.py          a study's design: the checks the schema cannot make, the grid, the run keys
+  failures.py        what to do when an agent call fails, and how often each role does
   manuscript_lint.py checks on a manuscript's LaTeX text: numbers, citations, quotations
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
