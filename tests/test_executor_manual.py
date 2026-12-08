@@ -92,6 +92,23 @@ class ByHand(unittest.TestCase):
         with self.assertRaisesRegex(ExecutorError, "0 files named"):
             manual.accept(self.built["staged_dir"], out)
 
+    def test_what_a_failing_job_said_comes_back_with_the_refusal(self):
+        spec = remote.smoke_package(self.root / "failing-package")
+        (Path(spec.code_dir) / remote.ENTRY).write_text(
+            "raise SystemExit('the job asks for something this machine has not')\n", encoding="utf-8")
+        built = manual.build_package(spec, "failing-key", self.root / "work")
+        there = self.root / "failing"
+        with zipfile.ZipFile(built["archive"]) as packed:
+            packed.extractall(there)
+        environment = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "PYTHONPATH") if k in os.environ}
+        environment.update(AP_INPUT_DIR="input", AP_OUT_DIR="out", AP_JOB_DIR="job")
+        done = subprocess.run([sys.executable, "run.py"], cwd=there, env=environment, capture_output=True,
+                              text=True, check=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("this machine has not", done.stderr)
+        with self.assertRaisesRegex(ExecutorError, "exit code 1, it said: the job asks for something"):
+            manual.accept(built["staged_dir"], there / "out")
+
     def test_an_archive_that_writes_outside_itself_is_refused(self):
         bad = self.root / "bad.zip"
         with zipfile.ZipFile(bad, "w") as packed:

@@ -140,8 +140,12 @@ def main():
         environment = dict(os.environ, AP_CODE_DIR=str(job / "code"), AP_DATA_DIR=str(job / "data"),
                            AP_OUT_DIR=str(out), PYTHONDONTWRITEBYTECODE="1")
         done = subprocess.run([sys.executable, str(job / "code" / ENTRY), *ARGS], cwd=str(out),
-                              env=environment, check=False)
+                              env=environment, check=False, stderr=subprocess.PIPE, text=True,
+                              errors="replace")
+        sys.stderr.write(done.stderr)
         report["exit_code"] = done.returncode
+        if done.returncode != 0:
+            report["error"] = done.stderr.strip()[-600:]
     except SystemExit as stopped:
         report["exit_code"] = 70
         report["error"] = str(stopped)
@@ -254,7 +258,7 @@ def validate_return(staged_dir: str | Path, returned_dir: str | Path, *,
         raise ExecutorError("the return belongs to another package than the one staged here")
     if report.get("exit_code") != 0:
         raise ExecutorError(f"the job reported a failure: exit code {report.get('exit_code')}"
-                            f"{', ' + str(report['error']) if report.get('error') else ''}")
+                            f"{', it said: ' + _said(str(report['error'])) if report.get('error') else ''}")
     recorded = report.get("outputs") or {}
     collected = []
     for name, digest in sorted(recorded.items()):
