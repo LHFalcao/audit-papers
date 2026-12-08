@@ -1,0 +1,75 @@
+# EXAMPLE of a study protocol, to show the shape of the contract. It is not the design of
+# any study: the question, the hypotheses and the budgets below are placeholders. In a
+# real study they are the owner's, written and signed before the first run.
+#   auditpapers study check protocols/examples/study
+#   auditpapers study grid  protocols/examples/study
+id: example-study
+version: "0.1.0"
+status: draft
+
+question: >
+  PLACEHOLDER. On which cells, if any, does the component that names the studied model
+  change its forecasts?
+
+hypotheses:
+  - id: H1
+    statement: "PLACEHOLDER. The studied model has a lower error than its ablation at long horizons."
+    source: human:owner
+    prediction: "Lower mean squared error for the studied model on the cells with horizon 336 and 720."
+    refuted_if: "The test does not reject equal accuracy, or rejects it in favour of the ablation."
+    cells: {horizons: [336, 720]}
+    test:
+      comparison: [DLinear, Linear]
+      metric: mse
+      statistic: diebold_mariano
+      alpha: 0.05
+      unit_of_analysis: forecast_origin
+      direction: first_better
+
+datasets:
+  - name: ETTh1
+    manifest: ../../dlinear-etth1-h96/dataset_manifest.yaml
+
+task:
+  kind: multivariate_forecasting
+  lookbacks: [336]
+  horizons: [96, 192, 336, 720]
+
+models:
+  - name: DLinear
+    role: studied
+    origin: {kind: own, implementation: numpy}
+    tuning: {budget_runs: 0}
+  - name: Linear
+    role: ablation
+    ablation_of: DLinear
+    removes: "the split of the input into trend and remainder"
+    origin: {kind: own, implementation: numpy}
+    tuning: {budget_runs: 0}
+  - name: PatchTST
+    role: baseline
+    origin: {kind: third_party, manifest: ../../../third_party/patchtst/manifest.yaml}
+    executor: kaggle
+    tuning: {budget_runs: 0}
+  - name: Repeat
+    role: reference
+    origin: {kind: own}
+    tuning: {budget_runs: 0}
+
+seeds: [2021, 2022, 2023, 2024, 2025]
+metrics: [mse, mae]
+metric_scale: standardized
+
+analysis:
+  aggregate: mean_over_seeds
+  variability: "mean, standard deviation, minimum and maximum over the seeds"
+  multiple_comparisons: {correction: holm}
+
+stopping_rule:
+  text: >
+    One execution of the grid. No tuning on the test range. A run that fails is retried
+    once and then reported as failed. Anything run after that is exploratory.
+  max_runs: 64
+  on_failed_run: retry_once_then_report
+
+evaluation_mode: assisted

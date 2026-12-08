@@ -17,6 +17,7 @@ from . import (
     audit,
     charter,
     conclusions,
+    design,
     documents,
     extraction,
     extractor,
@@ -1409,6 +1410,75 @@ def literature_trace(claim_id: str, project: str) -> None:
             click.echo(f"PROBLEM  {problem}")
         raise click.ClickException("the claim cannot be cited as it stands")
     click.echo("usable: every citation passed the four checks")
+
+
+# ---------------------------------------------------------------- study design
+@main.group("study")
+def study_group() -> None:
+    """The design of a study with several cells: checked and unfolded, never run from here."""
+
+
+STUDY_CONTRACT = "study_protocol"
+
+
+def _study(directory: str):
+    try:
+        return protocol_mod.load(directory, STUDY_CONTRACT)
+    except (ValueError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+
+
+@study_group.command("check")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+def study_check(directory: str) -> None:
+    """Say what is wrong with a study protocol, and how many runs it commits to."""
+    found = _study(directory)
+    committed = design.budget(found.body)
+    click.echo(f"{found.body['id']} {found.body['version']}  "
+               f"{'signed by ' + found.signed_by if found.signed else 'not signed'}  sha256 {found.sha256[:16]}...")
+    click.echo(f"cells {committed['cells']}  hypotheses {len(found.body['hypotheses'])}  "
+               f"runs {committed['runs']} of at most {committed['max_runs']}")
+    for name, row in committed["models"].items():
+        click.echo(f"  {name}: {row['final']} final run(s), {row['tuning']} tuning run(s)")
+    problems = design.problems(found.body)
+    for problem in problems:
+        click.echo(f"problem: {problem}")
+    if problems:
+        raise click.ClickException(f"{len(problems)} problem(s): the design is not ready to be signed")
+    click.echo("no problem found by the checks; whether the design is a good one is the owner's judgment")
+
+
+@study_group.command("sign")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+@click.option("--yes", is_flag=True, help="skip the confirmation prompt")
+def study_sign(directory: str, yes: bool) -> None:
+    """Freeze the design. After this, any edit un-signs it and later runs are exploratory."""
+    found = _study(directory)
+    problems = design.problems(found.body)
+    if problems:
+        raise click.ClickException("the design cannot be signed: " + "; ".join(problems))
+    if not yes:
+        click.confirm(
+            f"Sign study protocol {found.body['id']} ({found.sha256[:16]}...)? The hypotheses, the "
+            "budgets and the stopping rule are yours: after signing, any edit un-signs it.", abort=True)
+    signer = _human()
+    signed = protocol_mod.sign(directory, signer.actor, STUDY_CONTRACT)
+    db = _db()
+    project_id = store.ensure_project(db, signed.body["id"], signer)
+    store.insert(db, "decision", {"project_id": project_id, "subject_type": "protocol",
+                                  "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
+                                  "verdict": "approved", "rationale": "study protocol signed"}, signer)
+    click.echo(f"signed by {signer.actor}: {signed.sha256}")
+
+
+@study_group.command("grid")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+def study_grid(directory: str) -> None:
+    """List every planned run with its key. The same run always has the same key."""
+    found = _study(directory)
+    for run in design.runs(found.body):
+        seed = "-" if run.seed is None else str(run.seed)
+        click.echo(f"{run.key}  {run.cell.id}  {run.model}  seed {seed}  {run.executor}")
 
 
 # ---------------------------------------------------------------- third-party code

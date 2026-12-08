@@ -1,0 +1,460 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "study_protocol",
+  "type": "object",
+  "additionalProperties": false,
+  "description": "Pre-registered design of a study with several cells: hypotheses, models with their origin and tuning budget, ablations, the run grid, the analysis and the stopping rule. Signed before the first run.",
+  "required": [
+    "id",
+    "version",
+    "status",
+    "question",
+    "hypotheses",
+    "datasets",
+    "task",
+    "models",
+    "seeds",
+    "metrics",
+    "metric_scale",
+    "analysis",
+    "stopping_rule"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "signed"
+      ]
+    },
+    "paper": {
+      "type": "string"
+    },
+    "question": {
+      "type": "string",
+      "minLength": 10
+    },
+    "hypotheses": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "statement",
+          "source",
+          "prediction",
+          "refuted_if",
+          "test"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "statement": {
+            "type": "string",
+            "minLength": 10
+          },
+          "source": {
+            "type": "string",
+            "pattern": "^human:[a-z0-9_-]+$",
+            "description": "Who had the idea. A hypothesis is a person's: no agent or tool is accepted here."
+          },
+          "prediction": {
+            "type": "string",
+            "minLength": 10
+          },
+          "refuted_if": {
+            "type": "string",
+            "minLength": 10
+          },
+          "cells": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The cells the hypothesis speaks of. Left out: every cell of the grid.",
+            "properties": {
+              "datasets": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+                }
+              },
+              "lookbacks": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "horizons": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          "test": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "comparison",
+              "metric",
+              "statistic",
+              "alpha",
+              "unit_of_analysis"
+            ],
+            "properties": {
+              "comparison": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+                }
+              },
+              "metric": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+              },
+              "statistic": {
+                "enum": [
+                  "diebold_mariano",
+                  "wilcoxon_signed_rank",
+                  "paired_bootstrap"
+                ]
+              },
+              "alpha": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "exclusiveMaximum": 1
+              },
+              "unit_of_analysis": {
+                "enum": [
+                  "forecast_origin",
+                  "cell",
+                  "seed"
+                ]
+              },
+              "direction": {
+                "enum": [
+                  "first_better",
+                  "second_better",
+                  "two_sided"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "datasets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "manifest"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "manifest": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "lookbacks",
+        "horizons"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "multivariate_forecasting",
+            "univariate_forecasting"
+          ]
+        },
+        "lookbacks": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "horizons": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "dataset": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+              },
+              "lookback": {
+                "type": "integer"
+              },
+              "horizon": {
+                "type": "integer"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 10
+              }
+            }
+          }
+        }
+      }
+    },
+    "normalization": {
+      "type": "object"
+    },
+    "models": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "role",
+          "origin",
+          "tuning"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "role": {
+            "enum": [
+              "studied",
+              "baseline",
+              "ablation",
+              "reference"
+            ],
+            "description": "studied: the model the question is about. baseline: what it is compared with. ablation: the studied model without one component. reference: needs no training (Repeat)."
+          },
+          "origin": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "own",
+                  "third_party"
+                ]
+              },
+              "manifest": {
+                "type": "string",
+                "minLength": 1
+              },
+              "implementation": {
+                "type": "string"
+              }
+            }
+          },
+          "ablation_of": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "removes": {
+            "type": "string",
+            "minLength": 10
+          },
+          "deterministic": {
+            "type": "boolean"
+          },
+          "configuration": {
+            "type": "object"
+          },
+          "executor": {
+            "enum": [
+              "local",
+              "kaggle",
+              "manual"
+            ]
+          },
+          "tuning": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "budget_runs"
+            ],
+            "properties": {
+              "budget_runs": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Training runs spent choosing hyperparameters, per unit named in `per`. 0: the configuration is fixed in advance."
+              },
+              "per": {
+                "enum": [
+                  "cell",
+                  "dataset",
+                  "study"
+                ]
+              },
+              "space": {
+                "type": "object",
+                "minProperties": 1
+              },
+              "selection": {
+                "const": "validation",
+                "description": "Hyperparameters are chosen on the validation range. The test range is never used."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 10
+              }
+            }
+          }
+        }
+      }
+    },
+    "seeds": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer"
+      }
+    },
+    "metrics": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+      }
+    },
+    "metric_scale": {
+      "enum": [
+        "standardized",
+        "original"
+      ]
+    },
+    "analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aggregate",
+        "multiple_comparisons"
+      ],
+      "properties": {
+        "aggregate": {
+          "enum": [
+            "mean_over_seeds",
+            "median_over_seeds"
+          ]
+        },
+        "variability": {
+          "type": "string"
+        },
+        "multiple_comparisons": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "correction"
+          ],
+          "properties": {
+            "correction": {
+              "enum": [
+                "holm",
+                "bonferroni",
+                "none"
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 10
+            }
+          }
+        }
+      }
+    },
+    "stopping_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "max_runs",
+        "on_failed_run"
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 10
+        },
+        "max_runs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "on_failed_run": {
+          "enum": [
+            "report_as_failed",
+            "retry_once_then_report"
+          ]
+        }
+      }
+    },
+    "evaluation_mode": {
+      "enum": [
+        "assisted",
+        "evaluation"
+      ]
+    },
+    "deviations_from_paper": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

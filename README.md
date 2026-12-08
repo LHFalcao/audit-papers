@@ -273,6 +273,15 @@ Not executed, or not yet shown:
   is fetched at that commit into the local store, never copied into this repository; the
   hashes of the files used are pinned at the first fetch and a file that differs later is
   refused. The first manifest is the official PatchTST, fetched and pinned on 2026-12-07.
+- **Study design.** A contract for a study with several cells (`study_protocol`): the
+  hypotheses and who had them (a person, never an agent), what would refute each, the
+  models with the origin of their code and their tuning budget, the ablations, the grid,
+  the analysis and the stopping rule. `auditpapers study check` refuses, among others, an
+  unequal tuning budget with no reason written in advance, several tests with no
+  correction, and a grid larger than the stopping rule; `study grid` lists every planned
+  run with a key that depends only on what the run is. An example with placeholder
+  hypotheses is in `protocols/examples/study`. **Nothing executes a study protocol yet**:
+  the checks and the grid exist, the runner, the tables and the claims do not.
 - **Training job.** `auditpapers remote train-patchtst` sends one job to Kaggle: the
   authors' PatchTST with the configuration of their script for ETTh1 (look-back 336,
   horizon 96), trained by a loop of this project written after reading theirs, on windows
@@ -544,6 +553,7 @@ src/auditpapers/
   executors/         executor contract, local Docker, manual cluster package, Kaggle
   remote.py          a first job on a remote executor, whose answer is known
   third_party.py     someone else's code used by a job: pinned commit, licence, files used
+  design.py          a study's design: the checks the schema cannot make, the grid, the run keys
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there
   providers/ agents/ provider layer and the three agents
