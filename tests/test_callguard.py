@@ -1,12 +1,14 @@
 """The outer locks on agent calls: the same failing call, the calls of a run, the tokens of a day."""
 
 import json
+import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
-from _util import world
+from _util import HUMAN, world
 
-from auditpapers import callguard, calls, failures
+from auditpapers import callguard, calls, failures, ledger
 from auditpapers.callguard import CallLimitReached, CallLimits
 from auditpapers.ledger import BudgetExceeded
 from auditpapers.providers.base import (
@@ -23,6 +25,7 @@ SPEC = json.dumps({"title": "DLinear on ETTh1", "protocol_sha256": "9" * 64, "hy
                    "estimated_cost_usd": 0.0})
 PROMPT = "1" * 64
 SUBSCRIPTION = Capabilities(billing="subscription", family="anthropic", auth_context="cli-login")
+API = Capabilities(billing="api", family="openai", auth_context="api-key")
 
 
 def scripted(script):
@@ -96,7 +99,8 @@ class Locks(unittest.TestCase):
     def test_the_window_passes(self):
         self.fail(3)
         key = {"project_id": self.alpha, "role": "agent:planner", "contract": "experiment_spec",
-               "prompt_sha256": PROMPT, "input_sha256": self.rows()[0]["input_sha256"], "run_ref": "run_test"}
+               "prompt_sha256": PROMPT, "input_sha256": self.rows()[0]["input_sha256"], "run_ref": "run_test",
+               "billing": "subscription"}
         with self.assertRaises(CallLimitReached):
             callguard.check(self.db, **key)
         later = datetime.now(timezone.utc) + timedelta(hours=25)
@@ -114,16 +118,75 @@ class Locks(unittest.TestCase):
         other = self.context(run="another_run", call_limits=limits)
         self.assertTrue(self.ask(scripted([SPEC]), "question 5", ctx=other).data)
 
-    def test_a_project_stops_at_its_tokens_of_the_day(self):
-        calls.record_task(self.db, project_id=self.alpha, role="agent:programmer", provider="claude-code",
+    def session_row(self, project, tokens_in=900, tokens_out=200):
+        """The row a session leaves: its tokens are in `task` only, not in the ledger."""
+        calls.record_task(self.db, project_id=project, role="agent:programmer", provider="claude-code",
                           model="m", contract="session", prompt_sha256=PROMPT, input_sha256="2" * 64,
                           status="ok", run_ref="ses_1", output={"result": "done"},
-                          usage=Usage(tokens_in=900, tokens_out=200))
+                          usage=Usage(tokens_in=tokens_in, tokens_out=tokens_out))
+
+    def allow_paid_calls(self, limit_usd=1.0):
+        ledger.set_budget(self.db, scope="global", billing="api", limit_usd=limit_usd, prov=HUMAN)
+        ledger.set_budget(self.db, scope="project", billing="api", limit_usd=limit_usd, prov=HUMAN,
+                          project_id=self.alpha)
+
+    def test_the_tokens_of_the_day_are_counted_over_all_projects_together(self):
+        self.session_row(self.alpha)
         limits = CallLimits(tokens_per_day=1000)
-        with self.assertRaisesRegex(CallLimitReached, "used 1100 tokens"):
-            self.ask(scripted([SPEC]), ctx=self.context(call_limits=limits))
-        self.assertTrue(self.ask(scripted([SPEC]),
-                                 ctx=self.context(project=self.beta, call_limits=limits)).data)
+        for project in (self.alpha, self.beta):
+            provider = scripted([SPEC])
+            with self.assertRaisesRegex(CallLimitReached, "used 1100 tokens"):
+                self.ask(provider, ctx=self.context(project=project, call_limits=limits))
+            self.assertEqual(provider.calls, [])
+
+    def test_sessions_and_structured_calls_add_up_and_none_is_counted_twice(self):
+        self.session_row(self.alpha)
+        self.ask(scripted([SPEC]), ctx=self.context(project=self.beta))
+        call = self.db.one("SELECT tokens_in + tokens_out AS n FROM cost_entry")["n"]
+        self.assertGreater(call, 0)
+        self.assertEqual(self.tokens(), 1100 + call)
+
+    def test_the_tokens_of_an_answer_that_was_refused_are_counted(self):
+        with self.assertRaises(ProviderError):
+            self.ask(scripted(["not json, and long enough to cost something", "{}"]))
+        self.assertEqual(self.rows()[0]["tokens_in"], 0, "the task row of a failed call has no usage")
+        self.assertGreater(self.tokens(), 0)
+
+    def test_paid_tokens_are_not_counted_against_the_subscription(self):
+        self.allow_paid_calls()
+        self.ask(FakeProvider(capabilities=API, script=[SPEC]), ctx=self.context(estimated_usd=0.05))
+        self.assertGreater(self.rows()[0]["tokens_in"], 0)
+        self.assertEqual(self.tokens(), 0)
+
+    def test_on_a_paid_call_money_is_the_ceiling_and_not_tokens(self):
+        self.session_row(self.alpha)
+        limits = CallLimits(tokens_per_day=1000)
+        paid = FakeProvider(capabilities=API, script=[SPEC])
+        with self.assertRaisesRegex(BudgetExceeded, "no global api budget"):
+            self.ask(paid, ctx=self.context(call_limits=limits, estimated_usd=0.05))
+        self.assertEqual(paid.calls, [])
+        self.allow_paid_calls()
+        self.assertTrue(self.ask(paid, ctx=self.context(call_limits=limits, estimated_usd=0.05)).data)
+
+    def test_a_spent_subscription_is_not_routed_around_to_a_paid_provider(self):
+        self.allow_paid_calls()
+        self.session_row(self.alpha)
+        paid = FakeProvider(name="paid", capabilities=API, script=[SPEC])
+        for chain in ([scripted([SPEC]), paid], [paid, scripted([SPEC])]):
+            ctx = self.context(call_limits=CallLimits(tokens_per_day=1000), estimated_usd=0.05)
+            with self.assertRaises(CallLimitReached):
+                calls.dispatch(ctx, chain, "plan", "experiment_spec", prompt_sha256=PROMPT, fresh=True)
+        self.assertEqual(paid.calls, [])
+
+    def tokens(self):
+        return callguard.counts(self.db, project_id=self.alpha, role="agent:planner",
+                                contract="experiment_spec", prompt_sha256=PROMPT, input_sha256="3" * 64,
+                                run_ref=None)["tokens_in_window"]
+
+    def test_the_kind_of_billing_is_said_and_known(self):
+        with self.assertRaisesRegex(ValueError, "unknown billing kind"):
+            callguard.check(self.db, project_id=self.alpha, role="agent:planner", contract="c",
+                            prompt_sha256=PROMPT, input_sha256="3" * 64, run_ref=None, billing="free")
 
     def test_the_counts_say_what_was_spent(self):
         self.fail(2)
@@ -142,17 +205,24 @@ class Locks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cannot be switched off"):
                 CallLimits(**body)
 
-    def test_the_process_may_set_its_limits_and_a_wrong_value_is_refused(self):
-        self.assertEqual(callguard.from_environment({}), CallLimits())
-        found = callguard.from_environment({"AUDITPAPERS_MAX_CALLS_PER_RUN": "1200",
-                                            "AUDITPAPERS_MAX_TOKENS_PER_DAY": " 50000000 "})
-        self.assertEqual((found.calls_per_run, found.tokens_per_day, found.same_call_failures),
-                         (1200, 50_000_000, 3))
-        for text in ("many", "-5", "1e6"):
-            with self.assertRaisesRegex(ValueError, "whole number"):
-                callguard.from_environment({"AUDITPAPERS_MAX_CALLS_PER_RUN": text})
-        with self.assertRaisesRegex(ValueError, "cannot be switched off"):
-            callguard.from_environment({"AUDITPAPERS_MAX_SAME_CALL_FAILURES": "0"})
+    def test_the_numbers_are_the_ones_the_owner_decided(self):
+        limits = CallLimits()
+        self.assertEqual((limits.same_call_failures, limits.calls_per_run, limits.tokens_per_day,
+                          limits.window_hours), (3, 300, 7_000_000, 24))
+
+    def test_a_caller_may_tighten_a_limit_and_never_loosen_it(self):
+        self.assertEqual(CallLimits(calls_per_run=10, window_hours=48).calls_per_run, 10)
+        for body in ({"same_call_failures": 4}, {"calls_per_run": 301}, {"tokens_per_day": 7_000_001},
+                     {"window_hours": 23}):
+            with self.assertRaisesRegex(ValueError, "recorded decision of the owner"):
+                CallLimits(**body)
+
+    def test_the_environment_does_not_change_a_limit(self):
+        self.fail(3)
+        raised = {"AUDITPAPERS_MAX_SAME_CALL_FAILURES": "99", "AUDITPAPERS_MAX_CALLS_PER_RUN": "9999",
+                  "AUDITPAPERS_MAX_TOKENS_PER_DAY": "99000000"}
+        with mock.patch.dict(os.environ, raised), self.assertRaisesRegex(CallLimitReached, "limit 3"):
+            self.ask(scripted([SPEC]))
 
 
 if __name__ == "__main__":

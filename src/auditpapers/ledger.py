@@ -8,7 +8,8 @@ Three billing kinds are tracked and never added together:
 
 A paid call is authorized against the global and the per-project ceiling
 before it is made. No budget row means a ceiling of zero: paid calls are
-refused until a human sets one.
+refused until a human sets one. A paid call with no estimate is refused too,
+whatever the ceiling: an estimate of zero would fit under any of them.
 """
 
 from __future__ import annotations
@@ -65,7 +66,10 @@ def authorize(db: Database, *, project_id: str | None, billing: str, estimated_u
     if estimated_usd < 0:
         raise ValueError("estimate cannot be negative")
     if billing == "subscription":
-        return   # flat fee: usage is recorded, not capped in dollars
+        return   # flat fee: usage is recorded, not capped in dollars (callguard caps its tokens)
+    if not estimated_usd > 0:   # zero, or not a number
+        raise BudgetExceeded(f"a paid {billing} call needs an estimate of its cost above zero: "
+                             "without one no ceiling can refuse it")
     month = month or month_of(utcnow())
     scopes = [("global", None)] + ([("project", project_id)] if project_id else [])
     for scope, pid in scopes:

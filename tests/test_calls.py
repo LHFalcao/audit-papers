@@ -178,7 +178,8 @@ class Dispatch(unittest.TestCase):
         ledger.set_budget(self.db, scope="global", billing="api", limit_usd=10.0, prov=HUMAN)
         ledger.set_budget(self.db, scope="project", billing="api", limit_usd=10.0, prov=HUMAN,
                           project_id=self.alpha)
-        self.call(FakeProvider(capabilities=API, script=[spec()]), prompt="paid")
+        self.call(FakeProvider(capabilities=API, script=[spec()]), prompt="paid",
+                  ctx=context(self.db, self.alpha, estimated_usd=0.05))
         self.call(FakeProvider(capabilities=SUBSCRIPTION, script=[spec()]), prompt="included")
         paid, included = tasks(self.db)
         self.assertGreater(paid["usd"], 0)

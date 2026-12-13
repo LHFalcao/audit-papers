@@ -10,38 +10,51 @@ What they did not bound is the same question being asked again from outside the 
 batch run again, a script that calls in a cycle, a caller that swallows the error), and
 the total a run or a day may consume when the provider is a subscription, where no money
 is counted and the ledger has nothing to refuse. This module is that outer lock. Before
-a fresh call or a session starts, three counts are read from the `task` rows:
+a fresh call or a session starts, three counts are read from the database:
 
   the same call    failed calls with the same role, contract, prompt version and input
                    inside the window: at the limit, it is not asked again until the
                    window passes or the input changes. A failed call is never served
                    from the cache, so without this a failing item is paid for every time;
   the run          fresh calls made under one run reference;
-  the day          tokens the project's fresh calls consumed inside the window.
+  the day          tokens that calls on a subscription consumed inside the window, over all
+                   the projects of this database together. A call on a paid API is not
+                   held by this one: its ceiling is money (ledger.authorize).
+
+Which kind a call is comes from the adapter (`Capabilities.billing`). Every attempt of a
+structured call is in `cost_entry` with its billing, the refused answers included; a
+session leaves only its `task` row, which has no call id and is always a subscription
+(it starts without any API key). The count adds those two and nothing is in both.
 
 A refusal is a `CallLimitReached` (a kind of `BudgetExceeded`): the callers that already
 treat a budget stop as a stop treat it the same way, and `failures.decide` never retries
 or routes around it. Cached answers cost nothing and are never refused.
 
-The defaults sit above the largest use seen so far (one run: 108 calls; one day: 386
-calls and 6.2 million tokens, in the end-to-end literature test) and far below what a
-runaway would do. They can be changed for one process by environment variables, read by
-the code that calls the agents, never by an agent.
+The numbers were decided by the owner (ADR-040). A caller may ask for tighter ones and
+never for looser ones, and nothing in the environment changes them: to raise a limit,
+record the owner's decision and edit the number below, so that the history shows both.
+
+What this does not hold. The count is of one database: scratch homes have their own, and
+together they went past the token limit before it existed (2026-12-07: 12.3 million in a
+day over three of them, 7.4 million in 24 hours in one). The call that crosses a limit is
+finished, and calls started at the same moment do not see each other. A session that ran
+out of time or of tool calls reports no tokens.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from .db import Database
-from .ledger import BudgetExceeded
+from .ledger import BILLING, BudgetExceeded
 
 FAILED = ("invalid", "timeout", "error", "quota")   # 'blocked' is a refusal, not an attempt
-_ENV = {"same_call_failures": "AUDITPAPERS_MAX_SAME_CALL_FAILURES",
-        "calls_per_run": "AUDITPAPERS_MAX_CALLS_PER_RUN",
-        "tokens_per_day": "AUDITPAPERS_MAX_TOKENS_PER_DAY"}
+# ADR-040. Raising one needs a recorded decision of the owner.
+SAME_CALL_FAILURES = 3
+CALLS_PER_RUN = 300
+TOKENS_PER_DAY = 7_000_000
+WINDOW_HOURS = 24
 
 
 class CallLimitReached(BudgetExceeded):
@@ -50,29 +63,20 @@ class CallLimitReached(BudgetExceeded):
 
 @dataclass(frozen=True)
 class CallLimits:
-    same_call_failures: int = 3
-    calls_per_run: int = 300
-    tokens_per_day: int = 10_000_000
-    window_hours: int = 24
+    same_call_failures: int = SAME_CALL_FAILURES
+    calls_per_run: int = CALLS_PER_RUN
+    tokens_per_day: int = TOKENS_PER_DAY
+    window_hours: int = WINDOW_HOURS
 
     def __post_init__(self):
         for name in ("same_call_failures", "calls_per_run", "tokens_per_day", "window_hours"):
             if not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
                 raise ValueError(f"{name} is a whole number of at least 1: a lock cannot be switched off")
-
-
-def from_environment(environment: dict | None = None) -> CallLimits:
-    """The limits of this process: the defaults, or the numbers its environment gives."""
-    environment = os.environ if environment is None else environment
-    given = {}
-    for name, variable in _ENV.items():
-        text = environment.get(variable)
-        if text is None or not text.strip():
-            continue
-        if not text.strip().isdigit():
-            raise ValueError(f"{variable} is a whole number, not '{text}'")
-        given[name] = int(text)
-    return CallLimits(**given)
+        # A shorter window forgets sooner, so it loosens the lock as a higher number does.
+        if (self.same_call_failures > SAME_CALL_FAILURES or self.calls_per_run > CALLS_PER_RUN
+                or self.tokens_per_day > TOKENS_PER_DAY or self.window_hours < WINDOW_HOURS):
+            raise ValueError("a caller may tighten a limit, not loosen it: raising one needs a "
+                             "recorded decision of the owner")
 
 
 def _stamp(moment: datetime) -> str:
@@ -94,18 +98,27 @@ def counts(db: Database, *, project_id: str, role: str, contract: str, prompt_sh
     in_run = db.one(
         "SELECT COUNT(*) AS n FROM task WHERE project_id = ? AND run_ref = ? AND mode = 'fresh' "
         "AND status != 'blocked'", (project_id, run_ref)) if run_ref else {"n": 0}
-    tokens = db.one(
-        "SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS n FROM task WHERE project_id = ? "
-        "AND mode = 'fresh' AND created_at >= ?", (project_id, since))
+    # Over all projects on purpose: the subscription is one. Only a total leaves this query.
+    structured = db.one(
+        "SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS n FROM cost_entry "
+        "WHERE billing = 'subscription' AND created_at >= ?", (since,))
+    sessions = db.one(
+        "SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS n FROM task "
+        "WHERE mode = 'fresh' AND call_id IS NULL AND created_at >= ?", (since,))
     return {"same_call_failures": int(failed["n"]), "calls_in_run": int(in_run["n"]),
-            "tokens_in_window": int(tokens["n"]), "since": since}
+            "tokens_in_window": int(structured["n"]) + int(sessions["n"]), "since": since}
 
 
 def check(db: Database, *, project_id: str, role: str, contract: str, prompt_sha256: str,
-          input_sha256: str, run_ref: str | None, limits: CallLimits | None = None,
+          input_sha256: str, run_ref: str | None, billing: str, limits: CallLimits | None = None,
           now: datetime | None = None) -> dict:
-    """Refuse a fresh call that would cross a lock. Returns the counts when it may go on."""
-    limits = limits or from_environment()
+    """Refuse a fresh call that would cross a lock. Returns the counts when it may go on.
+
+    The tokens of the day hold a call whose `billing` is 'subscription' only.
+    """
+    if billing not in BILLING:
+        raise ValueError(f"unknown billing kind: {billing}")
+    limits = limits or CallLimits()
     found = counts(db, project_id=project_id, role=role, contract=contract, prompt_sha256=prompt_sha256,
                    input_sha256=input_sha256, run_ref=run_ref, limits=limits, now=now)
     hours = limits.window_hours
@@ -117,12 +130,12 @@ def check(db: Database, *, project_id: str, role: str, contract: str, prompt_sha
     if found["calls_in_run"] >= limits.calls_per_run:
         raise CallLimitReached(
             f"this run already made {found['calls_in_run']} agent calls (limit {limits.calls_per_run}): "
-            "a run that needs more is started again on purpose, with a higher limit")
-    if found["tokens_in_window"] >= limits.tokens_per_day:
+            "the work that is left is started again on purpose, as another run")
+    if billing == "subscription" and found["tokens_in_window"] >= limits.tokens_per_day:
         raise CallLimitReached(
-            f"the project's agent calls used {found['tokens_in_window']} tokens in the last {hours} hours "
-            f"(limit {limits.tokens_per_day}): nothing more is asked until the window passes or the "
-            "owner raises the limit")
+            f"the subscription calls of all projects used {found['tokens_in_window']} tokens in the last "
+            f"{hours} hours (limit {limits.tokens_per_day}): nothing more is asked until the window "
+            "passes or the owner records a higher limit")
     return found
 
 

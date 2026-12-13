@@ -277,6 +277,16 @@ class Ledger(unittest.TestCase):
             ledger.authorize(self.db, project_id=self.alpha, billing="api", estimated_usd=0.01)
         ledger.authorize(self.db, project_id=self.alpha, billing="subscription", estimated_usd=0.0)
 
+    def test_a_paid_call_with_no_estimate_is_refused_whatever_the_ceiling(self):
+        for ceiling in (0.0, 10.0):
+            for scope, project in (("global", None), ("project", self.alpha)):
+                ledger.set_budget(self.db, scope=scope, billing="api", limit_usd=ceiling, prov=HUMAN,
+                                  project_id=project)
+            for estimate in (0.0, float("nan")):
+                with self.assertRaisesRegex(ledger.BudgetExceeded, "needs an estimate"):
+                    ledger.authorize(self.db, project_id=self.alpha, billing="api", estimated_usd=estimate)
+        ledger.authorize(self.db, project_id=self.alpha, billing="api", estimated_usd=0.01)
+
     def test_global_and_project_ceilings(self):
         ledger.set_budget(self.db, scope="global", billing="api", limit_usd=10.0, prov=HUMAN)
         ledger.set_budget(self.db, scope="project", billing="api", limit_usd=2.0, prov=HUMAN, project_id=self.alpha)

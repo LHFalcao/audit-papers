@@ -5,7 +5,8 @@ Rules enforced here, the same for every backend:
     to providers that declared they may receive it;
   - every call is authorized against the budget for its own billing kind, so a
     fallback from a subscription to a paid API is a new authorization and
-    fails loudly when no API budget exists;
+    fails loudly when no API budget exists. A second attempt is authorized
+    again, after what the first one cost;
   - only a quota error triggers a fallback, and every fallback is an event and
     an audit entry. Timeouts, cancellations and invalid output are reported,
     never papered over by switching provider;
@@ -82,6 +83,9 @@ def generate_structured(
         errors: list[str] = []
         try:
             for attempt in range(1, max_attempts + 1):
+                if attempt > 1:
+                    ledger.authorize(ctx.db, project_id=ctx.project_id, billing=caps.billing,
+                                     estimated_usd=ctx.estimated_usd)
                 call_id = new_id("call")
                 audit.append(ctx.db, actor=ctx.agent, action="provider:send", subject_type="provider",
                              subject_id=provider.name, project_id=ctx.project_id,

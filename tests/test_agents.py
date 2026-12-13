@@ -104,6 +104,16 @@ class Router(unittest.TestCase):
         self.assertIn("provider:fallback", actions(self.db))
         self.assertEqual(self.db.one("SELECT SUM(usd) AS usd FROM cost_entry WHERE billing = 'api'")["usd"], 0.01)
 
+    def test_every_attempt_on_a_paid_provider_is_authorized(self):
+        for scope, project in (("global", None), ("project", self.alpha)):
+            ledger.set_budget(self.db, scope=scope, billing="api", limit_usd=0.055, prov=HUMAN,
+                              project_id=project)
+        paid = FakeProvider(name="paid", capabilities=API, script=["not json", spec_json()])
+        with self.assertRaises(ledger.BudgetExceeded):      # 0.01 spent + 0.05 estimated
+            generate_structured(context(self.db, self.alpha, estimated_usd=0.05), [paid], "p",
+                                "experiment_spec")
+        self.assertEqual(len(paid.calls), 1)
+
     def test_private_data_only_goes_to_providers_that_declare_no_training(self):
         open_provider = FakeProvider(capabilities=SUBSCRIPTION, script=[spec_json()])
         ctx = context(self.db, self.alpha, data_classification="private")

@@ -289,6 +289,16 @@ class NotStarted(WithDocker):
         self.assertEqual(result.status, "error")
         self.assertIn("could not be started", self.task(result.task_id)["error"])
 
+    def test_the_outer_lock_refuses_before_docker_is_asked_anything(self):
+        working, self.container = self.container, Container(docker=("no-such-docker-program",))
+        for _ in range(3):
+            self.assertEqual(self.run_session().status, "error")
+        self.container = working
+        refused = self.run_session()
+        self.assertEqual((refused.status, refused.outcome), ("blocked", None))
+        self.assertIn("failed 3 time", self.task(refused.task_id)["error"])
+        self.assertEqual(self.docker_calls(), [])
+
 
 class Ended(WithDocker):
     def test_a_session_over_its_time_has_its_container_ended_by_name(self):

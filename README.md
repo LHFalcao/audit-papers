@@ -298,14 +298,19 @@ Not executed, or not yet shown:
   instruction: attempts per call and seconds per call (the role's contract), three rounds
   of write and review, the attempts of a loop contract, one retry of the conductor, forty
   steps of the graph, the time, the silence and the tool calls of a session, and money
-  through paid APIs (refused while no ceiling is set). `callguard.py` adds the outer lock,
-  checked before every fresh call and every session: a call that failed three times in
-  a day is not asked a fourth, a run stops at 300 calls, a project at ten million tokens a
-  day. A refusal is recorded once and is never retried or routed to another provider.
-  Tested with scripted providers and the stand-in harness; **no real runaway has been
-  provoked**, the numbers were set from the largest use seen (one day: 386 calls, 6.2
-  million tokens), and the process that calls the agents can raise them by environment
-  variables.
+  through paid APIs (refused while no ceiling is set, and refused without an estimate of
+  the cost). `callguard.py` adds the outer lock, checked before every fresh call and every
+  session, on the host or in a container: a call that failed three times in a day is not
+  asked a fourth, a run stops at 300 calls, and calls on a subscription stop at seven
+  million tokens in 24 hours over all projects together. On a paid API the ceiling is
+  money. A refusal is never retried or routed to another provider. A caller may tighten
+  these numbers and not loosen them, and no environment variable changes them: raising one
+  is a decision of the owner and an edit of the code. Tested with scripted providers and
+  the stand-in harness; **no real runaway has been provoked**. Known limits: the tokens are
+  counted per database, and scratch homes have their own (the busiest day used 12.3 million
+  over three of them); the call that crosses a limit is finished; a session that ran out
+  of time reports no tokens; the estimate of a paid call comes from its caller, and the
+  gateway adapter does not compute one yet.
 - **When an agent fails.** Every agent call leaves a row however it ends. `failures.py`
   adds a pure function that names one action for a failed call (try again, let another
   provider take over, use the role's deterministic stand-in, ask the owner, stop the role

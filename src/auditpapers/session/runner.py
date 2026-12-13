@@ -129,7 +129,7 @@ def run_claude_session(
     try:
         callguard.check(db, project_id=record["project_id"], role=role, contract=contract,
                         prompt_sha256=prompt_sha256, input_sha256=record["input_sha256"],
-                        run_ref=record["run_ref"])
+                        run_ref=record["run_ref"], billing="subscription")
     except callguard.CallLimitReached as error:
         return not_started("blocked", f"{type(error).__name__}: {error}")
 

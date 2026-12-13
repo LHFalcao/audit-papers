@@ -148,8 +148,12 @@ def dispatch(
                               hit["call_id"] or "", 0)
 
     # The outer lock: the same failing call, the calls of this run, the tokens of the day.
+    # A chain with a subscription anywhere in it is held by the tokens: when they are spent,
+    # the call stops instead of moving on to the paid provider.
+    kinds = [provider.capabilities.billing for provider in providers]
+    billing = "subscription" if "subscription" in kinds else kinds[0]
     try:
-        callguard.check(ctx.db, run_ref=ctx.run_id, limits=ctx.call_limits, **key)
+        callguard.check(ctx.db, run_ref=ctx.run_id, billing=billing, limits=ctx.call_limits, **key)
     except callguard.CallLimitReached as error:
         if not callguard.already_refused(ctx.db, run_ref=ctx.run_id, **key):
             record_task(ctx.db, provider=providers[0].name, model=providers[0].model,

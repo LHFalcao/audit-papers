@@ -44,7 +44,7 @@ from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 
-from .. import calls
+from .. import callguard, calls
 from ..db import Database
 from ..hashing import sha256_text_normalized
 from ..ids import new_id
@@ -200,6 +200,14 @@ def run_container_session(
     def not_started(status: str, why: str) -> SessionResult:
         task_id = calls.record_task(db, status=status, error=why, attempts=0, **record)
         return SessionResult(session_id, task_id, status, None, None, 0, 0)
+
+    # The outer lock, before Docker is asked anything: the same as for a session on the host.
+    try:
+        callguard.check(db, project_id=project_id, role=role, contract=contract,
+                        prompt_sha256=prompt_sha256, input_sha256=record["input_sha256"],
+                        run_ref=record["run_ref"], billing="subscription")
+    except callguard.CallLimitReached as error:
+        return not_started("blocked", f"{type(error).__name__}: {error}")
 
     login = os.environ.get(LOGIN_VARIABLE)
     if not login:
