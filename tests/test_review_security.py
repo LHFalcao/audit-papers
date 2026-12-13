@@ -94,8 +94,18 @@ class ReviewerBenchmark(unittest.TestCase):
     def test_no_false_alarm_on_correct_scripts(self):
         self.assertEqual(self.report["per_split"]["all"]["false_positives_on_clean"], 0)
 
-    def test_dev_split_is_fully_detected(self):
-        self.assertEqual(self.report["per_split"]["dev"]["recall"], 1.0)
+    def test_dev_split_is_detected_but_for_the_boundary_case(self):
+        # b31 came from the audit of c03 (ADR-039). The checklist has no rule for it, and
+        # none was written to make this number whole again.
+        dev = self.report["per_split"]["dev"]
+        self.assertEqual(dev["critical_misses"], ["b31_target_shift_no_gap.py:16 (boundary_leak)"])
+        missed = [case["file"] for case in self.report["cases"] if case["split"] == "dev"
+                  for bug in case["bugs"] if not bug["detected"]]
+        self.assertEqual(missed, ["b31_target_shift_no_gap.py"])
+
+    def test_no_file_name_is_in_both_splits(self):
+        names = [case["file"] for case in self.cases]
+        self.assertEqual(len(names), len(set(names)), "a public case has the name of a reserved one")
 
     @unittest.skipUnless(HOLDOUT, "reserved split not present on this machine")
     def test_holdout_misses_are_reported_not_hidden(self):

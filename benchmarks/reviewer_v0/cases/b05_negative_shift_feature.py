@@ -13,6 +13,6 @@ df = df.dropna()
 
 features = ["hour", "lag_1", "lag_24", "load_ahead"]
 cut = int(len(df) * 0.7)
-train, test = df.iloc[:cut], df.iloc[cut:]
+train, test = df.iloc[:cut - 96], df.iloc[cut:]
 model = LinearRegression().fit(train[features], train["target"])
 print("mae", np.abs(model.predict(test[features]) - test["target"]).mean())

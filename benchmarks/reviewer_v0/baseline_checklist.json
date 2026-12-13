@@ -234,6 +234,21 @@
       "file": "c21_clean_torch_dropout.py",
       "findings": [],
       "split": "dev"
+    },
+    {
+      "bugs": [
+        {
+          "category": "boundary_leak",
+          "detected": false,
+          "line": 16,
+          "localized": false,
+          "severity": "critical"
+        }
+      ],
+      "clean": false,
+      "file": "b31_target_shift_no_gap.py",
+      "findings": [],
+      "split": "dev"
     }
   ]
 }

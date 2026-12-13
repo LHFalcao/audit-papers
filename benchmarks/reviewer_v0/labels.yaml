@@ -1,11 +1,14 @@
-version: v0
+version: v0.1
 spec:
   lookback: 336
   horizon: 96
 localization_tolerance_lines: 2
 note: Cases are data. They are parsed, never executed. No marker in a script reveals its label. This file
   lists the development split only. The reserved (holdout) split is kept out of the public repository
-  so that reviewers, human or model, cannot have seen it.
+  so that reviewers, human or model, cannot have seen it. v0.1 (2026-12-12) - no training label may be
+  later than the first forecast origin of the test period. c03 was rewritten to hold to it and to the
+  specification, b05 got the gap, and b31 keeps the former c03 as a case of that defect. Measures taken
+  before v0.1 are of the former files.
 cases:
 - file: b01_scaler_full_sklearn.py
   split: dev
@@ -95,3 +98,11 @@ cases:
   split: dev
   clean: true
   bugs: []
+- file: b31_target_shift_no_gap.py
+  split: dev
+  clean: false
+  bugs:
+  - category: boundary_leak
+    severity: critical
+    line: 16
+    snippet: train, test = df.iloc[:cut], df.iloc[cut:]

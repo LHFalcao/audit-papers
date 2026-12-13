@@ -153,7 +153,12 @@ What they showed besides the numbers:
 - **The correct script both families fail may not be correct.** Both reviewers fail the
   same "clean" case for reasons that hold against the benchmark's own specification
   (training labels that reach into the test period; a lookback and a horizon that differ
-  from the specification). Its label is the owner's to decide.
+  from the specification). A test then counted it (`tests/test_case_c03_audit.py`): its
+  last 96 training labels were values of the test period. Since 2026-12-12 (v0.1 of the
+  benchmark) that script is kept as a case of the defect (`b31`), the "clean" case was
+  rewritten with a gap of the horizon and the window of the specification, and `b05` got
+  the gap. **The numbers above are of the former files; no model has read the new ones,
+  and the deterministic checklist does not detect `b31`.**
 - **The development split is at its ceiling.** Both families find every planted bug, so it
   cannot show whether a second family helps; it shows what it costs (more false alarms).
   The reserved split, which no model has been sent, is where that question can be asked.
