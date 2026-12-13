@@ -97,14 +97,23 @@ class Recording(WithExecution):
         self.execute(approval_id)
         gate = agentrun.conclude(self.db, self.home, self.project, approval_id, self.inputs)
         self.assertEqual(approvals.get(self.db, gate)["gate"], 4)
-        claims = self.db.query("SELECT text, assessment FROM claim WHERE project_id = ?",
+        claims = self.db.query("SELECT text, assessment, kind, cell_id FROM claim WHERE project_id = ?",
                                (self.project,))
         targets = self.inputs.body["targets"]
-        self.assertEqual(len(claims), len(targets))
-        agent = [c for c in claims if c["text"].startswith(agentrun.MODEL_NAME)]
-        naive = [c for c in claims if c["text"].startswith(agentrun.BASELINE_NAME)]
-        self.assertEqual(len(agent), sum(t["model"] == "DLinear" for t in targets))
-        self.assertEqual(len(agent) + len(naive), len(claims))
+        of_the_model = [t["cell_id"] for t in targets if t["model"] == "DLinear"]
+        # ADR-038: a reproduction claim per target, and a mechanism claim for the agent's model.
+        reproduction = [c for c in claims if c["kind"] == "reproduction"]
+        mechanism = [c for c in claims if c["kind"] == "mechanism"]
+        self.assertEqual(len(reproduction) + len(mechanism), len(claims))
+        self.assertEqual(sorted(c["cell_id"] for c in reproduction), sorted(t["cell_id"] for t in targets))
+        self.assertEqual(sorted(c["cell_id"] for c in mechanism), sorted(of_the_model))
+        for claim in mechanism:
+            self.assertTrue(claim["text"].startswith(agentrun.MODEL_NAME))
+            self.assertIn("No ablation was run", claim["text"])
+        agent = [c for c in reproduction if c["text"].startswith(agentrun.MODEL_NAME)]
+        naive = [c for c in reproduction if c["text"].startswith(agentrun.BASELINE_NAME)]
+        self.assertEqual(len(agent), len(of_the_model))
+        self.assertEqual(len(agent) + len(naive), len(reproduction))
         for claim in claims:
             self.assertIn("not comparable", claim["text"])
             self.assertEqual(claim["assessment"], "refuted")        # synthetic data

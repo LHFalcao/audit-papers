@@ -602,18 +602,37 @@ def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, 
                     if pilot:
                         text += (f" The pilot's in-tree {target['model']} obtained "
                                  f"{pilot['mean']:.4f} (mean of {pilot['runs']} run(s)).")
-                claim_id = store.insert(db, "claim", {
-                    "project_id": project_id, "experiment_id": experiment_id, "text": text}, prov)
-                for run in groups[target["model"]]:
-                    metric = db.one("SELECT id FROM metric WHERE run_id = ? AND name = ?",
-                                    (run["run_id"], name))
-                    store.insert(db, "claim_evidence", {
-                        "project_id": project_id, "claim_id": claim_id,
-                        "metric_id": metric["id"], "relation": "supports"}, prov)
-                    store.insert(db, "dependency", {
-                        "project_id": project_id, "dependent_type": "claim",
-                        "dependent_id": claim_id, "depends_on_type": "metric",
-                        "depends_on_id": metric["id"]}, prov)
+                # ADR-038: two claims per cell, each naming the cell. No ablation is run in
+                # an agents' experiment, and the mechanism claim says so.
+                written = [("reproduction", text)]
+                if agent:
+                    mechanism = (f"{who}: the component that names the {model} specification "
+                                 f"explains the {name.upper()} of {mean:.4f} (mean of "
+                                 f"{len(found)} run(s)) on {inputs.dataset_row['name']}, horizon "
+                                 f"{inputs.horizon}, lookback {inputs.lookback}. No ablation was "
+                                 f"run.")
+                    if not real:
+                        mechanism += (" Synthetic data: the number is not comparable to the "
+                                      "published value.")
+                    elif baseline_missed:
+                        mechanism += (f" {BASELINE_NAME} missed its registered tolerance; this "
+                                      f"target cannot be interpreted.")
+                    written.append(("mechanism", mechanism))
+                metric_ids = [db.one("SELECT id FROM metric WHERE run_id = ? AND name = ?",
+                                     (run["run_id"], name))["id"]
+                              for run in groups[target["model"]]]
+                for kind, claim_text in written:
+                    claim_id = store.insert(db, "claim", {
+                        "project_id": project_id, "experiment_id": experiment_id, "kind": kind,
+                        "cell_id": target["cell_id"], "text": claim_text}, prov)
+                    for metric_id in metric_ids:
+                        store.insert(db, "claim_evidence", {
+                            "project_id": project_id, "claim_id": claim_id,
+                            "metric_id": metric_id, "relation": "supports"}, prov)
+                        store.insert(db, "dependency", {
+                            "project_id": project_id, "dependent_type": "claim",
+                            "dependent_id": claim_id, "depends_on_type": "metric",
+                            "depends_on_id": metric_id}, prov)
     challenges = conclusions.challenge(db, project_id, experiment_id, prov.run_ref)
     return conclusions.request_gate(db, project_id, experiment_id, challenges,
                                     inputs.protocol_sha256, prov.run_ref,

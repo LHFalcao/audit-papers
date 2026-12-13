@@ -4,6 +4,10 @@ The numbers have the shape of the pilot's central cell and are made up: a model 
 tolerance of the published value, an ablation that does as well, a naive baseline far
 behind. One sentence used to carry both statements and came out weak; now the
 reproduction stands and the mechanism falls. A claim with no kind is judged as before.
+
+The reproduction is judged against the tolerance registered for its cell. The model is
+recorded under a name of its own ("Model") while the target names the paper's ("DLinear"),
+as in an agents' experiment: the cell finds the target, the name would not.
 """
 import unittest
 
@@ -12,13 +16,23 @@ from _util import HUMAN, memory_db, tool
 from auditpapers import conclusions, store
 
 MODEL = (0.3780, 0.3781, 0.3782, 0.3783, 0.3784)
+CELL = "T-Model-MSE"
+TARGETS = [
+    {"cell_id": CELL, "model": "DLinear", "metric": "mse", "published": 0.375,
+     "tolerance": {"kind": "relative", "value": 0.04}},
+    {"cell_id": "T-Naive-MSE", "model": "Naive", "metric": "mse", "published": 1.295,
+     "tolerance": {"kind": "absolute", "value": 0.005}},
+]
 
 
 class World:
-    def __init__(self, *, dataset="real", model=MODEL, ablation=(0.3786,) * 5, baseline=(1.2944,)):
+    def __init__(self, *, dataset="real", model=MODEL, ablation=(0.3786,) * 5, baseline=(1.2944,),
+                 targets=TARGETS, cell=CELL):
+        self.cell = cell
         self.db, self.prov = memory_db(), tool()
         self.project = store.ensure_project(self.db, "alpha", HUMAN)
-        protocol = self._add("protocol", name="p", version="1", sha256="9" * 64, signed=1, body_json={})
+        protocol = self._add("protocol", name="p", version="1", sha256="9" * 64, signed=1,
+                             body_json={"targets": targets})
         self.experiment = self._add("experiment", name="e", protocol_id=protocol)
         self.dataset = self._add("dataset", name="d", kind=dataset, sha256="d" * 64, license="x", origin="x",
                                  split_json={})
@@ -50,7 +64,9 @@ class World:
 
     def _claim(self, kind):
         row = {"experiment_id": self.experiment, "text": f"{kind}"}
-        claim = self._add("claim", **(row | {"kind": kind} if kind else row))
+        if kind:
+            row |= {"kind": kind, "cell_id": self.cell} if self.cell else {"kind": kind}
+        claim = self._add("claim", **row)
         for metric in self.metrics["paper"]:
             self._add("claim_evidence", claim_id=claim, metric_id=metric, relation="supports")
         return claim
@@ -87,11 +103,42 @@ class TwoClaims(unittest.TestCase):
                          {"reproduction": "supported", "mechanism": "supported", None: "supported"})
 
     def test_the_naive_baseline_speaks_to_the_mechanism_only(self):
-        verdicts = World(baseline=(0.30,)).verdicts()
+        verdicts = World(baseline=(0.30,), targets=TARGETS[:1]).verdicts()   # a baseline with no target
         self.assertEqual(verdicts["reproduction"], ("supported", ""))
         for kind in ("mechanism", None):
             self.assertEqual(verdicts[kind][0], "refuted")
             self.assertIn("does not beat the naive baseline", verdicts[kind][1])
+
+    def test_a_value_outside_the_registered_tolerance_refutes_the_reproduction(self):
+        verdicts = World(model=(0.3950, 0.3960, 0.3970), ablation=(0.45,) * 3).verdicts()
+        assessment, arguments = verdicts["reproduction"]
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("outside the registered tolerance", arguments)
+        self.assertIn("±4% (0.36 to 0.39)", arguments)
+        self.assertEqual(verdicts["mechanism"][0], "supported")
+        self.assertEqual(verdicts[None][0], "supported")              # judged as before: no tolerance
+
+    def test_the_boundary_of_the_tolerance_is_inside(self):
+        self.assertEqual(World(model=(0.39,) * 3, ablation=(0.45,) * 3).verdicts()["reproduction"], ("supported", ""))
+        self.assertEqual(World(model=(0.3901,) * 3, ablation=(0.45,) * 3).verdicts()["reproduction"][0], "refuted")
+
+    def test_a_reproduction_without_a_registered_target_is_weak(self):
+        for world in (World(cell=None), World(cell="T-unknown"), World(cell="T-Naive-MSE", targets=[
+                {**TARGETS[1], "metric": "mae"}])):
+            assessment, arguments = world.verdicts()["reproduction"]
+            self.assertEqual(assessment, "weak")
+            self.assertIn("no registered target", arguments)
+
+    def test_a_baseline_that_misses_its_tolerance_refutes_the_reproduction_of_the_model(self):
+        verdicts = World(baseline=(1.31,), ablation=(0.45,) * 5).verdicts()
+        assessment, arguments = verdicts["reproduction"]
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("Naive missed its registered tolerance", arguments)
+        self.assertEqual(verdicts["mechanism"][0], "supported")
+
+    def test_synthetic_data_is_not_judged_against_the_tolerance(self):
+        arguments = World(dataset="synthetic", model=(0.50,) * 3).verdicts()["reproduction"][1]
+        self.assertNotIn("tolerance", arguments)
 
     def test_synthetic_data_refutes_both(self):
         verdicts = World(dataset="synthetic").verdicts()

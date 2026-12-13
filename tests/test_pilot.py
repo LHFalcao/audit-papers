@@ -70,6 +70,10 @@ class SmokePilot(unittest.TestCase):
         kinds = {r["id"]: r["kind"] for r in self.db.query("SELECT id, kind FROM claim")}
         self.assertEqual(sorted(kinds), sorted(o.claims))
         self.assertEqual({kinds[t["claim_id"]] for t in o.targets}, {"reproduction"})
+        cells = {r["id"]: r["cell_id"] for r in self.db.query("SELECT id, cell_id FROM claim")}
+        for target in o.targets:
+            for claim_id in filter(None, (target["claim_id"], target["mechanism_claim_id"])):
+                self.assertEqual(cells[claim_id], target["cell_id"])
         self.assertEqual(len({t["claim_id"] for t in o.targets}), 4)
         for target in o.targets:
             if target["model"] == "DLinear":

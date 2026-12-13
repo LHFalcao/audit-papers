@@ -5,6 +5,11 @@ experiment it looks for reasons to doubt it (few seeds, no gain over the naive
 baseline, no confirmatory test, no ablation, synthetic data, code not tied to
 a commit) and grades the claim as supported, weak or refuted. A conclusion
 cannot be sent for approval without that list attached.
+
+A claim says its kind (ADR-038). A reproduction claim is judged against the
+tolerance registered for its cell and against the baseline's own tolerance; a
+mechanism claim against the baseline, the confirmatory test and the ablation.
+A claim with no kind was written before the kinds: it is judged as it was then.
 """
 
 from __future__ import annotations
@@ -13,12 +18,44 @@ import json
 
 import numpy as np
 
-from . import approvals, audit, store
+from . import approvals, audit, metrics, store
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
 
 ACTOR = "tool:advocate"
+
+
+def _registered_targets(db: Database, project_id: str, experiment_id: str) -> dict[str, dict]:
+    """The targets of the experiment's protocol, by cell."""
+    row = db.one("SELECT p.body_json FROM experiment e JOIN protocol p ON p.id = e.protocol_id "
+                 "WHERE e.id = ? AND e.project_id = ? AND p.project_id = ?", (experiment_id, project_id, project_id))
+    body = json.loads(row["body_json"]) if row else {}
+    return {t["cell_id"]: t for t in body.get("targets", []) if isinstance(t, dict) and t.get("cell_id")}
+
+
+def _baselines_missed(db: Database, project_id: str, experiment_id: str, targets: dict[str, dict]) -> list[str]:
+    """Baselines whose current value is outside their own registered tolerance.
+
+    The baseline is the check of the pipeline: when it misses, no number of the model can
+    be read against a published one.
+    """
+    found: dict[tuple[str, str], list[float]] = {}
+    for row in db.query(
+        "SELECT mo.name AS model, m.name AS metric, m.value FROM metric m JOIN run r ON r.id = m.run_id "
+        "JOIN model mo ON mo.id = r.model_id WHERE m.project_id = ? AND r.experiment_id = ? "
+        "AND mo.role = 'baseline' AND m.status = 'current'", (project_id, experiment_id),
+    ):
+        found.setdefault((row["model"], row["metric"]), []).append(row["value"])
+    missed = []
+    for target in targets.values():
+        values = found.get((target.get("model"), target.get("metric")))
+        if values and not metrics.within_tolerance(float(np.mean(values)), target["published"], target["tolerance"]):
+            missed.append(f"{target['model']} missed its registered tolerance on {target['metric']} "
+                          f"({float(np.mean(values)):.4f} against {target['published']}, "
+                          f"{metrics.describe_tolerance(target['published'], target['tolerance'])}): "
+                          "this target cannot be interpreted")
+    return missed
 
 
 def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -> list[dict]:
@@ -27,8 +64,10 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
     analyses = db.query("SELECT kind, result_json FROM analysis WHERE project_id = ? AND experiment_id = ?",
                         (project_id, experiment_id))
     confirmatory = [json.loads(a["result_json"]) for a in analyses if a["kind"] == "confirmatory"]
+    targets = _registered_targets(db, project_id, experiment_id)
+    baselines_missed = _baselines_missed(db, project_id, experiment_id, targets)
     results = []
-    for claim in db.query("SELECT id, text, kind FROM claim WHERE project_id = ? AND experiment_id = ? AND stale = 0 "
+    for claim in db.query("SELECT id, text, kind, cell_id FROM claim WHERE project_id = ? AND experiment_id = ? AND stale = 0 "
                           "ORDER BY created_at, id", (project_id, experiment_id)):
         rows = db.query(
             "SELECT * FROM v_claim_lineage WHERE claim_id = ? AND project_id = ? AND metric_status = 'current'",
@@ -54,6 +93,20 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
             if head["dataset_kind"] != "real":
                 add("refutes", "the data is synthetic: the number says nothing about the paper")
                 refuted = True
+            elif claim["kind"] == "reproduction":
+                target = targets.get(claim["cell_id"])
+                if target is None or target.get("metric") != head["metric_name"]:
+                    add("weakens", "no registered target for this claim: the value was not compared with a tolerance")
+                else:
+                    mean = float(np.mean(values))
+                    if not metrics.within_tolerance(mean, target["published"], target["tolerance"]):
+                        add("refutes", f"outside the registered tolerance: {mean:.4f} against {target['published']}, "
+                                       f"{metrics.describe_tolerance(target['published'], target['tolerance'])}")
+                        refuted = True
+                if head["model_role"] == "paper":
+                    for text in baselines_missed:
+                        add("refutes", text)
+                        refuted = True
             if head["model_role"] == "paper":
                 if len(seeds) < 3:
                     add("weakens", f"backed by {len(seeds)} seed(s); fewer than three do not show variability")

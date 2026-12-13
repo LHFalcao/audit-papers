@@ -89,9 +89,12 @@ How far this goes:
   ablation does as well (within 1%) and `weak` when no ablation was run. The four claims
   above have no kind, are judged as before and were not rewritten. **No run on real data
   has written the two claims yet: this is tested on synthetic data and on made-up numbers
-  with the shape of this cell.** The counter-argument review does not compare the value
-  with the tolerance itself; the claim's text states it, computed when the claim was
-  written. The claims of the agents' experiments still have no kind.
+  with the shape of this cell.** Each of the two claims names the cell of the protocol it
+  answers, and the counter-argument review reads the target of that cell: a reproduction
+  outside the registered tolerance is `refuted`, and so is the reproduction of the paper's
+  model when the baseline misses its own tolerance; a reproduction with no registered
+  target is `weak`. The agents' experiments write the two claims too; they run no
+  ablation, so their mechanism claim is `weak` and says why.
 
 ## The same cell, redone by agents
 

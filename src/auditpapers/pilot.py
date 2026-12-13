@@ -377,10 +377,11 @@ def run_pilot(
             if entry["model"] == "DLinear":
                 entry["comparable"] = False
 
-    def write_claim(kind: str, text: str, metric_ids: list[str], also_depends_on: tuple | list = ()) -> str:
+    def write_claim(kind: str, cell_id: str, text: str, metric_ids: list[str],
+                    also_depends_on: tuple | list = ()) -> str:
         """One claim with its evidence. `also_depends_on`: metrics it is judged against, not evidence."""
         claim_id = store.insert(db, "claim", {"project_id": project_id, "experiment_id": experiment_id,
-                                              "kind": kind, "text": text}, prov)
+                                              "kind": kind, "cell_id": cell_id, "text": text}, prov)
         for metric_id in metric_ids:
             store.insert(db, "claim_evidence", {"project_id": project_id, "claim_id": claim_id,
                                                 "metric_id": metric_id, "relation": "supports"}, prov)
@@ -410,9 +411,10 @@ def run_pilot(
                     text += "Repeat missed its registered tolerance; this target cannot be interpreted."
                 else:
                     text += "Synthetic data: the number is not comparable to the published value."
-                # ADR-038: two claims per cell. The reproduction claim is judged against the
-                # tolerance; the mechanism claim, written for the paper's model, against the ablation.
-                entry["claim_id"] = write_claim("reproduction", text, entry["metric_ids"])
+                # ADR-038: two claims per cell, each naming the cell. The reproduction claim is judged
+                # against the tolerance; the mechanism claim, written for the paper's model, against
+                # the ablation.
+                entry["claim_id"] = write_claim("reproduction", entry["cell_id"], text, entry["metric_ids"])
                 if entry["model"] == "DLinear":
                     ablated = [r for r in outcome.runs if r["model"] == "Linear"]
                     text = (
@@ -428,9 +430,9 @@ def run_pilot(
                     if baseline_failed:
                         text += " Repeat missed its registered tolerance; this target cannot be interpreted."
                     elif not entry["comparable"]:
-                        text += " Synthetic data: the number says nothing about the published model."
+                        text += " Synthetic data: the number is not comparable to the published value."
                     entry["mechanism_claim_id"] = write_claim(
-                        "mechanism", text, entry["metric_ids"],
+                        "mechanism", entry["cell_id"], text, entry["metric_ids"],
                         also_depends_on=[r["metric_ids"][entry["metric"]] for r in ablated])
 
     # -- statistical analysis ----------------------------------------------
