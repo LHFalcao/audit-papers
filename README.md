@@ -82,6 +82,16 @@ How far this goes:
   the ablation shows that the decomposition does not explain the result on this cell. The
   owner approved the conclusions with that reservation recorded. Approval is a decision;
   it does not upgrade a claim.
+  That label was right about the mechanism and unfair to the reproduction: one sentence
+  carried two statements. Since 2026-12-13 a cell writes two claims, each with its kind:
+  a reproduction claim, which the baseline, the confirmatory test and the ablation do not
+  touch, and, for the paper's model, a mechanism claim, which is `refuted` when the
+  ablation does as well (within 1%) and `weak` when no ablation was run. The four claims
+  above have no kind, are judged as before and were not rewritten. **No run on real data
+  has written the two claims yet: this is tested on synthetic data and on made-up numbers
+  with the shape of this cell.** The counter-argument review does not compare the value
+  with the tolerance itself; the claim's text states it, computed when the claim was
+  written. The claims of the agents' experiments still have no kind.
 
 ## The same cell, redone by agents
 

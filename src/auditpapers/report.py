@@ -45,6 +45,10 @@ def pilot_report(outcome, protocol: dict, dataset_name: str, lookback: int, hori
             f"{('yes' if t['within'] else 'no') if t['comparable'] else 'not comparable'} | "
             f"`{t['claim_id'] or 'not recorded'}` |"
         )
+    mechanism = [f"`{t['mechanism_claim_id']}` ({t['cell_id']})" for t in outcome.targets if t.get("mechanism_claim_id")]
+    if mechanism:
+        lines += ["", "The claims of the table are reproduction claims. Mechanism claims, judged against the "
+                      "ablation: " + ", ".join(mechanism) + "."]
     lines += ["", "## Statistical analysis", ""]
     analysis = outcome.analysis or {}
     if "error" in analysis:

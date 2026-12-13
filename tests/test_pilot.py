@@ -55,8 +55,7 @@ class SmokePilot(unittest.TestCase):
         self.assertLess(max(dlinear), self.outcome.runs[0]["metrics"]["mse"])   # beats the naive baseline
 
     def test_every_claim_traces_back_to_predictions_config_data_and_code(self):
-        self.assertEqual(len(self.outcome.claims), len({t["cell_id"] for t in self.outcome.targets}))
-        self.assertEqual(len(self.outcome.claims), 4)
+        self.assertEqual(len(self.outcome.claims), 6)
         for claim_id in self.outcome.claims:
             rows = lineage.trace(self.db, claim_id, project_id=self.outcome.project_id)
             self.assertTrue(rows)
@@ -65,6 +64,30 @@ class SmokePilot(unittest.TestCase):
                               "dataset_sha256", "protocol_sha256", "code_tree_sha256"):
                     self.assertTrue(row.get(field), f"{claim_id}: missing {field}")
             self.assertEqual(lineage.verify(self.db, claim_id, project_id=self.outcome.project_id, home=self.home), [])
+
+    def test_each_cell_has_a_reproduction_claim_and_the_paper_model_a_mechanism_claim(self):
+        o = self.outcome                                          # ADR-038
+        kinds = {r["id"]: r["kind"] for r in self.db.query("SELECT id, kind FROM claim")}
+        self.assertEqual(sorted(kinds), sorted(o.claims))
+        self.assertEqual({kinds[t["claim_id"]] for t in o.targets}, {"reproduction"})
+        self.assertEqual(len({t["claim_id"] for t in o.targets}), 4)
+        for target in o.targets:
+            if target["model"] == "DLinear":
+                self.assertEqual(kinds[target["mechanism_claim_id"]], "mechanism")
+                text = self.db.one("SELECT text FROM claim WHERE id = ?", (target["mechanism_claim_id"],))["text"]
+                self.assertIn("the trend decomposition explains", text)
+                self.assertIn("No ablation was run", text)
+                evidence = {r["metric_id"] for r in lineage.trace(self.db, target["mechanism_claim_id"],
+                                                                 project_id=o.project_id)}
+                self.assertEqual(evidence, set(target["metric_ids"]))
+            else:
+                self.assertIsNone(target["mechanism_claim_id"])
+
+    def test_report_names_the_mechanism_claims(self):
+        text = Path(self.outcome.report_path).read_text(encoding="utf-8")
+        for target in self.outcome.targets:
+            if target["mechanism_claim_id"]:
+                self.assertIn(target["mechanism_claim_id"], text)
 
     def test_leak_detector_ran_and_passed(self):
         self.assertTrue(self.outcome.leak["passed"])
@@ -117,13 +140,25 @@ class Extras(unittest.TestCase):
         self.assertEqual(row["kind"], "exploratory")
         self.assertTrue(row["deviation"])
 
-    def test_extra_runs_never_feed_a_target_or_a_claim(self):
-        self.assertEqual(len(self.outcome.claims), 4)
+    def test_extra_runs_never_feed_a_target_or_the_evidence_of_a_claim(self):
+        self.assertEqual(len(self.outcome.claims), 6)
         self.assertEqual({t["n_runs"] for t in self.outcome.targets}, {1, 2})
         extra_ids = {r["run_id"] for r in self.outcome.runs if r["exploratory"]}
         used = {row["run_id"] for claim in self.outcome.claims
                 for row in lineage.trace(self.db, claim, project_id=self.outcome.project_id)}
         self.assertFalse(extra_ids & used)
+
+    def test_the_mechanism_claim_names_the_ablation_and_goes_stale_with_it(self):
+        with temp_home() as tmp:
+            db, o = _run(tmp, extras=True)
+            target = next(t for t in o.targets if t["model"] == "DLinear" and t["metric"] == "mse")
+            text = db.one("SELECT text FROM claim WHERE id = ?", (target["mechanism_claim_id"],))["text"]
+            self.assertIn("Without it (Linear):", text)
+            self.assertNotIn("No ablation was run", text)
+            ablated = next(r for r in o.runs if r["model"] == "Linear")["metric_ids"]["mse"]
+            stale = invalidation.propagate(db, o.project_id, "metric", ablated, "test", tool())
+            self.assertIn(("claim", target["mechanism_claim_id"]), stale)
+            self.assertNotIn(("claim", target["claim_id"]), stale)
 
     def test_extra_runs_keep_predictions_and_metrics_like_any_run(self):
         for run in self.outcome.runs:

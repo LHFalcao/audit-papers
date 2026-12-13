@@ -28,7 +28,7 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
                         (project_id, experiment_id))
     confirmatory = [json.loads(a["result_json"]) for a in analyses if a["kind"] == "confirmatory"]
     results = []
-    for claim in db.query("SELECT id, text FROM claim WHERE project_id = ? AND experiment_id = ? AND stale = 0 "
+    for claim in db.query("SELECT id, text, kind FROM claim WHERE project_id = ? AND experiment_id = ? AND stale = 0 "
                           "ORDER BY created_at, id", (project_id, experiment_id)):
         rows = db.query(
             "SELECT * FROM v_claim_lineage WHERE claim_id = ? AND project_id = ? AND metric_status = 'current'",
@@ -36,6 +36,10 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
         )
         arguments: list[dict] = []
         refuted = False
+        # ADR-038. A reproduction claim says the published value was obtained: the baseline,
+        # the confirmatory test and the ablation say nothing against that, they speak to
+        # the mechanism. A claim with no kind carries both statements and hears them all.
+        mechanism_arguments = claim["kind"] != "reproduction"
 
         def add(level: str, text: str, bucket=arguments) -> None:
             bucket.append({"level": level, "text": text})
@@ -55,6 +59,7 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
                     add("weakens", f"backed by {len(seeds)} seed(s); fewer than three do not show variability")
                 elif np.mean(values) and np.std(values) / abs(np.mean(values)) > 0.02:
                     add("weakens", f"spread across seeds is {100 * np.std(values) / abs(np.mean(values)):.1f}% of the mean")
+            if head["model_role"] == "paper" and mechanism_arguments:
                 baseline = db.query(
                     "SELECT m.value FROM metric m JOIN run r ON r.id = m.run_id JOIN model mo ON mo.id = r.model_id "
                     "WHERE m.project_id = ? AND r.experiment_id = ? AND mo.role = 'baseline' AND m.name = ? "
@@ -86,7 +91,10 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
                     ablated = float(np.mean([a["value"] for a in ablation]))
                     full = float(np.mean(values))
                     if ablated <= full * 1.01:
-                        add("weakens", f"the ablation {ablation[0]['name']} reaches {ablated:.4f} against {full:.4f}: "
+                        # Against a mechanism claim this is the evidence that contradicts it.
+                        level = "refutes" if claim["kind"] == "mechanism" else "weakens"
+                        refuted = refuted or level == "refutes"
+                        add(level, f"the ablation {ablation[0]['name']} reaches {ablated:.4f} against {full:.4f}: "
                                        "the removed component does not explain the result")
             if any(r["code_dirty"] for r in rows):
                 add("weakens", "the code is not tied to a clean commit, only to the source-tree hash")

@@ -38,6 +38,7 @@ from .tables import read_table, write_table
 
 ACTOR = "tool:pilot"
 _ALLOWED_OVERRIDES = {"lookback", "horizon", "max_epochs", "seeds"}
+COMPONENT = "trend decomposition"   # what names the paper's model; the Linear ablation removes it
 SEASON = 24   # hourly data: one day
 
 
@@ -308,7 +309,8 @@ def run_pilot(
     for seed in seeds:
         execute("DLinear", seed, trainer(seed, kernel), run_kernel=kernel, trained=True)
 
-    # -- extra runs outside the protocol: always exploratory, never behind a claim ----------
+    # -- extra runs outside the protocol: always exploratory, never the evidence of a claim.
+    # The mechanism claim of ADR-038 is judged against the ablation and depends on it. ------
     if extras:
         with db.tx():
             if lookback >= SEASON:
@@ -317,7 +319,7 @@ def run_pilot(
                     {"role": "baseline", "config_json": {"name": "SeasonalNaive", "period": SEASON}}, prov)
             model_ids["Linear"] = _get_or_create(
                 db, "model", {"project_id": project_id, "name": "Linear"},
-                {"role": "ablation", "config_json": {"name": "Linear", "ablates": "trend decomposition",
+                {"role": "ablation", "config_json": {"name": "Linear", "ablates": COMPONENT,
                                                      "moving_average_kernel": 1}}, prov)
         if "SeasonalNaive" in model_ids:
             execute("SeasonalNaive", 0, lambda: (seasonal_naive(x_test, horizon, SEASON), None), exploratory=True)
@@ -364,6 +366,7 @@ def run_pilot(
             "comparable": data == "real",
             "within": data == "real" and metrics.within_tolerance(obtained, target["published"], target["tolerance"]),
             "metric_ids": [r["metric_ids"][target["metric"]] for r in runs], "claim_id": None,
+            "mechanism_claim_id": None,
         }
         outcome.targets.append(entry)
 
@@ -373,6 +376,21 @@ def run_pilot(
         for entry in outcome.targets:
             if entry["model"] == "DLinear":
                 entry["comparable"] = False
+
+    def write_claim(kind: str, text: str, metric_ids: list[str], also_depends_on: tuple | list = ()) -> str:
+        """One claim with its evidence. `also_depends_on`: metrics it is judged against, not evidence."""
+        claim_id = store.insert(db, "claim", {"project_id": project_id, "experiment_id": experiment_id,
+                                              "kind": kind, "text": text}, prov)
+        for metric_id in metric_ids:
+            store.insert(db, "claim_evidence", {"project_id": project_id, "claim_id": claim_id,
+                                                "metric_id": metric_id, "relation": "supports"}, prov)
+        for metric_id in [*metric_ids, *also_depends_on]:
+            store.insert(db, "dependency", {
+                "project_id": project_id, "dependent_type": "claim", "dependent_id": claim_id,
+                "depends_on_type": "metric", "depends_on_id": metric_id}, prov)
+        outcome.claims.append(claim_id)
+        return claim_id
+
     if leak_report.passed:
         with db.tx():
             for entry in outcome.targets:
@@ -392,16 +410,28 @@ def run_pilot(
                     text += "Repeat missed its registered tolerance; this target cannot be interpreted."
                 else:
                     text += "Synthetic data: the number is not comparable to the published value."
-                claim_id = store.insert(db, "claim", {"project_id": project_id, "experiment_id": experiment_id,
-                                                      "text": text}, prov)
-                for metric_id in entry["metric_ids"]:
-                    store.insert(db, "claim_evidence", {"project_id": project_id, "claim_id": claim_id,
-                                                        "metric_id": metric_id, "relation": "supports"}, prov)
-                    store.insert(db, "dependency", {
-                        "project_id": project_id, "dependent_type": "claim", "dependent_id": claim_id,
-                        "depends_on_type": "metric", "depends_on_id": metric_id}, prov)
-                entry["claim_id"] = claim_id
-                outcome.claims.append(claim_id)
+                # ADR-038: two claims per cell. The reproduction claim is judged against the
+                # tolerance; the mechanism claim, written for the paper's model, against the ablation.
+                entry["claim_id"] = write_claim("reproduction", text, entry["metric_ids"])
+                if entry["model"] == "DLinear":
+                    ablated = [r for r in outcome.runs if r["model"] == "Linear"]
+                    text = (
+                        f"DLinear: the {COMPONENT} explains the {entry['metric'].upper()} of "
+                        f"{entry['obtained']:.4f} (mean of {entry['n_runs']} run(s)) on {dataset_row['name']}, "
+                        f"horizon {horizon}, lookback {lookback}. "
+                    )
+                    if ablated:
+                        without = outcome.extras["Linear"][entry["metric"]]
+                        text += f"Without it (Linear): {without['mean']:.4f} (mean of {without['n_runs']} run(s))."
+                    else:
+                        text += "No ablation was run."
+                    if baseline_failed:
+                        text += " Repeat missed its registered tolerance; this target cannot be interpreted."
+                    elif not entry["comparable"]:
+                        text += " Synthetic data: the number says nothing about the published model."
+                    entry["mechanism_claim_id"] = write_claim(
+                        "mechanism", text, entry["metric_ids"],
+                        also_depends_on=[r["metric_ids"][entry["metric"]] for r in ablated])
 
     # -- statistical analysis ----------------------------------------------
     plan = body["confirmatory_analysis"]
