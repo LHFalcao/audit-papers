@@ -9,8 +9,10 @@ signed like any protocol (`protocol.load(directory, "study_protocol")`).
 `problems` finds what the schema cannot say. `cells` and `runs` unfold the grid: every
 planned run has a key that depends only on what the run is (study, dataset, look-back,
 horizon, the model's own entry, seed), so the same run is never sent twice and a change
-to a hypothesis' wording does not make a finished run look new. `budget` counts the runs
-the design commits to, tuning included.
+to a hypothesis' wording does not make a finished run look new. `tuning` lists the runs
+spent choosing hyperparameters before any of them is made: the points of a model's space
+in the order written, the last name varying fastest, cut at the budget, with no draw.
+`budget` counts the runs the design commits to, tuning included.
 
 Nothing here runs a model or writes to the database.
 """
@@ -18,6 +20,7 @@ Nothing here runs a model or writes to the database.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import islice, product
 
 from .hashing import sha256_json
 
@@ -41,6 +44,18 @@ class Run:
     cell: Cell
     model: str
     seed: int | None      # None: the model is deterministic, one run stands for all seeds
+    executor: str
+
+
+@dataclass(frozen=True)
+class TuningRun:
+    key: str
+    unit: str             # what the budget is counted per: a cell's id, a dataset's name or the study's id
+    cell: Cell            # where it is trained
+    model: str
+    index: int            # 1 is the first point written
+    point: dict
+    seed: int
     executor: str
 
 
@@ -86,6 +101,65 @@ def tuning_runs(body: dict, model: dict) -> int:
     units = {"cell": len(cells(body)), "dataset": len({cell.dataset for cell in cells(body)}),
              "study": 1}[model["tuning"].get("per", "cell")]
     return budget * units
+
+
+def _space_problems(model: dict) -> list[str]:
+    """Why the points of a model's space cannot be listed before any run."""
+    found, size = [], 1
+    for name, values in (model["tuning"].get("space") or {}).items():
+        if not isinstance(values, list) or not values:
+            found.append(f"models.{model['name']}: tuning.space.{name} must list its values, "
+                         "so that every tuning run is known before any is made")
+            continue
+        size *= len(values)
+        for value in values:
+            if values.count(value) > 1 and f"lists {value} twice" not in " ".join(found):
+                found.append(f"models.{model['name']}: tuning.space.{name} lists {value} twice")
+    allowed = model["tuning"]["budget_runs"]
+    if not found and model["tuning"].get("space") and allowed > size:
+        found.append(f"models.{model['name']}: the budget is {allowed} run(s) and the space has {size} "
+                     "point(s): lower the budget or write more points")
+    return found
+
+
+def _tuning_units(body: dict, per: str) -> list[tuple[str, Cell]]:
+    """What a tuning budget is counted per, and the cell each is trained on: the first written of it."""
+    grid = cells(body)
+    if per == "cell":
+        return [(cell.id, cell) for cell in grid]
+    if per == "dataset":
+        first = {}
+        for cell in grid:
+            first.setdefault(cell.dataset, cell)
+        return list(first.items())
+    return [(body["id"], grid[0])] if grid else []
+
+
+def tuning(body: dict) -> list[TuningRun]:
+    """Every tuning run the design allows, in the order it is made. Nothing is drawn.
+
+    A model's points are its space unfolded in the order written, the last name varying
+    fastest, cut at the budget. Each is trained with the first seed written.
+    """
+    found = []
+    for model in body["models"]:
+        allowed = model["tuning"]["budget_runs"]
+        if not allowed:
+            continue
+        wrong = _space_problems(model)
+        if wrong:
+            raise ValueError("; ".join(wrong))
+        space = model["tuning"]["space"]
+        identity = {name: value for name, value in model.items() if name != "tuning"}
+        for unit, cell in _tuning_units(body, model["tuning"].get("per", "cell")):
+            for index, values in enumerate(islice(product(*space.values()), allowed), start=1):
+                point = dict(zip(space, values, strict=True))
+                key = "tune-" + sha256_json({
+                    "study": body["id"], "unit": unit, "dataset": cell.dataset, "lookback": cell.lookback,
+                    "horizon": cell.horizon, "model": identity, "point": point, "seed": body["seeds"][0]})[:24]
+                found.append(TuningRun(key, unit, cell, model["name"], index, point, body["seeds"][0],
+                                       model.get("executor", "local")))
+    return found
 
 
 def budget(body: dict) -> dict:
@@ -152,6 +226,8 @@ def problems(body: dict) -> list[str]:
             found.append(f"models.{name}: say that hyperparameters are selected on validation")
         if not tuning["budget_runs"] and tuning.get("space"):
             found.append(f"models.{name}: a search space with no run to search it")
+        if tuning["budget_runs"]:
+            found += _space_problems(model)
 
     # The same chance for every trained model, or the reason why not, written before the runs.
     spent = {model["name"]: tuning_runs(body, model) for model in body["models"] if model["role"] in TRAINED}

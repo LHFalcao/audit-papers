@@ -302,7 +302,9 @@ Not executed, or not yet shown:
   the analysis and the stopping rule. `auditpapers study check` refuses, among others, an
   unequal tuning budget with no reason written in advance, several tests with no
   correction, and a grid larger than the stopping rule; `study grid` lists every planned
-  run with a key that depends only on what the run is. An example with placeholder
+  run with a key that depends only on what the run is, the tuning runs first: the points
+  of a model's space in the order written, cut at the budget, with no draw, so that every
+  tuning run is known before any is made. An example with placeholder
   hypotheses is in `protocols/examples/study`. **Nothing executes a study protocol yet**:
   the checks and the grid exist, the runner, the tables and the claims do not.
 - **Results table.** `results_table.py` turns metric rows into a table of cells by models

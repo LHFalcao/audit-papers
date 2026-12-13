@@ -111,7 +111,8 @@ class Checks(unittest.TestCase):
 
     def test_an_unequal_tuning_budget_needs_its_reason_written_in_advance(self):
         def tune_only_the_studied(body):
-            model(body, "DLinear")["tuning"] = {"budget_runs": 5, "per": "study", "space": {"lr": [0.001, 0.01]},
+            model(body, "DLinear")["tuning"] = {"budget_runs": 5, "per": "study",
+                                                "space": {"lr": [0.0003, 0.001, 0.003, 0.01, 0.03]},
                                                 "selection": "validation"}
             body["stopping_rule"]["max_runs"] = 100
         found = self.found(tune_only_the_studied)

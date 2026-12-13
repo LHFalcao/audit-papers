@@ -1476,12 +1476,26 @@ def study_sign(directory: str, yes: bool) -> None:
 
 @study_group.command("grid")
 @click.argument("directory", type=click.Path(exists=True, file_okay=False))
-def study_grid(directory: str) -> None:
-    """List every planned run with its key. The same run always has the same key."""
+@click.option("--only", type=click.Choice(["tuning", "final"]), help="list one kind of run")
+def study_grid(directory: str, only: str | None) -> None:
+    """List every planned run with its key: the tuning runs first, then the final ones.
+
+    The same run always has the same key. Nothing is run, sent or written from here.
+    """
     found = _study(directory)
-    for run in design.runs(found.body):
-        seed = "-" if run.seed is None else str(run.seed)
-        click.echo(f"{run.key}  {run.cell.id}  {run.model}  seed {seed}  {run.executor}")
+    problems = design.problems(found.body)
+    if problems:
+        raise click.ClickException("the design has problems, so its runs are not listed: " + "; ".join(problems))
+    if only != "final":
+        allowed = {model["name"]: model["tuning"]["budget_runs"] for model in found.body["models"]}
+        for run in design.tuning(found.body):
+            point = " ".join(f"{name}={value}" for name, value in run.point.items())
+            click.echo(f"{run.key}  {run.cell.id}  {run.model}  tuning {run.index} of {allowed[run.model]}  "
+                       f"{point}  seed {run.seed}  {run.executor}")
+    if only != "tuning":
+        for run in design.runs(found.body):
+            seed = "-" if run.seed is None else str(run.seed)
+            click.echo(f"{run.key}  {run.cell.id}  {run.model}  seed {seed}  {run.executor}")
 
 
 # ---------------------------------------------------------------- third-party code
