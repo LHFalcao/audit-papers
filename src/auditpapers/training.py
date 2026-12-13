@@ -9,8 +9,8 @@ the cell, the seed, the model's configuration and the training settings).
 windows are cut again from the local copy of the dataset, their hash is compared with the
 one the job recorded, and the metrics are computed from the returned predictions.
 
-This is a trial of the path, kept outside the database: it registers no run, and its
-numbers are not results of a protocol.
+Nothing here writes to the database: `deeprun.record` turns a checked return into a run.
+A return is not a result of a protocol until a protocol says what it is compared with.
 """
 
 from __future__ import annotations
@@ -115,6 +115,16 @@ def patchtst_check(returned_dir: str | Path, package_root: str | Path, home: str
     Raises ``ExecutorError`` when the job did not train on the windows cut here, or when
     the predictions have another shape or hold a value that is not a number.
     """
+    return patchtst_return(returned_dir, package_root, home, dataset_manifest=dataset_manifest)["summary"]
+
+
+def patchtst_return(returned_dir: str | Path, package_root: str | Path, home: str | Path, *,
+                    dataset_manifest: str | Path) -> dict:
+    """The checked return with its arrays, for `deeprun.record`: what `patchtst_check` says
+    under ``summary``, and the series, the windows cut here, the targets and the predictions.
+
+    Raises ``ExecutorError`` as `patchtst_check` does.
+    """
     returned_dir = Path(returned_dir)
     description = json.loads((Path(package_root) / "data" / "job.json").read_text(encoding="utf-8"))
     dataset, dataset_path = _dataset(home, dataset_manifest)
@@ -137,7 +147,8 @@ def patchtst_check(returned_dir: str | Path, package_root: str | Path, home: str
     if not np.isfinite(returned).all():
         raise ExecutorError("the returned predictions hold NaN or infinity")
     epochs = log.get("epochs") or []
-    return {
+    return {"description": description, "values": values, "prepared": prepared, "origins": origins,
+            "targets": targets, "predictions": returned, "log": log, "machine": machine, "summary": {
         "predictions_sha256": sha256_file(returned_dir / "predictions.npy"),
         "cell": description["cell"], "seed": description["seed"], "windows": int(targets.shape[0]),
         "mse": metrics.mse(targets, returned), "mae": metrics.mae(targets, returned),
@@ -146,7 +157,7 @@ def patchtst_check(returned_dir: str | Path, package_root: str | Path, home: str
         "best_epoch": log.get("best_epoch"), "best_val_loss": log.get("best_val_loss"),
         "stopped_early": bool(log.get("stopped_early")), "seconds": log.get("seconds"),
         "parameters": log.get("parameters"), "machine": machine,
-    }
+    }}
 
 
 def compare_returns(returned: dict[str, str | Path]) -> dict:

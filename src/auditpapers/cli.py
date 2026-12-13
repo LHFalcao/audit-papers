@@ -18,6 +18,7 @@ from . import (
     audit,
     charter,
     conclusions,
+    deeprun,
     design,
     documents,
     extraction,
@@ -1724,6 +1725,47 @@ def remote_patchtst_by_hand(step: str, returned: str | None, epochs: int | None,
     except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, ValueError) as error:
         raise click.ClickException(str(error)) from error
     _patchtst_checked(work, key, folder, found)
+
+
+@remote_group.command("record")
+@click.argument("returned", type=click.Path(exists=True, file_okay=False))
+@click.option("--package", required=True, type=click.Path(exists=True, file_okay=False),
+              help="the package the job was sent from (it holds data/job.json)")
+@click.option("--protocol", "protocol_dir", required=True, type=click.Path(exists=True, file_okay=False),
+              help="the protocol directory the experiment hangs from")
+@click.option("--executor", required=True, help="where it trained: kaggle, manual, apuana")
+@click.option("--key", required=True, help="the key of the job, as submit or package printed it")
+@click.option("--dataset-manifest", default="protocols/dlinear-etth1-h96/dataset_manifest.yaml",
+              show_default=True, type=click.Path(exists=True, dir_okay=False))
+def remote_record(returned: str, package: str, protocol_dir: str, executor: str, key: str,
+                  dataset_manifest: str) -> None:
+    """Record a returned training job as a run: prediction table, metrics computed here.
+
+    The return is checked as `collect` and `accept` check it. A return that passes becomes
+    a completed run; one that fails becomes a failed run with the reason and no metric.
+    The same return is recorded once. No claim is written: nothing is concluded from a
+    recorded run. Until the model has a study protocol whose target values you confirmed,
+    this writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
+    """
+    if "AUDITPAPERS_HOME" not in os.environ:
+        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: a deep run is not recorded in "
+                                   "the main database before its model has a study protocol")
+    try:
+        found = deeprun.record(_db(), _home(), returned, package, dataset_manifest=dataset_manifest,
+                               protocol_dir=protocol_dir, executor=executor, key=key)
+    except (OSError, ValueError, KeyError) as error:
+        raise click.ClickException(f"this return cannot be recorded: {error}") from error
+    again = " (recorded before)" if found["already"] else ""
+    if found["status"] != "completed":
+        click.echo(f"run {found['run_id']}: failed{again}: {found['reason']}")
+        click.echo("kept as a failed run, with the returned files and no metric")
+        return
+    click.echo(f"run {found['run_id']}: completed{again}")
+    click.echo("metrics computed here from the saved prediction table: "
+               + ", ".join(f"{name.upper()} {value:.6f}" for name, value in sorted(found["metrics"].items())))
+    for finding in found["leak_findings"]:
+        click.echo(f"leak check of the predictions: {finding}")
+    click.echo("no claim was written: a recorded run concludes nothing")
 
 
 @remote_group.command("patchtst-compare")

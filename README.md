@@ -358,6 +358,14 @@ Not executed, or not yet shown:
   difference. Tested here with the smoke job and, for the refusal of a failed job, with
   the real package on a machine without torch. **No job has been run by hand yet**, and
   no two executors have been compared.
+- **A returned job as a run.** `auditpapers remote record` checks a return as `collect`
+  and `accept` do and writes it where a run of the pilot is written: a run row (the code
+  that trained, the commit that scored, both machines, the job file), the predictions as
+  the project's prediction table, the metrics computed here from that table, the returned
+  files beside them. A return that fails its check is kept as a failed run with the
+  reason and no metric; the same return is recorded once; no claim is written. It writes
+  only to a scratch home. **Tested with returns made with NumPy; no real return has been
+  recorded**, and the three trials of 2026-12-07 stay outside the database.
 - **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was
   validated, never started.
 - **The reviewer.** The deterministic checklist finds every planted bug in the public
