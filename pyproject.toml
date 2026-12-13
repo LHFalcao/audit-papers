@@ -12,6 +12,7 @@ dependencies = [
   "click>=8.1",
   "PyYAML>=6",
   "jsonschema>=3.2",
+  "scipy>=1.11",       # statistical tests (ADR-042)
 ]
 
 [project.optional-dependencies]
