@@ -166,12 +166,17 @@ What they showed besides the numbers:
 - **The correct script both families fail may not be correct.** Both reviewers fail the
   same "clean" case for reasons that hold against the benchmark's own specification
   (training labels that reach into the test period; a lookback and a horizon that differ
-  from the specification). A test then counted it (`tests/test_case_c03_audit.py`): its
-  last 96 training labels were values of the test period. Since 2026-12-12 (v0.1 of the
-  benchmark) that script is kept as a case of the defect (`b31`), the "clean" case was
-  rewritten with a gap of the horizon and the window of the specification, and `b05` got
-  the gap. **The numbers above are of the former files; no model has read the new ones,
-  and the deterministic checklist does not detect `b31`.**
+  from the specification). A test then counted it: its last 96 training labels were
+  values of the test period. Since 2026-12-12 (v0.1 of the benchmark) the "clean" case
+  has a gap of the horizon and the window of the specification. Since 2026-12-13 (v0.2)
+  the defect is a case of its own (`b31`: the same script without the gap), `b05` has the
+  same window, and each defective case differs from the correct one by one statement
+  (`tests/test_case_c03_audit.py`). The checklist got a narrow rule for the boundary
+  (`TS012`: a target shifted forward and a positional cut with no gap), written after
+  seeing `b31`, so finding it there shows little; it reads no hand-written windowing and
+  no cut by date. Every finding now carries a failure scenario, and the reviewer's
+  contract names the category `boundary_leak`. **The numbers above are of the former
+  files and the former contract; no model has read the new ones.**
 - **The development split is at its ceiling.** Both families find every planted bug, so it
   cannot show whether a second family helps; it shows what it costs (more false alarms).
   The reserved split, which no model has been sent, is where that question can be asked.
@@ -356,8 +361,10 @@ Not executed, or not yet shown:
   that reports a failure or whose files changed. `remote patchtst-compare` measures how
   far apart the predictions of the same job are wherever it ran; it does not judge the
   difference. Tested here with the smoke job and, for the refusal of a failed job, with
-  the real package on a machine without torch. **No job has been run by hand yet**, and
-  no two executors have been compared.
+  the real package on a machine without torch. **One full job has been run by hand**, on
+  a Colab GPU, and its predictions compared with those of the same job on a Kaggle CPU:
+  they differ (largest difference 3.2e-02; the MSE by 5.2e-05), explained by reasoning
+  from the code, not by an experiment. Both are trials of the path, not results.
 - **A returned job as a run.** `auditpapers remote record` checks a return as `collect`
   and `accept` do and writes it where a run of the pilot is written: a run row (the code
   that trained, the commit that scored, both machines, the job file), the predictions as

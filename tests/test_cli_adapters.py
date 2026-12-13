@@ -424,8 +424,10 @@ class StrictSchema(unittest.TestCase):
 
         report = contracts.schema("review_report")
         said = {"verdict": "fail", "findings": [
-            {"rule": "R1", "severity": "critical", "line": 3, "message": "m", "category": None},
-            {"rule": "R2", "severity": "minor", "line": 9, "message": "n", "category": "x"}]}
+            {"rule": "R1", "severity": "critical", "line": 3, "message": "m", "failure_scenario": "s",
+             "category": None},
+            {"rule": "R2", "severity": "minor", "line": 9, "message": "n", "failure_scenario": "s",
+             "category": "x"}]}
         self.assertTrue(contracts.errors_for("review_report", said))         # null is not a string
         clean = drop_nulls(said, report)
         self.assertEqual(contracts.errors_for("review_report", clean), [])

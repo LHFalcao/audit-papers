@@ -37,7 +37,11 @@ def review(
     for static in check_code(material["code"]):
         if static.kind != "syntax":
             findings.append({"rule": "SEC001", "category": static.kind, "severity": "critical",
-                             "line": static.line, "message": static.message})
+                             "line": static.line, "message": static.message,
+                             "failure_scenario": "run as written, the script reaches outside what an experiment "
+                                                 "may touch (the system, the network or the environment): its "
+                                                 "result then depends on, or changes, something the protocol "
+                                                 "does not record"})
     sources = ["checklist", "static_checks"]
     model_error = None
     if providers and ctx is not None:
@@ -59,6 +63,7 @@ def review(
     findings.sort(key=lambda f: (f["line"], f["rule"]))
     report = {
         "verdict": "fail" if any(f["severity"] in ("critical", "major") for f in findings) else "pass",
-        "findings": [{k: f[k] for k in ("rule", "severity", "line", "message", "category") if k in f} for f in findings],
+        "findings": [{k: f[k] for k in ("rule", "severity", "line", "message", "failure_scenario", "category")
+                      if k in f} for f in findings],
     }
     return {"report": report, "sources": sources, "model_error": model_error}

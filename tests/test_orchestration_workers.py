@@ -151,7 +151,8 @@ class ProgrammingAndReviewing(WithWorkers):
         self.to_code()
         self.step()
         finding = {"rule": "L1", "severity": "critical", "line": 4,
-                   "message": "scaler fitted on all rows"}
+                   "message": "scaler fitted on all rows",
+                   "failure_scenario": "the scaler has seen the level of the test period"}
         self.script.append(review_json([finding]))
         self.assertEqual(self.step().after.next, flow.PROGRAMMER)
         self.assertTrue(self.step().moved)                        # the fix

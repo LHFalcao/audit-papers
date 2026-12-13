@@ -132,7 +132,9 @@ def _program(setup: Setup, position: Position) -> None:
         said = (failed.get("state_reason") or "")[len(flow.MODEL_FAILED):].strip()
         inputs["findings"] = json.dumps([{
             "rule": "RUN", "severity": "critical", "line": 0,
-            "message": f"The model failed when the harness ran it: {said}"}], indent=2)
+            "message": f"The model failed when the harness ran it: {said}",
+            "failure_scenario": "run by the harness on the data of the cell, the model stops before it "
+                                "returns predictions: there is no result to report"}], indent=2)
     elif "code" in position.ids:
         code = approvals.get(setup.db, position.ids["code"])
         review = flow.latest_review(setup.db, setup.project_id, setup.home, code["bundle"]["code"])

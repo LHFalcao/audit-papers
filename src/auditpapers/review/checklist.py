@@ -11,6 +11,11 @@ It looks for the classic ways a forecasting experiment leaks the future:
   TS005 test_selection    model selection or early stopping driven by the test set
   TS006 window_mismatch   lookback or horizon different from the specification
   TS007 metric_adequacy   a metric that is undefined or unstable for the data (MAPE)
+  TS012 boundary_leak     a target shifted forward and a positional cut with no gap: the
+                          last training labels are values of the test period
+
+Every finding carries a failure scenario: the situation in which the defect gives a wrong
+result, so that the finding can be checked and is not an opinion (SCENARIOS, one per rule).
 
 The checks are name- and pattern-based. They are cheap, repeatable and blind
 to anything they have no rule for: a leak hidden behind a misleading variable
@@ -36,6 +41,38 @@ _MODE_LAYERS = {"Dropout", "Dropout1d", "Dropout2d", "AlphaDropout", "BatchNorm1
                 "TransformerEncoderLayer", "TransformerDecoderLayer", "Transformer"}
 _EVAL_WORDS = ("test", "val", "eval")
 
+# The situation in which each defect gives a wrong result. `{horizon}` and `{lookback}` are
+# those of the specification, or the words when it gives none.
+SCENARIOS = {
+    "TS000": "the script cannot be read as Python, so no check below was made on it: any defect may be in it",
+    "TS001": "the mean and the spread used to scale the training rows are computed with the test rows too: "
+             "when the level of the series changes in the test period, the model has already been told",
+    "TS002": "rows later than a test row are used for training: with a series that trends, the model "
+             "interpolates between neighbours it will be scored on instead of forecasting",
+    "TS003": "at a forecast origin the input holds a value of a later row: on new data that value does not "
+             "exist yet, and the error measured here is lower than the error in use",
+    "TS004": "run twice, the script draws other random numbers: the metric changes and the reported value "
+             "cannot be reproduced",
+    "TS005": "the epoch or the model kept is the one with the best test error: the reported test error is "
+             "a minimum over tries and is lower than on rows never used to choose",
+    "TS006": "the script forecasts with another window than the specification's (lookback {lookback}, "
+             "horizon {horizon}): its metric answers another task and cannot be compared with the target",
+    "TS007": "where the true value is zero or near zero the percentage error divides by it: one such row "
+             "makes the metric undefined or dominates the mean",
+    "TS008": "validation and test are run with dropout still dropping units and batch normalization still "
+             "updating: the same weights give another error at each evaluation, and the test rows move the "
+             "running statistics",
+    "TS009": "at step n the update uses the gradients of steps 1 to n added together: the loss can still "
+             "fall, and the model trained is not the one the configuration describes",
+    "TS010": "when the number of evaluation windows is not a multiple of the batch size, the last windows "
+             "are left out: the metric is over fewer windows than the protocol states",
+    "TS011": "the convolution algorithm is chosen by timing at run time: two runs with the same seed on "
+             "the same machine can differ in the last digits and in the best epoch",
+    "TS012": "with a horizon of {horizon}, the training rows just before the cut carry labels taken from "
+             "rows after it: the last {horizon} training labels are values of the test period, known to "
+             "the model before the first test forecast is made",
+}
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -44,6 +81,7 @@ class Finding:
     severity: str
     line: int
     message: str
+    failure_scenario: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -110,9 +148,14 @@ class _Visitor(ast.NodeVisitor):
         self.mode_layer: ast.AST | None = None
         self.sets_eval_mode = False
         self.first_no_grad: ast.AST | None = None
+        # Boundary: a target shifted forward, and the positions where slices end and begin.
+        self.target_shifted_forward = False
+        self.train_ends: dict[str, ast.AST] = {}
+        self.begins: set[str] = set()
 
     def add(self, rule: str, category: str, severity: str, node: ast.AST, message: str) -> None:
-        self.findings.append(Finding(rule, category, severity, getattr(node, "lineno", 0), message))
+        self.findings.append(Finding(rule, category, severity, getattr(node, "lineno", 0), message,
+                                     scenario(rule, self.spec)))
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._functions.append(node.name.lower())
@@ -225,6 +268,10 @@ class _Visitor(ast.NodeVisitor):
             target = (self._assign_targets[-1] if self._assign_targets else "").lower()
             is_target = any(word in target for word in ("target", "label")) or target.strip("'\"[] ") in ("y",) \
                 or target.startswith("y_") or "['y" in target or '["y' in target
+            forward = periods < 0 if isinstance(periods, (int, float)) else (
+                isinstance(node.args[0], ast.UnaryOp) and isinstance(node.args[0].op, ast.USub))
+            if forward and is_target:
+                self.target_shifted_forward = True
             if isinstance(periods, (int, float)) and periods < 0 and not is_target:
                 self.add("TS003", "future_feature", "critical", node,
                          f"shift({periods}) pulls future rows into a column that is not the target")
@@ -275,8 +322,26 @@ class _Visitor(ast.NodeVisitor):
                          "the last incomplete batch of an evaluation loader is dropped: "
                          "the metric is not computed over every window")
 
+    # -- slices -------------------------------------------------------------
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        cut = node.slice
+        if isinstance(cut, ast.Slice) and cut.step is None:
+            if cut.lower is None and cut.upper is not None:
+                # `x[:position]` counts as the end of training only where training is assigned.
+                if _is_train_like(self._assign_targets[-1] if self._assign_targets else ""):
+                    self.train_ends.setdefault(_src(cut.upper), node)
+            elif cut.upper is None and cut.lower is not None:
+                self.begins.add(_src(cut.lower))
+        self.generic_visit(node)
+
     def finish(self) -> None:
         """Checks that need the whole script: something that should be there and is not."""
+        if self.target_shifted_forward:
+            for position, node in self.train_ends.items():
+                if position in self.begins:
+                    self.add("TS012", "boundary_leak", "critical", node,
+                             f"training ends at '{position}' and another slice begins at '{position}', while "
+                             "the target is shifted forward: no gap of the horizon is left between them")
         if self.backward is not None and self.optimizer_steps and not self.clears_gradients:
             self.add("TS009", "gradient_accumulation", "major", self.backward,
                      "gradients are never cleared: each step uses the sum of every earlier gradient")
@@ -312,18 +377,26 @@ class _Visitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def scenario(rule: str, spec: dict | None = None) -> str:
+    """The failure scenario of a rule, with the window of the specification where it names one."""
+    spec = spec or {}
+    return SCENARIOS[rule].format(horizon=spec.get("horizon", "h"), lookback=spec.get("lookback", "the stated one"))
+
+
 def review(code: str, spec: dict | None = None) -> list[Finding]:
     """Run the checklist on one script. ``spec`` may carry ``lookback`` and ``horizon``."""
     try:
         tree = ast.parse(code)
     except SyntaxError as error:
-        return [Finding("TS000", "syntax", "critical", error.lineno or 0, f"script does not parse: {error.msg}")]
+        return [Finding("TS000", "syntax", "critical", error.lineno or 0, f"script does not parse: {error.msg}",
+                        scenario("TS000"))]
     visitor = _Visitor(spec)
     visitor.visit(tree)
     visitor.finish()
     if visitor.uses_randomness and not visitor.sets_seed:
         visitor.findings.append(Finding("TS004", "no_seed", "major", 1,
-                                        "randomness is used but no seed is fixed: the run is not repeatable"))
+                                        "randomness is used but no seed is fixed: the run is not repeatable",
+                                        scenario("TS004")))
     unique = {(f.rule, f.line): f for f in visitor.findings}
     return sorted(unique.values(), key=lambda f: (f.line, f.rule))
 

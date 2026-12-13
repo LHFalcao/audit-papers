@@ -19,7 +19,7 @@ def report(*findings):
 
 def finding(line, severity="critical", category="other"):
     return {"rule": "R", "severity": severity, "line": line, "message": "m",
-            "category": category}
+            "failure_scenario": "s", "category": category}
 
 
 class WithBenchmark(unittest.TestCase):

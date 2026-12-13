@@ -232,7 +232,8 @@ class Reviewer(unittest.TestCase):
 
     def test_model_findings_are_added_and_labelled(self):
         db, alpha, _ = world()
-        extra = {"rule": "window", "severity": "critical", "line": 40, "message": "target overlaps the input"}
+        extra = {"rule": "window", "severity": "critical", "line": 40, "message": "target overlaps the input",
+                 "failure_scenario": "the last input row of a window is also its first label"}
         provider = FakeProvider(capabilities=SUBSCRIPTION, script=[review_json([extra])])
         out = reviewer.review({}, LEAKY, ctx=context(db, alpha, role="agent:reviewer"), providers=[provider])
         rules = [f["rule"] for f in out["report"]["findings"]]

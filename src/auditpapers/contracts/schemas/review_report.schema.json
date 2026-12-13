@@ -23,7 +23,8 @@
           "rule",
           "severity",
           "line",
-          "message"
+          "message",
+          "failure_scenario"
         ],
         "properties": {
           "rule": {
@@ -42,6 +43,11 @@
           },
           "message": {
             "type": "string"
+          },
+          "failure_scenario": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The situation in which the defect gives a wrong result: which input or setting, and what comes out wrong."
           },
           "category": {
             "type": "string"

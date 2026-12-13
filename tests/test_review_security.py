@@ -94,14 +94,13 @@ class ReviewerBenchmark(unittest.TestCase):
     def test_no_false_alarm_on_correct_scripts(self):
         self.assertEqual(self.report["per_split"]["all"]["false_positives_on_clean"], 0)
 
-    def test_dev_split_is_detected_but_for_the_boundary_case(self):
-        # b31 came from the audit of c03 (ADR-039). The checklist has no rule for it, and
-        # none was written to make this number whole again.
+    def test_dev_split_is_fully_detected(self):
+        # b31 came from the audit of c03 (ADR-039). Until 2026-12-13 the checklist had no rule
+        # for it; the narrow rule TS012 was then written at the owner's decision. A public case
+        # that the checklist was written after seeing says little about cases it has not seen.
         dev = self.report["per_split"]["dev"]
-        self.assertEqual(dev["critical_misses"], ["b31_target_shift_no_gap.py:16 (boundary_leak)"])
-        missed = [case["file"] for case in self.report["cases"] if case["split"] == "dev"
-                  for bug in case["bugs"] if not bug["detected"]]
-        self.assertEqual(missed, ["b31_target_shift_no_gap.py"])
+        self.assertEqual(dev["critical_misses"], [])
+        self.assertEqual(dev["recall"], 1.0)
 
     def test_no_file_name_is_in_both_splits(self):
         names = [case["file"] for case in self.cases]

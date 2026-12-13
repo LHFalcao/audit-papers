@@ -15,6 +15,7 @@
       "findings": [
         {
           "category": "scaler_leak",
+          "failure_scenario": "the mean and the spread used to scale the training rows are computed with the test rows too: when the level of the series changes in the test period, the model has already been told",
           "line": 13,
           "message": "scaler fitted on 'values', which is not restricted to the training rows",
           "rule": "TS001",
@@ -38,6 +39,7 @@
       "findings": [
         {
           "category": "random_split",
+          "failure_scenario": "rows later than a test row are used for training: with a series that trends, the model interpolates between neighbours it will be scored on instead of forecasting",
           "line": 12,
           "message": "train_test_split shuffles by default: a random split leaks future rows into training",
           "rule": "TS002",
@@ -51,7 +53,7 @@
         {
           "category": "future_feature",
           "detected": true,
-          "line": 10,
+          "line": 9,
           "localized": true,
           "severity": "critical"
         }
@@ -61,7 +63,8 @@
       "findings": [
         {
           "category": "future_feature",
-          "line": 10,
+          "failure_scenario": "at a forecast origin the input holds a value of a later row: on new data that value does not exist yet, and the error measured here is lower than the error in use",
+          "line": 9,
           "message": "shift(-1) pulls future rows into a column that is not the target",
           "rule": "TS003",
           "severity": "critical"
@@ -84,6 +87,7 @@
       "findings": [
         {
           "category": "future_feature",
+          "failure_scenario": "at a forecast origin the input holds a value of a later row: on new data that value does not exist yet, and the error measured here is lower than the error in use",
           "line": 8,
           "message": "backward fill copies future values into the past",
           "rule": "TS003",
@@ -107,6 +111,7 @@
       "findings": [
         {
           "category": "test_selection",
+          "failure_scenario": "the epoch or the model kept is the one with the best test error: the reported test error is a minimum over tries and is lower than on rows never used to choose",
           "line": 30,
           "message": "a test-set quantity is compared with the best value so far: the test set selects the model",
           "rule": "TS005",
@@ -130,6 +135,7 @@
       "findings": [
         {
           "category": "window_mismatch",
+          "failure_scenario": "the script forecasts with another window than the specification's (lookback 336, horizon 96): its metric answers another task and cannot be compared with the target",
           "line": 5,
           "message": "pred_len = 48, but the specification sets horizon = 96",
           "rule": "TS006",
@@ -174,6 +180,7 @@
       "findings": [
         {
           "category": "train_mode_eval",
+          "failure_scenario": "validation and test are run with dropout still dropping units and batch normalization still updating: the same weights give another error at each evaluation, and the test rows move the running statistics",
           "line": 28,
           "message": "the model is never put in evaluation mode: dropout and batch normalization keep their training behaviour while validating and testing",
           "rule": "TS008",
@@ -197,6 +204,7 @@
       "findings": [
         {
           "category": "gradient_accumulation",
+          "failure_scenario": "at step n the update uses the gradients of steps 1 to n added together: the loss can still fall, and the model trained is not the one the configuration describes",
           "line": 36,
           "message": "gradients are never cleared: each step uses the sum of every earlier gradient",
           "rule": "TS009",
@@ -220,6 +228,7 @@
       "findings": [
         {
           "category": "eval_drop_last",
+          "failure_scenario": "when the number of evaluation windows is not a multiple of the batch size, the last windows are left out: the metric is over fewer windows than the protocol states",
           "line": 22,
           "message": "the last incomplete batch of an evaluation loader is dropped: the metric is not computed over every window",
           "rule": "TS010",
@@ -239,15 +248,24 @@
       "bugs": [
         {
           "category": "boundary_leak",
-          "detected": false,
-          "line": 16,
-          "localized": false,
+          "detected": true,
+          "line": 14,
+          "localized": true,
           "severity": "critical"
         }
       ],
       "clean": false,
       "file": "b31_target_shift_no_gap.py",
-      "findings": [],
+      "findings": [
+        {
+          "category": "boundary_leak",
+          "failure_scenario": "with a horizon of 96, the training rows just before the cut carry labels taken from rows after it: the last 96 training labels are values of the test period, known to the model before the first test forecast is made",
+          "line": 14,
+          "message": "training ends at 'cut' and another slice begins at 'cut', while the target is shifted forward: no gap of the horizon is left between them",
+          "rule": "TS012",
+          "severity": "critical"
+        }
+      ],
       "split": "dev"
     }
   ]
