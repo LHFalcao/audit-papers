@@ -62,6 +62,7 @@ class PostgresStorage(unittest.TestCase):
             "UPDATE artifact SET sha256 = sha256",
             "UPDATE claim SET text = text",
             "UPDATE claim SET kind = kind",
+            "UPDATE claim SET cell_id = cell_id",
             "UPDATE run SET config_json = config_json",
             "DELETE FROM audit_log",
             "UPDATE audit_log SET action = action",
