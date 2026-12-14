@@ -10,6 +10,11 @@ A claim says its kind (ADR-038). A reproduction claim is judged against the
 tolerance registered for its cell and against the baseline's own tolerance; a
 mechanism claim against the baseline, the confirmatory test and the ablation.
 A claim with no kind was written before the kinds: it is judged as it was then.
+
+A study keeps every cell in one experiment and stores its naive reference and a baseline
+trained elsewhere under the same model role. Told the study's roles (``study``), the judge
+sets a claim against the reference and the ablation of the claim's own cell, in the final
+runs only; a baseline of the study that is not its reference says nothing here.
 """
 
 from __future__ import annotations
@@ -58,8 +63,52 @@ def _baselines_missed(db: Database, project_id: str, experiment_id: str, targets
     return missed
 
 
-def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -> list[dict]:
-    """Assess every non-stale claim of the experiment. Updates each claim's assessment."""
+def _cell_of(config_json: str | None) -> str | None:
+    """The cell a run of a study was made for, as the study names it; None for any other run."""
+    try:
+        said = json.loads(config_json or "{}")
+        return f"{said['dataset']}-{said['lookback']}-{said['horizon']}"
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _others(db: Database, project_id: str, experiment_id: str, metric: str, stored_role: str, *,
+            study: dict | None, cell: str | None, claimed: str) -> list[dict]:
+    """The current values of `metric` that a claim is set against: the naive baseline's
+    (``stored_role`` 'baseline') or the ablation's ('ablation').
+
+    Without ``study``: every model of that role in the experiment, as the pilot has it. With it:
+    the final runs of the claim's own cell, of the models whose role in the study is `reference`
+    (for the baseline) or that are the ablation of the claimed model.
+    """
+    rows = db.query(
+        "SELECT mo.name, m.value, r.config_json FROM metric m JOIN run r ON r.id = m.run_id "
+        "JOIN model mo ON mo.id = r.model_id WHERE m.project_id = ? AND r.experiment_id = ? "
+        "AND mo.role = ? AND m.name = ? AND m.status = 'current' ORDER BY m.created_at, m.id",
+        (project_id, experiment_id, stored_role, metric))
+    if study is None:
+        return [{"name": row["name"], "value": row["value"]} for row in rows]
+    roles, ablation_of = study.get("roles") or {}, study.get("ablation_of") or {}
+    kept = []
+    for row in rows:
+        try:
+            final = json.loads(row["config_json"] or "{}").get("kind") == "final"
+        except ValueError:
+            final = False
+        wanted = (roles.get(row["name"]) == "reference" if stored_role == "baseline"
+                  else roles.get(row["name"]) == "ablation" and ablation_of.get(row["name"]) == claimed)
+        if final and wanted and cell is not None and _cell_of(row["config_json"]) == cell:
+            kept.append({"name": row["name"], "value": row["value"]})
+    return kept
+
+
+def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *,
+              study: dict | None = None) -> list[dict]:
+    """Assess every non-stale claim of the experiment. Updates each claim's assessment.
+
+    ``study``: ``{"roles": {model: role in the study}, "ablation_of": {ablation: model}}`` when
+    the experiment is the grid of a study; then a claim is judged within its own cell.
+    """
     prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=run_ref)
     analyses = db.query("SELECT kind, result_json FROM analysis WHERE project_id = ? AND experiment_id = ?",
                         (project_id, experiment_id))
@@ -113,11 +162,8 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
                 elif np.mean(values) and np.std(values) / abs(np.mean(values)) > 0.02:
                     add("weakens", f"spread across seeds is {100 * np.std(values) / abs(np.mean(values)):.1f}% of the mean")
             if head["model_role"] == "paper" and mechanism_arguments:
-                baseline = db.query(
-                    "SELECT m.value FROM metric m JOIN run r ON r.id = m.run_id JOIN model mo ON mo.id = r.model_id "
-                    "WHERE m.project_id = ? AND r.experiment_id = ? AND mo.role = 'baseline' AND m.name = ? "
-                    "AND m.status = 'current'", (project_id, experiment_id, head["metric_name"]),
-                )
+                baseline = _others(db, project_id, experiment_id, head["metric_name"], "baseline",
+                                   study=study, cell=claim["cell_id"], claimed=head["model_name"])
                 if not baseline:
                     add("weakens", "no naive baseline was run in the same experiment")
                 else:
@@ -132,12 +178,8 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str) -
                     add("weakens", "no confirmatory statistical analysis is recorded for this experiment")
                 elif not any(c.get("reject_h0") for c in confirmatory):
                     add("weakens", "the confirmatory test did not reject equal error against the baseline")
-                ablation = db.query(
-                    "SELECT mo.name, m.value FROM metric m JOIN run r ON r.id = m.run_id "
-                    "JOIN model mo ON mo.id = r.model_id WHERE m.project_id = ? AND r.experiment_id = ? "
-                    "AND mo.role = 'ablation' AND m.name = ? AND m.status = 'current'",
-                    (project_id, experiment_id, head["metric_name"]),
-                )
+                ablation = _others(db, project_id, experiment_id, head["metric_name"], "ablation",
+                                   study=study, cell=claim["cell_id"], claimed=head["model_name"])
                 if not ablation:
                     add("weakens", "no ablation was recorded: it is unknown which component accounts for the result")
                 else:
