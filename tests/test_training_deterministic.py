@@ -162,15 +162,84 @@ class Measurements(unittest.TestCase):
                                               "reason": "not run in the deterministic mode"}])
         self.assertEqual(len(found["between_executors"]), 1)
 
-    def test_nothing_is_judged(self):
+    def test_the_measurements_themselves_carry_no_judgement(self):
         found = training.measurements(self.runs())
-        for word in ("within", "verdict", "passed", "acceptable"):
-            self.assertNotIn(word, json.dumps(found))
-        self.assertIn("no tolerance", found["note"])
+        measured = {name: found[name] for name in ("same_executor_twice", "across_seeds", "between_executors")}
+        for word in ("agree", "within", "verdict", "passed", "acceptable"):
+            self.assertNotIn(word, json.dumps(measured))
+        self.assertIn("ADR-057", found["note"])
 
     def test_with_nothing_to_measure_it_says_so(self):
         with self.assertRaisesRegex(ExecutorError, "no checked return"):
             training.measurements([])
+
+
+class TheRule(Measurements):
+    """ADR-057: two executors agree when, on one seed, every metric differs by less than its sample
+    standard deviation across five seeds or more on one of them, and that one repeats itself."""
+
+    def rule(self, rows):
+        found = training.measurements(rows)["agreement"]
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def test_two_executors_that_differ_by_less_than_the_spread_agree(self):
+        row = self.rule(self.runs())
+        self.assertEqual((row["rule"], row["seed"], row["first"], row["second"], row["against"]),
+                         ("ADR-057", 2021, "kaggle-gpu-1", "manual-gpu-1", "kaggle-gpu"))
+        self.assertIs(row["agree"], True)
+        self.assertEqual(sorted(row["metrics"]), ["mae", "mse"])
+        mse = row["metrics"]["mse"]
+        self.assertAlmostEqual(mse["difference"], 0.0002, places=12)
+        self.assertAlmostEqual(mse["spread"], float(np.std([0.3770, 0.3780, 0.3790, 0.3800, 0.3810], ddof=1)),
+                               places=12)
+        self.assertIs(mse["smaller"], True)
+        self.assertEqual(row["seeds"], 5)
+
+    def test_one_metric_that_differs_by_more_is_enough_to_disagree(self):
+        rows = self.runs()
+        rows[2] = checked(self.folder("c1b", 0.25), "manual-gpu-1", 2021, 0.3772, 0.4010)
+        row = self.rule(rows)
+        self.assertIs(row["agree"], False)
+        self.assertIs(row["metrics"]["mse"]["smaller"], True)
+        self.assertIs(row["metrics"]["mae"]["smaller"], False)
+
+    def test_a_difference_equal_to_the_spread_is_not_smaller(self):
+        self.assertIs(training._smaller(0.5, 0.5), False)
+        self.assertIs(training._smaller(0.25, 0.5), True)
+
+    def test_with_fewer_than_five_seeds_nothing_is_said(self):
+        row = self.rule(self.runs()[:-1])
+        self.assertIsNone(row["agree"])
+        self.assertIn("five seeds", row["reason"])
+
+    def test_without_a_repeat_nothing_is_said(self):
+        rows = self.runs()
+        del rows[1]
+        row = self.rule(rows)
+        self.assertIsNone(row["agree"])
+        self.assertIn("not run twice", row["reason"])
+
+    def test_a_repeat_on_another_device_is_not_a_repeat(self):
+        rows = self.runs()
+        rows[1] = checked(self.folder("k2e"), "kaggle-gpu-2", 2021, 0.3770, 0.3990, device="Tesla P100")
+        row = self.rule(rows)
+        self.assertIsNone(row["agree"])
+        self.assertIn("not run twice", row["reason"])
+
+    def test_an_executor_that_does_not_repeat_itself_agrees_with_none(self):
+        rows = self.runs()
+        rows[1] = checked(self.folder("k2f", 0.5), "kaggle-gpu-2", 2021, 0.3771, 0.3990)
+        row = self.rule(rows)
+        self.assertIs(row["agree"], False)
+        self.assertIn("did not repeat itself", row["reason"])
+
+    def test_the_other_executor_may_be_the_one_with_the_seeds(self):
+        rows = [checked(self.folder("a"), "apuana-gpu-1", 2021, 0.3772, 0.3991)]
+        rows += [row for row in self.runs() if not row["label"].startswith("manual")]
+        row = self.rule(rows)
+        self.assertEqual((row["first"], row["second"], row["against"]), ("apuana-gpu-1", "kaggle-gpu-1", "kaggle-gpu"))
+        self.assertIs(row["agree"], True)
 
 
 class Command(unittest.TestCase):
@@ -213,7 +282,10 @@ class Command(unittest.TestCase):
         self.assertIn("kaggle-gpu, seed 2021: kaggle-gpu-1 and kaggle-gpu-2 identical", out.output)
         self.assertIn("kaggle-gpu, 5 seeds (2021, 2022, 2023, 2024, 2025): MSE mean 0.379000", out.output)
         self.assertIn("seed 2021: kaggle-gpu-1 against manual-gpu-1: MSE differs by 2.000e-04", out.output)
-        self.assertIn("no tolerance is set here", out.output)
+        self.assertIn("4. the rule between executors (ADR-057)", out.output)
+        self.assertIn("seed 2021: kaggle-gpu-1 and manual-gpu-1 agree  (against the seeds of kaggle-gpu: "
+                      "MSE 2.000e-04 < 1.581e-03;  MAE 2.000e-04 < 1.581e-03)", out.output)
+        self.assertIn("a reproduction is judged by the tolerance of its cell, not by this rule", out.output)
         kept = json.loads((self.work / "patchtst-measure-e100.json").read_text(encoding="utf-8"))
         self.assertEqual(len(kept["across_seeds"][0]["seeds"]), 5)
 

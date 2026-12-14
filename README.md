@@ -393,14 +393,26 @@ Not executed, or not yet shown:
   package therefore differs from the three trials above, which stay as history.
   `auditpapers remote patchtst-measure` reads the returns checked here and reports the
   same executor twice on one seed, the spread across seeds on one executor, and two
-  executors on one seed; it sets no tolerance. A package run by hand names the place it
+  executors on one seed, and applies the rule between executors to each pair (below). A
+  package run by hand names the place it
   is for (`patchtst-by-hand package --place apuana`), so that two places are read as two
   executors; the device of every run is shown, and a repeat that landed on another device
   is said not to be a repeat. The zip's README carries a Slurm script to adapt: the owner
-  submits, this project never does. **The mode has never run**: PyTorch is not
-  installed on this machine, the tests check the job's calls on a stand-in, and whether
-  the authors' model trains under the mode is seen only at the first job. No measurement
-  has been made, so no tolerance between executors exists.
+  submits, this project never does. PyTorch is not installed on this machine: the tests
+  check the job's calls on a stand-in, and the mode itself was seen in the owner's jobs.
+  **Measured on 2026-12-14**, on the official PatchTST (ETTh1, look-back 336, horizon 96,
+  100 epochs, torch 2.14.1 on both executors): the same executor twice (a university
+  cluster, A100, seed 2021) gave identical predictions; five seeds there gave an MSE with
+  sample standard deviation 5.583e-04 (range 1.364e-03) and an MAE with 4.889e-04
+  (1.230e-03); the cluster against a Colab T4 on seed 2021 differ in MSE by 7.081e-06
+  and in MAE by 2.070e-05, with single predictions up to 3.511e-02 apart. **The rule**
+  (the owner's, after the measurements): two executors agree for a model when, on one
+  seed, every metric differs by less than its sample standard deviation across five
+  seeds or more on one of them, and that one repeats itself; then the runs of a study
+  for that model may come from either, each still recording its executor. By this rule
+  the cluster and Colab agree for this model. It was measured on one pair, one seed and
+  one cell; Kaggle was not run in the mode; the rule is not the tolerance by which a
+  reproduction is judged. These jobs are trials of the path: nothing is in the database.
 - **A returned job as a run.** `auditpapers remote record` checks a return as `collect`
   and `accept` do and writes it where a run of the pilot is written: a run row (the code
   that trained, the commit that scored, both machines, the job file), the predictions as

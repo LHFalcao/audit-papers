@@ -232,8 +232,48 @@ def _spread(values: list[float]) -> dict:
             "max": float(np.max(values)), "range": float(np.max(values) - np.min(values))}
 
 
+RULE_SEEDS = 5          # ADR-057: the spread is taken across at least this many seeds
+RULE_METRICS = ("mse", "mae")
+
+
+def _smaller(difference: float, spread: float) -> bool:
+    """ADR-057: strictly smaller; a difference equal to the spread is not."""
+    return bool(difference < spread)
+
+
+def _agreement(pair: dict, twice: list[dict], seeds: list[dict]) -> dict:
+    """ADR-057 for one pair of executors on one seed.
+
+    They agree when every metric differs by less than its sample standard deviation across
+    `RULE_SEEDS` seeds or more on one of the two, and that one, run twice on one seed on the
+    same device and release, gave identical predictions. ``agree`` is None when what the rule
+    needs was not measured.
+    """
+    said = {"rule": "ADR-057", "seed": pair["seed"], "first": pair["first"], "second": pair["second"]}
+    reasons = []
+    for executor in (pair["first"].rsplit("-", 1)[0], pair["second"].rsplit("-", 1)[0]):
+        spread = next((row for row in seeds if row["executor"] == executor), None)
+        if spread is None or spread["n"] < RULE_SEEDS:
+            reasons.append(f"{executor} has fewer than five seeds")
+            continue
+        repeats = [row for row in twice if row["executor"] == executor and row["same_device"]]
+        if not repeats:
+            reasons.append(f"{executor} was not run twice on one seed, on the same device and release")
+            continue
+        if not all(row["identical"] for row in repeats):
+            return {**said, "against": executor, "agree": False,
+                    "reason": f"{executor} did not repeat itself: it agrees with no executor"}
+        metrics = {name: {"difference": pair[f"{name}_difference"], "spread": spread[name]["std"],
+                          "smaller": _smaller(pair[f"{name}_difference"], spread[name]["std"])}
+                   for name in RULE_METRICS}
+        return {**said, "against": executor, "seeds": spread["n"], "metrics": metrics,
+                "agree": all(found["smaller"] for found in metrics.values())}
+    return {**said, "agree": None, "reason": "; ".join(reasons)}
+
+
 def measurements(checked: list[dict]) -> dict:
-    """The three measurements of ADR-041, from checked returns of the same job. Nothing is judged.
+    """The three measurements of ADR-041, from checked returns of the same job, and the rule of
+    ADR-057 applied to them under ``agreement``. The three measurements themselves judge nothing.
 
     Each row is one checked return: ``label`` (`<where>-<device>-<attempt>`), ``seed``,
     ``mse``, ``mae``, ``folder`` (holding ``predictions.npy``), ``deterministic`` (what the
@@ -244,6 +284,7 @@ def measurements(checked: list[dict]) -> dict:
                             whether both ran on the same device and release of PyTorch
       across_seeds          the first attempt of every seed on one executor (two seeds or more)
       between_executors     the first attempts of one seed on two executors
+      agreement             ADR-057 for each of those pairs: agree True, False, or None (not measured)
     """
     if not checked:
         raise ExecutorError("no checked return to measure")
@@ -276,5 +317,7 @@ def measurements(checked: list[dict]) -> dict:
         for index, one in enumerate(first):
             between += [{"seed": seed, **_distance(one, two)} for two in first[index + 1:]]
     return {"same_executor_twice": twice, "across_seeds": seeds, "between_executors": between,
+            "agreement": [_agreement(pair, twice, seeds) for pair in between],
             "left_out": left_out,
-            "note": "measurements only: no tolerance is set here; the rule is fixed by the owner after them (ADR-041)"}
+            "note": "the rule between executors is ADR-057 (a difference smaller than the sample standard "
+                    "deviation across seeds); a reproduction is judged by the tolerance of its cell, not by this rule"}

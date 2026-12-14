@@ -1948,8 +1948,10 @@ def remote_patchtst_measure(epochs: int | None, seeds: tuple[int, ...]) -> None:
     The same executor twice on one seed (use --attempt 2 when sending the repeat), the
     spread across seeds on one executor, and two executors on one seed. A package run by
     hand is read under its --place; the device of every run is shown. Only returns run
-    in PyTorch's deterministic mode are read. It measures and sets no tolerance: the rule
-    is yours, after the measurements. Nothing is written to the database.
+    in PyTorch's deterministic mode are read. The rule of ADR-057 is then applied to each
+    pair of executors: they agree when every metric differs by less than its sample standard
+    deviation across five seeds or more on one of them, and that one repeats itself.
+    Nothing is written to the database.
     """
     work = _home() / "remote"
     _, _, epochs, _ = _patchtst_cell(epochs, None)
@@ -1987,7 +1989,19 @@ def remote_patchtst_measure(epochs: int | None, seeds: tuple[int, ...]) -> None:
                    f"predictions {row['max_abs_difference']:.3e}  "
                    + "(" + " / ".join(f"{machine.get('device') or 'cpu'}, torch {machine.get('torch')}"
                                       for machine in row["machines"]) + ")")
-    click.echo("no tolerance is set here: these are the measurements the rule waits for (ADR-041)")
+    click.echo("4. the rule between executors (ADR-057)")
+    for row in measured["agreement"]:
+        if row["agree"] is None:
+            click.echo(f"  seed {row['seed']}: {row['first']} and {row['second']}: not said ({row['reason']})")
+        elif "metrics" not in row:
+            click.echo(f"  seed {row['seed']}: {row['first']} and {row['second']} do NOT agree  ({row['reason']})")
+        else:
+            click.echo(f"  seed {row['seed']}: {row['first']} and {row['second']} "
+                       f"{'agree' if row['agree'] else 'do NOT agree'}  (against the seeds of {row['against']}: "
+                       + ";  ".join(f"{name.upper()} {found['difference']:.3e} "
+                                    f"{'<' if found['smaller'] else 'not <'} {found['spread']:.3e}"
+                                    for name, found in sorted(row["metrics"].items(), reverse=True)) + ")")
+    click.echo("a reproduction is judged by the tolerance of its cell, not by this rule")
     if not any(measured[name] for name in ("same_executor_twice", "across_seeds", "between_executors")):
         raise click.ClickException("nothing to measure yet: no two returns run in the deterministic mode")
     kept = work / f"patchtst-measure-e{epochs}.json"
