@@ -13,6 +13,7 @@ What a run row means here:
   env_json          `trained_on` (what the job said of its machine) and `scored_on` (here)
   config_json       the job file as it was sent, and the key of the job
   executor          where it trained, as the caller names it
+  plan_key          the planned run of a study it answers, when the caller names one
 
 A return that fails its check is recorded too, as a failed run with the reason and no
 metric: a seed that is missing from a grid has to be visible. Nothing is concluded here:
@@ -62,13 +63,16 @@ def _keep(db: Database, home: Path, project_id: str, run_id: str, path: Path, pr
 
 def record(db: Database, home: str | Path, returned_dir: str | Path, package_root: str | Path, *,
            dataset_manifest: str | Path, protocol_dir: str | Path, executor: str, key: str,
-           repo_root: str | Path | None = None, model_name: str = MODEL, experiment: str = EXPERIMENT) -> dict:
+           repo_root: str | Path | None = None, model_name: str = MODEL, experiment: str = EXPERIMENT,
+           plan_key: str | None = None) -> dict:
     """Record one return of the training job. The same return is recorded once.
 
     Returns the run id, its status (`completed` or `failed`), whether it was `already`
     recorded, and for a completed run the metrics and what the leak check of the
     predictions found. ``protocol_dir`` gives the project and the protocol the experiment
-    hangs from; it is not what the run is judged against.
+    hangs from; it is not what the run is judged against. ``plan_key`` is the key of the
+    planned run this return answers (`design.runs`, `design.tuning`); a return already
+    recorded keeps the key it was recorded with, and another key for it is refused.
     """
     home, returned_dir, package_root = Path(home), Path(returned_dir), Path(package_root)
     description = json.loads((package_root / "data" / "job.json").read_text(encoding="utf-8"))
@@ -93,9 +97,12 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
     env = {"trained_on": checked["machine"] if checked else None, "scored_on": environment()}
     with db.tx():
         project_id = store.ensure_project(db, proto.body["id"], prov)
-        before = db.one("SELECT id, status, experiment_id FROM run WHERE project_id = ? AND source = ?",
+        before = db.one("SELECT id, status, experiment_id, plan_key FROM run WHERE project_id = ? AND source = ?",
                         (project_id, source))
         if before:
+            if plan_key is not None and plan_key != before["plan_key"]:
+                raise ValueError(f"this return is already recorded as run {before['id']}, which answers "
+                                 f"{before['plan_key'] or 'no planned run'}: a run's plan key never changes")
             return _recorded(db, project_id, before, reason)
         dataset_id = _get_or_create(
             db, "dataset", {"project_id": project_id, "sha256": manifest["sha256"]},
@@ -118,6 +125,7 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
             "config_json": config, "config_sha256": config_sha, "code_commit": code["commit"],
             "code_tree_sha256": trained_by, "code_dirty": code["dirty"], "env_json": env,
             "executor": executor, "started_at": utcnow(), "finished_at": None if checked else utcnow(),
+            "plan_key": plan_key,
         }, prov)
         folder = home / "runs" / run_id
         (folder / "returned").mkdir(parents=True, exist_ok=True)

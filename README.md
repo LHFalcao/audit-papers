@@ -304,9 +304,14 @@ Not executed, or not yet shown:
   correction, and a grid larger than the stopping rule; `study grid` lists every planned
   run with a key that depends only on what the run is, the tuning runs first: the points
   of a model's space in the order written, cut at the budget, with no draw, so that every
-  tuning run is known before any is made. An example with placeholder
-  hypotheses is in `protocols/examples/study`. **Nothing executes a study protocol yet**:
-  the checks and the grid exist, the runner, the tables and the claims do not.
+  tuning run is known before any is made. A run row can name the planned run it answers
+  (`run.plan_key`, set once and never changed; `remote record --plan-key`), and
+  `auditpapers study status` sets the plan against what the database has: completed,
+  running, to retry after one failure, failed after two, missing. An example with
+  placeholder hypotheses is in `protocols/examples/study`. **Nothing executes a study
+  protocol yet**: the checks, the grid and its state exist, the runner, the tables and the
+  claims do not. No run of a plan has been recorded: the state has only been seen on rows
+  written by tests.
 - **Results table.** `results_table.py` turns metric rows into a table of cells by models
   (aggregate over the seeds, spread, Markdown and LaTeX) in which every number keeps the
   ids of the rows behind it. It refuses two rows for one run, mixed scales and runs that

@@ -104,6 +104,25 @@ class Recording(TrainingWorld, unittest.TestCase):
         self.assertEqual((again["run_id"], again["already"], again["metrics"]), (first["run_id"], True, first["metrics"]))
         self.assertEqual({t: self.count(t) for t in before}, before)
 
+    def test_a_return_names_the_planned_run_it_answers_and_keeps_that_name(self):
+        out = self.returned()
+        found = self.record(out, plan_key="run-abc")
+        self.assertEqual(self.db.one("SELECT plan_key FROM run WHERE id = ?", (found["run_id"],))["plan_key"],
+                         "run-abc")
+        self.assertTrue(self.record(out, plan_key="run-abc")["already"])
+        self.assertTrue(self.record(out)["already"])
+        with self.assertRaisesRegex(ValueError, "plan key never changes"):
+            self.record(out, plan_key="run-xyz")
+        self.assertEqual(self.count("run"), 1)
+
+    def test_a_failed_return_names_its_planned_run_too_and_one_without_a_plan_names_none(self):
+        failed = self.record(self.returned(test_inputs_sha256="0" * 64), plan_key="run-abc")
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(self.db.one("SELECT plan_key FROM run WHERE id = ?", (failed["run_id"],))["plan_key"],
+                         "run-abc")
+        plain = self.record(self.returned())
+        self.assertIsNone(self.db.one("SELECT plan_key FROM run WHERE id = ?", (plain["run_id"],))["plan_key"])
+
     def test_another_return_of_the_same_job_is_another_run_of_the_same_experiment(self):
         first = self.record(self.returned())
         second = self.record(self.returned(repeat_last(self.inputs, HORIZON) + 0.5))

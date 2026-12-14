@@ -24,6 +24,7 @@ from . import (
     extraction,
     extractor,
     flow,
+    grid,
     invalidation,
     leads,
     ledger,
@@ -1498,6 +1499,41 @@ def study_grid(directory: str, only: str | None) -> None:
             click.echo(f"{run.key}  {run.cell.id}  {run.model}  seed {seed}  {run.executor}")
 
 
+@study_group.command("status")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+@click.option("--runs", "list_runs", is_flag=True, help="list every planned run with its state")
+def study_status(directory: str, list_runs: bool) -> None:
+    """Set the planned runs of a study against what the database has. Nothing is run or written.
+
+    A run answers a planned run when it carries its key. `to retry` is a run that failed
+    once; `failed` is one that failed twice and is reported instead of tried again.
+    """
+    found = _study(directory)
+    problems = design.problems(found.body)
+    if problems:
+        raise click.ClickException("the design has problems, so it has no state: " + "; ".join(problems))
+    state = grid.state(_db(), found.body)
+    words = {"retry": "to retry"}
+    click.echo(f"{found.body['id']} {found.body['version']}  "
+               f"{'signed by ' + found.signed_by if found.signed else 'not signed'}  sha256 {found.sha256[:16]}...")
+    for kind in ("tuning", "final"):
+        if kind in state.counts:
+            said = "  ".join(f"{words.get(status, status)} {count}" for status, count in state.counts[kind].items())
+            click.echo(f"{kind}: {sum(state.counts[kind].values())} planned  {said}")
+    click.echo(f"planned runs with at least one attempt: {state.attempted} of at most {state.max_runs} "
+               "(the stopping rule; a retry is the same run)")
+    if state.repeated:
+        click.echo(f"{len(state.repeated)} planned run(s) completed more than once: " + ", ".join(state.repeated))
+    if state.unplanned:
+        click.echo(f"{len(state.unplanned)} run key(s) of this project are not in the plan: "
+                   + ", ".join(state.unplanned))
+    if list_runs:
+        for run in state.runs:
+            seed = "-" if run.seed is None else str(run.seed)
+            click.echo(f"{run.key}  {words.get(run.status, run.status)}  {run.kind}  {run.cell}  {run.model}  "
+                       f"seed {seed}  {run.executor}  attempts {run.attempts}")
+
+
 # ---------------------------------------------------------------- third-party code
 @main.group("third-party")
 def third_party_group() -> None:
@@ -1749,10 +1785,12 @@ def remote_patchtst_by_hand(step: str, returned: str | None, epochs: int | None,
               help="the protocol directory the experiment hangs from")
 @click.option("--executor", required=True, help="where it trained: kaggle, manual, apuana")
 @click.option("--key", required=True, help="the key of the job, as submit or package printed it")
+@click.option("--plan-key", default=None,
+              help="the planned run of a study this return answers, as `study grid` lists it")
 @click.option("--dataset-manifest", default="protocols/dlinear-etth1-h96/dataset_manifest.yaml",
               show_default=True, type=click.Path(exists=True, dir_okay=False))
 def remote_record(returned: str, package: str, protocol_dir: str, executor: str, key: str,
-                  dataset_manifest: str) -> None:
+                  plan_key: str | None, dataset_manifest: str) -> None:
     """Record a returned training job as a run: prediction table, metrics computed here.
 
     The return is checked as `collect` and `accept` check it. A return that passes becomes
@@ -1766,10 +1804,12 @@ def remote_record(returned: str, package: str, protocol_dir: str, executor: str,
                                    "the main database before its model has a study protocol")
     try:
         found = deeprun.record(_db(), _home(), returned, package, dataset_manifest=dataset_manifest,
-                               protocol_dir=protocol_dir, executor=executor, key=key)
+                               protocol_dir=protocol_dir, executor=executor, key=key, plan_key=plan_key)
     except (OSError, ValueError, KeyError) as error:
         raise click.ClickException(f"this return cannot be recorded: {error}") from error
     again = " (recorded before)" if found["already"] else ""
+    if plan_key:
+        click.echo(f"answers the planned run {plan_key}")
     if found["status"] != "completed":
         click.echo(f"run {found['run_id']}: failed{again}: {found['reason']}")
         click.echo("kept as a failed run, with the returned files and no metric")

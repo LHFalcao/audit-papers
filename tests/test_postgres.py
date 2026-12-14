@@ -64,6 +64,7 @@ class PostgresStorage(unittest.TestCase):
             "UPDATE claim SET kind = kind",
             "UPDATE claim SET cell_id = cell_id",
             "UPDATE run SET config_json = config_json",
+            "UPDATE run SET plan_key = plan_key",
             "DELETE FROM audit_log",
             "UPDATE audit_log SET action = action",
         ):
