@@ -171,6 +171,7 @@ def patchtst_return(returned_dir: str | Path, package_root: str | Path, home: st
         "best_epoch": log.get("best_epoch"), "best_val_loss": log.get("best_val_loss"),
         "stopped_early": bool(log.get("stopped_early")), "seconds": log.get("seconds"),
         "parameters": log.get("parameters"), "machine": machine,
+        "deterministic": log.get("deterministic"),
     }}
 
 
@@ -200,3 +201,71 @@ def compare_returns(returned: dict[str, str | Path]) -> dict:
                           "max_abs_difference": float(gap.max()), "mean_abs_difference": float(gap.mean()),
                           "mse_between": float(np.mean(gap ** 2))})
     return {"runs": labels, "pairs": pairs}
+
+
+def _predictions(row: dict) -> np.ndarray:
+    try:
+        return np.load(Path(row["folder"]) / "predictions.npy", allow_pickle=False).astype(np.float64)
+    except (OSError, ValueError) as error:
+        raise ExecutorError(f"the predictions of {row['label']}, seed {row['seed']}, cannot be read: {error}") from error
+
+
+def _distance(first: dict, second: dict) -> dict:
+    one, two = _predictions(first), _predictions(second)
+    if one.shape != two.shape:
+        raise ExecutorError(f"{first['label']} and {second['label']} have predictions of different shapes")
+    gap = np.abs(one - two)
+    return {"first": first["label"], "second": second["label"], "identical": bool(not gap.any()),
+            "max_abs_difference": float(gap.max()), "mean_abs_difference": float(gap.mean()),
+            "mse_difference": abs(first["mse"] - second["mse"]), "mae_difference": abs(first["mae"] - second["mae"])}
+
+
+def _spread(values: list[float]) -> dict:
+    return {"mean": float(np.mean(values)), "std": float(np.std(values, ddof=1)), "min": float(np.min(values)),
+            "max": float(np.max(values)), "range": float(np.max(values) - np.min(values))}
+
+
+def measurements(checked: list[dict]) -> dict:
+    """The three measurements of ADR-041, from checked returns of the same job. Nothing is judged.
+
+    Each row is one checked return: ``label`` (`<where>-<device>-<attempt>`), ``seed``,
+    ``mse``, ``mae``, ``folder`` (holding ``predictions.npy``), ``deterministic`` (what the
+    job's log said of its mode) and ``machine``. A return that was not run in the
+    deterministic mode is left out and named.
+
+      same_executor_twice   attempts of one seed on one executor, each against the first
+      across_seeds          the first attempt of every seed on one executor (two seeds or more)
+      between_executors     the first attempts of one seed on two executors
+    """
+    if not checked:
+        raise ExecutorError("no checked return to measure")
+    rows, left_out = [], []
+    for row in checked:
+        if (row.get("deterministic") or {}).get("use_deterministic_algorithms") is True:
+            executor, attempt = row["label"].rsplit("-", 1)
+            rows.append({**row, "executor": executor, "attempt": int(attempt)})
+        else:
+            left_out.append({"label": row["label"], "seed": row["seed"], "reason": "not run in the deterministic mode"})
+    rows.sort(key=lambda row: (row["executor"], row["seed"], row["attempt"]))
+    attempts: dict[tuple[str, int], list[dict]] = {}
+    for row in rows:
+        attempts.setdefault((row["executor"], row["seed"]), []).append(row)
+    twice = [{"executor": executor, "seed": seed, **_distance(found[0], other)}
+             for (executor, seed), found in attempts.items() for other in found[1:]]
+    seeds = []
+    for executor in sorted({executor for executor, _ in attempts}):
+        first = [found[0] for (name, _), found in attempts.items() if name == executor]
+        if len(first) > 1:
+            seeds.append({"executor": executor, "seeds": [row["seed"] for row in first], "n": len(first),
+                          "mse": _spread([row["mse"] for row in first]),
+                          "mae": _spread([row["mae"] for row in first]),
+                          "note": "the first attempt of each seed; std is the sample standard deviation"})
+    between = []
+    for seed in sorted({seed for _, seed in attempts}):
+        first = [found[0] for (_, value), found in attempts.items() if value == seed]
+        for index, one in enumerate(first):
+            between += [{"seed": seed, **_distance(one, two), "machines": [one["machine"], two["machine"]]}
+                        for two in first[index + 1:]]
+    return {"same_executor_twice": twice, "across_seeds": seeds, "between_executors": between,
+            "left_out": left_out,
+            "note": "measurements only: no tolerance is set here; the rule is fixed by the owner after them (ADR-041)"}

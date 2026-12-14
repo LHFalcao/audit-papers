@@ -1897,6 +1897,66 @@ def remote_record(returned: str, package: str, protocol_dir: str, executor: str,
     click.echo("no claim was written: a recorded run concludes nothing")
 
 
+@remote_group.command("patchtst-measure")
+@click.option("--epochs", type=click.IntRange(1, 1000), default=None, help="default: the authors' number")
+@click.option("--seed", "seeds", type=int, multiple=True, default=(2021, 2022, 2023, 2024, 2025),
+              show_default=True, help="the seeds to read; repeat the option")
+def remote_patchtst_measure(epochs: int | None, seeds: tuple[int, ...]) -> None:
+    """The three measurements of ADR-041, read from the PatchTST returns checked here.
+
+    The same executor twice on one seed (use --attempt 2 when sending the repeat), the
+    spread across seeds on one executor, and two executors on one seed. Only returns run
+    in PyTorch's deterministic mode are read. It measures and sets no tolerance: the rule
+    is yours, after the measurements. Nothing is written to the database.
+    """
+    work = _home() / "remote"
+    _, _, epochs, _ = _patchtst_cell(epochs, None)
+    rows = []
+    for seed in seeds:
+        for where in ("kaggle", "manual"):
+            for cpu in (True, False):
+                for attempt in range(1, 100):
+                    key = _patchtst_key(where, epochs, seed, cpu, attempt)
+                    checked = work / kaggle_executor.slug(key) / "checked.json"
+                    if checked.is_file():
+                        found = json.loads(checked.read_text(encoding="utf-8"))
+                        rows.append({
+                            "label": f"{where}-{'cpu' if cpu else 'gpu'}-{attempt}", "seed": seed,
+                            "mse": found["mse"], "mae": found["mae"], "machine": found.get("machine") or {},
+                            "deterministic": found.get("deterministic"),
+                            "folder": work / found.get("returned_dir", f"{kaggle_executor.slug(key)}/returned")})
+    try:
+        measured = training.measurements(rows)
+    except kaggle_executor.ExecutorError as error:
+        raise click.ClickException(f"{error}: {epochs} epoch(s), seeds {', '.join(map(str, seeds))}") from error
+    for row in measured["left_out"]:
+        click.echo(f"{row['label']}, seed {row['seed']}: {row['reason']}: left out")
+    click.echo("1. the same executor twice")
+    for row in measured["same_executor_twice"]:
+        said = "identical" if row["identical"] else (
+            f"differ: largest difference between predictions {row['max_abs_difference']:.3e}, "
+            f"MSE differs by {row['mse_difference']:.3e}, MAE by {row['mae_difference']:.3e}")
+        click.echo(f"  {row['executor']}, seed {row['seed']}: {row['first']} and {row['second']} {said}")
+    click.echo("2. across seeds on one executor")
+    for row in measured["across_seeds"]:
+        click.echo(f"  {row['executor']}, {row['n']} seeds ({', '.join(map(str, row['seeds']))}): "
+                   + ";  ".join(f"{name.upper()} mean {row[name]['mean']:.6f}  std {row[name]['std']:.3e}  "
+                                f"min {row[name]['min']:.6f}  max {row[name]['max']:.6f}  "
+                                f"range {row[name]['range']:.3e}" for name in ("mse", "mae")))
+    click.echo("3. two executors on the same seed")
+    for row in measured["between_executors"]:
+        click.echo(f"  seed {row['seed']}: {row['first']} against {row['second']}: MSE differs by "
+                   f"{row['mse_difference']:.3e}, MAE by {row['mae_difference']:.3e}, largest difference between "
+                   f"predictions {row['max_abs_difference']:.3e}  "
+                   f"(torch {row['machines'][0].get('torch')} / {row['machines'][1].get('torch')})")
+    click.echo("no tolerance is set here: these are the measurements the rule waits for (ADR-041)")
+    if not any(measured[name] for name in ("same_executor_twice", "across_seeds", "between_executors")):
+        raise click.ClickException("nothing to measure yet: no two returns run in the deterministic mode")
+    kept = work / f"patchtst-measure-e{epochs}.json"
+    kept.write_text(json.dumps(measured, indent=1, sort_keys=True, default=str), encoding="utf-8")
+    click.echo(f"kept in {kept}")
+
+
 @remote_group.command("patchtst-compare")
 @click.option("--epochs", type=click.IntRange(1, 1000), default=None, help="default: the authors' number")
 @click.option("--seed", type=int, default=None, help="default: the authors' seed")

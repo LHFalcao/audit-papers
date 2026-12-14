@@ -387,6 +387,16 @@ Not executed, or not yet shown:
   a Colab GPU, and its predictions compared with those of the same job on a Kaggle CPU:
   they differ (largest difference 3.2e-02; the MSE by 5.2e-05), explained by reasoning
   from the code, not by an experiment. Both are trials of the path, not results.
+- **Deterministic mode and the three measurements.** The training job now turns PyTorch's
+  deterministic mode on (`torch.use_deterministic_algorithms(True)`, an operation with no
+  deterministic implementation stops the job) and its log says so; the code of the
+  package therefore differs from the three trials above, which stay as history.
+  `auditpapers remote patchtst-measure` reads the returns checked here and reports the
+  same executor twice on one seed, the spread across seeds on one executor, and two
+  executors on one seed; it sets no tolerance. **The mode has never run**: PyTorch is not
+  installed on this machine, the tests check the job's calls on a stand-in, and whether
+  the authors' model trains under the mode is seen only at the first job. No measurement
+  has been made, so no tolerance between executors exists.
 - **A returned job as a run.** `auditpapers remote record` checks a return as `collect`
   and `accept` do and writes it where a run of the pilot is written: a run row (the code
   that trained, the commit that scored, both machines, the job file), the predictions as

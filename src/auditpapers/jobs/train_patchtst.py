@@ -16,6 +16,11 @@ prints a test loss at each epoch); the windows come from this project's code.
 
 The job computes no metric on the test set. It writes predictions; the metrics are
 computed where the job was sent from.
+
+It trains in PyTorch's deterministic mode (`torch.use_deterministic_algorithms(True)`,
+without `warn_only`: an operation with no deterministic implementation stops the job) and
+the log says so. The mode is for one machine, one device and one release of PyTorch: its
+documentation promises nothing across releases or platforms, nor between CPU and GPU.
 """
 
 from __future__ import annotations
@@ -90,10 +95,36 @@ def machine() -> dict:
     return found
 
 
+def before_torch() -> None:
+    """What must be in the environment before PyTorch starts CUDA.
+
+    Releases of PyTorch before the current one asked for this cuBLAS setting in the
+    deterministic mode on a GPU, and stopped without it; the documentation of 2.15 no
+    longer names it. It is set for the releases that still ask; a value already there is kept.
+    """
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+
+def deterministic(torch) -> dict:
+    """Turn PyTorch's deterministic mode on and say what was set. The job stops if it did not turn on."""
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    if not torch.are_deterministic_algorithms_enabled():
+        raise SystemExit("PyTorch's deterministic mode did not turn on")
+    return {"use_deterministic_algorithms": True, "warn_only": False,
+            "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+            "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+            "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG")}
+
+
 def train(job: dict, arrays: dict, code_dir: Path) -> tuple[np.ndarray, dict]:
     """Train and return the test predictions and the log. Imports torch and the authors' model."""
+    before_torch()
     import torch
     from torch import nn
+
+    mode = deterministic(torch)
 
     sys.path.insert(0, str(code_dir / job["third_party"]["folder"]))
     from models.PatchTST import Model
@@ -107,8 +138,6 @@ def train(job: dict, arrays: dict, code_dir: Path) -> tuple[np.ndarray, dict]:
     device = torch.device("cuda" if job["gpu"] else "cpu")
     if job["gpu"]:
         torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
 
     def tensor(array: np.ndarray):
         return torch.from_numpy(np.ascontiguousarray(array, dtype=np.float32)).to(device)
@@ -136,7 +165,7 @@ def train(job: dict, arrays: dict, code_dir: Path) -> tuple[np.ndarray, dict]:
     log = {"epochs": [], "best_epoch": None, "best_val_loss": None, "stopped_early": False,
            "steps_per_epoch": steps, "parameters": sum(p.numel() for p in model.parameters()),
            "windows": {"train": len(x_train), "val": len(x_val), "test": len(x_test)},
-           "test_inputs_sha256": arrays["test_inputs_sha256"], "seed": seed}
+           "test_inputs_sha256": arrays["test_inputs_sha256"], "seed": seed, "deterministic": mode}
     best_state, waited, began = None, 0, time.time()
     for epoch in range(1, int(settings["epochs"]) + 1):
         epoch_began, total = time.time(), 0.0
