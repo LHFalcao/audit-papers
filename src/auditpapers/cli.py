@@ -25,6 +25,7 @@ from . import (
     extractor,
     flow,
     grid,
+    gridrun,
     invalidation,
     leads,
     ledger,
@@ -1532,6 +1533,41 @@ def study_status(directory: str, list_runs: bool) -> None:
             seed = "-" if run.seed is None else str(run.seed)
             click.echo(f"{run.key}  {words.get(run.status, run.status)}  {run.kind}  {run.cell}  {run.model}  "
                        f"seed {seed}  {run.executor}  attempts {run.attempts}")
+
+
+@study_group.command("run")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+@click.option("--limit", type=click.IntRange(1), default=None, help="how many planned runs this call may take up")
+def study_run(directory: str, limit: int | None) -> None:
+    """Make the local runs of a study that the database lacks, each under its plan key.
+
+    Models of another executor are left. The final runs of a model with a tuning budget
+    use the point whose tuning run has the lowest validation loss, chosen once when every
+    tuning run of the model is finished. A failed run is tried once more if the protocol says so, then reported. Until a
+    study protocol with target values you confirmed exists, this writes only to a scratch
+    home: set AUDITPAPERS_HOME (ADR-049). No claim is written.
+    """
+    if "AUDITPAPERS_HOME" not in os.environ:
+        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the runs of a study are not "
+                                   "recorded in the main database yet")
+    try:
+        found = gridrun.run(_db(), _home(), directory, limit=limit, log=click.echo)
+    except (gridrun.GridError, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"planned runs taken up: {found['completed'] + found['failed']}  completed {found['completed']}  "
+               f"failed {found['failed']}  ({len(found['made'])} attempt(s))")
+    for count, said in ((found["left"], "run(s) left for another call"),
+                        (found["waiting"], "final run(s) wait for the tuning runs of their model"),
+                        (found["unchosen"], "final run(s) not made: no tuning run of their model completed"),
+                        (found["remote"], "run(s) belong to another executor and were not made here"),
+                        (found["stopped"], "run(s) not started: the stopping rule is reached")):
+        if count:
+            click.echo(f"{count} {said}")
+    for finding in found["leak_findings"]:
+        click.echo(f"leak check: {finding}")
+    click.echo("no claim was written: a run of the grid concludes nothing")
+    if found["failed"]:
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------- third-party code

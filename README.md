@@ -308,10 +308,20 @@ Not executed, or not yet shown:
   (`run.plan_key`, set once and never changed; `remote record --plan-key`), and
   `auditpapers study status` sets the plan against what the database has: completed,
   running, to retry after one failure, failed after two, missing. An example with
-  placeholder hypotheses is in `protocols/examples/study`. **Nothing executes a study
-  protocol yet**: the checks, the grid and its state exist, the runner, the tables and the
-  claims do not. No run of a plan has been recorded: the state has only been seen on rows
-  written by tests.
+  placeholder hypotheses is in `protocols/examples/study`. `auditpapers study run` makes
+  the planned runs the database lacks for the models that run on this machine (DLinear,
+  its ablation without the decomposition, the repeat-last reference), each under its plan
+  key and through the code path of the pilot: a failed run is tried once more if the
+  protocol says so, a call that stops early is taken up by the next, and no new run starts
+  once the stopping rule is reached. A model run here states every training value in its
+  `configuration`; real data need a signed study. The final runs of a model with a tuning
+  budget wait until its tuning runs are finished; then the point whose run has the lowest
+  validation loss is chosen once (ties to the point written first, failed points left out
+  and named, test metrics not read), recorded as an analysis row, and used by those runs.
+  It writes only to a scratch home (`AUDITPAPERS_HOME`). **Seen so far only in tests, on a
+  generated series**: no study has been run on real data, the runs of other executors are
+  not packaged by the runner and their tuning points are not chosen, and the tables and
+  claims of a study do not exist.
 - **Results table.** `results_table.py` turns metric rows into a table of cells by models
   (aggregate over the seeds, spread, Markdown and LaTeX) in which every number keeps the
   ids of the rows behind it. It refuses two rows for one run, mixed scales and runs that

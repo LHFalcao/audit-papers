@@ -7,8 +7,9 @@ other for the project of the study:
   missing     no run answers the key (a cancelled run is not an answer)
   running     a run answers it and has not finished
   completed   a run answers it and completed
-  retry       one run answered it and failed: the protocol allows one more attempt
-  failed      two or more runs answered it and none completed: reported, not tried again
+  retry       one run answered it and failed, and the protocol allows one more attempt
+  failed      the runs that answered it failed and no attempt is left (two, or one when the
+              protocol says `report_as_failed`): reported, not tried again
 
 Nothing is run and nothing is written here: a study that has no project in the database
 has every run missing and gets no project from being asked.
@@ -48,14 +49,14 @@ class State:
     unplanned: list[str]  # keys of the project's runs that the plan does not have
 
 
-def _status(rows: list[dict]) -> str:
+def _status(rows: list[dict], retry: bool = True) -> str:
     statuses = [row["status"] for row in rows]
     if "completed" in statuses:
         return "completed"
     if "running" in statuses:
         return "running"
     failed = statuses.count("failed")
-    return "missing" if not failed else "retry" if failed == 1 else "failed"
+    return "missing" if not failed else "retry" if failed == 1 and retry else "failed"
 
 
 def state(db: Database, body: dict) -> State:
@@ -68,9 +69,10 @@ def state(db: Database, body: dict) -> State:
         by_key.setdefault(row["plan_key"], []).append(row)
     plan = [("tuning", run) for run in design.tuning(body)] + [("final", run) for run in design.runs(body)]
     found, counts = [], {"tuning": {}, "final": {}}
+    retry = body["stopping_rule"]["on_failed_run"] == "retry_once_then_report"
     for kind, run in plan:
         answers = by_key.get(run.key, [])
-        status = _status(answers)
+        status = _status(answers, retry)
         counts[kind][status] = counts[kind].get(status, 0) + 1
         found.append(Planned(run.key, kind, run.cell.id, run.model, run.seed, run.executor, status,
                              len(answers), tuple(row["id"] for row in answers)))

@@ -36,15 +36,21 @@ task:
   horizons: [96, 192, 336, 720]
 
 models:
+  # A model run on this machine says every value it is trained with: the runner has no
+  # default (`auditpapers study run`). Placeholders here, as everything else.
   - name: DLinear
     role: studied
     origin: {kind: own, implementation: numpy}
+    configuration: {moving_average_kernel: 25, learning_rate: 0.005, batch_size: 32, max_epochs: 10,
+                    early_stopping_patience: 3, drop_last_train: true}
     tuning: {budget_runs: 0}
   - name: Linear
     role: ablation
     ablation_of: DLinear
     removes: "the split of the input into trend and remainder"
     origin: {kind: own, implementation: numpy}
+    configuration: {learning_rate: 0.005, batch_size: 32, max_epochs: 10, early_stopping_patience: 3,
+                    drop_last_train: true}
     tuning: {budget_runs: 0}
   - name: PatchTST
     role: baseline
