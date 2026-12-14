@@ -37,6 +37,10 @@ _HERE = Path(__file__).resolve().parent
 _MODEL_FIELDS = ("enc_in", "seq_len", "e_layers", "n_heads", "d_model", "d_ff", "dropout", "fc_dropout",
                  "head_dropout", "individual", "patch_len", "stride", "padding_patch", "revin", "affine",
                  "subtract_last", "decomposition", "kernel_size")
+# The values of the pinned configuration a study may replace by name. The look-back is the
+# study's cell and the seed is the planned run's: neither is replaced here.
+REPLACEABLE = tuple(name for name in _MODEL_FIELDS if name != "seq_len") + (
+    "train_epochs", "batch_size", "learning_rate", "patience")
 
 
 def _dataset(home: str | Path, dataset_manifest: str | Path) -> tuple[dict, Path]:
@@ -52,14 +56,24 @@ def _split(manifest: dict) -> Split:
 
 
 def job_description(code_manifest: dict, dataset_manifest: dict, *, lookback: int, horizon: int, seed: int,
-                    epochs: int, gpu: bool) -> dict:
-    """What `job.json` says: everything the remote script needs, and nothing it must guess."""
-    reference = code_manifest["reference_configuration"]
+                    epochs: int | None, gpu: bool, replace: dict | None = None, plan: dict | None = None) -> dict:
+    """What `job.json` says: everything the remote script needs, and nothing it must guess.
+
+    ``replace`` puts a study's own values in the place of the pinned ones, by name
+    (`REPLACEABLE`); ``epochs`` set here wins over both. ``plan`` says which planned run
+    of a study the job answers; the job does not read it.
+    """
+    unknown = sorted(set(replace or {}) - set(REPLACEABLE))
+    if unknown:
+        raise ExecutorError(f"not values of the pinned configuration that can be replaced: {', '.join(unknown)}")
+    reference = {**code_manifest["reference_configuration"], **(replace or {})}
+    epochs = reference["train_epochs"] if epochs is None else epochs
     if lookback != reference["seq_len"]:
         raise ExecutorError(f"the authors' configuration is for a look-back of {reference['seq_len']}")
     model = {name: reference[name] for name in _MODEL_FIELDS}
     model["pred_len"] = horizon
     return {
+        **({"plan": plan} if plan is not None else {}),
         "cell": {"dataset": dataset_manifest["name"], "lookback": lookback, "horizon": horizon},
         "dataset": {"file": dataset_manifest["name"] + ".csv", "sha256": dataset_manifest["sha256"],
                     "rows": dataset_manifest["shape"]["rows"]},
@@ -75,7 +89,8 @@ def job_description(code_manifest: dict, dataset_manifest: dict, *, lookback: in
 def patchtst_package(root: str | Path, home: str | Path, *, code_manifest: str | Path,
                      dataset_manifest: str | Path, lookback: int = 336, horizon: int = 96,
                      seed: int | None = None, epochs: int | None = None, gpu: bool = True,
-                     timeout_s: int = 3 * 3600, download: third_party.Download | None = None) -> JobSpec:
+                     timeout_s: int = 3 * 3600, download: third_party.Download | None = None,
+                     replace: dict | None = None, plan: dict | None = None) -> JobSpec:
     """Write the code and data folders of the training job under ``root`` and describe the job."""
     root = Path(root)
     code, data = root / "code", root / "data"
@@ -88,8 +103,7 @@ def patchtst_package(root: str | Path, home: str | Path, *, code_manifest: str |
     reference = manifest["reference_configuration"]
     description = job_description(
         manifest, dataset, lookback=lookback, horizon=horizon, gpu=gpu,
-        seed=reference["random_seed"] if seed is None else seed,
-        epochs=reference["train_epochs"] if epochs is None else epochs)
+        seed=reference["random_seed"] if seed is None else seed, epochs=epochs, replace=replace, plan=plan)
     shutil.copyfile(_HERE / "jobs" / ENTRY, code / ENTRY)
     (code / "apdata").mkdir()
     (code / "apdata" / "__init__.py").write_text(

@@ -3,10 +3,15 @@
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import yaml
+from _training_world import CODE, SPLIT
+from _training_world import ROWS as FILE_ROWS
 from _util import ROOT
 
+from auditpapers import protocol
 from auditpapers.data.ett import ETT_COLUMNS
+from auditpapers.data.fetch import store_bronze
 from auditpapers.data.synthetic import make_series
 from auditpapers.data.windows import proportional_split
 from auditpapers.hashing import sha256_bytes
@@ -63,4 +68,48 @@ def write(folder: str | Path, study: dict | None = None, data: dict | None = Non
     (folder / "protocol.yaml").write_text(yaml.safe_dump(study or body(), sort_keys=False), encoding="utf-8")
     (folder / "dataset_manifest.yaml").write_text(yaml.safe_dump(data or manifest(), sort_keys=False),
                                                   encoding="utf-8")
+    return folder
+
+
+def remote(root: str | Path, home: str | Path, *, tuned: bool = False, configuration: dict | None = None,
+           lookback: int = 24, sign: bool = True) -> Path:
+    """A signed study on a dataset file, with a model trained elsewhere (by hand) and a local reference.
+
+    The file is in the bronze layer of ``home``; the third-party model is the pinned one
+    of the training tests. Two final runs of PatchTST and one of Repeat; with ``tuned``,
+    two tuning runs of PatchTST before them.
+    """
+    root = Path(root)
+    code = root / "third_party" / "somemodel" / "manifest.yaml"
+    code.parent.mkdir(parents=True, exist_ok=True)
+    code.write_text(yaml.safe_dump(CODE), encoding="utf-8")
+    series = np.random.default_rng(0).normal(size=(FILE_ROWS, len(ETT_COLUMNS))).cumsum(axis=0)
+    frame = pd.DataFrame(series, columns=ETT_COLUMNS)
+    frame.insert(0, "date", pd.date_range("2020-01-01", periods=FILE_ROWS, freq="h"))
+    source = root / "Series.csv"
+    frame.to_csv(source, index=False)
+    _, digest = store_bronze(home, source)
+    data = {"name": "Series", "kind": "real",
+            "origin": {"url": "https://example.org/files/Series.csv", "publisher": "tests"},
+            "sha256": digest, "license": "none", "redistributable": False,
+            "shape": {"rows": FILE_ROWS, "variables": len(ETT_COLUMNS)}, "frequency": "hourly",
+            "columns": list(ETT_COLUMNS), "time_column": "date",
+            "split": {"scheme": "written for the tests", **SPLIT}}
+    study = body()
+    study["id"] = "remote-study"
+    study["datasets"] = [{"name": "Series", "manifest": "dataset_manifest.yaml"}]
+    study["task"] = {"kind": "multivariate_forecasting", "lookbacks": [lookback], "horizons": [8]}
+    study["hypotheses"][0]["cells"] = {"horizons": [8]}
+    study["hypotheses"][0]["test"]["comparison"] = ["PatchTST", "Repeat"]
+    tuning = ({"budget_runs": 2, "per": "study", "selection": "validation",
+               "space": {"learning_rate": [0.001, 0.01]}} if tuned else {"budget_runs": 0})
+    patchtst = {"name": "PatchTST", "role": "studied", "executor": "manual",
+                "origin": {"kind": "third_party", "manifest": code.as_posix()}, "tuning": tuning}
+    if configuration:
+        patchtst["configuration"] = configuration
+    study["models"] = [patchtst, {"name": "Repeat", "role": "reference", "origin": {"kind": "own"},
+                                  "tuning": {"budget_runs": 0}}]
+    folder = write(root / "study", study, data)
+    if sign:
+        protocol.sign(folder, "human:owner", "study_protocol")
     return folder

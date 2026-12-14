@@ -318,9 +318,14 @@ Not executed, or not yet shown:
   budget wait until its tuning runs are finished; then the point whose run has the lowest
   validation loss is chosen once (ties to the point written first, failed points left out
   and named, test metrics not read), recorded as an analysis row, and used by those runs.
-  It writes only to a scratch home (`AUDITPAPERS_HOME`). **Seen so far only in tests, on a
-  generated series**: no study has been run on real data, the runs of other executors are
-  not packaged by the runner and their tuning points are not chosen, and the tables and
+  A run of another executor (the official PatchTST, with the values of its pinned manifest
+  and the study's own in their place) is packaged for running by hand and listed, under a
+  signed study; the runner sends nothing, and `auditpapers study record` records what
+  comes back under the key of its planned run, refusing a return of another package. Both
+  write only to a scratch home (`AUDITPAPERS_HOME`). **Seen so far only in tests, on a
+  generated series and a small generated file**: no study has been run on real data, no
+  package of a study has been trained anywhere (the returns in the tests are written by
+  the tests), a study package is not submitted through the Kaggle API, and the tables and
   claims of a study do not exist.
 - **Results table.** `results_table.py` turns metric rows into a table of cells by models
   (aggregate over the seeds, spread, Markdown and LaTeX) in which every number keeps the

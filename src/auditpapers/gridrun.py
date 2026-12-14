@@ -4,7 +4,9 @@
 the runs that are missing or allowed one more attempt, in the order of the plan (tuning
 runs first), each through `localrun.execute`, each carrying its plan key (ADR-054):
 
-  only models whose executor is `local` are run; the others are counted and left
+  only models whose executor is `local` are run. A run of another executor is packaged
+    for running by hand and listed, under a signed study; it is never sent from here. What
+    comes back is recorded by `record`, under the key of its planned run
   the final runs of a model with a tuning budget wait until every tuning run of the model
     is finished (for their cell, dataset or study, as the budget is counted); then one
     point is chosen and they are trained with it (`_selection`)
@@ -37,7 +39,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import contracts, design, grid, leakage, localrun, store
+from . import contracts, deeprun, design, grid, leakage, localrun, store, third_party, training
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data import fetch
@@ -45,6 +47,9 @@ from .data.ett import load_ett
 from .data.synthetic import make_series
 from .data.windows import Split, prepare
 from .db import Database
+from .executors import kaggle
+from .executors import manual as manual_executor
+from .executors.base import ExecutorError
 from .hashing import sha256_bytes, sha256_file
 from .ids import new_id, utcnow
 from .models.dlinear import DLinear
@@ -61,6 +66,8 @@ _TRAINING = ("learning_rate", "batch_size", "max_epochs", "early_stopping_patien
 # The models this code runs, by name, with every value each takes. `Linear` is DLinear with a
 # moving average of width 1: the remainder is zero and one linear map is left.
 TAKES = {"DLinear": ("moving_average_kernel", *_TRAINING), "Linear": _TRAINING, "Repeat": ()}
+# The models this code packages for another machine, by name.
+PACKAGED = ("PatchTST",)
 # A study names roles the model table does not have: the study's own word stays in the model's entry.
 _ROLE = {"studied": "paper", "baseline": "baseline", "ablation": "ablation", "reference": "baseline"}
 
@@ -105,11 +112,12 @@ def _series(home: Path, entry: dict, manifest: dict) -> _Data | str:
     return _Data(manifest, values, split)
 
 
-def problems(found: protocol_mod.Protocol, kinds: list[str | None], data: dict[str, _Data | str]) -> list[str]:
+def problems(found: protocol_mod.Protocol, kinds_of: dict[str, str | None],
+             data: dict[str, _Data | str]) -> list[str]:
     """Why this study cannot be run here. An empty list means every local run can be made."""
     body = found.body
     said = []
-    if not found.signed and "real" in kinds:
+    if not found.signed and "real" in kinds_of.values():
         said.append("the study is not signed: real data are run only under a signed study protocol")
     said += [item for item in data.values() if isinstance(item, str)]
     for model in body["models"]:
@@ -125,6 +133,27 @@ def problems(found: protocol_mod.Protocol, kinds: list[str | None], data: dict[s
                  for value in has if value not in TAKES[name]]
         said += [f"models.{name}: tuning.space names {value}, which its configuration does not have"
                  for value in (model["tuning"].get("space") or {}) if value not in has]
+    for model in body["models"]:
+        # A run trained elsewhere is packaged only under a signed study: unsigned, it is counted and left.
+        if _local(model) or not found.signed:
+            continue
+        name = model["name"]
+        if name not in PACKAGED:
+            said.append(f"models.{name}: '{name}' is not a model this code packages ({', '.join(PACKAGED)})")
+            continue
+        try:
+            reference = third_party.load(found.directory / model["origin"]["manifest"])["reference_configuration"]
+        except (OSError, ValueError, KeyError, third_party.ThirdPartyError) as error:
+            said.append(f"models.{name}: its pinned manifest cannot be read: {error}")
+            continue
+        stated = [*(model.get("configuration") or {}), *(model["tuning"].get("space") or {})]
+        said += [f"models.{name}: configuration has {value}, which is not a value of the pinned configuration "
+                 "that can be replaced" for value in stated if value not in training.REPLACEABLE]
+        said += [f"models.{name}: the pinned configuration is for a look-back of {reference['seq_len']}, "
+                 f"the study has {lookback}" for lookback in body["task"]["lookbacks"]
+                 if lookback != reference["seq_len"]]
+        said += [f"models.{name}: {entry['name']} is generated here: a model trained elsewhere needs a dataset file"
+                 for entry in body["datasets"] if kinds_of.get(entry["name"]) == "synthetic"]
     for cell in design.cells(body):
         series = data.get(cell.dataset)
         if isinstance(series, _Data):
@@ -213,34 +242,109 @@ def _predictor(name: str, configuration: dict, ready, x_test: np.ndarray, cell: 
     return train_and_predict
 
 
+def _checked(home: Path, directory: Path) -> tuple[protocol_mod.Protocol, dict[str, _Data | str]]:
+    """The study, and its data, if it can be run here."""
+    found = protocol_mod.load(directory, CONTRACT)
+    wrong = design.problems(found.body)
+    if wrong:
+        raise GridError("the design has problems: " + "; ".join(wrong))
+    loaded = {entry["name"]: _load(home, directory, entry) for entry in found.body["datasets"]}
+    wrong = problems(found, {name: kind for name, (kind, _) in loaded.items()}, {
+        name: series for name, (_, series) in loaded.items()})
+    if wrong:
+        raise GridError("this study cannot be run here: " + "; ".join(wrong))
+    return found, {name: series for name, (_, series) in loaded.items()}
+
+
+def _work(home: Path, body: dict) -> Path:
+    """Where the packages of a study are written."""
+    return home / "remote" / "study" / body["id"]
+
+
+def _manifest_of(found: protocol_mod.Protocol, dataset: str) -> Path:
+    return found.directory / next(entry["manifest"] for entry in found.body["datasets"] if entry["name"] == dataset)
+
+
+def _package(home: Path, found: protocol_mod.Protocol, row, item, model: dict, point: dict | None,
+             selection_id: str | None, download) -> dict:
+    """The by-hand package of one planned run, written once. Nothing is sent."""
+    work = _work(home, found.body)
+    said = {"key": row.key, "kind": row.kind, "model": model["name"], "cell": item.cell.id, "seed": item.seed,
+            "executor": model["executor"], "new": False}
+    staged = manual_executor.find(row.key, work)
+    if staged is None:
+        try:
+            spec = training.patchtst_package(
+                work / "packages" / row.key, home, code_manifest=found.directory / model["origin"]["manifest"],
+                dataset_manifest=_manifest_of(found, item.cell.dataset), lookback=item.cell.lookback,
+                horizon=item.cell.horizon, seed=item.seed, download=download,
+                replace={**(model.get("configuration") or {}), **(point or {})},
+                plan={"study": found.body["id"], "key": row.key, "kind": row.kind, "tuning_point": point,
+                      "selection": selection_id})
+            staged = manual_executor.build_package(spec, row.key, work)["staged_dir"]
+        except (ExecutorError, third_party.ThirdPartyError) as error:
+            raise GridError(f"{row.key} cannot be packaged: {error}") from error
+        said["new"] = True
+    return {**said, "archive": str(staged / f"{kaggle.slug(row.key)}.zip")}
+
+
+def record(db: Database, home: str | Path, directory: str | Path, *, plan_key: str, returned: str | Path,
+           repo_root: str | Path | None = None) -> dict:
+    """Record what came back from the package of one planned run, under the key of that run.
+
+    ``returned`` is the folder the job left, or a zip of it. Refused: a key the plan does
+    not have, the key of a run made on this machine, a run that was never packaged here, a
+    return of another package. What is recorded is what `deeprun.record` records: the run,
+    its prediction table, the metrics computed here, a failed run when the check fails.
+    """
+    home, directory = Path(home), Path(directory)
+    found, _ = _checked(home, directory)
+    body = found.body
+    if not found.signed:
+        raise GridError("the study is not signed: a return is recorded only under a signed study protocol")
+    item = {run.key: run for run in [*design.tuning(body), *design.runs(body)]}.get(plan_key)
+    if item is None:
+        raise GridError(f"{plan_key} is not a planned run of this study (`auditpapers study grid`)")
+    model = next(entry for entry in body["models"] if entry["name"] == item.model)
+    if _local(model):
+        raise GridError(f"{plan_key} is made on this machine by `auditpapers study run`: it has no return")
+    work = _work(home, body)
+    staged = manual_executor.find(plan_key, work)
+    if staged is None:
+        raise GridError(f"no package was written here for {plan_key}: `auditpapers study run` writes it")
+    try:
+        _, folder = manual_executor.accept(staged, returned)
+        return deeprun.record(
+            db, home, folder, work / "packages" / plan_key, dataset_manifest=_manifest_of(found, item.cell.dataset),
+            protocol_dir=directory, executor=model["executor"], key=plan_key, repo_root=repo_root,
+            model_name=model["name"], experiment=EXPERIMENT, plan_key=plan_key, contract=CONTRACT,
+            role=_ROLE[model["role"]])
+    except ExecutorError as error:
+        raise GridError(f"this return cannot be recorded: {error}") from error
+
+
 def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | None = None,
-        repo_root: str | Path | None = None, log=None) -> dict:
+        repo_root: str | Path | None = None, log=None, download=None) -> dict:
     """Make the local runs of the study in ``directory`` that the database lacks.
 
     ``limit`` is how many planned runs this call may take up. Returns what was made (one
     entry per attempt), how many planned runs ended completed and failed, and what was
     left: ``left`` for another call, ``waiting`` for the tuning runs of their model,
-    ``unchosen`` because no tuning run of their model completed, ``remote`` for another
-    executor, ``stopped`` by the stopping rule.
+    ``unchosen`` because no tuning run of their model completed, ``stopped`` by the
+    stopping rule. ``packaged`` lists the runs of other executors with the package of each
+    (``new`` when this call wrote it); ``remote`` counts those left unpackaged because the
+    study is not signed. ``download`` fetches third-party code in tests.
     """
     log = log or (lambda message: None)
     home, directory = Path(home), Path(directory)
-    found = protocol_mod.load(directory, CONTRACT)
+    found, data = _checked(home, directory)
     body = found.body
-    wrong = design.problems(body)
-    if wrong:
-        raise GridError("the design has problems: " + "; ".join(wrong))
-    loaded = {entry["name"]: _load(home, directory, entry) for entry in body["datasets"]}
-    data = {name: series for name, (_, series) in loaded.items()}
-    wrong = problems(found, [kind for kind, _ in loaded.values()], data)
-    if wrong:
-        raise GridError("this study cannot be run here: " + "; ".join(wrong))
 
     models = {model["name"]: model for model in body["models"]}
     planned = {item.key: item for item in [*design.tuning(body), *design.runs(body)]}
     state = grid.state(db, body)
     result = {"made": [], "completed": 0, "failed": 0, "left": 0, "waiting": 0, "unchosen": 0, "remote": 0,
-              "stopped": 0, "leak_findings": []}
+              "stopped": 0, "packaged": [], "leak_findings": []}
     source = f"protocol:{found.sha256}"
     ids: dict = {}
 
@@ -306,13 +410,14 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
         if row.status not in ("missing", "retry"):
             continue
         item, model = planned[row.key], models[row.model]
-        if not _local(model):
+        local = _local(model)
+        if not local and not found.signed:
             result["remote"] += 1
             continue
         if not row.attempts and attempted >= state.max_runs:
             result["stopped"] += 1
             continue
-        if limit is not None and taken >= limit:
+        if local and limit is not None and taken >= limit:
             result["left"] += 1
             continue
         # A point is chosen only when a final run is about to use it.
@@ -323,8 +428,11 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
                 result["waiting" if picked is None else "unchosen"] += 1
                 continue
             point, selection_id = picked["chosen"]["point"], picked["id"]
-        taken += 1
         attempted += 0 if row.attempts else 1
+        if not local:
+            result["packaged"].append(_package(home, found, row, item, model, point, selection_id, download))
+            continue
+        taken += 1
         configuration = {**(model.get("configuration") or {}), **(point or {})}
         shared, x_test = setting(item.cell)
         project_id, prov = ids["project_id"], ids["prov"]

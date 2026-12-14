@@ -1541,7 +1541,8 @@ def study_status(directory: str, list_runs: bool) -> None:
 def study_run(directory: str, limit: int | None) -> None:
     """Make the local runs of a study that the database lacks, each under its plan key.
 
-    Models of another executor are left. The final runs of a model with a tuning budget
+    A run of another executor is packaged for you to run by hand and listed, under a
+    signed study; nothing is sent. The final runs of a model with a tuning budget
     use the point whose tuning run has the lowest validation loss, chosen once when every
     tuning run of the model is finished. A failed run is tried once more if the protocol says so, then reported. Until a
     study protocol with target values you confirmed exists, this writes only to a scratch
@@ -1559,15 +1560,53 @@ def study_run(directory: str, limit: int | None) -> None:
     for count, said in ((found["left"], "run(s) left for another call"),
                         (found["waiting"], "final run(s) wait for the tuning runs of their model"),
                         (found["unchosen"], "final run(s) not made: no tuning run of their model completed"),
-                        (found["remote"], "run(s) belong to another executor and were not made here"),
+                        (found["remote"], "run(s) of another executor not packaged: the study is not signed"),
                         (found["stopped"], "run(s) not started: the stopping rule is reached")):
         if count:
             click.echo(f"{count} {said}")
+    for item in found["packaged"]:
+        seed = "-" if item["seed"] is None else str(item["seed"])
+        click.echo(f"package  {item['key']}  {item['kind']}  {item['cell']}  {item['model']}  seed {seed}  "
+                   f"{item['executor']}  {'written' if item['new'] else 'written before'}: {item['archive']}")
+    if found["packaged"]:
+        click.echo(f"{len(found['packaged'])} package(s) to run by hand; nothing was sent. Each holds the dataset "
+                   "file as published: it is for you to run, not to pass on. Bring a return back with "
+                   "`auditpapers study record`")
     for finding in found["leak_findings"]:
         click.echo(f"leak check: {finding}")
     click.echo("no claim was written: a run of the grid concludes nothing")
     if found["failed"]:
         raise SystemExit(1)
+
+
+@study_group.command("record")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+@click.option("--plan-key", required=True, help="the planned run the return answers, as `study run` listed it")
+@click.option("--returned", required=True, type=click.Path(exists=True),
+              help="the folder `out` the job left, or a zip of it")
+def study_record(directory: str, plan_key: str, returned: str) -> None:
+    """Record what came back from a package of a study, under the key of its planned run.
+
+    A return of another package is refused. The metrics are computed here from the
+    returned predictions. Writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
+    """
+    if "AUDITPAPERS_HOME" not in os.environ:
+        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the runs of a study are not "
+                                   "recorded in the main database yet")
+    try:
+        found = gridrun.record(_db(), _home(), directory, plan_key=plan_key, returned=returned)
+    except (gridrun.GridError, OSError, ValueError, KeyError) as error:
+        raise click.ClickException(str(error)) from error
+    again = " (recorded before)" if found["already"] else ""
+    click.echo(f"answers the planned run {plan_key}")
+    if found["status"] != "completed":
+        click.echo(f"run {found['run_id']}: failed{again}: {found['reason']}")
+        click.echo("kept as a failed run, with the returned files and no metric")
+        return
+    click.echo(f"run {found['run_id']}: completed{again}")
+    click.echo("metrics computed here from the saved prediction table: "
+               + ", ".join(f"{name.upper()} {value:.6f}" for name, value in sorted(found["metrics"].items())))
+    click.echo("no claim was written: a recorded run concludes nothing")
 
 
 # ---------------------------------------------------------------- third-party code

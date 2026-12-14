@@ -64,7 +64,7 @@ def _keep(db: Database, home: Path, project_id: str, run_id: str, path: Path, pr
 def record(db: Database, home: str | Path, returned_dir: str | Path, package_root: str | Path, *,
            dataset_manifest: str | Path, protocol_dir: str | Path, executor: str, key: str,
            repo_root: str | Path | None = None, model_name: str = MODEL, experiment: str = EXPERIMENT,
-           plan_key: str | None = None) -> dict:
+           plan_key: str | None = None, contract: str = "protocol", role: str = "paper") -> dict:
     """Record one return of the training job. The same return is recorded once.
 
     Returns the run id, its status (`completed` or `failed`), whether it was `already`
@@ -73,11 +73,13 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
     hangs from; it is not what the run is judged against. ``plan_key`` is the key of the
     planned run this return answers (`design.runs`, `design.tuning`); a return already
     recorded keeps the key it was recorded with, and another key for it is refused.
+    ``contract`` is the kind of protocol in ``protocol_dir`` (a study's is `study_protocol`);
+    ``role`` is the role the model's row is given if this is its first run.
     """
     home, returned_dir, package_root = Path(home), Path(returned_dir), Path(package_root)
     description = json.loads((package_root / "data" / "job.json").read_text(encoding="utf-8"))
     manifest = yaml.safe_load(Path(dataset_manifest).read_text(encoding="utf-8"))
-    proto = protocol_mod.load(protocol_dir)
+    proto = protocol_mod.load(protocol_dir, contract)
     try:
         checked, reason = training.patchtst_return(returned_dir, package_root, home,
                                                    dataset_manifest=dataset_manifest), None
@@ -117,7 +119,7 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
             {"protocol_signed": proto.signed, "branch": None}, prov)
         model_id = _get_or_create(
             db, "model", {"project_id": project_id, "name": model_name},
-            {"role": "paper", "config_json": {"third_party": description["third_party"],
+            {"role": role, "config_json": {"third_party": description["third_party"],
                                               "model": description["model"]}}, prov)
         store.insert(db, "run", {
             "id": run_id, "project_id": project_id, "experiment_id": experiment_id, "model_id": model_id,
