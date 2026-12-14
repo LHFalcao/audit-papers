@@ -17,6 +17,7 @@ from . import (
     approvals,
     audit,
     charter,
+    conclude,
     conclusions,
     deeprun,
     design,
@@ -1577,6 +1578,46 @@ def study_run(directory: str, limit: int | None) -> None:
     click.echo("no claim was written: a run of the grid concludes nothing")
     if found["failed"]:
         raise SystemExit(1)
+
+
+@study_group.command("conclude")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+def study_conclude(directory: str) -> None:
+    """Conclude a study whose grid is finished: tests, tables and judged claims. Nothing is approved.
+
+    Tests every hypothesis in each of its cells and corrects them over the whole study, writes
+    one results table per metric under the home, writes the two claims of each cell for the
+    studied model and has them judged within their cell. A second call writes nothing. Refuses
+    a grid with a run neither completed nor reported as failed, and a test this code does not
+    have. Writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
+    """
+    if "AUDITPAPERS_HOME" not in os.environ:
+        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the conclusions of a study are not "
+                                   "recorded in the main database yet")
+    try:
+        found = conclude.run(_db(), _home(), directory)
+    except (conclude.ConcludeError, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{found['study']}  {'signed' if found['signed'] else 'not signed'}")
+    click.echo(f"{len(found['tests'])} test(s) of hypotheses, {found['tests_written']} written now")
+    for test in found["tests"]:
+        p = "not made" if test["p_value"] is None else f"p {test['p_value']:.4g}"
+        click.echo(f"  {test['hypothesis']}  {test['cell']}  {test['models'][0]} against {test['models'][1]}  "
+                   f"{test['direction']}  {p}  adjusted {test['adjusted_p_value']:.4g} ({test['correction']}, "
+                   f"{test['family']} test(s))  alpha {test['alpha']}  "
+                   f"{'rejected' if test['reject_h0'] else 'not rejected'}  {test['kind']}"
+                   + (f"  [{test['deviation']}]" if test["deviation"] else ""))
+    for metric, table in found["tables"].items():
+        click.echo(f"table  {metric}  {table['path']}")
+    click.echo(f"{len(found['claims'])} claim(s), {found['claims_written']} written now")
+    for claim in found["claims"]:
+        click.echo(f"  {claim['kind']}  {claim['cell']}  {claim['model']}  {claim['assessment']}  {claim['claim_id']}")
+        click.echo(f"    {claim['text']}")
+        if claim["counterarguments"]:
+            click.echo(f"    against: {claim['counterarguments']}")
+    for missing in found["unclaimed"]:
+        click.echo(f"no claim for {missing['model']} in {missing['cell']}: it completed no run there")
+    click.echo("nothing was sent for approval: the conclusions wait for a human at gate 4")
 
 
 @study_group.command("record")

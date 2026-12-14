@@ -321,18 +321,34 @@ Not executed, or not yet shown:
   A run of another executor (the official PatchTST, with the values of its pinned manifest
   and the study's own in their place) is packaged for running by hand and listed, under a
   signed study; the runner sends nothing, and `auditpapers study record` records what
-  comes back under the key of its planned run, refusing a return of another package. Both
-  write only to a scratch home (`AUDITPAPERS_HOME`). **Seen so far only in tests, on a
-  generated series and a small generated file**: no study has been run on real data, no
-  package of a study has been trained anywhere (the returns in the tests are written by
-  the tests), a study package is not submitted through the Kaggle API, and the tables and
-  claims of a study do not exist.
+  comes back under the key of its planned run, refusing a return of another package.
+  `auditpapers study conclude` takes a study whose grid is finished (every final run
+  completed or reported as failed) and, in this order: tests every hypothesis in each of
+  its cells (`hypotheses.py`: Diebold-Mariano on forecast origins, the loss of an origin
+  averaged over the seeds of each model, in the direction the hypothesis names), corrects
+  the tests over the whole study with the correction the protocol asks for (`stats/multiple.py`:
+  Holm or Bonferroni, written here because SciPy has neither, Holm checked against a
+  published worked example), writes one results table per metric under the home, writes
+  the two claims of each cell for the studied model on the first metric the protocol
+  lists, and has the judge of gate 4 assess each claim within its own cell: against the
+  study's reference (not a baseline trained elsewhere), the ablation of that model, and
+  the tests of that cell. A test is confirmatory under a signed study with every planned
+  run of its two models completed, exploratory with the reason otherwise; a second call
+  writes nothing; nothing is sent for approval. It refuses the other statistics and units
+  the contract accepts (Wilcoxon, paired bootstrap; cell, seed): they are not written.
+  All three commands write only to a scratch home (`AUDITPAPERS_HOME`). **Seen in tests
+  on a generated series, and once in a rehearsal** with placeholder hypotheses on a public
+  dataset, in a scratch home, its packages trained by hand by the owner: the rehearsal's
+  numbers are not results and are kept with the owner, not here. Not there yet: a study
+  protocol has no place for published target values, so a reproduction claim of a study
+  cannot be better than weak; a study package is not submitted through the Kaggle API;
+  no study has been concluded in the main database.
 - **Results table.** `results_table.py` turns metric rows into a table of cells by models
   (aggregate over the seeds, spread, Markdown and LaTeX) in which every number keeps the
   ids of the rows behind it. It refuses two rows for one run, mixed scales and runs that
   were not planned; it prints a cell with no run as missing and keeps a cell with seeds
-  missing out of "best". It is a pure function, tested on made-up rows: **nothing reads
-  the rows from the database yet, and no table of a study has been produced.**
+  missing out of "best". It is a pure function, tested on made-up rows; `study conclude`
+  reads the rows of a study from the database and writes its tables as Markdown.
 - **Manuscript check.** `manuscript_lint.py` reads a LaTeX source and reports a number
   written by hand instead of through the result macro, a result id or a citation key
   that does not exist, a quotation with no citation in its sentence, a missing statement

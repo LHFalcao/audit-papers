@@ -14,7 +14,10 @@ A claim with no kind was written before the kinds: it is judged as it was then.
 A study keeps every cell in one experiment and stores its naive reference and a baseline
 trained elsewhere under the same model role. Told the study's roles (``study``), the judge
 sets a claim against the reference and the ablation of the claim's own cell, in the final
-runs only; a baseline of the study that is not its reference says nothing here.
+runs only; a baseline of the study that is not its reference says nothing here. The
+confirmatory tests it hears are those of the hypotheses about the claimed model in that
+cell, on the claim's metric, and one counts for the claim when it rejected equal error in
+the model's favour.
 """
 
 from __future__ import annotations
@@ -29,6 +32,18 @@ from .hashing import sha256_json
 from .provenance import Provenance
 
 ACTOR = "tool:advocate"
+STUDY_TEST = "hypothesis_test"      # the analysis rows `hypotheses` writes, one per hypothesis and cell
+
+
+def _favours(said: dict, result: dict, model: str) -> bool:
+    """A recorded test of a hypothesis rejected equal error with the lower loss on the side of `model`.
+
+    The difference recorded is the mean loss of the first model minus that of the second.
+    """
+    difference = (result.get("result") or {}).get("mean_difference")
+    if not result.get("reject_h0") or not isinstance(difference, (int, float)):
+        return False
+    return difference < 0 if said["models"][0] == model else difference > 0
 
 
 def _registered_targets(db: Database, project_id: str, experiment_id: str) -> dict[str, dict]:
@@ -110,9 +125,11 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
     the experiment is the grid of a study; then a claim is judged within its own cell.
     """
     prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=run_ref)
-    analyses = db.query("SELECT kind, result_json FROM analysis WHERE project_id = ? AND experiment_id = ?",
-                        (project_id, experiment_id))
+    analyses = db.query("SELECT kind, test, design_json, result_json FROM analysis WHERE project_id = ? "
+                        "AND experiment_id = ? ORDER BY created_at, id", (project_id, experiment_id))
     confirmatory = [json.loads(a["result_json"]) for a in analyses if a["kind"] == "confirmatory"]
+    tested = [(json.loads(a["design_json"] or "{}"), json.loads(a["result_json"])) for a in analyses
+              if a["kind"] == "confirmatory" and a["test"] == STUDY_TEST]
     targets = _registered_targets(db, project_id, experiment_id)
     baselines_missed = _baselines_missed(db, project_id, experiment_id, targets)
     results = []
@@ -174,7 +191,16 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
                         refuted = True
                     elif gain < 0.05:
                         add("weakens", f"gain of only {100 * gain:.1f}% over the naive baseline")
-                if not confirmatory:
+                if study is not None:
+                    model = head["model_name"]
+                    about = [(said, result) for said, result in tested
+                             if said.get("cell") == claim["cell_id"] and model in (said.get("models") or [])
+                             and said.get("metric") == head["metric_name"]]
+                    if not about:
+                        add("weakens", f"no confirmatory test of a hypothesis about {model} in this cell is recorded")
+                    elif not any(_favours(said, result, model) for said, result in about):
+                        add("weakens", f"no confirmatory test in this cell rejected equal error in favour of {model}")
+                elif not confirmatory:
                     add("weakens", "no confirmatory statistical analysis is recorded for this experiment")
                 elif not any(c.get("reject_h0") for c in confirmatory):
                     add("weakens", "the confirmatory test did not reject equal error against the baseline")

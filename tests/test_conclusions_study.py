@@ -19,17 +19,28 @@ GOOD = (0.3780, 0.3781, 0.3782)
 
 
 class World:
-    """One experiment, two cells. ``runs``: (model, cell, kind, values)."""
+    """One experiment, two cells. ``runs``: (model, cell, kind, values).
 
-    def __init__(self, runs):
+    ``tests``: (cell, first model, second model, rejected, mean difference of the losses, kind) of each
+    recorded test of a hypothesis; by default the studied model beats its ablation in every cell it ran in.
+    """
+
+    def __init__(self, runs, tests=None):
         self.db, self.prov = memory_db(), tool()
         self.project = store.ensure_project(self.db, "alpha", HUMAN)
         protocol = self._add("protocol", name="p", version="1", sha256="9" * 64, signed=1, body_json={})
         self.experiment = self._add("experiment", name="grid", protocol_id=protocol)
         self.dataset = self._add("dataset", name="Series", kind="real", sha256="d" * 64, license="x", origin="x",
                                  split_json={})
-        self._add("analysis", experiment_id=self.experiment, kind="confirmatory", test="t", design_json={},
-                  result_json={"reject_h0": True}, protocol_sha256="9" * 64)
+        if tests is None:
+            tests = [(cell, "Studied", "Ablated", True, -0.1, "confirmatory")
+                     for cell in dict.fromkeys(cell for model, cell, kind, _ in runs if model == "Studied")]
+        for cell, first, second, rejected, difference, kind in tests:
+            self._add("analysis", experiment_id=self.experiment, kind=kind, test="hypothesis_test",
+                      design_json={"study": "s", "hypothesis": "H", "cell": cell, "models": [first, second],
+                                   "metric": "mse"},
+                      result_json={"reject_h0": rejected, "result": {"mean_difference": difference}},
+                      protocol_sha256="9" * 64, deviation=None if kind == "confirmatory" else "a deviation")
         self.models, self.metrics = {}, {}
         for model, cell, kind, values in runs:
             self.metrics.setdefault((model, cell, kind), []).extend(self._runs(model, cell, kind, values))
@@ -128,6 +139,46 @@ class ByCell(unittest.TestCase):
         self.assertEqual(assessment, "weak")
         self.assertIn("no registered target", arguments)
         self.assertNotIn("removed component", arguments)
+
+
+class TheTestsOfTheCell(unittest.TestCase):
+    def verdict(self, tests):
+        world = World([*cell(A), *cell(B), ("Strong", A, "final", (0.30,) * 3)], tests=tests)
+        return world.verdict(world.claim(A))
+
+    def test_a_test_of_another_cell_says_nothing(self):
+        assessment, arguments = self.verdict([(B, "Studied", "Ablated", True, -0.1, "confirmatory")])
+        self.assertEqual(assessment, "weak")
+        self.assertIn("no confirmatory test of a hypothesis about Studied in this cell", arguments)
+
+    def test_a_test_between_other_models_says_nothing(self):
+        assessment, arguments = self.verdict([(A, "Strong", "Ablated", True, -0.1, "confirmatory")])
+        self.assertEqual(assessment, "weak")
+        self.assertIn("no confirmatory test of a hypothesis about Studied in this cell", arguments)
+
+    def test_a_test_that_did_not_reject_leaves_the_claim_weak(self):
+        assessment, arguments = self.verdict([(A, "Studied", "Ablated", False, -0.1, "confirmatory")])
+        self.assertEqual(assessment, "weak")
+        self.assertIn("no confirmatory test in this cell rejected equal error in favour of Studied", arguments)
+
+    def test_a_rejection_in_favour_of_the_other_model_is_not_one_for_the_claim(self):
+        for tests in ([(A, "Strong", "Studied", True, -0.1, "confirmatory")],
+                      [(A, "Studied", "Strong", True, 0.1, "confirmatory")]):
+            assessment, arguments = self.verdict(tests)
+            self.assertEqual(assessment, "weak")
+            self.assertIn("rejected equal error in favour of Studied", arguments)
+
+    def test_the_claimed_model_may_be_the_second_of_the_comparison(self):
+        self.assertEqual(self.verdict([(A, "Ablated", "Studied", True, 0.1, "confirmatory")]), ("supported", ""))
+
+    def test_an_exploratory_test_is_not_counted(self):
+        assessment, arguments = self.verdict([(A, "Studied", "Ablated", True, -0.1, "exploratory")])
+        self.assertEqual(assessment, "weak")
+        self.assertIn("no confirmatory test of a hypothesis about Studied in this cell", arguments)
+
+    def test_one_test_for_the_claim_is_enough_among_others(self):
+        self.assertEqual(self.verdict([(A, "Strong", "Studied", True, -0.1, "confirmatory"),
+                                       (A, "Studied", "Ablated", True, -0.1, "confirmatory")]), ("supported", ""))
 
 
 if __name__ == "__main__":
