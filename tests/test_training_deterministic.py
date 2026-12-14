@@ -107,6 +107,21 @@ class Measurements(unittest.TestCase):
                          ("kaggle-gpu", 2021, "kaggle-gpu-1", "kaggle-gpu-2"))
         self.assertEqual((found[0]["identical"], found[0]["max_abs_difference"]), (True, 0.0))
 
+    def test_a_repeat_says_the_machine_of_each_run_and_whether_it_was_the_same_device(self):
+        rows = self.runs()
+        found = training.measurements(rows)["same_executor_twice"][0]
+        self.assertEqual(found["machines"], [{"torch": "2.11", "device": "Tesla T4"}] * 2)
+        self.assertTrue(found["same_device"])
+        rows[1] = checked(self.folder("k2c"), "kaggle-gpu-2", 2021, 0.3770, 0.3990, device="Tesla P100")
+        self.assertFalse(training.measurements(rows)["same_executor_twice"][0]["same_device"])
+        rows[1] = checked(self.folder("k2d"), "kaggle-gpu-2", 2021, 0.3770, 0.3990, torch="2.14")
+        self.assertFalse(training.measurements(rows)["same_executor_twice"][0]["same_device"])
+
+    def test_the_devices_of_the_seeds_are_named(self):
+        rows = self.runs()
+        rows[-1] = checked(self.folder("s2025b", 4), "kaggle-gpu-1", 2025, 0.3810, 0.4010, device="Tesla P100")
+        self.assertEqual(training.measurements(rows)["across_seeds"][0]["devices"], ["Tesla P100", "Tesla T4"])
+
     def test_a_repeat_that_differs_is_said_with_its_distance(self):
         rows = self.runs()
         rows[1] = checked(self.folder("k2b", 0.5), "kaggle-gpu-2", 2021, 0.3771, 0.3990)
@@ -168,7 +183,9 @@ class Command(unittest.TestCase):
         self.work = self.home / "remote"
         self.base = np.random.default_rng(1).normal(size=(4, 3, 2))
 
-    def kept(self, where, seed, attempt, mse, *, shift=0.0, mode=True, epochs=100):
+    def kept(self, where, seed, attempt, mse, *, shift=0.0, mode=True, epochs=100, named=False,
+             device="Tesla T4"):
+        """A checked return as `collect` and `accept` leave it. ``named``: it says its key, as they do now."""
         middle = "" if where == "kaggle" else where + "-"
         key = f"patchtst-etth1-336-96-e{epochs}-s{seed}-{middle}gpu-{attempt}"
         folder = self.work / kaggle.slug(key)
@@ -176,8 +193,9 @@ class Command(unittest.TestCase):
         np.save(folder / "returned" / "predictions.npy", (self.base + shift).astype(np.float32), allow_pickle=False)
         (folder / "checked.json").write_text(json.dumps({
             "seed": seed, "mse": mse, "mae": mse + 0.02, "best_epoch": 3, "epochs_run": epochs,
-            "machine": {"torch": "2.11", "device": "Tesla T4"}, "returned_dir": f"{kaggle.slug(key)}/returned",
-            "deterministic": {"use_deterministic_algorithms": True} if mode else None}), encoding="utf-8")
+            "machine": {"torch": "2.11", "device": device}, "returned_dir": f"{kaggle.slug(key)}/returned",
+            "deterministic": {"use_deterministic_algorithms": True} if mode else None,
+            **({"key": key} if named else {})}), encoding="utf-8")
 
     def call(self, *args):
         with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(self.home)}):
@@ -199,11 +217,54 @@ class Command(unittest.TestCase):
         kept = json.loads((self.work / "patchtst-measure-e100.json").read_text(encoding="utf-8"))
         self.assertEqual(len(kept["across_seeds"][0]["seeds"]), 5)
 
+    def test_a_package_run_by_hand_is_read_under_the_place_it_was_made_for(self):
+        self.kept("apuana", 2021, 1, 0.3770, named=True, device="A100")
+        self.kept("apuana", 2021, 2, 0.3770, named=True, device="A100")
+        self.kept("apuana", 2022, 1, 0.3790, named=True, shift=1.0, device="A100")
+        self.kept("colab", 2021, 1, 0.3772, named=True, shift=0.25)
+        out = self.call()
+        self.assertEqual(out.exit_code, 0, out.output)
+        self.assertIn("apuana-gpu, seed 2021: apuana-gpu-1 and apuana-gpu-2 identical  (A100 / A100", out.output)
+        self.assertIn("apuana-gpu, 2 seeds (2021, 2022)", out.output)
+        self.assertIn("devices: A100", out.output)
+        self.assertIn("seed 2021: apuana-gpu-1 against colab-gpu-1: MSE differs by 2.000e-04", out.output)
+        self.assertIn("(A100, torch 2.11 / Tesla T4, torch 2.11)", out.output)
+
+    def test_a_repeat_on_another_device_is_said_not_to_be_the_same_executor(self):
+        self.kept("apuana", 2021, 1, 0.3770, named=True, device="A100")
+        self.kept("apuana", 2021, 2, 0.3771, named=True, shift=0.5, device="V100")
+        out = self.call()
+        self.assertIn("NOT the same device or release: this repeat does not test the mode", out.output)
+
     def test_with_no_return_in_the_mode_it_says_what_it_found(self):
         self.kept("kaggle", 2021, 1, 0.3770, mode=False)
         out = self.call()
         self.assertNotEqual(out.exit_code, 0)
         self.assertIn("kaggle-gpu-1, seed 2021: not run in the deterministic mode", out.output)
+
+
+class ThePlace(unittest.TestCase):
+    """A package run by hand says where it is meant to run: the place is part of its key."""
+
+    def call(self, *args):
+        with tempfile.TemporaryDirectory(prefix="auditpapers-test-") as home, \
+                mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": home}):
+            out = CliRunner().invoke(main, ["remote", "patchtst-by-hand", "package", *args])
+            return out, sorted(Path(home).rglob("*"))
+
+    def test_a_place_is_a_short_plain_name_and_not_the_name_of_the_automated_executor(self):
+        for place in ("kaggle", "Apuana", "my cluster", "a", "x" * 17, "apuana-2"):
+            with self.subTest(place=place):
+                out, written = self.call("--place", place)
+                self.assertNotEqual(out.exit_code, 0)
+                self.assertIn("--place", out.output)
+                self.assertEqual(written, [])
+
+    def test_the_readme_of_the_zip_says_how_to_run_it_on_a_cluster_and_that_it_is_never_sent_from_here(self):
+        from auditpapers.executors import manual
+        for said in ("#SBATCH --gres=gpu:1", "<partition>", "sbatch", "audit.papers never submits",
+                     "keeps no checkpoint", "AP_INPUT_DIR=input AP_OUT_DIR=out AP_JOB_DIR=job python run.py"):
+            self.assertIn(said, manual._README)
 
 
 if __name__ == "__main__":

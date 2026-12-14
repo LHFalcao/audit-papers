@@ -393,7 +393,11 @@ Not executed, or not yet shown:
   package therefore differs from the three trials above, which stay as history.
   `auditpapers remote patchtst-measure` reads the returns checked here and reports the
   same executor twice on one seed, the spread across seeds on one executor, and two
-  executors on one seed; it sets no tolerance. **The mode has never run**: PyTorch is not
+  executors on one seed; it sets no tolerance. A package run by hand names the place it
+  is for (`patchtst-by-hand package --place apuana`), so that two places are read as two
+  executors; the device of every run is shown, and a repeat that landed on another device
+  is said not to be a repeat. The zip's README carries a Slurm script to adapt: the owner
+  submits, this project never does. **The mode has never run**: PyTorch is not
   installed on this machine, the tests check the job's calls on a stand-in, and whether
   the authors' model trains under the mode is seen only at the first job. No measurement
   has been made, so no tolerance between executors exists.

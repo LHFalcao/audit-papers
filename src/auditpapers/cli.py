@@ -1769,8 +1769,42 @@ def remote_train_patchtst(step: str, user: str, epochs: int | None, seed: int | 
     _patchtst_checked(work, key, returned, found)
 
 
+_PLACE = re.compile(r"^[a-z][a-z0-9]{1,15}$")
+
+
+def _patchtst_runs(work: Path, epochs: int, seeds: tuple[int, ...]) -> list[dict]:
+    """The checked PatchTST returns kept here for these seeds: label, seed, what the check found, folder.
+
+    A return checked since the place became part of the key says its key; the older ones
+    are found by the keys they could have had (Kaggle, or `manual`).
+    """
+    named = re.compile(rf"^patchtst-etth1-336-96-e{epochs}-s(-?\d+)-(?:([a-z][a-z0-9]*)-)?(cpu|gpu)-(\d+)$")
+    rows = []
+    for checked in sorted(work.glob("*/checked.json")):
+        found = json.loads(checked.read_text(encoding="utf-8"))
+        match = named.match(str(found.get("key") or ""))
+        if match and int(match.group(1)) in seeds:
+            rows.append({"label": f"{match.group(2) or 'kaggle'}-{match.group(3)}-{int(match.group(4))}",
+                         "seed": int(match.group(1)), "found": found,
+                         "folder": work / found.get("returned_dir", f"{checked.parent.name}/returned")})
+    for seed in seeds:
+        for where in ("kaggle", "manual"):
+            for cpu in (True, False):
+                for attempt in range(1, 100):
+                    key = _patchtst_key(where, epochs, seed, cpu, attempt)
+                    checked = work / kaggle_executor.slug(key) / "checked.json"
+                    if checked.is_file():
+                        found = json.loads(checked.read_text(encoding="utf-8"))
+                        if "key" not in found:
+                            rows.append({"label": f"{where}-{'cpu' if cpu else 'gpu'}-{attempt}", "seed": seed,
+                                         "found": found, "folder": work / found.get(
+                                             "returned_dir", f"{kaggle_executor.slug(key)}/returned")})
+    return sorted(rows, key=lambda row: (row["label"], row["seed"]))
+
+
 def _patchtst_checked(work: Path, key: str, returned: Path, found: dict) -> None:
     """Keep what the check found beside the job, and say it."""
+    found["key"] = key
     found["returned_dir"] = returned.resolve().relative_to(work.resolve()).as_posix()
     (work / kaggle_executor.slug(key) / "checked.json").write_text(
         json.dumps(found, indent=1, sort_keys=True), encoding="utf-8")
@@ -1806,18 +1840,25 @@ def _patchtst_key(where: str, epochs: int, seed: int, cpu: bool, attempt: int) -
 @click.option("--seed", type=int, default=None, help="default: the authors' seed")
 @click.option("--cpu", is_flag=True, help="the machine it will run on has no GPU")
 @click.option("--attempt", default=1, show_default=True, type=click.IntRange(1, 99))
+@click.option("--place", default="manual", show_default=True,
+              help="where you will run it, a short name of yours: apuana, colab")
 def remote_patchtst_by_hand(step: str, returned: str | None, epochs: int | None, seed: int | None,
-                            cpu: bool, attempt: int) -> None:
-    """The same PatchTST job as `train-patchtst`, in a zip you run yourself (Colab, another machine).
+                            cpu: bool, attempt: int, place: str) -> None:
+    """The same PatchTST job as `train-patchtst`, in a zip you run yourself (a cluster, Colab, another machine).
 
     package writes the zip and says where it is; its README says how to run it. accept
     takes the folder `out` the job left (or a zip of it), refuses a return that is not of
     this package or whose files changed, and checks the predictions as `collect` does.
-    Give accept the same --epochs, --seed, --cpu and --attempt as package.
+    Give accept the same --epochs, --seed, --cpu, --attempt and --place as package. The
+    place is part of the package's key: `patchtst-measure` reads two places as two
+    executors, and two attempts in one place as the same executor twice.
     """
+    if not _PLACE.match(place) or place == "kaggle":
+        raise click.ClickException("--place is a short name of yours, lower-case letters and digits (2 to 16, "
+                                   "starting with a letter), and not 'kaggle', which is the automated executor")
     work = _home() / "remote"
     code_manifest, dataset_manifest, epochs, seed = _patchtst_cell(epochs, seed)
-    key = _patchtst_key("manual", epochs, seed, cpu, attempt)
+    key = _patchtst_key(place, epochs, seed, cpu, attempt)
     package = work / "patchtst-package" / key
     try:
         if step == "package":
@@ -1828,8 +1869,8 @@ def remote_patchtst_by_hand(step: str, returned: str | None, epochs: int | None,
                                              gpu=not cpu)
             built = manual_executor.build_package(spec, key, work)
             click.echo(f"package {built['archive']}")
-            click.echo(f"{epochs} epoch(s), seed {seed}, {'CPU' if cpu else 'GPU'}: how to run it is in "
-                       "README.txt inside the zip")
+            click.echo(f"{epochs} epoch(s), seed {seed}, {'CPU' if cpu else 'GPU'}, to run at '{place}', attempt "
+                       f"{attempt}: how to run it is in README.txt inside the zip")
             click.echo("it holds the dataset file as published: it is for you to run, not to pass on")
             return
         staged = manual_executor.find(key, work)
@@ -1905,26 +1946,16 @@ def remote_patchtst_measure(epochs: int | None, seeds: tuple[int, ...]) -> None:
     """The three measurements of ADR-041, read from the PatchTST returns checked here.
 
     The same executor twice on one seed (use --attempt 2 when sending the repeat), the
-    spread across seeds on one executor, and two executors on one seed. Only returns run
+    spread across seeds on one executor, and two executors on one seed. A package run by
+    hand is read under its --place; the device of every run is shown. Only returns run
     in PyTorch's deterministic mode are read. It measures and sets no tolerance: the rule
     is yours, after the measurements. Nothing is written to the database.
     """
     work = _home() / "remote"
     _, _, epochs, _ = _patchtst_cell(epochs, None)
-    rows = []
-    for seed in seeds:
-        for where in ("kaggle", "manual"):
-            for cpu in (True, False):
-                for attempt in range(1, 100):
-                    key = _patchtst_key(where, epochs, seed, cpu, attempt)
-                    checked = work / kaggle_executor.slug(key) / "checked.json"
-                    if checked.is_file():
-                        found = json.loads(checked.read_text(encoding="utf-8"))
-                        rows.append({
-                            "label": f"{where}-{'cpu' if cpu else 'gpu'}-{attempt}", "seed": seed,
-                            "mse": found["mse"], "mae": found["mae"], "machine": found.get("machine") or {},
-                            "deterministic": found.get("deterministic"),
-                            "folder": work / found.get("returned_dir", f"{kaggle_executor.slug(key)}/returned")})
+    rows = [{"label": row["label"], "seed": row["seed"], "mse": row["found"]["mse"], "mae": row["found"]["mae"],
+             "machine": row["found"].get("machine") or {}, "deterministic": row["found"].get("deterministic"),
+             "folder": row["folder"]} for row in _patchtst_runs(work, epochs, tuple(seeds))]
     try:
         measured = training.measurements(rows)
     except kaggle_executor.ExecutorError as error:
@@ -1936,19 +1967,26 @@ def remote_patchtst_measure(epochs: int | None, seeds: tuple[int, ...]) -> None:
         said = "identical" if row["identical"] else (
             f"differ: largest difference between predictions {row['max_abs_difference']:.3e}, "
             f"MSE differs by {row['mse_difference']:.3e}, MAE by {row['mae_difference']:.3e}")
-        click.echo(f"  {row['executor']}, seed {row['seed']}: {row['first']} and {row['second']} {said}")
+        one, two = row["machines"]
+        click.echo(f"  {row['executor']}, seed {row['seed']}: {row['first']} and {row['second']} {said}  "
+                   f"({one.get('device') or 'cpu'} / {two.get('device') or 'cpu'}, "
+                   f"torch {one.get('torch')} / {two.get('torch')})")
+        if not row["same_device"]:
+            click.echo("    NOT the same device or release: this repeat does not test the mode")
     click.echo("2. across seeds on one executor")
     for row in measured["across_seeds"]:
         click.echo(f"  {row['executor']}, {row['n']} seeds ({', '.join(map(str, row['seeds']))}): "
                    + ";  ".join(f"{name.upper()} mean {row[name]['mean']:.6f}  std {row[name]['std']:.3e}  "
                                 f"min {row[name]['min']:.6f}  max {row[name]['max']:.6f}  "
-                                f"range {row[name]['range']:.3e}" for name in ("mse", "mae")))
+                                f"range {row[name]['range']:.3e}" for name in ("mse", "mae"))
+                   + f";  devices: {', '.join(row['devices'])}")
     click.echo("3. two executors on the same seed")
     for row in measured["between_executors"]:
         click.echo(f"  seed {row['seed']}: {row['first']} against {row['second']}: MSE differs by "
                    f"{row['mse_difference']:.3e}, MAE by {row['mae_difference']:.3e}, largest difference between "
                    f"predictions {row['max_abs_difference']:.3e}  "
-                   f"(torch {row['machines'][0].get('torch')} / {row['machines'][1].get('torch')})")
+                   + "(" + " / ".join(f"{machine.get('device') or 'cpu'}, torch {machine.get('torch')}"
+                                      for machine in row["machines"]) + ")")
     click.echo("no tolerance is set here: these are the measurements the rule waits for (ADR-041)")
     if not any(measured[name] for name in ("same_executor_twice", "across_seeds", "between_executors")):
         raise click.ClickException("nothing to measure yet: no two returns run in the deterministic mode")
@@ -1970,17 +2008,9 @@ def remote_patchtst_compare(epochs: int | None, seed: int | None) -> None:
     """
     work = _home() / "remote"
     _, _, epochs, seed = _patchtst_cell(epochs, seed)
-    found, folders = {}, {}
-    for where in ("kaggle", "manual"):
-        for cpu in (True, False):
-            for attempt in range(1, 100):
-                key = _patchtst_key(where, epochs, seed, cpu, attempt)
-                checked = work / kaggle_executor.slug(key) / "checked.json"
-                if checked.is_file():
-                    label = f"{where}-{'cpu' if cpu else 'gpu'}-{attempt}"
-                    found[label] = json.loads(checked.read_text(encoding="utf-8"))
-                    folders[label] = work / found[label].get(
-                        "returned_dir", f"{kaggle_executor.slug(key)}/returned")
+    runs = _patchtst_runs(work, epochs, (seed,))
+    found = {row["label"]: row["found"] for row in runs}
+    folders = {row["label"]: row["folder"] for row in runs}
     for label, row in sorted(found.items()):
         click.echo(f"{label}: MSE {row['mse']:.6f}  MAE {row['mae']:.6f}  best epoch {row['best_epoch']} "
                    f"of {row['epochs_run']}  torch {row['machine'].get('torch')}  "

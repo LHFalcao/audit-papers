@@ -216,8 +216,15 @@ def _distance(first: dict, second: dict) -> dict:
         raise ExecutorError(f"{first['label']} and {second['label']} have predictions of different shapes")
     gap = np.abs(one - two)
     return {"first": first["label"], "second": second["label"], "identical": bool(not gap.any()),
+            "machines": [first.get("machine") or {}, second.get("machine") or {}],
             "max_abs_difference": float(gap.max()), "mean_abs_difference": float(gap.mean()),
             "mse_difference": abs(first["mse"] - second["mse"]), "mae_difference": abs(first["mae"] - second["mae"])}
+
+
+def _device(row: dict) -> tuple[str, str]:
+    """The device a run trained on and its release of PyTorch: what "the same executor" has to share."""
+    machine = row.get("machine") or {}
+    return str(machine.get("device") or "cpu"), str(machine.get("torch"))
 
 
 def _spread(values: list[float]) -> dict:
@@ -233,7 +240,8 @@ def measurements(checked: list[dict]) -> dict:
     job's log said of its mode) and ``machine``. A return that was not run in the
     deterministic mode is left out and named.
 
-      same_executor_twice   attempts of one seed on one executor, each against the first
+      same_executor_twice   attempts of one seed on one executor, each against the first, with
+                            whether both ran on the same device and release of PyTorch
       across_seeds          the first attempt of every seed on one executor (two seeds or more)
       between_executors     the first attempts of one seed on two executors
     """
@@ -250,13 +258,15 @@ def measurements(checked: list[dict]) -> dict:
     attempts: dict[tuple[str, int], list[dict]] = {}
     for row in rows:
         attempts.setdefault((row["executor"], row["seed"]), []).append(row)
-    twice = [{"executor": executor, "seed": seed, **_distance(found[0], other)}
+    twice = [{"executor": executor, "seed": seed, **_distance(found[0], other),
+              "same_device": _device(found[0]) == _device(other)}
              for (executor, seed), found in attempts.items() for other in found[1:]]
     seeds = []
     for executor in sorted({executor for executor, _ in attempts}):
         first = [found[0] for (name, _), found in attempts.items() if name == executor]
         if len(first) > 1:
             seeds.append({"executor": executor, "seeds": [row["seed"] for row in first], "n": len(first),
+                          "devices": sorted({_device(row)[0] for row in first}),
                           "mse": _spread([row["mse"] for row in first]),
                           "mae": _spread([row["mae"] for row in first]),
                           "note": "the first attempt of each seed; std is the sample standard deviation"})
@@ -264,8 +274,7 @@ def measurements(checked: list[dict]) -> dict:
     for seed in sorted({seed for _, seed in attempts}):
         first = [found[0] for (_, value), found in attempts.items() if value == seed]
         for index, one in enumerate(first):
-            between += [{"seed": seed, **_distance(one, two), "machines": [one["machine"], two["machine"]]}
-                        for two in first[index + 1:]]
+            between += [{"seed": seed, **_distance(one, two)} for two in first[index + 1:]]
     return {"same_executor_twice": twice, "across_seeds": seeds, "between_executors": between,
             "left_out": left_out,
             "note": "measurements only: no tolerance is set here; the rule is fixed by the owner after them (ADR-041)"}

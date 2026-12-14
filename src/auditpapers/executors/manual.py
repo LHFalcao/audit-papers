@@ -44,6 +44,27 @@ On Colab, in one cell (choose a GPU runtime first if the job asks for a GPU):
   !cd ap && zip -q -r ../returned.zip out
   files.download("returned.zip")
 
+On a Slurm cluster, unpack the zip there and submit a script of your own with `sbatch`:
+audit.papers never submits a job. A script to adapt (every <...> is yours to fill in, by
+the cluster's current rules):
+
+  #!/bin/bash
+  #SBATCH --job-name=ap-job
+  #SBATCH --partition=<partition>
+  #SBATCH --gres=gpu:1
+  #SBATCH --cpus-per-task=4
+  #SBATCH --mem=24G
+  #SBATCH --time=<hh:mm:ss>
+  #SBATCH --output=slurm-%j.out
+  set -euo pipefail
+  <the lines that load a Python with numpy, pandas and torch>
+  cd <the folder this zip was unpacked in>
+  AP_INPUT_DIR=input AP_OUT_DIR=out AP_JOB_DIR=job python run.py
+
+Leave `--gres=gpu:1` out for a job that asks for no GPU. The job keeps no checkpoint: if
+the cluster stops it, it starts again from the beginning. For two runs that are meant to
+be compared, ask for the same kind of GPU: the job records the device it ran on.
+
 Do not edit anything: the script refuses inputs that changed, and a return whose files
 changed on the way is refused where it is accepted.
 """
