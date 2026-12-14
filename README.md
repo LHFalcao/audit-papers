@@ -339,10 +339,15 @@ Not executed, or not yet shown:
   All three commands write only to a scratch home (`AUDITPAPERS_HOME`). **Seen in tests
   on a generated series, and once in a rehearsal** with placeholder hypotheses on a public
   dataset, in a scratch home, its packages trained by hand by the owner: the rehearsal's
-  numbers are not results and are kept with the owner, not here. Not there yet: a study
-  protocol has no place for published target values, so a reproduction claim of a study
-  cannot be better than weak; a study package is not submitted through the Kaggle API;
-  no study has been concluded in the main database.
+  numbers are not results and are kept with the owner, not here. A study protocol may
+  register published values (`targets`: one model and metric in one cell, the value, its
+  tolerance, and the person who confirmed it; `study check` refuses a target outside the
+  grid or written twice): the reproduction claim then says the published value and whether
+  the number is within the tolerance, and the judge refutes it outside, or when a reference
+  of the same cell misses a target of its own. A target belongs to the protocol the runs
+  were made under: one added afterwards makes another protocol. Targets have been seen
+  only in tests, on generated data and made-up values. Not there yet: a study package is
+  not submitted through the Kaggle API; no study has been concluded in the main database.
 - **Results table.** `results_table.py` turns metric rows into a table of cells by models
   (aggregate over the seeds, spread, Markdown and LaTeX) in which every number keeps the
   ids of the rows behind it. It refuses two rows for one run, mixed scales and runs that

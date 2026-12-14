@@ -172,6 +172,14 @@ def budget(body: dict) -> dict:
             "max_runs": body["stopping_rule"]["max_runs"]}
 
 
+def target_for(body: dict, cell_id: str, model: str, metric: str) -> dict | None:
+    """The published value registered for one model and metric in one cell, if the study has one."""
+    for target in body.get("targets") or []:
+        if (Cell(**target["cell"]).id, target["model"], target["metric"]) == (cell_id, model, metric):
+            return target
+    return None
+
+
 def hypothesis_cells(body: dict, hypothesis: dict) -> list[Cell]:
     """The cells of the grid a hypothesis speaks of."""
     chosen = hypothesis.get("cells") or {}
@@ -200,6 +208,19 @@ def problems(body: dict) -> list[str]:
             found.append(f"task.exclude[{index}]: names no dataset, look-back or horizon")
     if not any(model["role"] == "studied" for model in body["models"]):
         found.append("models: none has the role 'studied'")
+    seen = set()
+    for index, target in enumerate(body.get("targets") or []):
+        cell = Cell(**target["cell"])
+        if cell not in grid:
+            found.append(f"targets[{index}]: the cell {cell.id} is not in the grid")
+        if target["model"] not in models:
+            found.append(f"targets[{index}]: the model '{target['model']}' is not in the study")
+        if target["metric"] not in body["metrics"]:
+            found.append(f"targets[{index}]: the metric '{target['metric']}' is not one of the study's")
+        key = (cell, target["model"], target["metric"])
+        if key in seen:
+            found.append(f"targets[{index}]: a second target for {target['model']}, {target['metric']} on {cell.id}")
+        seen.add(key)
     if not any(model["role"] in ("baseline", "reference") for model in body["models"]):
         found.append("models: the studied model is compared with nothing")
 

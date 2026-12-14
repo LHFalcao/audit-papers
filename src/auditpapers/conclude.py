@@ -8,8 +8,9 @@ In this order, and nothing of it twice:
    current metrics of the completed final runs, with every planned cell and model;
 3. for the studied model, in every cell where it completed a run, the two claims of
    ADR-038 are written on the first metric the protocol lists: the reproduction (the number
-   obtained) and the mechanism (what the ablation says of it), each with the metric rows
-   behind it;
+   obtained, set against the published value the study registers for that cell, if it
+   registers one) and the mechanism (what the ablation says of it), each with the metric
+   rows behind it;
 4. the judge of gate 4 is told the roles of the study and assesses each claim within its
    own cell.
 
@@ -20,7 +21,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import conclusions, design, grid, hypotheses, results_table, store
+from . import conclusions, design, grid, hypotheses, metrics, results_table, store
 from . import protocol as protocol_mod
 from .db import Database
 from .ids import new_id
@@ -87,8 +88,15 @@ def _texts(body: dict, table: results_table.Table, cell: design.Cell, model: dic
     word, metric = _WORD[table.aggregate], table.metric.upper()
     entry = table.entry(cell.id, model["name"])
     where = f"on {cell.dataset}, horizon {cell.horizon}, lookback {cell.lookback}"
-    reproduction = (f"{model['name']}: {metric} = {entry.value:.4f} ({_said(entry, word)}) {where}. "
-                    "No published value is registered for this cell: the number is not compared with one.")
+    reproduction = f"{model['name']}: {metric} = {entry.value:.4f} ({_said(entry, word)}) {where}. "
+    target = design.target_for(body, cell.id, model["name"], table.metric)
+    if target is None:
+        reproduction += "No published value is registered for this cell: the number is not compared with one."
+    else:
+        within = metrics.within_tolerance(entry.value, target["published"], target["tolerance"])
+        reproduction += (f"Published: {target['published']}. Tolerance: "
+                         f"{metrics.describe_tolerance(target['published'], target['tolerance'])}. "
+                         f"Result {'within' if within else 'outside'} the tolerance.")
     ablations = [other for other in body["models"]
                  if other["role"] == "ablation" and other.get("ablation_of") == model["name"]]
     against, parts = [], []

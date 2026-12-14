@@ -25,10 +25,11 @@ class World:
     recorded test of a hypothesis; by default the studied model beats its ablation in every cell it ran in.
     """
 
-    def __init__(self, runs, tests=None):
+    def __init__(self, runs, tests=None, targets=None):
         self.db, self.prov = memory_db(), tool()
         self.project = store.ensure_project(self.db, "alpha", HUMAN)
-        protocol = self._add("protocol", name="p", version="1", sha256="9" * 64, signed=1, body_json={})
+        protocol = self._add("protocol", name="p", version="1", sha256="9" * 64, signed=1,
+                             body_json={"targets": targets} if targets else {})
         self.experiment = self._add("experiment", name="grid", protocol_id=protocol)
         self.dataset = self._add("dataset", name="Series", kind="real", sha256="d" * 64, license="x", origin="x",
                                  split_json={})

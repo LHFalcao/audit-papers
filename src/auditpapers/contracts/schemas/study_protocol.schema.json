@@ -455,6 +455,81 @@
     },
     "notes": {
       "type": "string"
+    },
+    "targets": {
+      "type": "array",
+      "description": "Published values a reproduction is judged against. Optional: without a target for its cell, a reproduction claim is not compared with anything.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cell",
+          "model",
+          "metric",
+          "published",
+          "tolerance",
+          "source"
+        ],
+        "properties": {
+          "cell": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "dataset",
+              "lookback",
+              "horizon"
+            ],
+            "properties": {
+              "dataset": {
+                "type": "string"
+              },
+              "lookback": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "horizon": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "model": {
+            "type": "string"
+          },
+          "metric": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "published": {
+            "type": "number"
+          },
+          "tolerance": {
+            "type": "object",
+            "required": [
+              "kind",
+              "value"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "absolute",
+                  "relative"
+                ]
+              },
+              "value": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          },
+          "source": {
+            "type": "string",
+            "pattern": "^human:[a-z0-9_-]+$",
+            "description": "Who confirmed the value on the paper. A target is a person's: no agent or tool is accepted here."
+          }
+        }
+      }
     }
   }
 }

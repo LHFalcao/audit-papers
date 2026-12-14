@@ -14,7 +14,9 @@ A claim with no kind was written before the kinds: it is judged as it was then.
 A study keeps every cell in one experiment and stores its naive reference and a baseline
 trained elsewhere under the same model role. Told the study's roles (``study``), the judge
 sets a claim against the reference and the ablation of the claim's own cell, in the final
-runs only; a baseline of the study that is not its reference says nothing here. The
+runs only; a baseline of the study that is not its reference says nothing here. A
+reproduction is set against the target the study registers for that model and metric in
+that cell, and falls when a reference of the cell misses a target of its own. The
 confirmatory tests it hears are those of the hypotheses about the claimed model in that
 cell, on the claim's metric, and one counts for the claim when it rejected equal error in
 the model's favour.
@@ -52,6 +54,33 @@ def _registered_targets(db: Database, project_id: str, experiment_id: str) -> di
                  "WHERE e.id = ? AND e.project_id = ? AND p.project_id = ?", (experiment_id, project_id, project_id))
     body = json.loads(row["body_json"]) if row else {}
     return {t["cell_id"]: t for t in body.get("targets", []) if isinstance(t, dict) and t.get("cell_id")}
+
+
+def _study_targets(body: dict, cell: str | None, model: str, metric: str) -> tuple[dict | None, list[dict]]:
+    """Of a study's targets: the one of this model and metric in this cell, and all of the cell."""
+    mine, here = None, []
+    for target in body.get("targets") or []:
+        try:
+            where = f"{target['cell']['dataset']}-{target['cell']['lookback']}-{target['cell']['horizon']}"
+        except (KeyError, TypeError):
+            continue
+        if where != cell:
+            continue
+        here.append(target)
+        if (target.get("model"), target.get("metric")) == (model, metric):
+            mine = target
+    return mine, here
+
+
+def _missed(target: dict, values: list[float]) -> str | None:
+    """What is said of a baseline whose current value is outside its own registered tolerance."""
+    mean = float(np.mean(values))
+    if metrics.within_tolerance(mean, target["published"], target["tolerance"]):
+        return None
+    return (f"{target['model']} missed its registered tolerance on {target['metric']} "
+            f"({mean:.4f} against {target['published']}, "
+            f"{metrics.describe_tolerance(target['published'], target['tolerance'])}): "
+            "this target cannot be interpreted")
 
 
 def _baselines_missed(db: Database, project_id: str, experiment_id: str, targets: dict[str, dict]) -> list[str]:
@@ -131,6 +160,10 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
     tested = [(json.loads(a["design_json"] or "{}"), json.loads(a["result_json"])) for a in analyses
               if a["kind"] == "confirmatory" and a["test"] == STUDY_TEST]
     targets = _registered_targets(db, project_id, experiment_id)
+    protocol_row = db.one("SELECT p.body_json FROM experiment e JOIN protocol p ON p.id = e.protocol_id "
+                          "WHERE e.id = ? AND e.project_id = ? AND p.project_id = ?",
+                          (experiment_id, project_id, project_id))
+    study_body = json.loads(protocol_row["body_json"]) if protocol_row and study is not None else {}
     baselines_missed = _baselines_missed(db, project_id, experiment_id, targets)
     results = []
     for claim in db.query("SELECT id, text, kind, cell_id FROM claim WHERE project_id = ? AND experiment_id = ? AND stale = 0 "
@@ -160,7 +193,22 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
                 add("refutes", "the data is synthetic: the number says nothing about the paper")
                 refuted = True
             elif claim["kind"] == "reproduction":
-                target = targets.get(claim["cell_id"])
+                missed_here = baselines_missed
+                if study is None:
+                    target = targets.get(claim["cell_id"])
+                else:
+                    target, of_the_cell = _study_targets(study_body, claim["cell_id"], head["model_name"],
+                                                         head["metric_name"])
+                    missed_here = []
+                    for other in of_the_cell:
+                        if (study.get("roles") or {}).get(other.get("model")) != "reference":
+                            continue
+                        theirs = [row["value"] for row in _others(
+                            db, project_id, experiment_id, other["metric"], "baseline", study=study,
+                            cell=claim["cell_id"], claimed=head["model_name"]) if row["name"] == other["model"]]
+                        said = _missed(other, theirs) if theirs else None
+                        if said:
+                            missed_here.append(said)
                 if target is None or target.get("metric") != head["metric_name"]:
                     add("weakens", "no registered target for this claim: the value was not compared with a tolerance")
                 else:
@@ -170,7 +218,7 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
                                        f"{metrics.describe_tolerance(target['published'], target['tolerance'])}")
                         refuted = True
                 if head["model_role"] == "paper":
-                    for text in baselines_missed:
+                    for text in missed_here:
                         add("refutes", text)
                         refuted = True
             if head["model_role"] == "paper":

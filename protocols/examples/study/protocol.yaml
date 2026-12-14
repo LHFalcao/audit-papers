@@ -26,6 +26,17 @@ hypotheses:
       unit_of_analysis: forecast_origin
       direction: first_better
 
+# Published values a reproduction is judged against (optional). Each is confirmed by a person on
+# the paper, for one model and metric in one cell of the grid, with the tolerance set before any
+# run: a target added after the runs changes this protocol and the runs are no longer its own.
+# targets:
+#   - cell: {dataset: ETTh1, lookback: 336, horizon: 336}
+#     model: DLinear
+#     metric: mse
+#     published: 0.0        # PLACEHOLDER: no value was read from any paper
+#     tolerance: {kind: relative, value: 0.04}
+#     source: human:owner
+
 datasets:
   - name: ETTh1
     manifest: ../../dlinear-etth1-h96/dataset_manifest.yaml
