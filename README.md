@@ -337,7 +337,9 @@ Not executed, or not yet shown:
   writes nothing; nothing is sent for approval. `auditpapers study submit` sends the
   conclusions of a concluded study to gate 4 as the judge left them (the claims, the
   assessment of each, the arguments against it), judging nothing again; sending twice
-  gives the same request, and a human decides in the inbox. The generic
+  gives the same request, and a human decides in the inbox, where `inbox show` prints
+  each claim of a gate 4 request with its assessment and the arguments against it, and
+  says whether they are still the claims the request was made for. The generic
   `conclusions challenge` does not know the roles of a study: pointed at the grid of one
   it refuses, writes nothing and names these two commands. `study conclude` refuses the other statistics and units
   the contract accepts (Wilcoxon, paired bootstrap; cell, seed): they are not written.

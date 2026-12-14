@@ -323,7 +323,8 @@ def inbox_list(do_notify: bool) -> None:
 @click.argument("approval_id")
 def inbox_show(approval_id: str) -> None:
     """Show what exactly is being approved. Starts the review timer."""
-    row = approvals.get(_db(), approval_id)
+    db = _db()
+    row = approvals.get(db, approval_id)
     click.echo(f"approval   {row['id']}  state {row['state']}")
     click.echo(f"gate       {row['gate']} ({approvals.GATES[row['gate']]})  action {row['action']}")
     click.echo(f"subject    {row['subject_type']}:{row['subject_id']}")
@@ -332,6 +333,17 @@ def inbox_show(approval_id: str) -> None:
     click.echo(f"protocol   {row['protocol_sha256']}")
     for key, value in sorted(row["bundle"].items()):
         click.echo(f"hash       {key:8s} {value}")
+    if row["gate"] == 4 and row["subject_type"] == "experiment":
+        found = conclusions.shown(db, row)
+        click.echo(f"claims     {len(found['claims'])}, as they are recorded now")
+        for claim in found["claims"]:
+            where = "".join(f"  {part}" for part in (claim["kind"], claim["cell"]) if part)
+            click.echo(f"  [{claim['assessment']}] {claim['claim_id']}{where}")
+            click.echo(f"      {claim['text']}")
+            click.echo(f"      against: {claim['counterarguments'] or 'nothing recorded'}")
+        click.echo("           these are the same claims and texts the request was made for" if found["same"] else
+                   "           these are NOT the claims and texts the request was made for: a claim was added or "
+                   "went stale after it")
     _timer_path().parent.mkdir(parents=True, exist_ok=True)
     _timer_path().write_text(json.dumps({"approval_id": approval_id, "started": time.time()}), encoding="utf-8")
 

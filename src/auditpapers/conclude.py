@@ -118,12 +118,6 @@ def _texts(body: dict, table: results_table.Table, cell: design.Cell, model: dic
             "evidence": list(entry.metric_ids)}
 
 
-def _arguments(db: Database, project_id: str, claim_id: str) -> str:
-    row = db.one("SELECT text FROM observation WHERE project_id = ? AND text LIKE ? ORDER BY created_at DESC, id DESC "
-                 "LIMIT 1", (project_id, f"counter-arguments for {claim_id} (%"))
-    return row["text"].split("): ", 1)[1] if row and "): " in row["text"] else ""
-
-
 def _recorded(db: Database, project_id: str, experiment_id: str) -> dict:
     """The claims of a study that stand, by cell, kind and model: the first written of each."""
     recorded = {}
@@ -139,7 +133,7 @@ def _told(db: Database, project_id: str, claim: dict) -> dict:
     """A claim as it is told: its text, the judge's assessment and the arguments against it."""
     row = db.one("SELECT text, assessment FROM claim WHERE id = ?", (claim["claim_id"],))
     return {**claim, "text": row["text"], "assessment": row["assessment"],
-            "counterarguments": _arguments(db, project_id, claim["claim_id"])}
+            "counterarguments": conclusions.arguments_of(db, project_id, claim["claim_id"])}
 
 
 def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str | None = None) -> dict:

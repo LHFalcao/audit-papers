@@ -297,6 +297,31 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
     return results
 
 
+def arguments_of(db: Database, project_id: str, claim_id: str) -> str:
+    """The arguments against a claim, as the judge last recorded them."""
+    row = db.one("SELECT text FROM observation WHERE project_id = ? AND text LIKE ? ORDER BY created_at DESC, id DESC "
+                 "LIMIT 1", (project_id, f"counter-arguments for {claim_id} (%"))
+    return row["text"].split("): ", 1)[1] if row and "): " in row["text"] else ""
+
+
+def shown(db: Database, approval: dict) -> dict:
+    """What a gate 4 request is about, read from the database as it is now.
+
+    The request keeps a hash of its claims and their texts. ``same`` says whether the claims that
+    stand now give that hash, in either order a request is made in.
+    """
+    project_id, experiment_id = approval["project_id"], approval["subject_id"]
+    rows = db.query("SELECT id, text, kind, cell_id, assessment, created_at FROM claim WHERE project_id = ? "
+                    "AND experiment_id = ? AND stale = 0 ORDER BY id", (project_id, experiment_id))
+    orders = (rows, sorted(rows, key=lambda row: (row["created_at"], row["id"])))
+    same = any(sha256_json([[row["id"], row["text"]] for row in order]) == approval["bundle"].get("code")
+               for order in orders)
+    return {"same": same, "claims": [
+        {"claim_id": row["id"], "text": row["text"], "kind": row["kind"], "cell": row["cell_id"],
+         "assessment": row["assessment"], "counterarguments": arguments_of(db, project_id, row["id"])}
+        for row in rows]}
+
+
 def request_gate(
     db: Database, project_id: str, experiment_id: str, challenges: list[dict], protocol_sha256: str, run_ref: str,
     source: str | None = None,
