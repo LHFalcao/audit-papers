@@ -559,6 +559,12 @@ def conclusions_group() -> None:
 def conclusions_challenge(project: str, experiment: str, request_gate: bool) -> None:
     db = _db()
     project_id = _project(db, project)
+    study = conclusions.study_of(db, experiment)
+    if study:
+        raise click.ClickException(
+            f"experiment {experiment} is the grid of the study '{study}': its claims are judged within their "
+            "cells. Conclude it with `auditpapers study conclude` and send it to gate 4 with "
+            "`auditpapers study submit`")
     run_ref = new_id("adv")
     results = conclusions.challenge(db, project_id, experiment, run_ref)
     for item in results:

@@ -146,6 +146,19 @@ def _others(db: Database, project_id: str, experiment_id: str, metric: str, stor
     return kept
 
 
+def study_of(db: Database, experiment_id: str) -> str | None:
+    """The study whose grid this experiment is, or None: the one its runs carry in their configuration."""
+    for row in db.query("SELECT config_json FROM run WHERE experiment_id = ? ORDER BY created_at, id",
+                        (experiment_id,)):
+        try:
+            study = json.loads(row["config_json"] or "{}").get("study")
+        except (ValueError, AttributeError):
+            continue
+        if study:
+            return str(study)
+    return None
+
+
 def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *,
               study: dict | None = None) -> list[dict]:
     """Assess every non-stale claim of the experiment. Updates each claim's assessment.
