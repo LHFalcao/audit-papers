@@ -385,7 +385,7 @@ Not executed, or not yet shown:
   difference. Tested here with the smoke job and, for the refusal of a failed job, with
   the real package on a machine without torch. **One full job has been run by hand**, on
   a Colab GPU, and its predictions compared with those of the same job on a Kaggle CPU:
-  they differ (largest difference 3.2e-02; the MSE by 5.2e-05), explained by reasoning
+  they differ, by an amount kept with the owner and not here, explained by reasoning
   from the code, not by an experiment. Both are trials of the path, not results.
 - **Deterministic mode and the three measurements.** The training job now turns PyTorch's
   deterministic mode on (`torch.use_deterministic_algorithms(True)`, an operation with no
@@ -400,18 +400,16 @@ Not executed, or not yet shown:
   is said not to be a repeat. The zip's README carries a Slurm script to adapt: the owner
   submits, this project never does. PyTorch is not installed on this machine: the tests
   check the job's calls on a stand-in, and the mode itself was seen in the owner's jobs.
-  **Measured on 2026-12-14**, on the official PatchTST (ETTh1, look-back 336, horizon 96,
-  100 epochs, torch 2.14.1 on both executors): the same executor twice (a university
-  cluster, A100, seed 2021) gave identical predictions; five seeds there gave an MSE with
-  sample standard deviation 5.583e-04 (range 1.364e-03) and an MAE with 4.889e-04
-  (1.230e-03); the cluster against a Colab T4 on seed 2021 differ in MSE by 7.081e-06
-  and in MAE by 2.070e-05, with single predictions up to 3.511e-02 apart. **The rule**
-  (the owner's, after the measurements): two executors agree for a model when, on one
-  seed, every metric differs by less than its sample standard deviation across five
-  seeds or more on one of them, and that one repeats itself; then the runs of a study
-  for that model may come from either, each still recording its executor. By this rule
-  the cluster and Colab agree for this model. It was measured on one pair, one seed and
-  one cell; Kaggle was not run in the mode; the rule is not the tolerance by which a
+  **The three measurements were made on 2026-12-14**, on the official PatchTST (one
+  cell, 100 epochs, the same release of PyTorch on both executors): the same executor
+  twice on one seed, five seeds on that executor, and a second executor on one seed. The
+  repeat gave identical predictions. The numbers are kept with the owner, not here.
+  **The rule** (the owner's, after the measurements): two executors agree for a model
+  when, on one seed, every metric differs by less than its sample standard deviation
+  across five seeds or more on one of them, and that one repeats itself; then the runs
+  of a study for that model may come from either, each still recording its executor.
+  The command applies the rule to the checked returns. It was measured on one pair of
+  executors, one seed and one cell; the rule is not the tolerance by which a
   reproduction is judged. These jobs are trials of the path: nothing is in the database.
 - **A returned job as a run.** `auditpapers remote record` checks a return as `collect`
   and `accept` do and writes it where a run of the pilot is written: a run row (the code
