@@ -361,6 +361,12 @@ Not executed, or not yet shown:
   were not planned; it prints a cell with no run as missing and keeps a cell with seeds
   missing out of "best". It is a pure function, tested on made-up rows; `study conclude`
   reads the rows of a study from the database and writes its tables as Markdown.
+- **Self-containment check on a claim.** `claim_lint.py` reads the text of a claim and
+  reports a reference to something outside it ("as shown above", "see Table 2"), an
+  opening pronoun with nothing before it, a cell's model, dataset or horizon left unnamed,
+  and a measurement with no metric named. It is a filter for mistakes, not a proof: the
+  patterns are English and a metric is asked for somewhere in the text, not beside each
+  number. **Nothing calls it yet**: it was tested on made-up texts only.
 - **Manuscript check.** `manuscript_lint.py` reads a LaTeX source and reports a number
   written by hand instead of through the result macro, a result id or a citation key
   that does not exist, a quotation with no citation in its sentence, a missing statement
@@ -717,6 +723,7 @@ src/auditpapers/
   callguard.py       the outer locks on agent calls: the same failing call, a run, a day
   failures.py        what to do when an agent call fails, and how often each role does
   manuscript_lint.py checks on a manuscript's LaTeX text: numbers, citations, quotations
+  claim_lint.py      the self-containment check on the text of a claim
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there
