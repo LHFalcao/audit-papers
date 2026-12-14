@@ -334,9 +334,14 @@ Not executed, or not yet shown:
   study's reference (not a baseline trained elsewhere), the ablation of that model, and
   the tests of that cell. A test is confirmatory under a signed study with every planned
   run of its two models completed, exploratory with the reason otherwise; a second call
-  writes nothing; nothing is sent for approval. It refuses the other statistics and units
+  writes nothing; nothing is sent for approval. `auditpapers study submit` sends the
+  conclusions of a concluded study to gate 4 as the judge left them (the claims, the
+  assessment of each, the arguments against it), judging nothing again; sending twice
+  gives the same request, and a human decides in the inbox. The generic
+  `conclusions challenge` does not know the roles of a study and is not the way to send
+  one. It refuses the other statistics and units
   the contract accepts (Wilcoxon, paired bootstrap; cell, seed): they are not written.
-  All three commands write only to a scratch home (`AUDITPAPERS_HOME`). **Seen in tests
+  All four commands write only to a scratch home (`AUDITPAPERS_HOME`). **Seen in tests
   on a generated series, and once in a rehearsal** with placeholder hypotheses on a public
   dataset, in a scratch home, its packages trained by hand by the owner: the rehearsal's
   numbers are not results and are kept with the owner, not here. A study protocol may

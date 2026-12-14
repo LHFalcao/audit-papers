@@ -14,7 +14,8 @@ In this order, and nothing of it twice:
 4. the judge of gate 4 is told the roles of the study and assesses each claim within its
    own cell.
 
-It stops there. Nothing is sent for approval: that is a separate step, taken by a human.
+It stops there. Sending the conclusions to gate 4 is a separate act (`submit`): it sends
+the claims as the judge left them, judges nothing again, and decides nothing. A human does.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from .provenance import Provenance
 
 ACTOR = "tool:conclude"
 KINDS = ("reproduction", "mechanism")
+UNJUDGED = "proposed"     # what a claim's assessment is until the judge has read it
 _WORD = {"mean_over_seeds": "mean", "median_over_seeds": "median"}
 
 
@@ -122,6 +124,24 @@ def _arguments(db: Database, project_id: str, claim_id: str) -> str:
     return row["text"].split("): ", 1)[1] if row and "): " in row["text"] else ""
 
 
+def _recorded(db: Database, project_id: str, experiment_id: str) -> dict:
+    """The claims of a study that stand, by cell, kind and model: the first written of each."""
+    recorded = {}
+    for row in db.query(
+            "SELECT DISTINCT c.id, c.kind, c.cell_id, l.model_name, c.created_at FROM claim c JOIN v_claim_lineage l "
+            "ON l.claim_id = c.id WHERE c.project_id = ? AND c.experiment_id = ? AND c.stale = 0 "
+            "AND c.kind IS NOT NULL AND c.cell_id IS NOT NULL ORDER BY c.created_at, c.id", (project_id, experiment_id)):
+        recorded.setdefault((row["cell_id"], row["kind"], row["model_name"]), row["id"])
+    return recorded
+
+
+def _told(db: Database, project_id: str, claim: dict) -> dict:
+    """A claim as it is told: its text, the judge's assessment and the arguments against it."""
+    row = db.one("SELECT text, assessment FROM claim WHERE id = ?", (claim["claim_id"],))
+    return {**claim, "text": row["text"], "assessment": row["assessment"],
+            "counterarguments": _arguments(db, project_id, claim["claim_id"])}
+
+
 def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str | None = None) -> dict:
     """Conclude the study in ``directory``. A second call writes nothing and says the same."""
     home = Path(home)
@@ -141,12 +161,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     built, tables = _tables(home, found, _rows(db, project_id, experiment_id, final))
     table = built[body["metrics"][0]]
 
-    recorded = {}
-    for row in db.query(
-            "SELECT DISTINCT c.id, c.kind, c.cell_id, l.model_name FROM claim c JOIN v_claim_lineage l "
-            "ON l.claim_id = c.id WHERE c.project_id = ? AND c.experiment_id = ? AND c.stale = 0 "
-            "AND c.kind IS NOT NULL AND c.cell_id IS NOT NULL ORDER BY c.created_at, c.id", (project_id, experiment_id)):
-        recorded.setdefault((row["cell_id"], row["kind"], row["model_name"]), row["id"])
+    recorded = _recorded(db, project_id, experiment_id)
 
     prov = Provenance(ACTOR, f"protocol:{found.sha256}", run_ref=run_ref)
     claims, unclaimed, written = [], [], 0
@@ -178,15 +193,54 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
 
     ids = [claim["claim_id"] for claim in claims]
     unjudged = ids and db.one(
-        f"SELECT COUNT(*) AS n FROM claim WHERE assessment IS NULL AND id IN ({','.join('?' * len(ids))})", tuple(ids))["n"]
+        f"SELECT COUNT(*) AS n FROM claim WHERE assessment = ? AND id IN ({','.join('?' * len(ids))})",
+        (UNJUDGED, *ids))["n"]
     if written or unjudged:
         conclusions.challenge(db, project_id, experiment_id, run_ref, study={
             "roles": {model["name"]: model["role"] for model in body["models"]},
             "ablation_of": {model["name"]: model["ablation_of"] for model in body["models"]
                             if model["role"] == "ablation" and model.get("ablation_of")}})
-    for claim in claims:
-        row = db.one("SELECT text, assessment FROM claim WHERE id = ?", (claim["claim_id"],))
-        claim.update(text=row["text"], assessment=row["assessment"],
-                     counterarguments=_arguments(db, project_id, claim["claim_id"]))
     return {"study": body["id"], "signed": found.signed, "tests": tested["tests"], "tests_written": tested["written"],
-            "tables": tables, "claims": claims, "claims_written": written, "unclaimed": unclaimed}
+            "tables": tables, "claims": [_told(db, project_id, claim) for claim in claims],
+            "claims_written": written, "unclaimed": unclaimed}
+
+
+def submit(db: Database, home: str | Path, directory: str | Path, *, run_ref: str | None = None) -> dict:
+    """Send the conclusions of a concluded study to gate 4. Sending twice gives the same request.
+
+    Refused when the study was not concluded under the protocol as it is now, or when a claim
+    has no assessment. The request is made of what `run` recorded: nothing is judged here.
+    """
+    found = protocol_mod.load(directory, hypotheses.CONTRACT)
+    body = found.body
+    project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
+    experiment = project and db.one(
+        "SELECT e.id FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.project_id = ? "
+        "AND e.name = ? AND p.project_id = ? AND p.sha256 = ?",
+        (project["id"], hypotheses.EXPERIMENT, project["id"], found.sha256))
+    tested = experiment and db.one(
+        "SELECT COUNT(*) AS n FROM analysis WHERE project_id = ? AND experiment_id = ? AND test = ? "
+        "AND protocol_sha256 = ?", (project["id"], experiment["id"], hypotheses.TEST, found.sha256))["n"]
+    if not tested:
+        raise ConcludeError(f"{body['id']} was not concluded under this protocol: run `auditpapers study conclude` "
+                            "first")
+    project_id, experiment_id = project["id"], experiment["id"]
+    recorded = _recorded(db, project_id, experiment_id)
+    claims = [_told(db, project_id, {"claim_id": recorded[(cell.id, kind, model["name"])], "kind": kind,
+                                     "cell": cell.id, "model": model["name"]})
+              for cell in design.cells(body) for model in body["models"] if model["role"] == "studied"
+              for kind in KINDS if (cell.id, kind, model["name"]) in recorded]
+    if not claims:
+        raise ConcludeError(f"{body['id']} has no claim to send: the studied model completed no run")
+    unjudged = [claim["claim_id"] for claim in claims if claim["assessment"] == UNJUDGED]
+    if unjudged:
+        raise ConcludeError("claim(s) not assessed by the judge, so not sent: " + ", ".join(unjudged))
+    before = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ?", (project_id,))["n"]
+    approval_id = conclusions.request_gate(
+        db, project_id, experiment_id,
+        sorted(({"claim_id": c["claim_id"], "text": c["text"], "assessment": c["assessment"],
+                 "counterarguments": c["counterarguments"]} for c in claims), key=lambda c: c["claim_id"]),
+        found.sha256, run_ref or new_id("pip"), source=f"protocol:{found.sha256}")
+    after = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ?", (project_id,))["n"]
+    return {"study": body["id"], "approval_id": approval_id, "new": after > before,
+            "state": db.one("SELECT state FROM approval WHERE id = ?", (approval_id,))["state"], "claims": claims}

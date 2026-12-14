@@ -1617,7 +1617,32 @@ def study_conclude(directory: str) -> None:
             click.echo(f"    against: {claim['counterarguments']}")
     for missing in found["unclaimed"]:
         click.echo(f"no claim for {missing['model']} in {missing['cell']}: it completed no run there")
-    click.echo("nothing was sent for approval: the conclusions wait for a human at gate 4")
+    click.echo("nothing was sent for approval: `auditpapers study submit` sends these conclusions to gate 4")
+
+
+@study_group.command("submit")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+def study_submit(directory: str) -> None:
+    """Send the conclusions of a concluded study to gate 4. Nothing is judged again or approved.
+
+    The request carries the claims, the judge's assessment of each and the arguments against
+    it, as `study conclude` recorded them. Sending twice gives the same request. You decide
+    with `auditpapers inbox approve` or `inbox reject`. Writes only to a scratch home: set
+    AUDITPAPERS_HOME (ADR-049).
+    """
+    if "AUDITPAPERS_HOME" not in os.environ:
+        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the conclusions of a study are not "
+                                   "recorded in the main database yet")
+    try:
+        found = conclude.submit(_db(), _home(), directory)
+    except (conclude.ConcludeError, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{found['study']}  {len(found['claims'])} claim(s) sent to gate 4")
+    for claim in found["claims"]:
+        click.echo(f"  {claim['kind']}  {claim['cell']}  {claim['model']}  {claim['assessment']}  {claim['claim_id']}")
+    click.echo(f"request {found['approval_id']}  {found['state']}  {'sent now' if found['new'] else 'sent before'}")
+    click.echo(f"nothing was approved: look at it with `auditpapers inbox show {found['approval_id']}`, then decide "
+               "with `inbox approve` or `inbox reject`")
 
 
 @study_group.command("record")

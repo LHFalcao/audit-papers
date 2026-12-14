@@ -136,6 +136,18 @@ class Twice(World):
             self.assertEqual((self.home / "studies" / "small-study" / f"results-{metric}.md").read_bytes(), text)
 
 
+class Interrupted(World):
+    def test_claims_left_unjudged_by_a_call_that_stopped_are_judged_by_the_next(self):
+        self.made()
+        with mock.patch.object(conclusions, "challenge", return_value=[]):
+            first = self.concluded()
+        self.assertEqual({claim["assessment"] for claim in first["claims"]}, {"proposed"})
+        second = self.concluded()
+        self.assertEqual(second["claims_written"], 0)
+        self.assertNotIn("proposed", {claim["assessment"] for claim in second["claims"]})
+        self.assertEqual(self.count("claim"), 4)
+
+
 class WhatIsMissing(World):
     def test_a_cell_where_the_studied_model_never_completed_gets_no_claim_and_is_named(self):
         found = self.made(failed=lambda run: (run.model, run.cell.id) == ("DLinear", CELLS[1])).concluded()

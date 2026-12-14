@@ -1,0 +1,144 @@
+"""`study submit`: the conclusions of a concluded study go to gate 4 as the judge left them.
+
+Nothing is judged again on the way: the request carries the claims, their assessments and the
+counter-arguments recorded when the study was concluded, within their cells. A human decides.
+"""
+import os
+from unittest import mock
+
+import _study
+from _util import HUMAN
+from click.testing import CliRunner
+from test_conclude import World as Concluding
+from test_hypotheses import _code, study_body
+
+from auditpapers import approvals, conclude, conclusions, gridrun
+from auditpapers.cli import main
+from auditpapers.db import connect
+from auditpapers.hashing import sha256_json
+
+
+class World(Concluding):
+    def submitted(self):
+        return conclude.submit(self.db, self.home, self.directory)
+
+    def approvals(self):
+        return [dict(row) for row in self.db.query("SELECT * FROM approval ORDER BY created_at, id")]
+
+
+class Sent(World):
+    def test_one_request_at_gate_4_for_the_grid_of_the_study(self):
+        concluded = self.made().concluded()
+        found = self.submitted()
+        rows = self.approvals()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        experiment = self.db.one("SELECT e.id, p.sha256 FROM experiment e JOIN protocol p ON p.id = e.protocol_id "
+                                 "WHERE e.name = 'grid'")
+        self.assertEqual((row["gate"], row["action"], row["subject_type"], row["subject_id"], row["state"]),
+                         (4, "approve_conclusions", "experiment", experiment["id"], "waiting"))
+        self.assertEqual(row["protocol_sha256"], experiment["sha256"])
+        self.assertEqual(row["requested_by"], "tool:advocate")
+        self.assertEqual((found["approval_id"], found["new"], found["state"]), (row["id"], True, "waiting"))
+        self.assertEqual(found["claims"], concluded["claims"])
+
+    def test_the_request_carries_the_assessments_and_arguments_recorded_at_the_conclusion(self):
+        concluded = self.made().concluded()
+        found = self.submitted()
+        bundle = approvals.get(self.db, found["approval_id"])["bundle"]
+        claims = sorted(concluded["claims"], key=lambda claim: claim["claim_id"])
+        self.assertEqual(bundle["code"], sha256_json([[c["claim_id"], c["text"]] for c in claims]))
+        self.assertEqual(bundle["config"], sha256_json(
+            [[c["claim_id"], c["assessment"], c["counterarguments"]] for c in claims]))
+
+    def test_nothing_is_judged_again(self):
+        self.made().concluded()
+        before = (self.claims(), self.count("observation"))
+        with mock.patch.object(conclusions, "challenge") as judge:
+            self.submitted()
+        judge.assert_not_called()
+        self.assertEqual((self.claims(), self.count("observation")), before)
+
+    def test_sending_twice_gives_the_same_request(self):
+        self.made().concluded()
+        first = self.submitted()
+        second = self.submitted()
+        self.assertEqual(len(self.approvals()), 1)
+        self.assertEqual((second["approval_id"], second["new"]), (first["approval_id"], False))
+
+    def test_a_human_decides_and_a_later_call_says_what_was_decided(self):
+        self.made().concluded()
+        found = self.submitted()
+        self.assertEqual(self.count("decision"), 0)
+        approvals.decide(self.db, found["approval_id"], verdict="rejected", prov=HUMAN, review_seconds=1,
+                         rationale="placeholder content")
+        again = self.submitted()
+        self.assertEqual((again["approval_id"], again["new"], again["state"]),
+                         (found["approval_id"], False, "rejected"))
+        self.assertEqual(len(self.approvals()), 1)
+
+
+class Refused(World):
+    def refused(self):
+        with self.assertRaises(conclude.ConcludeError) as caught:
+            self.submitted()
+        self.assertEqual(self.approvals(), [])
+        return str(caught.exception)
+
+    def test_a_study_that_was_not_concluded(self):
+        self.made()
+        self.assertIn("was not concluded", self.refused())
+        self.assertEqual(self.count("claim"), 0)
+
+    def test_a_grid_that_is_not_finished(self):
+        self.body = study_body()
+        _study.write(self.directory, self.body)
+        with mock.patch.object(gridrun, "code_state", lambda repo_root=None: dict(_code())):
+            gridrun.run(self.db, self.home, self.directory, repo_root=self.root, limit=3)
+        self.assertIn("was not concluded", self.refused())
+
+    def test_a_claim_the_judge_has_not_assessed(self):
+        self.made()
+        with mock.patch.object(conclusions, "challenge", return_value=[]):
+            self.concluded()
+        self.assertIn("not assessed", self.refused())
+
+    def test_a_protocol_changed_after_the_conclusion(self):
+        self.made().concluded()
+        self.body["question"] = self.body["question"] + " Changed after the runs."
+        _study.write(self.directory, self.body)
+        self.assertIn("was not concluded", self.refused())
+
+
+class TheCommand(World):
+    def call(self, command, *, home=True):
+        env = {"AUDITPAPERS_HOME": str(self.home)} if home else {}
+        with mock.patch.dict(os.environ, env):
+            if not home:
+                os.environ.pop("AUDITPAPERS_HOME", None)
+            os.environ.pop("AUDITPAPERS_DB_URL", None)
+            return CliRunner().invoke(main, ["study", command, str(self.directory)])
+
+    def test_it_runs_only_in_a_scratch_home(self):
+        _study.write(self.directory, study_body())
+        out = self.call("submit", home=False)
+        self.assertNotEqual(out.exit_code, 0)
+        self.assertIn("set AUDITPAPERS_HOME to a scratch home", out.output)
+
+    def test_it_sends_and_says_how_to_decide(self):
+        self.db = connect(f"sqlite:///{(self.home / 'auditpapers.sqlite').as_posix()}")
+        self.addCleanup(self.db.close)
+        self.made()
+        early = self.call("submit")
+        self.assertNotEqual(early.exit_code, 0)
+        self.assertIn("was not concluded", early.output)
+        self.assertEqual(self.call("conclude").exit_code, 0)
+        out = self.call("submit")
+        self.assertEqual(out.exit_code, 0, out.output)
+        approval = self.approvals()[0]["id"]
+        self.assertIn("4 claim(s) sent to gate 4", out.output)
+        self.assertIn(f"request {approval}  waiting  sent now", out.output)
+        self.assertIn(f"auditpapers inbox show {approval}", out.output)
+        self.assertIn("nothing was approved", out.output)
+        again = self.call("submit")
+        self.assertIn(f"request {approval}  waiting  sent before", again.output)
