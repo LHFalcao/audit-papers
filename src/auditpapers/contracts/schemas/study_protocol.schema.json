@@ -285,8 +285,10 @@
               "kind": {
                 "enum": [
                   "own",
-                  "third_party"
-                ]
+                  "third_party",
+                  "agent"
+                ],
+                "description": "own: code of this project. third_party: someone else's code, pinned by a manifest. agent: a file written by an agent, inside the study's folder, pinned by its sha256 (ADR-058)."
               },
               "manifest": {
                 "type": "string",
@@ -294,6 +296,26 @@
               },
               "implementation": {
                 "type": "string"
+              },
+              "file": {
+                "type": "string",
+                "minLength": 1,
+                "description": "For an agent-written model: the path of its file, relative to the study's folder."
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "For an agent-written model: the hash of that file. The owner signs the study with it."
+              },
+              "written_by": {
+                "type": "string",
+                "pattern": "^agent:[a-z0-9_-]+$",
+                "description": "Recorded as told, not verified by the study."
+              },
+              "approval": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The gate 2 request the file passed. Recorded as told, not verified by the study."
               }
             }
           },

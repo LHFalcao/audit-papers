@@ -296,6 +296,13 @@ Not executed, or not yet shown:
   is fetched at that commit into the local store, never copied into this repository; the
   hashes of the files used are pinned at the first fetch and a file that differs later is
   refused. The first manifest is the official PatchTST, fetched and pinned on 2026-12-07.
+- **A model written by an agent, in a study's design.** A study may name a model whose
+  code is a file inside the study's folder, written by an agent and pinned by its sha256
+  in the protocol the owner signs (`origin.kind: agent`). `study check` and `study sign`
+  refuse a file that is missing or is not the one pinned, a path outside the folder, and
+  tuning or a configuration for such a model. Who wrote the file and the gate 2 request
+  it passed are recorded as told, not verified. **The grid does not run such a model
+  yet**: only the design is checked.
 - **Study design.** A contract for a study with several cells (`study_protocol`): the
   hypotheses and who had them (a person, never an agent), what would refute each, the
   models with the origin of their code and their tuning budget, the ablations, the grid,

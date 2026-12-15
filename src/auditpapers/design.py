@@ -21,8 +21,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import islice, product
+from pathlib import Path, PurePosixPath
 
-from .hashing import sha256_json
+from .hashing import sha256_file, sha256_json
 
 TRAINED = ("studied", "baseline", "ablation")
 
@@ -193,6 +194,61 @@ def _twice(names: list[str]) -> list[str]:
     return sorted({name for name in names if names.count(name) > 1})
 
 
+AGENT = "agent"     # origin.kind of a model whose file an agent wrote (ADR-058)
+
+
+def agent_models(body: dict) -> list[str]:
+    """The models of the study whose code is a file written by an agent."""
+    return [model["name"] for model in body["models"] if model["origin"]["kind"] == AGENT]
+
+
+def _inside(path: str) -> bool:
+    parts = PurePosixPath(path).parts
+    return bool(parts) and not PurePosixPath(path).is_absolute() and ".." not in parts and "\\" not in path \
+        and ":" not in path and path.endswith(".py")
+
+
+def _agent_problems(model: dict) -> list[str]:
+    """What the design of one model has wrong about a file written by an agent (ADR-058)."""
+    name, origin = model["name"], model["origin"]
+    if origin["kind"] != AGENT:
+        return [f"models.{name}: an origin names a file or a hash only when it was written by an agent"] \
+            if any(key in origin for key in ("file", "sha256", "written_by", "approval")) else []
+    said = [f"models.{name}: a model written by an agent names its {key}" for key in ("file", "sha256")
+            if not origin.get(key)]
+    if origin.get("file") and not _inside(origin["file"]):
+        said.append(f"models.{name}: the file of a model written by an agent is a .py file inside the study's "
+                    "folder, named by a relative path")
+    if model["tuning"]["budget_runs"] or model["tuning"].get("space"):
+        said.append(f"models.{name}: a model written by an agent has no tuning: its configuration is what its "
+                    "code holds")
+    if model.get("configuration"):
+        said.append(f"models.{name}: a model written by an agent takes no configuration: the harness gives it "
+                    "the look-back, the horizon, the channels and the seed")
+    if model.get("executor", "local") != "local":
+        said.append(f"models.{name}: a model written by an agent runs on the local executor")
+    if model["role"] == "reference":
+        said.append(f"models.{name}: the reference needs no training and is not written by an agent")
+    return said
+
+
+def file_problems(body: dict, directory: str | Path) -> list[str]:
+    """What is wrong with the files of the agent-written models: one missing, or not the one pinned."""
+    said = []
+    for model in body["models"]:
+        origin = model["origin"]
+        if origin["kind"] != AGENT or not origin.get("file") or not origin.get("sha256") \
+                or not _inside(origin["file"]):
+            continue
+        path = Path(directory) / origin["file"]
+        if not path.is_file():
+            said.append(f"models.{model['name']}: {origin['file']} is not in the study's folder")
+        elif sha256_file(path) != origin["sha256"]:
+            said.append(f"models.{model['name']}: {origin['file']} is not the file the protocol pins "
+                        f"(pinned {origin['sha256'][:12]}..., found {sha256_file(path)[:12]}...)")
+    return said
+
+
 def problems(body: dict) -> list[str]:
     """What the schema cannot say. An empty list means the design can be signed."""
     found = []
@@ -228,6 +284,7 @@ def problems(body: dict) -> list[str]:
         name, tuning = model["name"], model["tuning"]
         if model["origin"]["kind"] == "third_party" and not model["origin"].get("manifest"):
             found.append(f"models.{name}: third-party code needs the manifest that pins its commit")
+        found += _agent_problems(model)
         if model["role"] == "ablation":
             if model.get("ablation_of") not in models:
                 found.append(f"models.{name}: an ablation names the model it is taken from (ablation_of)")

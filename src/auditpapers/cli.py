@@ -1464,7 +1464,7 @@ def study_check(directory: str) -> None:
                f"runs {committed['runs']} of at most {committed['max_runs']}")
     for name, row in committed["models"].items():
         click.echo(f"  {name}: {row['final']} final run(s), {row['tuning']} tuning run(s)")
-    problems = design.problems(found.body)
+    problems = [*design.problems(found.body), *design.file_problems(found.body, directory)]
     for problem in problems:
         click.echo(f"problem: {problem}")
     if problems:
@@ -1478,7 +1478,7 @@ def study_check(directory: str) -> None:
 def study_sign(directory: str, yes: bool) -> None:
     """Freeze the design. After this, any edit un-signs it and later runs are exploratory."""
     found = _study(directory)
-    problems = design.problems(found.body)
+    problems = [*design.problems(found.body), *design.file_problems(found.body, directory)]
     if problems:
         raise click.ClickException("the design cannot be signed: " + "; ".join(problems))
     if not yes:

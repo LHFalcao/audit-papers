@@ -72,6 +72,12 @@ models:
     role: reference
     origin: {kind: own}
     tuning: {budget_runs: 0}
+  # A model written by an agent (ADR-058) is a file inside this folder, pinned by its hash:
+  # - name: Written
+  #   role: baseline
+  #   origin: {kind: agent, file: models/written.py, sha256: <the sha256 of that file>,
+  #            written_by: "agent:programmer", approval: <the gate 2 request it passed>}
+  #   tuning: {budget_runs: 0}
 
 seeds: [2021, 2022, 2023, 2024, 2025]
 metrics: [mse, mae]
