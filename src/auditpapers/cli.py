@@ -37,6 +37,7 @@ from . import (
     remote,
     screening,
     store,
+    studydraft,
     synthesis,
     third_party,
     training,
@@ -53,6 +54,7 @@ from . import (
 from . import (
     queue as queue_mod,
 )
+from .agents import study_planner
 from .data import fetch as fetch_mod
 from .db import connect, database_url
 from .executors import apuana
@@ -1493,6 +1495,86 @@ def study_sign(directory: str, yes: bool) -> None:
                                   "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
                                   "verdict": "approved", "rationale": "study protocol signed"}, signer)
     click.echo(f"signed by {signer.actor}: {signed.sha256}")
+
+
+@study_group.command("draft")
+@click.argument("request", type=click.Path(exists=True, dir_okay=False))
+@click.option("--out", "out", required=True, type=click.Path(), help="the new folder the draft is written in")
+@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True)
+def study_draft(request: str, out: str, provider: str) -> None:
+    """Ask a model for the design of a study around your hypotheses, and write it as a draft.
+
+    REQUEST is a YAML file of yours (contract study_request): the question, the hypotheses, and
+    the datasets and models that may be used. The model proposes the grid, the budgets, the
+    seeds, the metrics, the tests and the stopping rule; code copies your parts as written and
+    checks the result. One short call, with no tools, on the subscription login; one more when
+    the proposal does not pass. A draft that still does not pass is not written. Nothing is
+    signed: `study sign` is yours.
+    """
+    import yaml
+
+    try:
+        asked = yaml.safe_load(Path(request).read_text(encoding="utf-8"))
+    except (yaml.YAMLError, OSError) as error:
+        raise click.ClickException(f"the request cannot be read: {error}") from error
+    wrong = studydraft.request_problems(asked)
+    if wrong:
+        raise click.ClickException("the request does not meet its contract: " + "; ".join(wrong))
+    if studydraft.in_use(out):
+        raise click.ClickException(f"{out} holds something already: a draft is written in a new folder")
+    db = _db()
+    project_id = store.ensure_project(db, asked["id"], _human())
+    ctx = RunContext(db=db, run_id=new_id("study"), project_id=project_id, agent=study_planner.ROLE)
+    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    try:
+        found = study_planner.propose(ctx, [adapter], asked)
+    except (study_planner.StudyPlannerError, ProviderError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{found['provider']} was asked {found['rounds']} time(s)")
+    for problem in found["first_problems"] if found["rounds"] > 1 else []:
+        click.echo(f"first proposal: {problem}")
+    if not found["ready"]:
+        for problem in found["problems"]:
+            click.echo(f"problem: {problem}")
+        raise click.ClickException(f"{len(found['problems'])} problem(s) after {found['rounds']} proposal(s): "
+                                   "no draft was written")
+    try:
+        files = studydraft.write(out, found["draft"], request=asked, reasons=found["reasons"],
+                                 source=Path(request).parent)
+    except studydraft.StudyDraftError as error:
+        raise click.ClickException(str(error)) from error
+    for path in files:
+        click.echo(f"wrote {path}")
+    committed = design.budget(found["draft"])
+    click.echo(f"cells {committed['cells']}  hypotheses {len(found['draft']['hypotheses'])}  "
+               f"runs {committed['runs']} of at most {committed['max_runs']}")
+    click.echo("a draft, not signed: a model proposed the design and its reasons are in PLANNER.md. Read it, "
+               f"change what you want, then `auditpapers study check {out}` and `auditpapers study sign {out}`.")
+
+
+@study_group.command("adopt")
+@click.argument("directory", type=click.Path(file_okay=False))
+@click.argument("source", type=click.Path(exists=True, dir_okay=False))
+@click.option("--name", required=True, help="the name the model has in the study")
+@click.option("--written-by", "written_by", required=True, help="the agent that wrote the file, as agent:<name>")
+@click.option("--approval", default=None, help="the approval under which the file ran before, if any (as told)")
+def study_adopt(directory: str, source: str, name: str, written_by: str, approval: str | None) -> None:
+    """Bring a file written by an agent into a study's folder, and print the entry that pins it.
+
+    The file is copied to DIRECTORY/models/<name>.py and read as text to see that it defines
+    make_model(lookback, horizon, channels, seed); it is not run. The protocol is not edited:
+    put the printed origin in the model's entry yourself, before signing.
+    """
+    import yaml
+
+    try:
+        origin = studydraft.adopt(source, directory, name, written_by=written_by, approval=approval)
+    except studydraft.StudyDraftError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"copied to {Path(directory) / origin['file']}")
+    click.echo("put this in the protocol (or in the request), under models:")
+    click.echo(yaml.safe_dump([{"name": name, "origin": origin}], sort_keys=False).rstrip())
+    click.echo("who wrote it and the approval are recorded as told, not verified")
 
 
 @study_group.command("grid")

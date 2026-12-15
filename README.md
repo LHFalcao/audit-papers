@@ -310,6 +310,8 @@ Not executed, or not yet shown:
   study's own reference scores. A test of a hypothesis that involves such a model is
   recorded as exploratory, with that reason, even under a signed study with every run
   completed; so it never counts for a claim at gate 4.
+  A claim whose own evidence comes from such a model hears it from the judge of gate 4 as
+  an argument that weakens it, with the hash of the file.
 - **The draft of a study from a request and a proposal.** Two contracts split a study in
   two: `study_request` is the owner's (the question, the hypotheses, the datasets and the
   models that may be used) and `study_proposal` is what a planner may propose around them
@@ -318,8 +320,16 @@ Not executed, or not yet shown:
   a hypothesis. `studydraft.py` puts the two together by code: the owner's parts are
   copied as written, a proposal may use only what the request allows, and the result is a
   study protocol marked as a draft, checked by the study contract and the checks of the
-  design. **No model proposes anything yet**: the requests and proposals of the tests are
-  written by hand.
+  design. The study planner (`roles/study-planner.yaml`, `agents/study_planner.py`) is the
+  role that answers in a `study_proposal`: it is shown the request and what the code can
+  run, and is asked once more, with what was wrong, when its proposal does not pass.
+  `study draft <request.yaml> --out <new folder>` writes the draft, the request and the
+  model's reasons (`PLANNER.md`) in a new folder, never over a file, and writes nothing
+  when the draft still does not pass; signing stays `study sign`. `study adopt` copies a
+  file written by an agent under a study's folder, after reading (not running) it to see
+  that it defines the harness's `make_model`, and prints the origin that pins it. An
+  example request is in `protocols/examples/study/request.yaml`. **Tested with stand-in
+  providers only: what a real model proposes was not measured.**
 - **Study design.** A contract for a study with several cells (`study_protocol`): the
   hypotheses and who had them (a person, never an agent), what would refute each, the
   models with the origin of their code and their tuning budget, the ablations, the grid,

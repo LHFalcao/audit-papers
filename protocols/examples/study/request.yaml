@@ -1,0 +1,70 @@
+# EXAMPLE of a request for a study planner (contract study_request, ADR-059).
+# Everything marked PLACEHOLDER is a stand-in, not a hypothesis of any article.
+# These parts are the owner's: the planner proposes the design around them and cannot
+# reword them.   auditpapers study draft protocols/examples/study/request.yaml --out <new folder>
+id: example-study
+version: 0.1.0
+question: 'PLACEHOLDER. On which cells, if any, does the component that names the studied model change
+  its forecasts?
+
+  '
+metric_scale: standardized
+evaluation_mode: assisted
+task_kind: multivariate_forecasting
+datasets:
+- name: ETTh1
+  manifest: ../../dlinear-etth1-h96/dataset_manifest.yaml
+hypotheses:
+- id: H1
+  statement: PLACEHOLDER. The studied model has a lower error than its ablation at long horizons.
+  source: human:owner
+  prediction: Lower mean squared error for the studied model on the cells with horizon 336 and 720.
+  refuted_if: The test does not reject equal accuracy, or rejects it in favour of the ablation.
+  comparison:
+  - DLinear
+  - Linear
+  metric: mse
+  direction: first_better
+  cells:
+    horizons:
+    - 336
+    - 720
+models:
+- name: DLinear
+  origin:
+    kind: own
+    implementation: numpy
+  configuration:
+    moving_average_kernel: 25
+    learning_rate: 0.005
+    batch_size: 32
+    max_epochs: 10
+    early_stopping_patience: 3
+    drop_last_train: true
+  executors:
+  - local
+- name: Linear
+  ablation_of: DLinear
+  removes: the split of the input into trend and remainder
+  origin:
+    kind: own
+    implementation: numpy
+  configuration:
+    learning_rate: 0.005
+    batch_size: 32
+    max_epochs: 10
+    early_stopping_patience: 3
+    drop_last_train: true
+  executors:
+  - local
+- name: PatchTST
+  origin:
+    kind: third_party
+    manifest: ../../../third_party/patchtst/manifest.yaml
+  executors:
+  - kaggle
+- name: Repeat
+  origin:
+    kind: own
+  executors:
+  - local

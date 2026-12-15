@@ -14,6 +14,11 @@ code between them, and calls no model:
 - what is put together is a study protocol marked as a draft, checked by the study contract and
   by the checks of the design. It is never signed here.
 
+`write` puts a draft with no problem in a new folder: the protocol, marked at its top as a draft
+a model proposed, the request as it was and the model's reasons beside them. `adopt` copies a
+file written by an agent under a study's folder and returns the origin that pins it (ADR-058);
+the file is read as text and never run here.
+
 `assemble` returns the draft and what is wrong with it. An empty list: the draft is ready for the
 owner to read, edit and sign. With problems, the draft is returned for the report only; with a
 request or a proposal outside its contract, there is no draft at all.
@@ -21,16 +26,40 @@ request or a proposal outside its contract, there is no draft at all.
 
 from __future__ import annotations
 
+import ast
 import copy
+import re
+import shutil
+from pathlib import Path
+
+import yaml
 
 from . import design, hypotheses
 from .contracts import errors_for
+from .hashing import sha256_file
 
 REQUEST, PROPOSAL, PROTOCOL = "study_request", "study_proposal", "study_protocol"
 # The choices of a proposal that come with a reason.
 REASONS = ("grid", "models", "seeds", "metrics", "tests", "analysis", "stopping_rule")
 _COPIED = ("paper", "normalization", "evaluation_mode", "deviations_from_paper", "notes")
 _OF_THE_HYPOTHESIS = ("id", "statement", "source", "prediction", "refuted_if")
+PLANNER = "agent:study-planner"
+PROTOCOL_FILE, REQUEST_FILE, REASONS_FILE = "protocol.yaml", "request.yaml", "PLANNER.md"
+_HEAD = (
+    "# DRAFT of a study protocol, not signed.\n"
+    f"# The design around the hypotheses was proposed by a model ({PLANNER}); the question and\n"
+    "# the hypotheses were copied from the owner's request (request.yaml, beside this file).\n"
+    "# The model's reasons are in PLANNER.md. Read it, change what you want, then:\n"
+    "#   auditpapers study check <this folder>\n"
+    "#   auditpapers study sign <this folder>     (the owner's act; nothing here is signed)\n"
+)
+_HARNESS = ("lookback", "horizon", "channels", "seed")   # what the harness of ADR-028 gives make_model
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+_AGENT = re.compile(r"^agent:[a-z0-9_-]+$")
+
+
+class StudyDraftError(ValueError):
+    """A draft cannot be written, or a file cannot be brought into a study's folder."""
 
 
 def _twice(names: list[str]) -> list[str]:
@@ -63,6 +92,11 @@ def _fit(request: dict, proposal: dict) -> list[str]:
     said += [f"tests: {name} is not a hypothesis of the request" for name in dict.fromkeys(tested)
              if name not in asked]
     return said
+
+
+def request_problems(request: object) -> list[str]:
+    """What a request has wrong against its contract."""
+    return errors_for(REQUEST, request)
 
 
 def assemble(request: dict, proposal: dict) -> tuple[dict | None, list[str]]:
@@ -113,3 +147,87 @@ def assemble(request: dict, proposal: dict) -> tuple[dict | None, list[str]]:
     if not said:
         said = [*design.problems(draft), *hypotheses.refused(draft)]
     return draft, said
+
+
+def in_use(directory: str | Path) -> bool:
+    """Whether the folder holds anything: a draft is never written over something."""
+    directory = Path(directory)
+    return directory.exists() and (not directory.is_dir() or any(directory.iterdir()))
+
+
+def write(directory: str | Path, draft: dict, *, request: dict, reasons: dict,
+          source: str | Path | None = None) -> list[Path]:
+    """Write a draft that has no problem in a new (or empty) folder. Returns the files written.
+
+    ``source``: the folder of the request. The file of a model written by an agent is copied from
+    there when it is the one the request pins; otherwise `study check` will say it is missing.
+    """
+    directory = Path(directory)
+    if in_use(directory):
+        raise StudyDraftError(f"{directory} holds something already: a draft is written in a new folder")
+    wrong = [*errors_for(PROTOCOL, draft)] or [*design.problems(draft), *hypotheses.refused(draft)]
+    if draft.get("status") != "draft":
+        wrong.append("status: what is written here is a draft")
+    if wrong:
+        raise StudyDraftError("the draft does not pass and is not written: " + "; ".join(wrong))
+    directory.mkdir(parents=True, exist_ok=True)
+    files = [directory / PROTOCOL_FILE, directory / REQUEST_FILE, directory / REASONS_FILE]
+    files[0].write_text(_HEAD + yaml.safe_dump(draft, sort_keys=False, allow_unicode=True, width=100),
+                        encoding="utf-8")
+    files[1].write_text(yaml.safe_dump(request, sort_keys=False, allow_unicode=True, width=100), encoding="utf-8")
+    lines = [f"# What the study planner proposed for {draft['id']}, and why", "",
+             f"Written by a model ({PLANNER}). These are its reasons, not findings: nothing here was run.",
+             "The protocol beside this file is a draft; the owner reads it, may change it, and signs it.", ""]
+    for key in REASONS:
+        lines += [f"## {key}", "", reasons.get(key, "(no reason given)"), ""]
+    files[2].write_text("\n".join(lines), encoding="utf-8")
+    for model in draft["models"]:
+        origin = model["origin"]
+        if source is None or origin["kind"] != design.AGENT:
+            continue
+        found = Path(source) / origin["file"]
+        if found.is_file() and sha256_file(found) == origin["sha256"]:
+            target = directory / origin["file"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(found, target)
+            files.append(target)
+    return files
+
+
+def _is_a_model(path: Path) -> str | None:
+    """Why the file is not a model the harness can build; None when it is. The file is not run."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (SyntaxError, ValueError, UnicodeDecodeError) as error:
+        return f"{path.name} is not Python the harness can read ({type(error).__name__})"
+    made = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "make_model"]
+    if not made:
+        return f"{path.name} defines no make_model at its top level"
+    given = tuple(argument.arg for argument in made[-1].args.args)
+    if given != _HARNESS:
+        return f"make_model of {path.name} takes ({', '.join(given)}): the harness gives it ({', '.join(_HARNESS)})"
+    return None
+
+
+def adopt(source: str | Path, directory: str | Path, name: str, *, written_by: str,
+          approval: str | None = None) -> dict:
+    """Copy a file written by an agent to ``<directory>/models/<name>.py`` and return the origin that pins it."""
+    source, directory = Path(source), Path(directory)
+    if not _NAME.match(name):
+        raise StudyDraftError(f"'{name}' is not a name a model of a study can have")
+    if not _AGENT.match(written_by):
+        raise StudyDraftError(f"'{written_by}' is not an agent: a file adopted here was written by one")
+    if not source.is_file():
+        raise StudyDraftError(f"{source} is not a file")
+    wrong = _is_a_model(source)
+    if wrong:
+        raise StudyDraftError(wrong)
+    relative = f"models/{name}.py"
+    target, sha256 = directory / relative, sha256_file(source)
+    if target.exists() and sha256_file(target) != sha256:
+        raise StudyDraftError(f"{relative} is already in {directory} and is another file: nothing was copied")
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    origin = {"kind": design.AGENT, "file": relative, "sha256": sha256, "written_by": written_by}
+    return origin | ({"approval": approval} if approval else {})

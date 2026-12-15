@@ -8,6 +8,8 @@ import copy
 import unittest
 
 import _study
+import yaml
+from _util import ROOT
 
 from auditpapers import design, studydraft
 from auditpapers.contracts import errors_for
@@ -181,3 +183,14 @@ class Refused(unittest.TestCase):
         draft, problems = studydraft.assemble(request, proposal)
         self.assertIsNone(draft)
         self.assertTrue(any(problem.startswith("proposal:") for problem in problems), problems)
+
+
+class TheExample(unittest.TestCase):
+    def test_the_example_request_meets_its_contract_and_asks_for_what_the_example_study_holds(self):
+        folder = ROOT / "protocols" / "examples" / "study"
+        request = yaml.safe_load((folder / "request.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(errors_for("study_request", request), [])
+        body = yaml.safe_load((folder / "protocol.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(request, split(body)[0])
+        draft, problems = studydraft.assemble(request, split(body)[1])
+        self.assertEqual((problems, draft), ([], {**body, "status": "draft"}))
