@@ -301,8 +301,13 @@ Not executed, or not yet shown:
   in the protocol the owner signs (`origin.kind: agent`). `study check` and `study sign`
   refuse a file that is missing or is not the one pinned, a path outside the folder, and
   tuning or a configuration for such a model. Who wrote the file and the gate 2 request
-  it passed are recorded as told, not verified. **The grid does not run such a model
-  yet**: only the design is checked.
+  it passed are recorded as told, not verified. The grid runs the file through the
+  harness of an agent-written experiment, one planned run at a time: the job gets the
+  file, the series and the split, never the test targets, and its predictions are read
+  back, hashed and scored outside it like those of any local model. `study run` starts
+  the job in the disposable container with no network. **Seen in tests with the harness
+  in-process only**; a model that repeats the last value scores there exactly what the
+  study's own reference scores.
 - **Study design.** A contract for a study with several cells (`study_protocol`): the
   hypotheses and who had them (a person, never an agent), what would refute each, the
   models with the origin of their code and their tuning budget, the ablations, the grid,

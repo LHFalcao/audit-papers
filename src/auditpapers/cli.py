@@ -1563,7 +1563,9 @@ def study_run(directory: str, limit: int | None) -> None:
     A run of another executor is packaged for you to run by hand and listed, under a
     signed study; nothing is sent. The final runs of a model with a tuning budget
     use the point whose tuning run has the lowest validation loss, chosen once when every
-    tuning run of the model is finished. A failed run is tried once more if the protocol says so, then reported. Until a
+    tuning run of the model is finished. A model written by an agent (ADR-058) is a file of
+    the study's folder, run in the disposable container with no network and scored outside
+    it. A failed run is tried once more if the protocol says so, then reported. Until a
     study protocol with target values you confirmed exists, this writes only to a scratch
     home: set AUDITPAPERS_HOME (ADR-049). No claim is written.
     """
@@ -1571,7 +1573,8 @@ def study_run(directory: str, limit: int | None) -> None:
         raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the runs of a study are not "
                                    "recorded in the main database yet")
     try:
-        found = gridrun.run(_db(), _home(), directory, limit=limit, log=click.echo)
+        found = gridrun.run(_db(), _home(), directory, limit=limit, log=click.echo,
+                            runner=agentrun.docker_runner(), runner_name="local-docker")
     except (gridrun.GridError, OSError, ValueError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"planned runs taken up: {found['completed'] + found['failed']}  completed {found['completed']}  "

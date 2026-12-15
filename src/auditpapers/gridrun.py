@@ -34,12 +34,24 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from . import contracts, deeprun, design, grid, leakage, localrun, store, third_party, training
+from . import (
+    agentjob,
+    contracts,
+    deeprun,
+    design,
+    grid,
+    leakage,
+    localrun,
+    store,
+    third_party,
+    training,
+)
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data import fetch
@@ -120,10 +132,13 @@ def problems(found: protocol_mod.Protocol, kinds_of: dict[str, str | None],
     if not found.signed and "real" in kinds_of.values():
         said.append("the study is not signed: real data are run only under a signed study protocol")
     said += [item for item in data.values() if isinstance(item, str)]
+    said += design.file_problems(body, found.directory)
     for model in body["models"]:
         if not _local(model):
             continue
         name, has = model["name"], model.get("configuration") or {}
+        if model["origin"]["kind"] == design.AGENT:
+            continue
         if name not in TAKES:
             said.append(f"models.{name}: '{name}' is not a model that runs here ({', '.join(TAKES)}); "
                         "give it another executor")
@@ -227,6 +242,50 @@ def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Prove
     return before["id"] if before else store.insert(db, table, {**match, **row}, prov)
 
 
+def _job_said(out: Path) -> str:
+    """What a failed job says of itself."""
+    path = out / agentjob.ERROR_FILE
+    if not path.is_file():
+        return "the job ended without predictions and without saying why"
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+        return f"{found['error']} at {found['where']}: {found['message']}"[:400]
+    except (ValueError, KeyError):
+        return "the job ended with an error file that cannot be read"
+
+
+def _agent_predictor(job: Path, source: Path, sha256: str, values: np.ndarray, split, cell: design.Cell,
+                     seed: int, runner):
+    """Run a file written by an agent through the harness of ADR-028, for one seed (ADR-058).
+
+    The job is given three folders: the file and the entry, the series and the job's description, and
+    an empty folder for what it writes. It never has the test targets: the predictions are read back
+    and scored outside it, like those of any local model.
+    """
+    def run_job():
+        if job.exists():
+            shutil.rmtree(job)
+        code, data, out = job / "code", job / "data", job / "out"
+        for folder in (code, data, out):
+            folder.mkdir(parents=True)
+        shutil.copyfile(source, code / agentjob.MODEL_FILE)
+        if sha256_file(code / agentjob.MODEL_FILE) != sha256:
+            raise GridError(f"{source.name} is not the file the protocol pins: it is not run")
+        (code / "run_job.py").write_text(agentjob.ENTRY, encoding="utf-8")
+        np.save(data / agentjob.VALUES_FILE, values, allow_pickle=False)
+        (data / agentjob.JOB_FILE).write_text(json.dumps({
+            "split": split.to_dict(), "lookback": cell.lookback, "horizon": cell.horizon, "seeds": [seed]}),
+            encoding="utf-8")
+        if not runner(code, data, out):
+            raise GridError(_job_said(out))
+        predicted, info = out / agentjob.prediction_file(seed), out / agentjob.INFO_FILE
+        if not predicted.is_file() or not info.is_file():
+            raise GridError("the job said it ran and left no predictions")
+        training = json.loads(info.read_text(encoding="utf-8"))["seeds"][str(int(seed))]["training"]
+        return np.load(predicted, allow_pickle=False), training
+    return run_job
+
+
 def _predictor(name: str, configuration: dict, ready, x_test: np.ndarray, cell: design.Cell, seed: int):
     if name == "Repeat":
         return lambda: (repeat_last(x_test, cell.horizon), None)
@@ -324,7 +383,8 @@ def record(db: Database, home: str | Path, directory: str | Path, *, plan_key: s
 
 
 def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | None = None,
-        repo_root: str | Path | None = None, log=None, download=None) -> dict:
+        repo_root: str | Path | None = None, log=None, download=None, runner=None,
+        runner_name: str = "local-job") -> dict:
     """Make the local runs of the study in ``directory`` that the database lacks.
 
     ``limit`` is how many planned runs this call may take up. Returns what was made (one
@@ -339,6 +399,9 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
     home, directory = Path(home), Path(directory)
     found, data = _checked(home, directory)
     body = found.body
+    if design.agent_models(body) and runner is None:
+        raise GridError("this study has a model written by an agent (" + ", ".join(design.agent_models(body))
+                        + "): its file runs in a job, and no runner was given for the job")
 
     models = {model["name"]: model for model in body["models"]}
     planned = {item.key: item for item in [*design.tuning(body), *design.runs(body)]}
@@ -442,6 +505,14 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
         config = {"study": body["id"], "kind": row.kind, "model": model["name"], "dataset": item.cell.dataset,
                   "lookback": item.cell.lookback, "horizon": item.cell.horizon, "seed": item.seed,
                   "configuration": configuration, "tuning_point": point, "selection": selection_id}
+        written = model["origin"]["kind"] == design.AGENT
+        if written:
+            config |= {"origin": design.AGENT, "code_sha256": model["origin"]["sha256"]}
+            predict = _agent_predictor(
+                home / "jobs" / "study" / body["id"] / row.key, found.directory / model["origin"]["file"],
+                model["origin"]["sha256"], shared.values, shared.split, item.cell, seed, runner)
+        else:
+            predict = _predictor(model["name"], configuration, shared.prepared, x_test, item.cell, seed)
         status = "failed"
         for _ in range(2 if retry and not row.attempts else 1):
             entry = {"key": row.key, "kind": row.kind, "model": model["name"], "cell": item.cell.id,
@@ -450,8 +521,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             try:
                 made = localrun.execute(
                     db, shared, model_name=model["name"], model_id=model_id, seed=seed, config=config,
-                    predict=_predictor(model["name"], configuration, shared.prepared, x_test, item.cell, seed),
-                    plan_key=row.key)
+                    predict=predict, plan_key=row.key, **({"executor": runner_name} if written else {}))
             # The run is kept as failed by `localrun.execute`; whatever broke it, the others go on.
             except Exception as error:  # noqa: BLE001
                 entry["error"] = f"{type(error).__name__}: {error}"
