@@ -101,6 +101,9 @@ def _one(db: Database, home: Path, project_id: str, body: dict, final: list[grid
     first, second = test["comparison"]
     direction = test.get("direction", "two_sided")
     deviations = [] if signed else ["the study protocol is not signed"]
+    # ADR-058: what code written by an agent produces is not confirmatory evidence, whatever else holds.
+    deviations += [f"{name} was written by an agent: what its code produces is not confirmatory evidence"
+                   for name in (first, second) if name in design.agent_models(body)]
     read = {}
     for name in (first, second):
         read[name] = _losses(db, home, project_id,

@@ -307,7 +307,9 @@ Not executed, or not yet shown:
   back, hashed and scored outside it like those of any local model. `study run` starts
   the job in the disposable container with no network. **Seen in tests with the harness
   in-process only**; a model that repeats the last value scores there exactly what the
-  study's own reference scores.
+  study's own reference scores. A test of a hypothesis that involves such a model is
+  recorded as exploratory, with that reason, even under a signed study with every run
+  completed; so it never counts for a claim at gate 4.
 - **Study design.** A contract for a study with several cells (`study_protocol`): the
   hypotheses and who had them (a person, never an agent), what would refute each, the
   models with the origin of their code and their tuning budget, the ablations, the grid,
