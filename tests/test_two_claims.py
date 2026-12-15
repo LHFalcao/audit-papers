@@ -63,7 +63,7 @@ class World:
         return ids
 
     def _claim(self, kind):
-        row = {"experiment_id": self.experiment, "text": f"{kind}"}
+        row = {"experiment_id": self.experiment, "text": f"{kind}: Model on d"}
         if kind:
             row |= {"kind": kind, "cell_id": self.cell} if self.cell else {"kind": kind}
         claim = self._add("claim", **row)

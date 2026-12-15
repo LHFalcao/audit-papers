@@ -28,7 +28,7 @@ import json
 
 import numpy as np
 
-from . import approvals, audit, metrics, store
+from . import approvals, audit, claim_lint, metrics, store
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
@@ -105,6 +105,23 @@ def _baselines_missed(db: Database, project_id: str, experiment_id: str, targets
                           f"{metrics.describe_tolerance(target['published'], target['tolerance'])}): "
                           "this target cannot be interpreted")
     return missed
+
+
+def _known(rows: list[dict]) -> dict:
+    """What the evidence of a claim says of it, for the self-containment check: only what all of it agrees on."""
+    def one(values: set):
+        return next(iter(values)) if len(values) == 1 else None
+
+    horizons = set()
+    for row in rows:
+        try:
+            horizons.add(json.loads(row["config_json"] or "{}").get("horizon"))
+        except (ValueError, AttributeError):
+            horizons.add(None)
+    horizon = one(horizons)
+    return {"model": one({row["model_name"] for row in rows}), "dataset": one({row["dataset_name"] for row in rows}),
+            "horizon": horizon if isinstance(horizon, int) and not isinstance(horizon, bool) else None,
+            "metrics": sorted({row["metric_name"] for row in rows})}
 
 
 def _cell_of(config_json: str | None) -> str | None:
@@ -282,6 +299,9 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
                 add("weakens", "the code is not tied to a clean commit, only to the source-tree hash")
             if not head["protocol_signed"]:
                 add("weakens", "the protocol was not signed when the experiment ran")
+        # The claim must read correctly without its source: a finding weakens, it never refutes.
+        for finding in claim_lint.check(claim["text"], **_known(rows)):
+            add("weakens", f"does not read on its own ({finding.rule}): {finding.message}")
         assessment = "refuted" if refuted else ("weak" if any(a["level"] == "weakens" for a in arguments) else "supported")
         with db.tx():
             db.execute("UPDATE claim SET assessment = ? WHERE id = ?", (assessment, claim["id"]))

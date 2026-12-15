@@ -68,7 +68,7 @@ class World:
         return ids
 
     def claim(self, cell, kind="mechanism", model="Studied"):
-        claim = self._add("claim", experiment_id=self.experiment, text=f"{kind} {cell}", kind=kind, cell_id=cell)
+        claim = self._add("claim", experiment_id=self.experiment, text=f"{kind} of {model} in {cell}", kind=kind, cell_id=cell)
         for metric in self.metrics[(model, cell, "final")]:
             self._add("claim_evidence", claim_id=claim, metric_id=metric, relation="supports")
         return claim

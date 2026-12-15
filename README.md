@@ -366,7 +366,9 @@ Not executed, or not yet shown:
   opening pronoun with nothing before it, a cell's model, dataset or horizon left unnamed,
   and a measurement with no metric named. It is a filter for mistakes, not a proof: the
   patterns are English and a metric is asked for somewhere in the text, not beside each
-  number. **Nothing calls it yet**: it was tested on made-up texts only.
+  number. The judge of gate 4 reads it for the claims of an experiment, telling it what the
+  claim's evidence says (model, dataset, horizon, metrics): each finding is an argument
+  that weakens the claim and never refutes it. Claims of the literature are not checked.
 - **Manuscript check.** `manuscript_lint.py` reads a LaTeX source and reports a number
   written by hand instead of through the result macro, a result id or a citation key
   that does not exist, a quotation with no citation in its sentence, a missing statement
