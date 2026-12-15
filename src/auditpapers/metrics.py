@@ -151,3 +151,38 @@ def origin_losses(frame: pd.DataFrame, loss: str = "squared_error") -> pd.Series
     else:
         raise ValueError(f"unknown loss: {loss}")
     return pd.Series(values).groupby(frame["t0"].to_numpy()).mean().sort_index()
+
+
+BREAKDOWNS = ("step", "channel", "period")
+PERIODS = 3
+
+
+def error_breakdown(frame: pd.DataFrame, by: str, loss: str = "squared_error") -> pd.Series:
+    """Where the error lies: the mean loss of each forecast step, each channel, or each period.
+
+    ``period``: the forecast origins in order, cut in three parts (the earlier ones take the
+    origins left over); the index is 1, 2, 3. Fewer than three origins cannot be cut.
+    """
+    if by not in BREAKDOWNS:
+        raise ValueError(f"unknown breakdown: {by}")
+    column = "t0" if by == "period" else by
+    if column not in frame.columns:
+        raise ValueError(f"the prediction table has no column '{column}': the error cannot be read by {by}")
+    actual, forecast = _check(frame["y_true"], frame["y_pred"])
+    error = actual - forecast
+    if loss == "squared_error":
+        values = error ** 2
+    elif loss == "absolute_error":
+        values = np.abs(error)
+    else:
+        raise ValueError(f"unknown loss: {loss}")
+    keys = frame[column].to_numpy()
+    if by == "period":
+        origins = np.unique(keys)
+        if len(origins) < PERIODS:
+            raise ValueError(f"{len(origins)} forecast origin(s): fewer than the three a period needs")
+        part = np.empty(len(origins), dtype=np.int64)
+        for number, chunk in enumerate(np.array_split(np.arange(len(origins)), PERIODS), start=1):
+            part[chunk] = number
+        keys = part[np.searchsorted(origins, keys)]
+    return pd.Series(values).groupby(keys).mean().sort_index()
