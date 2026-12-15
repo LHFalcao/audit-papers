@@ -1604,8 +1604,10 @@ def study_conclude(directory: str) -> None:
     """Conclude a study whose grid is finished: tests, tables and judged claims. Nothing is approved.
 
     Tests every hypothesis in each of its cells and corrects them over the whole study, writes
-    one results table per metric under the home, writes the two claims of each cell for the
-    studied model and has them judged within their cell. A second call writes nothing. Refuses
+    one results table per metric under the home, records where the error of each model lies
+    (by step, channel and period: exploratory, with a file per metric), writes the two claims
+    of each cell for the studied model and has them judged within their cell. A second call
+    writes nothing. Refuses
     a grid with a run neither completed nor reported as failed, and a test this code does not
     have. Writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
     """
@@ -1627,6 +1629,13 @@ def study_conclude(directory: str) -> None:
                    + (f"  [{test['deviation']}]" if test["deviation"] else ""))
     for metric, table in found["tables"].items():
         click.echo(f"table  {metric}  {table['path']}")
+    errors = found["errors"]
+    click.echo(f"{len(errors['analyses'])} error analysis row(s), {errors['written']} written now (exploratory: "
+               "by step, channel and period; no claim is made from them)")
+    for metric, path in errors["files"].items():
+        click.echo(f"errors  {metric}  {path}")
+    for missing in errors["missing"]:
+        click.echo(f"no error analysis for {missing['model']} in {missing['cell']}: it completed no run there")
     click.echo(f"{len(found['claims'])} claim(s), {found['claims_written']} written now")
     for claim in found["claims"]:
         click.echo(f"  {claim['kind']}  {claim['cell']}  {claim['model']}  {claim['assessment']}  {claim['claim_id']}")

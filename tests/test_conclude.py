@@ -220,6 +220,8 @@ class TheCommand(World):
         self.assertIn("4 test(s) of hypotheses, 4 written now", out.output)
         self.assertIn("H1  synth-24-12  DLinear against Linear", out.output)
         self.assertIn("results-mse.md", out.output)
+        self.assertIn("36 error analysis row(s), 36 written now", out.output)
+        self.assertIn("errors-mae.md", out.output)
         self.assertIn("4 claim(s), 4 written now", out.output)
         self.assertIn("reproduction  synth-24-6  DLinear  refuted", out.output)
         self.assertIn("against: the data is synthetic", out.output)
@@ -227,6 +229,7 @@ class TheCommand(World):
         again = self.call()
         self.assertEqual(again.exit_code, 0, again.output)
         self.assertIn("4 test(s) of hypotheses, 0 written now", again.output)
+        self.assertIn("36 error analysis row(s), 0 written now", again.output)
         self.assertIn("4 claim(s), 0 written now", again.output)
 
     def test_a_grid_that_is_not_finished_is_said(self):

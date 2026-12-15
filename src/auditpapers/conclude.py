@@ -1,4 +1,5 @@
-"""What a study concludes from a finished grid: tested hypotheses, results tables, judged claims.
+"""What a study concludes from a finished grid: tested hypotheses, results tables, error analyses,
+judged claims.
 
 In this order, and nothing of it twice:
 
@@ -6,6 +7,8 @@ In this order, and nothing of it twice:
    a test this code does not have;
 2. one results table per metric of the protocol is written under the home, from the
    current metrics of the completed final runs, with every planned cell and model;
+   then the error analyses are recorded (`erroranalysis`): exploratory rows and one file
+   per metric, which the judge does not read and no claim is made from;
 3. for the studied model, in every cell where it completed a run, the two claims of
    ADR-038 are written on the first metric the protocol lists: the reproduction (the number
    obtained, set against the published value the study registers for that cell, if it
@@ -22,7 +25,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import conclusions, design, grid, hypotheses, metrics, results_table, store
+from . import conclusions, design, erroranalysis, grid, hypotheses, metrics, results_table, store
 from . import protocol as protocol_mod
 from .db import Database
 from .ids import new_id
@@ -154,6 +157,10 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     final = [item for item in grid.state(db, body).runs if item.kind == "final"]
     built, tables = _tables(home, found, _rows(db, project_id, experiment_id, final))
     table = built[body["metrics"][0]]
+    try:
+        errors = erroranalysis.run(db, home, directory, run_ref=run_ref)
+    except erroranalysis.ErrorAnalysisError as error:
+        raise ConcludeError(str(error)) from error
 
     recorded = _recorded(db, project_id, experiment_id)
 
@@ -196,7 +203,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
                             if model["role"] == "ablation" and model.get("ablation_of")}})
     return {"study": body["id"], "signed": found.signed, "tests": tested["tests"], "tests_written": tested["written"],
             "tables": tables, "claims": [_told(db, project_id, claim) for claim in claims],
-            "claims_written": written, "unclaimed": unclaimed}
+            "claims_written": written, "unclaimed": unclaimed, "errors": errors}
 
 
 def submit(db: Database, home: str | Path, directory: str | Path, *, run_ref: str | None = None) -> dict:

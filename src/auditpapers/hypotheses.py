@@ -60,6 +60,20 @@ def _refused(body: dict) -> list[str]:
     return wrong
 
 
+def predictions(db: Database, home: Path, project_id: str, plan_key: str):
+    """The completed run that answers a planned run (the first, if repeated) and its prediction table,
+    read only when the file is the one that was recorded."""
+    run = db.one("SELECT id FROM run WHERE project_id = ? AND plan_key = ? AND status = 'completed' "
+                 "ORDER BY created_at, id LIMIT 1", (project_id, plan_key))
+    kept = db.one("SELECT uri, sha256 FROM artifact WHERE project_id = ? AND run_id = ? AND kind = 'predictions' "
+                  "ORDER BY created_at, id LIMIT 1", (project_id, run["id"]))
+    path = home / kept["uri"] if kept else None
+    if path is None or not path.exists() or sha256_file(path) != kept["sha256"]:
+        raise HypothesisError(f"the prediction table of run {run['id']} is not the file that was recorded: "
+                              "nothing is tested from it")
+    return run["id"], read_table(path)
+
+
 def _losses(db: Database, home: Path, project_id: str, planned: list[grid.Planned], loss: str) -> dict:
     """What the completed final runs of one model in one cell give: the runs, their seeds, the loss
     per forecast origin averaged over them, and the seeds that failed."""
@@ -68,18 +82,11 @@ def _losses(db: Database, home: Path, project_id: str, planned: list[grid.Planne
         if item.status != "completed":
             failed.append(item.seed)
             continue
-        run = db.one("SELECT id FROM run WHERE project_id = ? AND plan_key = ? AND status = 'completed' "
-                     "ORDER BY created_at, id LIMIT 1", (project_id, item.key))
-        kept = db.one("SELECT uri, sha256 FROM artifact WHERE project_id = ? AND run_id = ? AND kind = 'predictions' "
-                      "ORDER BY created_at, id LIMIT 1", (project_id, run["id"]))
-        path = home / kept["uri"] if kept else None
-        if path is None or not path.exists() or sha256_file(path) != kept["sha256"]:
-            raise HypothesisError(f"the prediction table of run {run['id']} is not the file that was recorded: "
-                                  "nothing is tested from it")
-        found = metrics.origin_losses(read_table(path), loss)
+        run_id, frame = predictions(db, home, project_id, item.key)
+        found = metrics.origin_losses(frame, loss)
         if series and not found.index.equals(series[0].index):
-            raise HypothesisError(f"run {run['id']} has other forecast origins than the other seeds of its model")
-        runs.append(run["id"])
+            raise HypothesisError(f"run {run_id} has other forecast origins than the other seeds of its model")
+        runs.append(run_id)
         seeds.append(item.seed)
         series.append(found)
     mean = sum(one.to_numpy() for one in series) / len(series) if series else None

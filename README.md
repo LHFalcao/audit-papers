@@ -334,7 +334,11 @@ Not executed, or not yet shown:
   study's reference (not a baseline trained elsewhere), the ablation of that model, and
   the tests of that cell. A test is confirmatory under a signed study with every planned
   run of its two models completed, exploratory with the reason otherwise; a second call
-  writes nothing; nothing is sent for approval. `auditpapers study submit` sends the
+  writes nothing; nothing is sent for approval. It also records where the error of each model
+  lies in each cell (`erroranalysis.py`: by forecast step, by channel, by period of the
+  forecast origin, mean over the seeds) as exploratory analysis rows with a file per
+  metric; the judge does not read them and no claim is made from them.
+  `auditpapers study submit` sends the
   conclusions of a concluded study to gate 4 as the judge left them (the claims, the
   assessment of each, the arguments against it), judging nothing again; sending twice
   gives the same request, and a human decides in the inbox, where `inbox show` prints
@@ -726,6 +730,7 @@ src/auditpapers/
   failures.py        what to do when an agent call fails, and how often each role does
   manuscript_lint.py checks on a manuscript's LaTeX text: numbers, citations, quotations
   claim_lint.py      the self-containment check on the text of a claim
+  erroranalysis.py   where the error of each model lies in each cell of a study (exploratory)
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there
