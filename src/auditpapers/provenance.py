@@ -100,6 +100,9 @@ _AGENT_WRITES = {
     # tool as a model's judgment. Neither writes a citation link or a check itself.
     "agent:synthesizer": frozenset({"claim", "cost_entry"}),
     "agent:challenger": frozenset({"cost_entry"}),
+    # The study planner proposes the design of a study around the owner's hypotheses. The
+    # draft goes back to whoever called it: no file, approval or protocol is in its name.
+    "agent:study-planner": frozenset({"cost_entry"}),
     # The conductor chooses among moves code allows. The cost of its own calls is the only
     # thing recorded in its name: it proposes nothing and decides nothing.
     "agent:conductor": frozenset({"cost_entry"}),
@@ -115,6 +118,8 @@ _AGENT_READS = {
     # An extractor reads the protocol and the text of the paper: no decision, no other answer.
     "agent:extractor": frozenset({"project", "protocol", "paper", "document", "passage"}),
     "agent:synthesizer": frozenset({"project", "protocol", "paper", "passage", "extraction"}),
+    # The study planner is given the owner's request and reads nothing of the project.
+    "agent:study-planner": frozenset({"project"}),
     # The challenger is given one statement and one passage, and reads nothing else.
     "agent:challenger": frozenset({"project"}),
     # Screening is blind: the librarian does not read earlier decisions or extractions.
