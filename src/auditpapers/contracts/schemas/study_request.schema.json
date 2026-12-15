@@ -1,0 +1,266 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "study_request",
+  "description": "What the owner asks a study planner for (ADR-059): the question, the hypotheses, and the datasets and models that may be used. Code copies these parts into the draft of the study as written.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "version",
+    "question",
+    "hypotheses",
+    "datasets",
+    "models",
+    "task_kind",
+    "metric_scale"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "paper": {
+      "type": "string"
+    },
+    "question": {
+      "type": "string",
+      "minLength": 10
+    },
+    "hypotheses": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "statement",
+          "source",
+          "prediction",
+          "refuted_if",
+          "comparison",
+          "metric"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "statement": {
+            "type": "string",
+            "minLength": 10
+          },
+          "source": {
+            "type": "string",
+            "pattern": "^human:[a-z0-9_-]+$",
+            "description": "Who had the idea. A hypothesis is a person's: no agent or tool is accepted here."
+          },
+          "prediction": {
+            "type": "string",
+            "minLength": 10
+          },
+          "refuted_if": {
+            "type": "string",
+            "minLength": 10
+          },
+          "cells": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The cells the hypothesis speaks of. Left out: every cell of the grid.",
+            "properties": {
+              "datasets": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+                }
+              },
+              "lookbacks": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "horizons": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          "comparison": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+            }
+          },
+          "metric": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "direction": {
+            "enum": [
+              "first_better",
+              "second_better",
+              "two_sided"
+            ]
+          }
+        }
+      }
+    },
+    "datasets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "manifest"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "manifest": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "origin"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "origin": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "own",
+                  "third_party",
+                  "agent"
+                ],
+                "description": "own: code of this project. third_party: someone else's code, pinned by a manifest. agent: a file written by an agent, inside the study's folder, pinned by its sha256 (ADR-058)."
+              },
+              "manifest": {
+                "type": "string",
+                "minLength": 1
+              },
+              "implementation": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string",
+                "minLength": 1,
+                "description": "For an agent-written model: the path of its file, relative to the study's folder."
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "For an agent-written model: the hash of that file. The owner signs the study with it."
+              },
+              "written_by": {
+                "type": "string",
+                "pattern": "^agent:[a-z0-9_-]+$",
+                "description": "Recorded as told, not verified by the study."
+              },
+              "approval": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The gate 2 request the file passed. Recorded as told, not verified by the study."
+              }
+            }
+          },
+          "ablation_of": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "removes": {
+            "type": "string",
+            "minLength": 10
+          },
+          "deterministic": {
+            "type": "boolean"
+          },
+          "configuration": {
+            "type": "object"
+          },
+          "executors": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "local",
+                "kaggle",
+                "manual"
+              ]
+            },
+            "description": "The executors the planner may choose from for this model. Absent: local only."
+          }
+        }
+      }
+    },
+    "task_kind": {
+      "enum": [
+        "multivariate_forecasting",
+        "univariate_forecasting"
+      ]
+    },
+    "normalization": {
+      "type": "object"
+    },
+    "metric_scale": {
+      "enum": [
+        "standardized",
+        "original"
+      ]
+    },
+    "evaluation_mode": {
+      "enum": [
+        "assisted",
+        "evaluation"
+      ]
+    },
+    "deviations_from_paper": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

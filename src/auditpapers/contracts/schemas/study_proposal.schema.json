@@ -1,0 +1,315 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "study_proposal",
+  "description": "What a study planner proposes around the owner's hypotheses (ADR-059). It has no field for a question or a hypothesis: those are the owner's and are copied by code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "datasets",
+    "task",
+    "models",
+    "seeds",
+    "metrics",
+    "tests",
+    "analysis",
+    "stopping_rule",
+    "reasons"
+  ],
+  "properties": {
+    "datasets": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+      },
+      "description": "Names of datasets of the request."
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lookbacks",
+        "horizons"
+      ],
+      "properties": {
+        "lookbacks": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "horizons": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "dataset": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+              },
+              "lookback": {
+                "type": "integer"
+              },
+              "horizon": {
+                "type": "integer"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 10
+              }
+            }
+          }
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "role",
+          "tuning"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "role": {
+            "enum": [
+              "studied",
+              "baseline",
+              "ablation",
+              "reference"
+            ],
+            "description": "studied: the model the question is about. baseline: what it is compared with. ablation: the studied model without one component. reference: needs no training (Repeat)."
+          },
+          "tuning": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "budget_runs"
+            ],
+            "properties": {
+              "budget_runs": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Training runs spent choosing hyperparameters, per unit named in `per`. 0: the configuration is fixed in advance."
+              },
+              "per": {
+                "enum": [
+                  "cell",
+                  "dataset",
+                  "study"
+                ]
+              },
+              "space": {
+                "type": "object",
+                "minProperties": 1
+              },
+              "selection": {
+                "const": "validation",
+                "description": "Hyperparameters are chosen on the validation range. The test range is never used."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 10
+              }
+            }
+          },
+          "executor": {
+            "enum": [
+              "local",
+              "kaggle",
+              "manual"
+            ]
+          }
+        }
+      }
+    },
+    "seeds": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer"
+      }
+    },
+    "metrics": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+      }
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "hypothesis",
+          "statistic",
+          "alpha",
+          "unit_of_analysis"
+        ],
+        "properties": {
+          "hypothesis": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
+          },
+          "statistic": {
+            "enum": [
+              "diebold_mariano",
+              "wilcoxon_signed_rank",
+              "paired_bootstrap"
+            ]
+          },
+          "alpha": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 1
+          },
+          "unit_of_analysis": {
+            "enum": [
+              "forecast_origin",
+              "cell",
+              "seed"
+            ]
+          }
+        }
+      }
+    },
+    "analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aggregate",
+        "multiple_comparisons"
+      ],
+      "properties": {
+        "aggregate": {
+          "enum": [
+            "mean_over_seeds",
+            "median_over_seeds"
+          ]
+        },
+        "variability": {
+          "type": "string"
+        },
+        "multiple_comparisons": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "correction"
+          ],
+          "properties": {
+            "correction": {
+              "enum": [
+                "holm",
+                "bonferroni",
+                "none"
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 10
+            }
+          }
+        }
+      }
+    },
+    "stopping_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "max_runs",
+        "on_failed_run"
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 10
+        },
+        "max_runs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "on_failed_run": {
+          "enum": [
+            "report_as_failed",
+            "retry_once_then_report"
+          ]
+        }
+      }
+    },
+    "reasons": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grid",
+        "models",
+        "seeds",
+        "metrics",
+        "tests",
+        "analysis",
+        "stopping_rule"
+      ],
+      "properties": {
+        "grid": {
+          "type": "string",
+          "minLength": 20
+        },
+        "models": {
+          "type": "string",
+          "minLength": 20
+        },
+        "seeds": {
+          "type": "string",
+          "minLength": 20
+        },
+        "metrics": {
+          "type": "string",
+          "minLength": 20
+        },
+        "tests": {
+          "type": "string",
+          "minLength": 20
+        },
+        "analysis": {
+          "type": "string",
+          "minLength": 20
+        },
+        "stopping_rule": {
+          "type": "string",
+          "minLength": 20
+        }
+      },
+      "description": "Why each choice was made. Kept beside the draft, not inside the protocol."
+    }
+  }
+}

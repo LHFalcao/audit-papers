@@ -45,7 +45,7 @@ class HypothesisError(RuntimeError):
     """The hypotheses of this study cannot be tested here."""
 
 
-def _refused(body: dict) -> list[str]:
+def refused(body: dict) -> list[str]:
     wrong = []
     for hypothesis in body["hypotheses"]:
         test = hypothesis["test"]
@@ -165,7 +165,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     wrong = design.problems(body)
     if wrong:
         raise HypothesisError("the design has problems: " + "; ".join(wrong))
-    wrong = _refused(body)
+    wrong = refused(body)
     if wrong:
         raise HypothesisError("this study cannot be tested here: " + "; ".join(wrong))
     final = [item for item in grid.state(db, body).runs if item.kind == "final"]
