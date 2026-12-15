@@ -124,6 +124,19 @@ def _known(rows: list[dict]) -> dict:
             "metrics": sorted({row["metric_name"] for row in rows})}
 
 
+def _agent_code(rows: list[dict]) -> dict:
+    """The models of a claim's evidence whose runs say their code was written by an agent, with its hash."""
+    found = {}
+    for row in rows:
+        try:
+            said = json.loads(row["config_json"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if isinstance(said, dict) and said.get("origin") == "agent":
+            found[row["model_name"]] = str(said.get("code_sha256") or "unknown")
+    return found
+
+
 def _cell_of(config_json: str | None) -> str | None:
     """The cell a run of a study was made for, as the study names it; None for any other run."""
     try:
@@ -299,6 +312,11 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
                 add("weakens", "the code is not tied to a clean commit, only to the source-tree hash")
             if not head["protocol_signed"]:
                 add("weakens", "the protocol was not signed when the experiment ran")
+        # ADR-058: what code written by an agent produces is not confirmatory evidence. Said of the
+        # claim's own model only; it weakens and never refutes.
+        for name, code in sorted(_agent_code(rows).items()):
+            add("weakens", f"the code of {name} was written by an agent (file {code[:12]}...): what it "
+                           "produces is not confirmatory evidence")
         # The claim must read correctly without its source: a finding weakens, it never refutes.
         for finding in claim_lint.check(claim["text"], **_known(rows)):
             add("weakens", f"does not read on its own ({finding.rule}): {finding.message}")
