@@ -11,8 +11,11 @@ pinned commit: Adam, mean squared error, shuffled batches with the last incomple
 dropped, the learning rate kept for four epochs and then multiplied by 0.9 at each epoch
 (their `type3`), the weights of the best validation epoch kept. It differs where theirs
 would not suit an audit: validation uses every window, in order (theirs shuffles and
-drops the last batch); nothing is computed on the test targets during training (theirs
-prints a test loss at each epoch); the windows come from this project's code.
+drops the last batch); the predictions cover every test window (2,785 at horizon 96 on
+ETTh1), where their test loader drops the last incomplete batch, so a test number of
+theirs is computed on fewer windows than one from this job; nothing is computed on the
+test targets during training (theirs prints a test loss at each epoch); the windows come
+from this project's code.
 
 The job computes no metric on the test set. It writes predictions; the metrics are
 computed where the job was sent from.

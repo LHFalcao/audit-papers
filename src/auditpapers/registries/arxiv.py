@@ -179,6 +179,7 @@ class Arxiv:
         queries = ['ti:"' + " ".join(words) + '"', " AND ".join(f"ti:{word}" for word in longer)]
         wanted = title_key(title)
         earlier: list[tuple[str, bytes]] = []
+        most = 0                                   # the most works with exactly this title in one answer
         for number, query in enumerate(queries):
             if number:
                 self._sleep(PAUSE_S)
@@ -186,9 +187,11 @@ class Arxiv:
             _, entries = parse_feed(raw)
             records = [to_record(entry, retrieved_at) for entry in entries]
             exact = [record for record in records if record and title_key(record["title"]) == wanted]
+            most = max(most, len(exact))
             if len(exact) == 1 or number == len(queries) - 1:
                 return Lookup(registry=NAME, url=url, raw=raw, earlier=earlier,
-                              record=exact[0] if len(exact) == 1 else None)
+                              record=exact[0] if len(exact) == 1 else None,
+                              matches=len(exact) if len(exact) == 1 else most)
             earlier.append((url, raw))
         raise AssertionError("unreachable")
 

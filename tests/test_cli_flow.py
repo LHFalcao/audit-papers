@@ -1,6 +1,7 @@
 """The flow from the command line: the status, and a run up to the owner's move."""
 
 import importlib.util
+import json
 import os
 import unittest
 from pathlib import Path
@@ -65,15 +66,31 @@ class Status(WithHome):
         self.assertEqual(counts, [1, 1])
         real = self.runner.invoke(main, words[:-1] + ["real"])
         self.assertNotEqual(real.exit_code, 0)                   # the draft is not signed
-        refused = self.runner.invoke(main, [
-            "flow", "run", "--project", "cell-agents", "--workspace", str(self.workspace),
-            "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--job", "in-process",
-            "--request", "x"])
-        self.assertIn("runs in the container", refused.output)
+
+    def test_agent_written_code_never_runs_in_the_command_s_own_process(self):
+        # P-52: never in the process that holds the database. flow run and measure cell
+        # run code an agent wrote, on synthetic data as on real data. Should the refusal
+        # regress, the providers and the working copy fail the test before anything runs.
+        stop = AssertionError("the command went past its refusal")
+        for name in ("ClaudeCodeProvider", "CodexProvider"):
+            patch = mock.patch(f"auditpapers.cli.{name}", side_effect=stop)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch("auditpapers.cli.firstrun.make_workspace", side_effect=stop)
+        patch.start()
+        self.addCleanup(patch.stop)
+        for words in (["flow", "run", "--project", "alpha", "--workspace", str(self.workspace),
+                       "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--request", "x"],
+                      ["measure", "cell", "--protocol-dir", str(DRAFT_PROTOCOL_DIR)]):
+            for data in ("real", "synthetic"):
+                with self.subTest(command=words[:2], data=data):
+                    refused = self.runner.invoke(main, [*words, "--data", data, "--job", "in-process"])
+                    self.assertEqual(refused.exit_code, 2, refused.output)
+                    self.assertIn("Invalid value for '--job'", refused.output)
 
     def test_the_report_shows_the_gates_and_says_when_a_review_was_not_timed(self):
         plan = self.world.ask(1, "session:s", "agent:planner")
-        approvals.decide(self.db, plan, verdict="approved", prov=HUMAN, review_seconds=0,
+        approvals.decide(self.db, plan, verdict="approved", prov=HUMAN, review_seconds=None,
                          rationale="ok")
         done = self.runner.invoke(main, ["flow", "report", "--project", "alpha"])
         self.assertEqual(done.exit_code, 0, done.output)
@@ -98,11 +115,13 @@ class Running(WithHome):
     def run_flow(self):
         from auditpapers.orchestration import workers
 
-        with mock.patch.object(workers, "build", lambda setup: self.world.workers()):
+        with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()), \
+                mock.patch("auditpapers.cli.CodexProvider", return_value=object()), \
+                mock.patch.object(workers, "build", lambda setup: self.world.workers()):
             return self.runner.invoke(main, [
                 "flow", "run", "--project", "alpha", "--workspace", str(self.workspace),
                 "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--data", "synthetic",
-                "--job", "in-process", "--request", "reproduce the cell"])
+                "--request", "reproduce the cell"])
 
     def test_each_run_goes_to_the_next_gate_and_the_last_one_says_done(self):
         phases = []
@@ -130,6 +149,34 @@ class Running(WithHome):
         done = self.run_flow()
         self.assertNotEqual(done.exit_code, 0)
         self.assertIn("did not answer", done.output)
+
+    def test_a_spent_day_ends_in_the_refusal_and_records_no_answer(self):
+        # agents-G6: the lock's refusal reaches the command as a note, not a traceback. The plan
+        # worker asks the real call guard, after a session spent the day's tokens.
+        from test_literature import spend_the_day
+
+        from auditpapers import callguard
+
+        spend_the_day(self.db, self.project)
+        answers = self.db.one("SELECT COUNT(*) AS n FROM task")["n"]
+
+        def plan(position):
+            callguard.check(self.db, project_id=self.project, role="agent:planner", contract="plan",
+                            prompt_sha256="1" * 64, input_sha256="2" * 64, run_ref="run_test",
+                            billing="subscription")
+            raise AssertionError("the call guard let the call go")
+
+        import dataclasses
+        self.world.workers = lambda real=self.world.workers: dataclasses.replace(real(), plan=plan)
+        done = self.run_flow()
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+        self.assertIn("plan was refused by a limit", done.output)
+        self.assertIn("nothing more is asked until the window passes", done.output)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM task")["n"], answers)
+        stalled = self.db.one("SELECT details_json FROM audit_log WHERE action = 'flow:stalled' "
+                              "ORDER BY seq DESC LIMIT 1")
+        self.assertIs(json.loads(stalled["details_json"])["refused_by_limit"], True)
 
     def test_the_checkpoint_file_holds_no_evidence_of_the_project(self):
         self.run_flow()

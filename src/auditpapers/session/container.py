@@ -28,16 +28,30 @@ no command that prints them, and that is the only thing in the way. Files of the
 copy are writable from inside whatever their permissions say (Docker Desktop shows host
 files as open to all); what protects them is the hook.
 
+Docker Engine for Linux differs from Docker Desktop in three ways, and each would stop a
+session (closed, never open): it defines no `host.docker.internal`, so the containers
+that use the name are told it is the `host-gateway`; a service on 127.0.0.1 is out of a
+container's reach, so the service listens on the address host-gateway leads to, the
+default bridge's (docker0) when this machine has one, and on 127.0.0.1 otherwise; and a
+mounted folder keeps its owner, whom the image's user (10001) is not, so on a POSIX host
+the session runs as the owner's uid:gid, never as root, with a home it can write.
+
 STATUS: tested with a stand-in for `docker` that starts a stand-in harness. On the
 owner's machine (Docker 29.9.2, 2026-12-06) the image builds and a container writes a
 mounted folder and reaches a host service bound to 127.0.0.1. No session has run in a
-real container, and the closed network has not been tried on a real one.
+real container, and the closed network has not been tried on a real one. The three
+answers for Docker Engine for Linux are written from Docker's documentation and have not
+been run on any Docker (2026-12-15): try them once before relying on them.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import socket
+import struct
+import sys
 import threading
 import uuid
 from dataclasses import dataclass, replace
@@ -48,13 +62,17 @@ from .. import callguard, calls
 from ..db import Database
 from ..hashing import sha256_text_normalized
 from ..ids import new_id
+from ..security.redact import redact_and_cut
 from . import files, supervisor
+from .policy import Policy
 from .runner import (
     PROVIDER,
+    UNKNOWN_DENIALS,
     SessionResult,
     _count,
     _read,
     _record_harness_denials,
+    _refused,
     session_environment,
 )
 from .service import Served, SessionService
@@ -70,6 +88,11 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _ENDPOINT = re.compile(r"[a-z0-9.-]+:\d{1,5}\Z")
 PROXY_PORT = 3128
 PROXY_PROGRAM = "/opt/auditpapers/proxy.js"
+HOST_GATEWAY = "host-gateway"                     # Docker's name for the host, as seen inside
+BRIDGE = "docker0"                                # Docker Engine's default bridge on Linux
+# The session's home inside when it runs as the owner: the image's home belongs to its
+# own user, and a harness that cannot write its home does not start.
+SESSION_HOME = "/tmp"  # nosec B108 - a folder inside the container, not on the host
 
 
 @dataclass(frozen=True)
@@ -100,7 +123,11 @@ def run_arguments(container: Container, *, name: str, workspace: Path, control: 
              "--mount", f"type=bind,src={control},dst={CONTROL},readonly",
              "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--pids-limit", str(container.pids), "--memory", container.memory,
-             "--cpus", container.cpus]
+             "--cpus", container.cpus, *_host_name(container)]
+    owner = _owner()
+    if owner:
+        # The working copy keeps its owner on Docker Engine: only the owner writes it.
+        words += ["--user", owner, "--env", f"HOME={SESSION_HOME}"]
     if container.network:
         words += ["--network", container.network]
     for variable in pass_env:
@@ -108,6 +135,59 @@ def run_arguments(container: Container, *, name: str, workspace: Path, control: 
     for variable, value in set_env.items():
         words += ["--env", f"{variable}={value}"]
     return [*words, container.image, *command]
+
+
+def _host_name(container: Container) -> list[str]:
+    """Tell a container which address its name for the host stands for, when it is a name.
+
+    Docker Desktop defines `host.docker.internal`; Docker Engine for Linux does not, and
+    leaves it to `--add-host`. Pointing it at the host-gateway changes nothing on Desktop.
+    """
+    try:
+        ipaddress.ip_address(container.service_host)
+    except ValueError:
+        return [f"--add-host={container.service_host}:{HOST_GATEWAY}"]
+    return []
+
+
+def _owner() -> str | None:
+    """`uid:gid` of the owner on a POSIX host; None on Windows, and for root."""
+    getuid, getgid = getattr(os, "getuid", None), getattr(os, "getgid", None)
+    if getuid is None or getgid is None:
+        return None
+    uid = getuid()
+    return None if uid == 0 else f"{uid}:{getgid()}"
+
+
+def _bridge_address(name: str = BRIDGE) -> str | None:
+    """The IPv4 address of a network interface of this machine (Linux), or None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import fcntl  # POSIX only
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            # SIOCGIFADDR: the address of an interface, by its name.
+            answer = fcntl.ioctl(probe.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))
+        except OSError:
+            return None
+    return socket.inet_ntoa(answer[20:24])
+
+
+def service_address(container: Container) -> str:
+    """Where the session service listens: where the container's name for the host leads.
+
+    On Docker Engine for Linux, `host-gateway` is the default bridge's address on this
+    machine, which the containers reach; another machine reaches it only by routing to it
+    through this one, and then meets the service's ticket check. Elsewhere (Docker
+    Desktop, or a host given by its address) the service stays on 127.0.0.1. Never all
+    addresses: that would open the service to the local network.
+    """
+    if _host_name(container):
+        bridge = _bridge_address()
+        if bridge and ipaddress.ip_address(bridge).is_private:
+            return bridge
+    return "127.0.0.1"
 
 
 class NetworkError(Exception):
@@ -144,7 +224,7 @@ def open_network(container: Container, tag: str, forward_port: int | None,
         ("network", "create", "--internal", network.name),
         ("run", "--detach", "--rm", "--name", network.proxy,
          "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-         "--pids-limit", "64", "--memory", "256m",
+         "--pids-limit", "64", "--memory", "256m", *_host_name(container),
          "--env", "ALLOW=" + ",".join(container.allow), "--env", "FORWARD=" + forward,
          container.image, "node", PROXY_PROGRAM),
         ("network", "connect", "--alias", container.proxy_alias, network.name, network.proxy),
@@ -153,7 +233,7 @@ def open_network(container: Container, tag: str, forward_port: int | None,
         done = _docker(container, environment, *words)
         if not done.ok:
             close_network(container, network, environment)
-            why = done.detail or done.stderr.strip()[:200] or done.status
+            why = done.detail or redact_and_cut(done.stderr.strip(), 200) or done.status
             raise NetworkError(f"docker {words[0]} {words[1]} failed: {why}")
     return network
 
@@ -217,7 +297,7 @@ def run_container_session(
         return not_started("blocked", "the session service needs a database it can open again")
     asked = image_version(container, extra_env)
     if not asked.ok:
-        why = asked.detail or asked.stderr.strip()[:200] or asked.status
+        why = asked.detail or redact_and_cut(asked.stderr.strip(), 200) or asked.status
         return not_started("error", f"the image '{container.image}' could not be started: {why}")
     version = asked.stdout.strip()
     if not files.version_ok(version):
@@ -226,7 +306,7 @@ def run_container_session(
                                       f"{needed}")
 
     workspace = Path(workspace).resolve()
-    service = SessionService(db.url).start()
+    service = SessionService(db.url, host=service_address(container)).start()
     ticket = service.add_session(Served(project_id, role, session_id, workspace, seen_as=WORK,
                                         run_ref=run_ref or session_id, home=Path(home)))
     environment = _docker_environment({LOGIN_VARIABLE: login, **(extra_env or {})})
@@ -277,9 +357,10 @@ def run_container_session(
     status, answer, usage, error = _read(outcome)
     denied = _record_harness_denials(
         db, outcome, written, project_id=project_id, session_id=session_id, role=role,
-        run_ref=run_ref or session_id)
-    made = _count(db, project_id, session_id)
-    blocked = _count(db, project_id, session_id, "blocked")
+        run_ref=run_ref or session_id, policy=Policy(workspace, role, seen_as=WORK))
+    if denied is None and error:
+        error = f"{error}; {UNKNOWN_DENIALS}"
+    made, blocked = _count(db, project_id, session_id), _refused(db, project_id, session_id)
     output = None
     if status == "ok":
         output = {"result": answer, "tool_calls": made, "blocked_calls": blocked,
@@ -296,9 +377,9 @@ REACH_PROGRAM = "/opt/auditpapers/reach.js"
 def network_trial(container: Container | None = None, extra_env: dict | None = None) -> dict:
     """See, with real containers, what a session's network lets through. Calls no model.
 
-    A small service is started on this machine, bound to 127.0.0.1 like the session
-    service. Containers on a closed network then try five things; each has an expected
-    answer, and the trial is `as_expected` only when all five agree.
+    A small service is started on this machine, where the session service would listen
+    (`service_address`). Containers on a closed network then try five things; each has an
+    expected answer, and the trial is `as_expected` only when all five agree.
     """
     container = container or Container()
     environment = _docker_environment(extra_env or {})
@@ -311,7 +392,7 @@ def network_trial(container: Container | None = None, extra_env: dict | None = N
         return
 
     handler = type("Handler", (BaseHTTPRequestHandler,), {"do_GET": answer, "log_message": quiet})
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = ThreadingHTTPServer((service_address(container), 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     port = server.server_address[1]
@@ -331,7 +412,7 @@ def network_trial(container: Container | None = None, extra_env: dict | None = N
         try:
             for what, kind, target, expected in tries:
                 words = ["run", "--rm", "--network", network.name, "--cap-drop", "ALL",
-                         "--security-opt", "no-new-privileges"]
+                         "--security-opt", "no-new-privileges", *_host_name(container)]
                 for name, value in network.session_env(container).items():
                     words += ["--env", f"{name}={value}"]
                 done = _docker(container, environment, *words, container.image, "node",

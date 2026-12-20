@@ -6,6 +6,7 @@ import unittest
 from _util import world
 
 from auditpapers import flow, roles
+from auditpapers.callguard import CallLimits
 from auditpapers.flow import Position
 from auditpapers.orchestration import conductor
 from auditpapers.provenance import PermissionDenied, check_write
@@ -80,6 +81,7 @@ class Choosing(unittest.TestCase):
         choice, _ = self.ask(["not json", "still not json"])
         self.assertEqual(choice.choice, "escalate")
         self.assertIn("did not answer", choice.reason)
+        self.assertFalse(choice.refused_by_limit)          # it was asked, and failed
 
     def test_after_the_allowed_retries_code_escalates_without_asking(self):
         choice, provider = self.ask([answer("proceed")], stalls=conductor.MAX_RETRIES + 1)
@@ -89,6 +91,18 @@ class Choosing(unittest.TestCase):
                                     position=Position("plan", flow.OWNER, "x"))
         self.assertEqual((choice.choice, choice.asked, len(provider.calls)),
                          ("escalate", False, 0))
+
+    def test_a_call_a_limit_refuses_is_an_escalation_and_not_an_error(self):
+        provider = FakeProvider(capabilities=SUBSCRIPTION, script=[answer("proceed")] * 2)
+        ctx = RunContext(db=self.db, run_id="run_test", project_id=self.project,
+                         agent=conductor.ROLE, call_limits=CallLimits(calls_per_run=1))
+        told = conductor.situation(AT_PLANNER, "plan failed: no answer", 1)
+        self.assertEqual(conductor.choose(ctx, [provider], told).choice, "proceed")
+        choice = conductor.choose(ctx, [provider], told)
+        self.assertEqual((choice.choice, choice.asked, choice.refused_by_limit),
+                         ("escalate", False, True))
+        self.assertIn("already made 1 agent calls", choice.reason)
+        self.assertEqual(len(provider.calls), 1)
 
     def test_only_the_conductor_s_own_role_runs_its_contract(self):
         with self.assertRaises(PermissionError):

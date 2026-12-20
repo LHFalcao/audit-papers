@@ -21,7 +21,9 @@ Its three limits are kept by code, not by its instructions:
      role's contract has an input for them.
 
 A retry is also bounded by code: after MAX_RETRIES stalls on one wait, `proceed` is no
-longer among the options.
+longer among the options. A call to the conductor that a limit refuses (a call guard lock
+or a budget) is an escalation too: the conductor counts as not asked, and the choice says
+that a limit refused it (`refused_by_limit`), so the flow's pause says so as well.
 
 STATUS: tested with scripted providers. No real model has been asked.
 """
@@ -31,7 +33,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from .. import roles
+from .. import ledger, roles
 from ..flow import Position
 from ..providers.base import ProviderError, RunContext, StructuredProvider
 from . import worker_for
@@ -46,6 +48,7 @@ class Choice:
     choice: str                # proceed | escalate
     reason: str
     asked: bool                # False when code decided without asking the conductor
+    refused_by_limit: bool = False   # a limit refused the call to the conductor itself
 
 
 def options(position: Position, stalls: int) -> list[str]:
@@ -84,6 +87,9 @@ def choose(ctx: RunContext, providers: list[StructuredProvider], told: dict) -> 
         generation, _ = roles.run_structured(
             ctx, providers, roles.load("conductor"),
             {"situation": json.dumps(told, indent=2, sort_keys=True)})
+    except ledger.BudgetExceeded as refusal:          # a call guard lock is one too
+        return Choice(ESCALATE, f"the conductor was not asked, a limit refused the call: "
+                                f"{refusal}"[:300], asked=False, refused_by_limit=True)
     except (ProviderError, roles.ContractViolation) as error:
         return Choice(ESCALATE, f"the conductor did not answer: {error}"[:300], asked=True)
     answer = generation.data

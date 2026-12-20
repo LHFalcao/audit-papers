@@ -1,7 +1,9 @@
 """The file of a paper: fetched from an open archive, or registered by hand; never guessed."""
 
 import gc
+import http.client
 import sqlite3
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +59,33 @@ class Files(unittest.TestCase):
         again = self.fetch(self.preprint, download)
         self.assertEqual((again["artifact_id"], again["new"], len(download.urls)), (out["artifact_id"], False, 1))
         self.assertEqual(documents.waiting(self.db, self.a), [])
+
+    def test_a_download_cut_short_is_an_error_of_this_paper_not_a_traceback(self):
+        class Cut:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return "https://arxiv.org/pdf/2205.13504v3"
+
+            def __init__(self, error):
+                self.error = error
+
+            def read(self, *args):
+                raise self.error
+
+        failures = (lambda request, timeout: Cut(http.client.IncompleteRead(b"%PDF-1.5")),
+                    lambda request, timeout: Cut(ssl.SSLError(1, "[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC]")),
+                    mock.Mock(side_effect=TimeoutError("timed out")))
+        for failure in failures:
+            with mock.patch.object(documents.urllib.request, "urlopen", failure), \
+                    self.assertRaises(literature.LiteratureError) as raised:
+                documents._http_download("https://arxiv.org/pdf/2205.13504v3", self.home / "paper.pdf", timeout=1)
+            self.assertIn("could not be downloaded", str(raised.exception))
+        self.assertEqual(self.db.query("SELECT id FROM artifact"), [])
 
     def test_a_paper_without_an_open_copy_is_not_fetched(self):
         download = Downloader()

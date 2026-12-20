@@ -12,7 +12,7 @@ from _util import PROTOCOL_DIR, ROOT, temp_home
 
 from auditpapers import rubric
 from auditpapers.data import fetch
-from auditpapers.executors import apuana, kaggle, local_docker
+from auditpapers.executors import apuana, kaggle, local_docker, manual
 from auditpapers.executors.base import ExecutorError, JobSpec
 from auditpapers.hashing import sha256_file
 
@@ -305,6 +305,20 @@ class ApuanaPackage(unittest.TestCase):
         with self.assertRaisesRegex(ExecutorError, "not listed"):
             apuana.validate_return(self.package, returned)
 
+    def test_an_output_or_its_folder_that_is_a_link_is_refused(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        returned = self._return()
+        shutil.copytree(returned / "outputs", outside / "outputs")
+        (returned / "outputs" / "predictions.parquet").unlink()
+        _link(self, returned / "outputs" / "predictions.parquet", outside / "outputs" / "predictions.parquet")
+        with self.assertRaisesRegex(ExecutorError, "link"):
+            apuana.validate_return(self.package, returned)
+        shutil.rmtree(returned / "outputs")
+        _link(self, returned / "outputs", outside / "outputs")
+        with self.assertRaisesRegex(ExecutorError, "link"):
+            apuana.validate_return(self.package, returned)
+
     def test_package_edited_after_it_was_built_is_refused(self):
         (self.package / "train.py").write_text("print('changed')\n", encoding="utf-8")
         with self.assertRaisesRegex(ExecutorError, "changed since"):
@@ -317,6 +331,80 @@ class ApuanaPackage(unittest.TestCase):
             self.skipTest("no native bash available")
         done = subprocess.run(["bash", "-n", str(self.package / "submit.slurm")], capture_output=True, text=True, check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+
+def _link(test: unittest.TestCase, link: Path, target: Path) -> None:
+    """A symbolic link, or a skip where the system lets no one make one (Windows without the right)."""
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError) as error:
+        test.skipTest(f"no symbolic links on this system: {error}")
+
+
+class PackageContents(unittest.TestCase):
+    """A package leaves this machine: it takes the job's files, never what lies beside them."""
+
+    # A made-up tree: nothing in it is real.
+    REFUSED = (".env", ".git/config", "notes/DECISIONS.md", "private/holdout.csv", "var/auditpapers.sqlite",
+               "id_rsa", "deep/credentials.json", "server.pem", "sub/.cache/x.txt", "Private/x.csv")
+
+    def setUp(self):
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.count = 0
+
+    def tree(self, extra: str | None = None) -> Path:
+        self.count += 1
+        code = self.tmp / f"code-{self.count}"
+        (code / "pkg").mkdir(parents=True)
+        (code / "train.py").write_text("print('hello')\n", encoding="utf-8")
+        (code / "pkg" / "helper.py").write_text("X = 1\n", encoding="utf-8")
+        (code / "pkg" / "__pycache__").mkdir()
+        (code / "pkg" / "__pycache__" / "helper.cpython-312.pyc").write_bytes(b"\0")
+        if extra:
+            (code / extra).parent.mkdir(parents=True, exist_ok=True)
+            (code / extra).write_text("a made-up file, nothing real\n", encoding="utf-8")
+        return code
+
+    def assert_refused_everywhere(self, code: Path, named: str) -> None:
+        destination = self.tmp / f"package-{self.count}"
+        with self.assertRaisesRegex(ExecutorError, "may not leave") as refused:
+            apuana.build_package(destination, _spec(code), idempotency_key="k", environment=[])
+        self.assertIn(named, str(refused.exception))
+        self.assertFalse(destination.exists(), named)
+        work = self.tmp / "work"
+        for spec in (_spec(code), _spec(self.tree(), data_dir=str(code))):
+            with self.assertRaisesRegex(ExecutorError, "may not leave"):
+                kaggle.stage(spec, "key-1", "some-user", work)
+            self.assertFalse((work / kaggle.slug("key-1")).exists(), named)
+        with self.assertRaisesRegex(ExecutorError, "may not leave"):
+            manual.build_package(_spec(code), "key-2", work)
+        self.assertIsNone(manual.find("key-2", work))
+
+    def test_secrets_protected_folders_and_dot_files_are_refused_and_nothing_is_written(self):
+        for extra in self.REFUSED:
+            with self.subTest(extra):
+                self.assert_refused_everywhere(self.tree(extra), extra.split("/")[0])
+
+    def test_a_link_is_refused_wherever_it_points(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "beside.txt").write_text("a made-up file outside the folder\n", encoding="utf-8")
+        for name, target in (("linked.txt", outside / "beside.txt"), ("linked-folder", outside),
+                             ("pkg/inner.txt", Path("..") / "train.py")):
+            with self.subTest(name):
+                code = self.tree()
+                _link(self, code / name, target)
+                self.assert_refused_everywhere(code, name)
+
+    def test_a_folder_of_the_job_only_is_packed_and_caches_are_left_out(self):
+        manifest = apuana.build_package(self.tmp / "package", _spec(self.tree()), idempotency_key="k",
+                                        environment=[])
+        self.assertEqual(sorted(manifest["files"]),
+                         ["ENVIRONMENT.txt", "EXPECTED_OUTPUTS.json", "pkg/helper.py", "train.py"])
+        staged = kaggle.stage(_spec(self.tree()), "key-1", "some-user", self.tmp / "work")
+        self.assertEqual(sorted(staged["manifest"]["files"]["code"]), ["pkg/helper.py", "train.py"])
 
 
 class KaggleState(unittest.TestCase):

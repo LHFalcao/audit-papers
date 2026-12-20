@@ -1,10 +1,13 @@
+import shutil
 import sqlite3
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _util import HUMAN, agent, memory_db, temp_home, tool, world
 
 from auditpapers import audit, hashing, ids, store
+from auditpapers import db as db_module
 from auditpapers.db import Database, connect
 from auditpapers.provenance import PermissionDenied, Provenance, ProvenanceError
 from auditpapers.security.redact import redact
@@ -109,6 +112,16 @@ class LeastPrivilege(unittest.TestCase):
         with self.assertRaises(PermissionDenied):
             store.select(db, "observation", project_id=a, actor="agent:reviewer")
 
+    def test_the_store_itself_refuses_a_read_the_role_may_not_make(self):
+        # tests-suite-P7: get checks the reader as select does, whoever calls it.
+        db, a, _ = world()
+        note = store.insert(db, "observation", {"project_id": a, "text": "x", "observed_at": "t"}, tool())
+        with self.assertRaises(PermissionDenied):
+            store.get(db, "observation", note, project_id=a, actor="agent:reviewer")
+        with self.assertRaises(PermissionDenied):
+            store.get(db, "observation", note, project_id=a, actor="agent:intruder")
+        self.assertEqual(store.get(db, "observation", note, project_id=a, actor="human:owner")["id"], note)
+
     def test_reads_never_cross_projects(self):
         db, a, b = world()
         note = store.insert(db, "observation", {"project_id": b, "text": "beta", "observed_at": "t"}, tool())
@@ -116,6 +129,39 @@ class LeastPrivilege(unittest.TestCase):
         self.assertEqual(store.select(db, "observation", project_id=a, actor="human:owner"), [])
         with self.assertRaises(ValueError):
             store.select(db, "observation", project_id="", actor="human:owner")
+
+
+class TheAuditEntryOfAnInsert(unittest.TestCase):
+    """tests-suite-P5: store.insert writes the row and its audit entry in one transaction."""
+
+    def test_a_row_whose_audit_entry_fails_is_not_written(self):
+        db, a, _ = world()
+
+        def counts():
+            return (db.one("SELECT COUNT(*) AS n FROM observation")["n"],
+                    db.one("SELECT COUNT(*) AS n FROM audit_log")["n"])
+        before = counts()
+        with mock.patch.object(store.audit, "append", side_effect=RuntimeError("audit down")), \
+                self.assertRaisesRegex(RuntimeError, "audit down"):
+            store.insert(db, "observation", {"project_id": a, "text": "lost", "observed_at": "t"}, tool())
+        self.assertEqual(counts(), before)
+        self.assertFalse(db._conn.in_transaction)
+        self.assertEqual(audit.verify(db), (True, None))
+
+    def test_the_entry_names_the_project_and_the_hash_of_the_row(self):
+        db, a, _ = world()
+        row_id = store.insert(db, "observation", {"project_id": a, "text": "kept", "observed_at": "t"},
+                              tool("run_9"))
+        entry = audit.tail(db, 1)[0]
+        row = {k: v for k, v in db.one("SELECT * FROM observation WHERE id = ?", (row_id,)).items()
+               if v is not None}
+        self.assertEqual((entry["subject_type"], entry["subject_id"], entry["project_id"]),
+                         ("observation", row_id, a))
+        self.assertEqual(entry["details"], {"row_sha256": hashing.sha256_json(row), "source": "tests",
+                                            "run_ref": "run_9"})
+        project = db.one("SELECT project_id FROM audit_log WHERE subject_type = 'project' AND subject_id = ?",
+                         (a,))
+        self.assertEqual(project["project_id"], a)
 
 
 class WindowsNotification(unittest.TestCase):
@@ -132,6 +178,17 @@ class WindowsNotification(unittest.TestCase):
 
 
 class AuditLog(unittest.TestCase):
+    def test_a_text_up_to_the_limit_is_kept_as_words_and_a_longer_one_as_its_hash(self):
+        # executors-G6: the limit has a public name, for the code that cuts a reason to fit under it.
+        db = memory_db()
+        fits, longer = "a" * audit.MAX_STRING, "a" * (audit.MAX_STRING + 1)
+        audit.append(db, actor="tool:pilot", action="test", subject_type="run", subject_id="r",
+                     details={"fits": fits, "longer": longer})
+        details = audit.tail(db, 1)[0]["details"]
+        self.assertEqual(details["fits"], fits)
+        self.assertEqual(details["longer"]["chars"], audit.MAX_STRING + 1)
+        self.assertEqual(audit.MAX_STRING, 160)
+
     def test_structured_credentials_are_removed_and_counts_preserved(self):
         db, _, _ = world()
         details = {"config": {"api_key": "fixture value", "tokens_in": 12}}
@@ -174,6 +231,87 @@ class AuditLog(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(broken, 1)
 
+    def test_a_change_to_any_column_of_an_entry_is_detected_at_that_entry(self):
+        # tests-suite-P4: every column the chain commits to, one at a time; the details carry the
+        # row hash, the source and the run reference of each write.
+        changes = {
+            "seq": "seq = seq + 2",
+            "ts": "ts = '2000-01-01T00:00:00.000Z'",
+            "actor": "actor = 'human:forged'",
+            "action": "action = 'insert:forged'",
+            "subject_type": "subject_type = 'forged'",
+            "subject_id": "subject_id = 'forged'",
+            "project_id": "project_id = 'prj_forged'",
+            "details_json": "details_json = replace(details_json, 'tests', 'forged')",
+            "prev_hash": "prev_hash = '" + "f" * 64 + "'",
+            "entry_hash": "entry_hash = '" + "f" * 64 + "'",
+        }
+        for column, change in changes.items():
+            with self.subTest(column=column):
+                db = self.logged()
+                last = db.one("SELECT MAX(seq) AS n FROM audit_log")["n"]
+                db.execute("DROP TRIGGER audit_log_no_update")
+                self.assertEqual(db.execute(f"UPDATE audit_log SET {change} WHERE seq = ?", (last,)), 1)
+                tampered = last + 2 if column == "seq" else last
+                self.assertEqual(audit.verify(db), (False, tampered))
+                db.close()
+
+    def test_a_change_to_the_details_of_an_entry_in_the_middle_is_detected(self):
+        db = self.logged()
+        middle = db.one("SELECT MAX(seq) AS n FROM audit_log")["n"] - 1
+        details = db.one("SELECT details_json FROM audit_log WHERE seq = ?", (middle,))["details_json"]
+        self.assertIn('"source":"tests"', details)
+        db.execute("DROP TRIGGER audit_log_no_update")
+        db.execute("UPDATE audit_log SET details_json = ? WHERE seq = ?",
+                   (details.replace('"source":"tests"', '"source":"forged"'), middle))
+        self.assertEqual(audit.verify(db), (False, middle))
+
+    def logged(self, n=3):
+        db, a, _ = world()
+        for i in range(n):
+            store.insert(db, "observation", {"project_id": a, "text": f"x{i}", "observed_at": "t"}, tool())
+        return db
+
+    def test_the_head_names_the_entries_and_the_hash_of_the_last_one(self):
+        db = self.logged()
+        last = db.one("SELECT seq, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+        head = audit.head(db)
+        self.assertEqual(head, {"entries": db.one("SELECT COUNT(*) AS n FROM audit_log")["n"],
+                                "last_seq": last["seq"], "head": last["entry_hash"]})
+        self.assertEqual(audit.head(db), head)          # reading it writes nothing
+        self.assertEqual(audit.head(memory_db()), {"entries": 0, "last_seq": 0, "head": audit.GENESIS})
+
+    def test_a_log_cut_at_the_end_verifies_and_only_a_head_kept_elsewhere_shows_it(self):
+        # P-11 holds for an entry removed or edited in the middle; the chain has no anchor of its own.
+        db = self.logged()
+        kept = audit.head(db)
+        db.execute("DROP TRIGGER audit_log_no_delete")     # someone with the file removes the guard
+        db.execute("DELETE FROM audit_log WHERE seq = ?", (kept["last_seq"],))
+        self.assertEqual(audit.verify(db), (True, None))
+        self.assertEqual(audit.head(db)["entries"], kept["entries"] - 1)
+        self.assertNotEqual(audit.head(db)["head"], kept["head"])
+        db.execute("DELETE FROM audit_log")
+        self.assertEqual(audit.verify(db), (True, None))
+        self.assertEqual(audit.head(db), {"entries": 0, "last_seq": 0, "head": audit.GENESIS})
+
+    def test_a_log_chained_again_after_an_edit_verifies_and_only_a_head_kept_elsewhere_shows_it(self):
+        db = self.logged()
+        kept = audit.head(db)
+        db.execute("DROP TRIGGER audit_log_no_update")
+        previous = audit.GENESIS
+        for row in db.query("SELECT * FROM audit_log ORDER BY seq"):
+            actor = "human:forged" if row["seq"] == 2 else row["actor"]
+            body = {"seq": row["seq"], "ts": row["ts"], "actor": actor, "action": row["action"],
+                    "subject_type": row["subject_type"], "subject_id": row["subject_id"],
+                    "project_id": row["project_id"], "details_json": row["details_json"]}
+            entry = audit._entry_hash(previous, body)
+            db.execute("UPDATE audit_log SET actor = ?, prev_hash = ?, entry_hash = ? WHERE seq = ?",
+                       (actor, previous, entry, row["seq"]))
+            previous = entry
+        self.assertEqual(audit.verify(db), (True, None))
+        self.assertEqual(audit.head(db)["entries"], kept["entries"])
+        self.assertNotEqual(audit.head(db)["head"], kept["head"])
+
     def test_log_holds_hashes_not_secrets_or_long_content(self):
         db, a, _ = world()
         audit.append(db, actor="tool:pilot", action="x", subject_type="t", subject_id="i", project_id=a,
@@ -182,6 +320,17 @@ class AuditLog(unittest.TestCase):
         self.assertNotIn("sk-abcdefghijklmnop", stored)
         self.assertNotIn("z" * 200, stored)
         self.assertIn("sha256", stored)
+
+    def test_a_list_longer_than_twenty_is_logged_as_its_count_and_hash(self):
+        db = memory_db()
+        short, long = [f"item {i}" for i in range(20)], [f"item {i}" for i in range(25)]
+        audit.append(db, actor="tool:pilot", action="x", subject_type="t", subject_id="i",
+                     details={"short": short, "long": long})
+        details = audit.tail(db, 1)[0]["details"]
+        self.assertEqual(details["short"], short)
+        self.assertEqual(details["long"], {"items": 25, "sha256": hashing.sha256_bytes(
+            hashing.canonical_json(long).encode())})
+        self.assertNotIn("item 24", db.one("SELECT details_json FROM audit_log")["details_json"])
 
 
 class Redaction(unittest.TestCase):
@@ -210,6 +359,62 @@ class Migrations(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             db.execute("DELETE FROM artifact WHERE id = ?", (art,))
         db.execute("UPDATE artifact SET stale = 1, stale_reason = 'x' WHERE id = ?", (art,))  # the only allowed change
+
+    def test_a_migration_that_fails_leaves_nothing_behind_and_applies_once_fixed(self):
+        # core-P7: the file and its row in schema_migration are one transaction.
+        with temp_home() as tmp:
+            sql = Path(tmp) / "sql"
+            shutil.copytree(db_module.SQL_DIR, sql)
+            for item in [sql, *sql.rglob("*")]:
+                item.chmod(item.stat().st_mode | 0o200)
+            scratch = sql / "sqlite" / "999_scratch.sql"
+            scratch.write_text("CREATE TABLE step_one (x INTEGER);\nINSERT INTO no_such_table VALUES (1);\n",
+                               encoding="utf-8")
+            with mock.patch.object(db_module, "SQL_DIR", sql):
+                db = Database("sqlite:///:memory:")
+                with self.assertRaises(sqlite3.OperationalError):
+                    db.migrate()
+                self.assertFalse(db._conn.in_transaction)
+                self.assertIsNone(db.one("SELECT name FROM sqlite_master WHERE name = 'step_one'"))
+                self.assertIsNone(db.one("SELECT name FROM schema_migration WHERE name = 'sqlite/999_scratch.sql'"))
+                self.assertIsNotNone(db.one("SELECT name FROM schema_migration WHERE name = 'core/001_core.sql'"))
+                scratch.write_text("CREATE TABLE step_one (x INTEGER);\nCREATE TABLE step_two (x INTEGER);\n",
+                                   encoding="utf-8")
+                self.assertEqual(db.migrate(), ["sqlite/999_scratch.sql"])
+                self.assertEqual(db.migrate(), [])
+                self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name = 'step_two'"))
+                db.close()
+
+
+class Transactions(unittest.TestCase):
+    def test_a_commit_that_fails_leaves_no_transaction_open(self):
+        # core-P8: another program holds a read transaction on the file past the busy timeout.
+        with temp_home() as tmp:
+            path = Path(tmp) / "t.sqlite"
+            db = connect(f"sqlite:///{path.as_posix()}")
+            project = store.ensure_project(db, "alpha", HUMAN)
+            db.execute("PRAGMA busy_timeout = 50")
+            reader = sqlite3.connect(path, isolation_level=None)
+            try:
+                reader.execute("BEGIN")
+                reader.execute("SELECT COUNT(*) FROM project").fetchall()
+                with self.assertRaises(sqlite3.OperationalError):
+                    store.insert(db, "observation", {"project_id": project, "text": "lost", "observed_at": "t"},
+                                 tool())
+                self.assertEqual(db._depth, 0)
+                self.assertFalse(db._conn.in_transaction)
+                reader.execute("ROLLBACK")
+                store.insert(db, "observation", {"project_id": project, "text": "kept", "observed_at": "t"}, tool())
+            finally:
+                reader.close()
+                db.close()
+            check = Database(f"sqlite:///{path.as_posix()}")
+            try:
+                texts = [row["text"] for row in check.query("SELECT text FROM observation")]
+                self.assertEqual(audit.verify(check), (True, None))
+            finally:
+                check.close()
+            self.assertEqual(texts, ["kept"])
 
 
 if __name__ == "__main__":

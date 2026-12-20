@@ -28,7 +28,12 @@ session leaves only its `task` row, which has no call id and is always a subscri
 
 A refusal is a `CallLimitReached` (a kind of `BudgetExceeded`): the callers that already
 treat a budget stop as a stop treat it the same way, and `failures.decide` never retries
-or routes around it. Cached answers cost nothing and are never refused.
+or routes around it. Cached answers cost nothing and are never refused. Its `lock` says
+which of the three was reached, because a loop over many items acts on them differently:
+the same-call lock holds that one input only, and the loop goes on with the next; the run
+and day locks hold every call that would follow (`holds_the_run`), and the loop stops at
+the first one, as it stops at a provider's usage limit. The flow (orchestration) records
+any of them as a stop for the owner and asks nothing again.
 
 The numbers were decided by the owner (ADR-040). A caller may ask for tighter ones and
 never for looser ones, and nothing in the environment changes them: to raise a limit,
@@ -39,6 +44,15 @@ together they went past the token limit before it existed (2026-12-07: 12.3 mill
 day over three of them, 7.4 million in 24 hours in one). The call that crosses a limit is
 finished, and calls started at the same moment do not see each other. A session that ran
 out of time or of tool calls reports no tokens.
+
+STATUS: tested with scripted calls on temporary databases. The flow and the conductor
+act on a refusal (orchestration), the programmer's session's too: the session runner
+records it on the session's task row, and the flow reads it back (`recorded_refusal`).
+The reviewer's measurement (measure.py) acts on it as a loop does: the same-call lock is
+one repeat counted as not answered, and a run or day lock stops the measure, which keeps
+what it measured and says why. The batch loops of the literature track act on it too: they
+stop at the first run or day lock and go on after a same-call lock
+(screening.screen_waiting, extractor.extract_waiting, synthesis.challenge).
 """
 
 from __future__ import annotations
@@ -55,10 +69,29 @@ SAME_CALL_FAILURES = 3
 CALLS_PER_RUN = 300
 TOKENS_PER_DAY = 7_000_000
 WINDOW_HOURS = 24
+# The three locks, as a refusal names them.
+SAME_CALL, RUN, DAY = "same_call", "run", "day"
+# How each lock's refusal begins (see `check`). A refusal kept as text, such as the error
+# of a session's task row, is read back by these words, so that it keeps its lock.
+_OPENINGS = {SAME_CALL: "this same call of ", RUN: "this run already made ",
+             DAY: "the subscription calls of all projects "}
 
 
 class CallLimitReached(BudgetExceeded):
-    """Asking again would cross a limit on calls or tokens."""
+    """Asking again would cross a limit on calls or tokens. `lock` names which one.
+
+    The class keeps one name whatever the lock, because the record of a refusal is found
+    again by it (`already_refused`).
+    """
+
+    def __init__(self, message: str = "", lock: str = SAME_CALL):
+        super().__init__(message)
+        self.lock = lock
+
+    @property
+    def holds_the_run(self) -> bool:
+        """True when every later call of the run would be refused too: a loop stops here."""
+        return self.lock in (RUN, DAY)
 
 
 @dataclass(frozen=True)
@@ -126,17 +159,34 @@ def check(db: Database, *, project_id: str, role: str, contract: str, prompt_sha
         raise CallLimitReached(
             f"this same call of {role} failed {found['same_call_failures']} time(s) in the last {hours} "
             f"hours (limit {limits.same_call_failures}): it is not asked again until the input changes "
-            "or the window passes")
+            "or the window passes", lock=SAME_CALL)
     if found["calls_in_run"] >= limits.calls_per_run:
         raise CallLimitReached(
             f"this run already made {found['calls_in_run']} agent calls (limit {limits.calls_per_run}): "
-            "the work that is left is started again on purpose, as another run")
+            "the work that is left is started again on purpose, as another run", lock=RUN)
     if billing == "subscription" and found["tokens_in_window"] >= limits.tokens_per_day:
         raise CallLimitReached(
             f"the subscription calls of all projects used {found['tokens_in_window']} tokens in the last "
             f"{hours} hours (limit {limits.tokens_per_day}): nothing more is asked until the window "
-            "passes or the owner records a higher limit")
+            "passes or the owner records a higher limit", lock=DAY)
     return found
+
+
+def recorded_refusal(text: str | None) -> CallLimitReached | None:
+    """The refusal a record keeps as text, rebuilt with its lock; None for any other text.
+
+    The session runner and `calls.dispatch` write a refusal into the task row's error as
+    'CallLimitReached: <message>'. A session's caller gets that row, not the exception, and
+    reads the refusal back here. A message that begins with none of the known words is
+    taken as holding the run: when which limit was reached cannot be told, nothing that
+    follows is asked.
+    """
+    prefix = f"{CallLimitReached.__name__}: "
+    if not text or not text.startswith(prefix):
+        return None
+    message = text[len(prefix):]
+    lock = next((name for name, opening in _OPENINGS.items() if message.startswith(opening)), RUN)
+    return CallLimitReached(message, lock=lock)
 
 
 def already_refused(db: Database, *, project_id: str, role: str, contract: str, prompt_sha256: str,

@@ -17,7 +17,15 @@ it is enough, so three are read and put together by code:
 The reader runs in a disposable container with no network (``docker/extract``): a PDF from
 outside is an untrusted file. What comes back is text, which is data: every passage is
 scanned for instruction-like text and the hits go into the report of the reading. A hit
-blocks nothing here; the same scan runs again when a passage enters a prompt.
+blocks nothing here; the same scan runs again when a passage enters a prompt. The folder the
+container wrote is read as data too: only the four files it was asked for, each a plain file
+(not a link, a FIFO or a folder) of bounded size; anything else in it refuses the reading.
+The container cannot write a file larger than that size (`--ulimit fsize`, tried by hand in a
+container on 2026-12-15), so a PDF whose text never ends stops at that size. The number of
+files is not limited: /out is a folder of the host's disk, and a reader that was taken over can
+write many files of that size there before the host, which reads the folder only after the
+container ended, refuses them. What the reader prints on standard error is held whole in memory
+until the container ends (only its last 400 characters are kept as the reason).
 
 Not handled: a scanned PDF (no text layer: refused), formulas, which column of a table a
 number belongs to, and the reading order of unusual layouts.
@@ -45,9 +53,14 @@ from .ids import new_id
 from .literature import MIN_QUOTE_CHARS, LiteratureError, add_document, matching_form
 from .provenance import Provenance
 from .security.prompts import scan_injection
+from .security.untrusted_files import read_plain
 
 IMAGE = "auditpapers-extract:1"
 MODES = {"default": (), "layout": ("-layout",), "raw": ("-raw",)}
+VERSION_FILE = "version.txt"
+READINGS = (*(f"{mode}.txt" for mode in MODES), VERSION_FILE)   # all the reader may leave
+READING_LIMIT = 64 * 1024 * 1024      # one reading of one PDF; a long book is a few megabytes
+VERSION_LIMIT = 64 * 1024
 ROW_NUMBERS = 4
 _SCRIPT = ("pdftotext -v 2> /out/version.txt; "
            "pdftotext /in/paper.pdf /out/default.txt && "
@@ -82,6 +95,9 @@ def command(pdf_dir: str | Path, out_dir: str | Path, name: str, *, image: str =
         "--pids-limit", "64",
         "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m",
         "--cpus", "1",
+        # No file it writes grows past what a reading may hold: /out is the host's disk. The
+        # number of files is not limited here.
+        "--ulimit", f"fsize={READING_LIMIT}",
         "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",  # nosec B108 (container-only mount)
         "--volume", f"{Path(pdf_dir).resolve().as_posix()}:/in:ro",
         "--volume", f"{Path(out_dir).resolve().as_posix()}:/out:rw",
@@ -99,10 +115,12 @@ def docker_reader(image: str = IMAGE, *, timeout_s: int = 120, memory_mb: int = 
         if os.name == "posix":
             out_dir.chmod(0o777)  # nosec B103 - the one folder the container's user writes
         try:
+            # The readings go to files; what the reader prints is read only for its last words,
+            # and bytes that are not UTF-8 (a hostile PDF chooses them) are replaced.
             done = subprocess.run(  # nosec B603 - argv built by command()
                 command(pdf_dir, out_dir, name, image=image, deadline_s=timeout_s,
                         memory_mb=memory_mb),
-                capture_output=True, text=True, timeout=timeout_s + 60, check=False)
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s + 60, check=False)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
                 subprocess.run(["docker", "kill", name], capture_output=True, check=False)  # nosec B603 B607
@@ -112,7 +130,8 @@ def docker_reader(image: str = IMAGE, *, timeout_s: int = 120, memory_mb: int = 
         if done.returncode in (124, 137):
             return f"stopped inside the container after the {timeout_s} s limit"
         if done.returncode != 0:
-            return (done.stderr.strip()[-400:] or f"exit code {done.returncode}")
+            said = (done.stderr or b"").decode("utf-8", "replace")
+            return said.strip()[-400:] or f"exit code {done.returncode}"
         return None
 
     return read
@@ -223,6 +242,32 @@ def assemble(default: str, layout: str, raw: str) -> tuple[str, dict]:
 
 # --- from a stored PDF to a document ---------------------------------------
 
+def _readings(out_dir: Path) -> dict[str, str]:
+    """What the reader left, by file name: the four files it was asked for, as text.
+
+    The folder was written by the reader, which a hostile PDF may have taken over: a link is
+    not followed, a FIFO does not hold the host, a file over its limit is not read, and
+    anything else in the folder refuses the reading (security-P13, literature-P7).
+    """
+    try:
+        left = sorted(os.listdir(out_dir))
+    except OSError as error:
+        raise LiteratureError(f"the reader left no text: {error}") from error
+    unasked = [name for name in left if name not in READINGS]
+    if unasked:
+        raise LiteratureError("the reader left what it was not asked for: "
+                              + ", ".join(repr(name[:60]) for name in unasked[:5]))
+    readings = {}
+    for name in READINGS:
+        try:
+            data = read_plain(out_dir, name, limit=VERSION_LIMIT if name == VERSION_FILE else READING_LIMIT)
+        except OSError as error:
+            raise LiteratureError(f"the reader left no text: {error}") from error
+        # As text mode reads it: undecodable bytes replaced, every line end made "\n".
+        readings[name] = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return readings
+
+
 def _extractor(version_text: str, image: str | None) -> str:
     found = _VERSION.search(version_text)
     where = f" in {image}" if image else " on the host"
@@ -260,12 +305,9 @@ def read_pdf(
         wrong = reader(pdf_dir, out_dir)
         if wrong:
             raise LiteratureError(f"the PDF could not be read: {wrong}")
-        try:
-            readings = {mode: (out_dir / f"{mode}.txt").read_text(encoding="utf-8", errors="replace")
-                        for mode in MODES}
-            version_text = (out_dir / "version.txt").read_text(encoding="utf-8", errors="replace")
-        except OSError as error:
-            raise LiteratureError(f"the reader left no text: {error}") from error
+        left = _readings(out_dir)
+        readings = {mode: left[f"{mode}.txt"] for mode in MODES}
+        version_text = left[VERSION_FILE]
         text, counts = assemble(readings["default"], readings["layout"], readings["raw"])
         if not text.strip():
             raise LiteratureError("the PDF has no text layer (a scan?): reading it needs OCR, "

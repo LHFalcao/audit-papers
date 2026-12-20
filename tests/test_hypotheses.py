@@ -16,7 +16,7 @@ import _study
 from _runs import a_run
 from _util import HUMAN, ROOT, memory_db
 
-from auditpapers import design, gridrun, hypotheses, metrics, pilot, protocol, store
+from auditpapers import design, gridrun, hypotheses, leakage, metrics, pilot, protocol, store
 from auditpapers.stats import multiple
 from auditpapers.stats.dm import diebold_mariano
 from auditpapers.tables import read_table
@@ -245,6 +245,121 @@ class WhatIsMissing(World):
         self.assertEqual([r["result"]["adjusted_p_value"] for r in rows],
                          multiple.adjust([1.0 if r["result"]["p_value"] is None else r["result"]["p_value"]
                                           for r in rows], "holm"))
+
+
+class NoTuningPoint(World):
+    def test_a_model_whose_tuning_runs_all_failed_is_reported_and_its_tests_say_why(self):
+        body = study_body()
+        for item in body["models"][:2]:
+            item["tuning"] = {"budget_runs": 2, "per": "study", "selection": "validation",
+                              "space": {"learning_rate": [0.01, 0.001] if item["name"] == "DLinear" else [0.02, 0.002]}}
+        real = gridrun.DLinear.fit
+
+        def fit(model, prepared, **said):
+            if said["learning_rate"] in (0.02, 0.002):         # every tuning point of Linear diverges
+                raise ValueError("the training broke")
+            return real(model, prepared, **said)
+
+        with mock.patch.object(gridrun.DLinear, "fit", fit):
+            self.made(body)
+        found = self.examine()
+        self.assertEqual(found["written"], 4)
+        rows = {(r["design"]["hypothesis"], r["design"]["cell"]): r for r in self.rows()}
+        for cell in ("synth-24-12", "synth-24-6"):
+            linear = rows[("H1", cell)]
+            self.assertEqual(linear["kind"], "exploratory")
+            self.assertIn("no tuning run of Linear completed", linear["deviation"])
+            self.assertNotIn("seed", linear["deviation"])
+            self.assertIsNone(linear["result"]["p_value"])
+            self.assertEqual((rows[("H2", cell)]["kind"], rows[("H2", cell)]["deviation"]), ("confirmatory", None))
+
+
+class ALeak(World):
+    """P-09: a test whose pipeline or runs show leakage is exploratory, with what the check found."""
+
+    def test_a_split_whose_validation_range_overlaps_the_training_range(self):
+        data = _study.manifest()
+        data["split"] = {"scheme": "written for the test", "train": [0, 600], "val": [550, 800], "test": [800, 1000]}
+        self.body = study_body()
+        self.body["stopping_rule"]["on_failed_run"] = "report_as_failed"
+        _study.write(self.directory, self.body, data)
+        protocol.sign(self.directory, "human:owner", "study_protocol")
+        with mock.patch.object(gridrun, "code_state", lambda repo_root=None: dict(_code())):
+            ran = gridrun.run(self.db, self.home, self.directory, repo_root=ROOT)
+        self.assertEqual(ran["completed"], 10)
+        self.assertTrue(any("val targets overlap or precede train targets" in item for item in ran["leak_findings"]))
+        self.examine()
+        for row in self.rows():
+            self.assertEqual(row["kind"], "exploratory")
+            self.assertIn("the leak check of the pipeline found: val targets overlap or precede train targets",
+                          row["deviation"])
+
+    def test_what_the_leak_check_of_a_run_read_finds(self):
+        self.made()
+        flagged = self.db.one("SELECT r.id FROM run r JOIN model m ON m.id = r.model_id WHERE m.name = 'Repeat' "
+                              "ORDER BY r.created_at LIMIT 1")["id"]
+        real = leakage.check_predictions
+
+        def check(frame, *args, **more):
+            found = real(frame, *args, **more)
+            if set(frame["run_id"]) == {flagged}:
+                found.append(leakage.LeakFinding("predictions", "saved targets fall outside the protocol's test range",
+                                                 {}))
+            return found
+
+        with mock.patch.object(leakage, "check_predictions", check):
+            self.examine()
+        rows = {(r["design"]["hypothesis"], r["design"]["cell"]): r for r in self.rows()}
+        cell = next(r["design"]["cell"] for r in rows.values() if flagged in r["design"]["runs"].get("Repeat", []))
+        self.assertEqual(rows[("H2", cell)]["kind"], "exploratory")
+        self.assertIn(f"the leak check of run {flagged} found: saved targets fall outside",
+                      rows[("H2", cell)]["deviation"])
+        self.assertEqual(rows[("H1", cell)]["kind"], "confirmatory")       # H1 does not read the Repeat run
+
+    def test_the_series_must_be_there_to_be_checked(self):
+        self.made()
+        (self.directory / "dataset_manifest.yaml").unlink()
+        with self.assertRaisesRegex(hypotheses.HypothesisError, "synth: its manifest cannot be read"):
+            self.examine()
+        self.assertEqual(self.rows(), [])
+
+
+class AnotherVersion(World):
+    def test_a_test_that_reads_runs_made_under_an_earlier_version_is_exploratory(self):
+        # Version 1 is signed and run; the owner sees the numbers, turns H1 round, adds a seed and signs again.
+        self.made()
+        first = protocol.load(self.directory, "study_protocol").sha256
+        body = study_body()
+        body["hypotheses"][0]["test"]["direction"] = "second_better"
+        body["seeds"] = [1, 2, 3]
+        self.made(body)
+        self.examine()
+        rows = self.rows()
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            self.assertEqual(row["kind"], "exploratory")
+            self.assertIn("made under another version of the protocol", row["deviation"])
+            self.assertIn(first[:12], row["deviation"])
+            self.assertEqual(len(row["design"]["seeds"]["DLinear"]), 3)
+
+    def test_the_deviation_says_only_what_the_code_knows_of_the_other_version(self):
+        # Version 2 only adds a seed: every hypothesis reads as in version 1, so the test was registered
+        # before those runs. The code does not compare the versions; it must not say otherwise.
+        self.made()
+        body = study_body()
+        body["seeds"] = [1, 2, 3]
+        self.made(body)
+        self.examine()
+        for row in self.rows():
+            self.assertEqual(row["kind"], "exploratory")
+            self.assertNotIn("was not registered before them", row["deviation"])
+            self.assertIn("whether this test was registered before them is not checked here", row["deviation"])
+
+    def test_a_reworded_hypothesis_on_runs_of_its_own_version_is_still_confirmatory(self):
+        body = study_body()
+        body["hypotheses"][1]["statement"] = "PLACEHOLDER. Reworded before any run was made."
+        self.made(body).examine()
+        self.assertEqual({(r["kind"], r["deviation"]) for r in self.rows()}, {("confirmatory", None)})
 
 
 class Refused(World):

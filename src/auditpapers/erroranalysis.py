@@ -137,7 +137,9 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     if wrong:
         raise ErrorAnalysisError("the design has problems: " + "; ".join(wrong))
     final = [item for item in grid.state(db, body).runs if item.kind == "final"]
-    unfinished = [item for item in final if item.status not in ("completed", "failed")]
+    # A final run left unmade for want of a tuning point is reported (`grid.REPORTED`), as `hypotheses`
+    # reads it: its cell and model have no completed run and are listed under ``missing``.
+    unfinished = [item for item in final if item.status not in grid.REPORTED]
     if unfinished:
         raise ErrorAnalysisError(f"the grid is not finished: {len(unfinished)} of {len(final)} final runs are "
                                  "neither completed nor reported as failed")

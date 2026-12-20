@@ -8,7 +8,14 @@ mapping below expects, the outputs came back and matched; on the T4 a CUDA opera
 worked and every input file was checked against its hash. NOT VERIFIED: a training job, a
 failing job, a job that is still running when asked, a second version of the same kernel.
 The first download failed once on a certificate error of the network and worked when
-repeated.
+repeated. Tested with a stand-in for the program only, never against Kaggle: a send taken
+up after an upload or a push that got an error or no answer. Read in the source of Kaggle
+CLI 2.2.5, never seen: `datasets create` and `kernels push` print Kaggle's refusal and
+exit with 0 (a dataset the account already has is refused that way), and `kernels status`
+turns a 401 or 403 into "Permission 'kernels.get' was denied", which it gives as the
+likely answer to a wrong slug. So Kaggle may answer that way, and not with a 404, of a
+kernel it never got; a send whose push got an error or no answer is then not taken up
+under its key, and goes under another.
 
 How a job gets there. A kernel takes one code file and has no internet, so:
 
@@ -23,9 +30,24 @@ How a job gets there. A kernel takes one code file and has no internet, so:
 3. `kaggle kernels push` uploads the bootstrap and runs it; `kernels status` is polled by
    the caller; `kernels output` downloads what it left.
 
+The code and data folders hold the job only: a link, a dot-file, a protected folder or a
+secret-looking name is refused before anything is staged (`base.package_files`). Each
+remote step of a send is recorded before its call, beside the job's folder, which staging
+rebuilds (`send_record`): the job, the hashes of its inputs, how far it went. A key stays
+bound to the job and inputs of its first send. A send that stopped half-way (an error, or
+the program not answering within its 900 s) is taken up where it stopped
+(`KaggleExecutor.submit`, `find`): a kernel Kaggle already has is adopted and never
+pushed again; inputs whose upload was answered with success are not uploaded again; an
+upload that got no answer is asked again, and Kaggle's answer that the dataset is already
+there then means that these inputs went up the first time.
+
 What comes back is predictions and logs, never metrics: metrics are recomputed here from
 the returned predictions, like everywhere else. `validate_return` refuses a return whose
-files do not match the hashes the bootstrap recorded, or that reports a failure.
+files do not match the hashes the bootstrap recorded, or that reports a failure. Those
+hashes are the job's own: they show that the files came back as the job left them and,
+through the inputs it names, that the return is of this package. They cannot show that the
+job computed what the package asks: a return made or rewritten elsewhere, with hashes to
+match, passes.
 
 A GPU job asks for the T4: the documentation warns that the default P100 cannot be used
 with the default image. The CLI documents no way to cancel a running kernel.
@@ -48,7 +70,16 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..hashing import sha256_bytes, sha256_file
-from .base import Capabilities, Collected, ExecutorError, JobSpec, JobStatus, NotSupported
+from .base import (
+    Capabilities,
+    Collected,
+    ExecutorError,
+    JobSpec,
+    JobStatus,
+    NotSupported,
+    inside,
+    package_files,
+)
 
 NAME = "kaggle"
 TOKEN_ENV = "KAGGLE_API_TOKEN"  # nosec B105 - the name of a variable, not a secret
@@ -60,6 +91,23 @@ _PASSED_ON = ("PATH", "PATHEXT", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFI
 _USERNAME = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
 _STATES = (("complete", "completed"), ("error", "failed"), ("cancel", "cancelled"),
            ("running", "running"), ("queued", "queued"), ("pending", "queued"))
+# What `kernels status` is taken to say of a kernel Kaggle does not have: a 404. NOT VERIFIED:
+# no such answer was seen, and Kaggle CLI 2.2.5 reports a 401 or 403 of that call as
+# "Permission 'kernels.get' was denied", naming a wrong slug as the likely cause, so Kaggle may
+# answer a missing kernel that way and this may never match. Any answer but these is read as
+# "Kaggle does not say", never as "absent".
+_NOT_FOUND = ("404", "not found")
+# What Kaggle CLI 2.2.5 prints, exiting with 0, when Kaggle refuses an upload or a push, and
+# what it says of a dataset the account already has (read in its source, never seen).
+_CREATE_ERROR, _PUSH_ERROR, _IN_USE = "dataset creation error", "kernel push error", "already in use"
+_PROGRAM_TIMEOUT_S = 900
+SENDING = "sending.json"  # beside the job's folder (`send_record`): the job, its inputs, how far it went
+SUBMITTED = "SUBMITTED"   # in the job's folder, once a push was answered with success or a kernel adopted
+# How far a send went. UPLOADING and PUSHING are written before the call and stay when no
+# answer came. UPLOAD_REFUSED follows any failure the program answered to an upload;
+# PUSH_REFUSED only Kaggle's printed refusal of a push, since a push that failed otherwise
+# may have reached Kaggle, and stays PUSHING.
+UPLOADING, UPLOAD_REFUSED, PUSHING, PUSH_REFUSED = "uploading", "upload refused", "pushing", "push refused"
 
 Run = Callable[[list[str]], tuple[int, str]]
 _SIGNED_PART = re.compile(r"[A-Za-z0-9_\-.%=+/]{40,}")
@@ -72,6 +120,13 @@ def _said(text: str) -> str:
     address. Such an address is a credential for a while and has no place in a message.
     """
     return _SIGNED_PART.sub("[...]", text.strip())[-300:]
+
+
+def _state(said: str) -> str | None:
+    """The job state in what `kernels status` printed, or None for words not known here."""
+    text = said.lower()
+    return next((state for needle, state in _STATES if needle in text), None)
+
 
 _BOOTSTRAP = r'''"""Generated by audit.papers. Runs one job on Kaggle and records what it leaves."""
 import hashlib
@@ -169,6 +224,37 @@ def slug(idempotency_key: str) -> str:
     return "ap-" + sha256_bytes(idempotency_key.encode("utf-8"))[:24]
 
 
+def send_record(work_root: str | Path, idempotency_key: str) -> Path:
+    """Where the send under this key is recorded: beside the job's folder, which staging rebuilds."""
+    return Path(work_root) / f"{slug(idempotency_key)}.{SENDING}"
+
+
+def _recorded(path: Path) -> dict | None:
+    """The record of a send begun here under this key, if any."""
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ExecutorError(f"the record of an earlier send under this key cannot be read ({error}): "
+                            "look at the kernels and datasets of the account before sending under it") from error
+
+
+def _record(path: Path, sent: dict, state: str) -> None:
+    """Write how far the send went, whole or not at all.
+
+    A write that fails stops the send before the call it was to precede; after a call, the
+    record keeps the step before, which is asked of Kaggle again or sent again safely.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        written = path.with_name(path.name + ".new")
+        written.write_text(json.dumps({**sent, "state": state}, sort_keys=True), encoding="utf-8")
+        os.replace(written, path)
+    except OSError as error:
+        raise ExecutorError(f"the record of this send could not be written: {error}") from error
+
+
 def bootstrap(entrypoint: str, args: tuple[str, ...], expected: dict) -> str:
     """The text of the kernel: values are written in as literals, never executed as code."""
     return (_BOOTSTRAP.replace("__ENTRY__", json.dumps(entrypoint))
@@ -176,37 +262,51 @@ def bootstrap(entrypoint: str, args: tuple[str, ...], expected: dict) -> str:
             .replace("__EXPECTED__", json.dumps(expected, sort_keys=True)))
 
 
-def _zip_folder(folder: Path, archive: Path) -> dict:
-    """A zip whose bytes depend only on the files: fixed order, fixed dates. Returns each file's hash."""
+def _zip_folder(folder: Path, paths: list[Path], archive: Path) -> dict:
+    """A zip whose bytes depend only on the files: fixed order, fixed dates. Returns each file's hash.
+
+    ``paths`` are the files `base.package_files` took from ``folder``.
+    """
     files = {}
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
-        for path in sorted(folder.rglob("*")):
-            if path.is_file() and "__pycache__" not in path.parts:
-                name = path.relative_to(folder).as_posix()
-                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_DEFLATED
-                out.writestr(info, path.read_bytes())
-                files[name] = sha256_file(path)
+        for path in paths:
+            name = path.relative_to(folder).as_posix()
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            out.writestr(info, path.read_bytes())
+            files[name] = sha256_file(path)
     return files
 
 
 def stage(spec: JobSpec, idempotency_key: str, username: str, root: str | Path) -> dict:
     """Write the two folders the CLI uploads: the input dataset and the kernel. No network.
 
-    Returns their paths, the job id and the manifest (hashes of what was staged).
+    Returns their paths, the job id and the manifest (hashes of what was staged). The code
+    and data folders go through `base.package_files`: one that holds a link, a dot-file, a
+    protected folder or a secret-looking name is refused before anything is written. A
+    failure to write (a full disk) is an `ExecutorError` too.
     """
     if not _USERNAME.match(username):
         raise ExecutorError("the Kaggle username is lower-case letters, digits and dashes")
+    try:
+        return _stage(spec, idempotency_key, username, Path(root))
+    except OSError as error:
+        raise ExecutorError(f"the job could not be staged: {error}") from error
+
+
+def _stage(spec: JobSpec, idempotency_key: str, username: str, root: Path) -> dict:
+    code_files = package_files(spec.code_dir)
+    data_files = package_files(spec.data_dir) if spec.data_dir else []
     name = slug(idempotency_key)
-    base = Path(root) / name
+    base = root / name
     if base.exists():
         shutil.rmtree(base)
     dataset, kernel = base / "dataset", base / "kernel"
     dataset.mkdir(parents=True)
     kernel.mkdir()
-    files = {"code": _zip_folder(Path(spec.code_dir), dataset / "code.zip"), "data": {}}
+    files = {"code": _zip_folder(Path(spec.code_dir), code_files, dataset / "code.zip"), "data": {}}
     if spec.data_dir:
-        files["data"] = _zip_folder(Path(spec.data_dir), dataset / "data.zip")
+        files["data"] = _zip_folder(Path(spec.data_dir), data_files, dataset / "data.zip")
     else:
         with zipfile.ZipFile(dataset / "data.zip", "w"):
             pass
@@ -242,15 +342,19 @@ def validate_return(staged_dir: str | Path, returned_dir: str | Path, *,
 
     Refused: no return file, a job that reported a failure, a return that names other
     inputs than the staged ones, a file whose hash differs from the one recorded where it
-    was written, a declared output that is missing. Files the job never recorded (Kaggle
-    adds its own log) are returned but not trusted as outputs. With ``same_package`` a
-    return that does not name its inputs at all is refused too: a return brought back by
-    hand has nothing else tying it to the package that was sent.
+    was written, a declared output that is missing, a recorded name that leads out of the
+    return or through a symbolic link (`base.inside`). Files the job never recorded
+    (Kaggle adds its own log) are returned but not trusted as outputs. With
+    ``same_package`` a return that does not name its inputs at all is refused too: a return
+    brought back by hand has nothing else tying it to the package that was sent. The hashes
+    are the job's own (see the module's note): this is a check of transport and of the
+    package, not of what the job computed.
     """
     staged_dir, returned_dir = Path(staged_dir), Path(returned_dir)
     try:
         manifest = json.loads((staged_dir / MANIFEST).read_text(encoding="utf-8"))
-        report = json.loads((returned_dir / RETURN_FILE).read_text(encoding="utf-8"))
+        report_path = inside(returned_dir, RETURN_FILE)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise ExecutorError(f"the return cannot be read: {error}") from error
     named = report.get("staged_sha256")
@@ -262,7 +366,7 @@ def validate_return(staged_dir: str | Path, returned_dir: str | Path, *,
     recorded = report.get("outputs") or {}
     collected = []
     for name, digest in sorted(recorded.items()):
-        path = returned_dir / name
+        path = inside(returned_dir, name)
         if not path.is_file():
             raise ExecutorError(f"the job recorded {name} and it did not come back")
         if sha256_file(path) != digest:
@@ -291,44 +395,100 @@ class KaggleExecutor:
         if program is None:
             raise ExecutorError("the kaggle program is not installed (pip install kaggle)")
         environment = {name: os.environ[name] for name in _PASSED_ON if name in os.environ}
-        done = subprocess.run([program, *args], capture_output=True, text=True, timeout=900,  # nosec B603
-                              check=False, env=environment)
+        try:
+            done = subprocess.run([program, *args], capture_output=True, text=True,  # nosec B603
+                                  timeout=_PROGRAM_TIMEOUT_S, check=False, env=environment)
+        except subprocess.TimeoutExpired as error:
+            raise ExecutorError(f"the kaggle program did not answer within {_PROGRAM_TIMEOUT_S} s "
+                                f"({' '.join(args[:2])}): what it sent may have reached Kaggle") from error
         return done.returncode, (done.stdout + "\n" + done.stderr).strip()
 
     def _job(self, idempotency_key: str) -> str:
         return f"{self.username}/{slug(idempotency_key)}"
 
     def submit(self, spec: JobSpec, idempotency_key: str) -> str:
-        """Stage, upload the inputs, push the kernel (which starts it). Returns the job id."""
+        """Stage, upload the inputs, push the kernel (which starts it). Returns the job id.
+
+        Each remote step is recorded before its call (`send_record`): the job, the hashes of
+        its inputs, how far the send went. The key stays bound to the job and inputs of its
+        first send, since they may be on Kaggle: another account or other inputs are refused
+        under it, before any call. A send that did not finish is taken up where it stopped:
+        a kernel Kaggle already has is adopted (`find`); inputs that went up are not uploaded
+        again; an upload that got no answer or a refusal is asked again, and Kaggle's answer
+        that the dataset is already there means these inputs went up before. A dataset Kaggle
+        has before any send under the key is recorded here is refused: what it holds is not
+        known. A refusal Kaggle CLI prints with exit code 0 is a refusal.
+        """
         existing = self.find(idempotency_key)
         if existing:
             return existing
+        record = send_record(self.work_root, idempotency_key)
+        earlier = _recorded(record)
         staged = stage(spec, idempotency_key, self.username, self.work_root)
-        code, said = self._run(["datasets", "create", "-p", str(staged["dataset_dir"]), "-r", "skip", "-t", "-q"])
-        if code != 0:
-            raise ExecutorError(f"the inputs could not be uploaded: {_said(said)}")
+        sent = {"job": staged["job_id"], "inputs": staged["manifest"]["inputs"]}
+        if earlier and (earlier.get("job"), earlier.get("inputs")) != (sent["job"], sent["inputs"]):
+            began = "with other inputs" if earlier.get("job") == sent["job"] else f"for {earlier.get('job')}"
+            raise ExecutorError(f"a send under this key began {began}, which may have reached Kaggle: the key stays "
+                                "bound to it. Send this job under another key (a new --attempt)")
+        if not earlier or earlier.get("state") not in (PUSHING, PUSH_REFUSED):
+            _record(record, sent, UPLOADING)
+            code, said = self._run(["datasets", "create", "-p", str(staged["dataset_dir"]), "-r", "skip", "-t", "-q"])
+            if _IN_USE in said.lower():
+                if not earlier:
+                    record.unlink()
+                    raise ExecutorError(f"Kaggle already has the dataset {sent['job']}-in, and no send under this key is "
+                                        "recorded here: what it holds is not known. Send the job under another key "
+                                        "(a new --attempt), and delete that dataset if it is not wanted")
+            elif code != 0 or _CREATE_ERROR in said.lower():
+                _record(record, sent, UPLOAD_REFUSED)
+                raise ExecutorError(f"the inputs could not be uploaded: {_said(said)}")
+        _record(record, sent, PUSHING)
         push = ["kernels", "push", "-p", str(staged["kernel_dir"]), "-t", str(int(spec.timeout_s))]
         if spec.gpu:
             push += ["--accelerator", GPU]
         code, said = self._run(push)
-        if code != 0:
+        if code == 0 and _PUSH_ERROR in said.lower():
+            _record(record, sent, PUSH_REFUSED)
+        if code != 0 or _PUSH_ERROR in said.lower():
             raise ExecutorError(f"the kernel could not be pushed: {_said(said)}")
-        (self.work_root / slug(idempotency_key) / "SUBMITTED").write_text(staged["job_id"], encoding="utf-8")
+        (self.work_root / slug(idempotency_key) / SUBMITTED).write_text(staged["job_id"], encoding="utf-8")
         return staged["job_id"]
 
     def find(self, idempotency_key: str) -> str | None:
-        """The job already submitted under this key, from the local record. Nothing is asked."""
-        marker = self.work_root / slug(idempotency_key) / "SUBMITTED"
-        return marker.read_text(encoding="utf-8").strip() if marker.is_file() else None
+        """The job sent under this key, or None when none was.
+
+        From the local record once a push was answered with success. A push that got an
+        error or no answer may have reached Kaggle all the same: Kaggle is then asked, and
+        only then. A kernel it reports a state for is adopted and recorded, so it is never
+        sent twice; one it says it does not have (a 404) was never started. Any other answer
+        is an error that says what to do: nothing is sent again under the key until Kaggle
+        says.
+        """
+        base = self.work_root / slug(idempotency_key)
+        if (base / SUBMITTED).is_file():
+            return (base / SUBMITTED).read_text(encoding="utf-8").strip()
+        sent = _recorded(send_record(self.work_root, idempotency_key))
+        if not sent or sent.get("state") != PUSHING:
+            return None
+        job = sent["job"]
+        code, said = self._run(["kernels", "status", job])
+        if code == 0 and _state(said):
+            base.mkdir(parents=True, exist_ok=True)
+            (base / SUBMITTED).write_text(job, encoding="utf-8")
+            return job
+        if code != 0 and any(word in said.lower() for word in _NOT_FOUND):
+            return None
+        raise ExecutorError(f"a push of {job} got an error or no answer, and Kaggle does not say whether it has the "
+                            f"kernel ({_said(said)}). If the account has it, ask again later; if it has none, send "
+                            f"the job under another key (a new --attempt), and delete the dataset {job}-in if it is "
+                            "not wanted")
 
     def status(self, job_id: str) -> JobStatus:
         code, said = self._run(["kernels", "status", job_id])
-        text = said.lower()
-        if code == 0:
-            for needle, state in _STATES:
-                if needle in text:
-                    return JobStatus(job_id, state, said.strip()[:200])
-        raise ExecutorError(f"the state of the kernel could not be read: {_said(said)}")
+        state = _state(said) if code == 0 else None
+        if state is None:
+            raise ExecutorError(f"the state of the kernel could not be read: {_said(said)}")
+        return JobStatus(job_id, state, said.strip()[:200])
 
     def cancel(self, job_id: str) -> None:
         raise NotSupported("the Kaggle CLI documents no way to stop a running kernel; stop it on the site")

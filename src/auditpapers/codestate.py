@@ -38,12 +38,26 @@ def code_state(repo_root: str | Path | None = None) -> dict:
     return {"commit": commit, "dirty": bool(dirty), "tree_sha256": sha256_tree(PACKAGE_DIR)}
 
 
+def _scipy() -> str | None:
+    """The release of SciPy the statistical tests run on (ADR-042), or None where it cannot be imported."""
+    try:
+        import scipy
+    except ImportError:
+        return None
+    return str(scipy.__version__)
+
+
 def environment() -> dict:
-    """Software versions only. No hostname, user name or paths."""
+    """Software versions only. No hostname, user name or paths.
+
+    Recorded with a run when it is made (the run row and its manifest file) and never computed again
+    for a run that exists: a hash of a manifest is the hash of the file as it was written.
+    """
     return {
         "python": sys.version.split()[0],
         "numpy": numpy.__version__,
         "pandas": pandas.__version__,
+        "scipy": _scipy(),
         "system": platform.system(),
         "machine": platform.machine(),
     }

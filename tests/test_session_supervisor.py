@@ -1,11 +1,14 @@
 """The supervisor, with small scripted child processes standing in for a session."""
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _util import temp_home
 
@@ -168,6 +171,87 @@ class WholeGroup(Supervised):
         self.assertEqual((outcome.status, outcome.killed), ("timeout", True))
         self.assertLess(took, 30)
         self.assertNotEqual(outcome.returncode, 0)
+        # Killed, not an exit of its own: the keeper leaves by the same signal.
+        self.assertEqual(outcome.returncode, -signal.SIGKILL)
+
+    @unittest.skipIf(supervisor.WINDOWS, "signals are a POSIX matter")
+    def test_a_session_killed_by_a_signal_is_reported_by_that_signal(self):
+        # A harness ended by the kernel (out of memory) or by `kill -9` did not exit with 1.
+        for sign in (signal.SIGKILL, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sign.name):
+                code = f"import os; print('here', flush=True); os.kill(os.getpid(), {int(sign)})"
+                outcome, _ = self.run_session(code)
+                self.assertEqual((outcome.status, outcome.returncode, outcome.killed),
+                                 ("failed", -sign, False))
+                self.assertIn(str(-sign), outcome.detail)
+
+    # A process the session starts in a session of its own (setsid) has left the process
+    # group, and it holds the session's output. It writes its pid, waits and leaves a mark.
+    DETACHED = ("import subprocess, sys, time\n"
+                "later = ('import os, pathlib, sys, time; '\n"
+                "         'pathlib.Path(sys.argv[1] + \".pid\").write_text(str(os.getpid())); '\n"
+                "         'time.sleep(float(sys.argv[2])); '\n"
+                "         'pathlib.Path(sys.argv[1]).write_text(\"survived\")')\n"
+                "subprocess.Popen([sys.executable, '-c', later, sys.argv[1], sys.argv[2]],\n"
+                "                 start_new_session=True)\n"
+                "print('started', flush=True)\n"
+                "time.sleep(120)\n")
+    LATER_S = 4.0
+
+    def run_detached(self, marker):
+        grace, supervisor.GRACE_S = supervisor.GRACE_S, 1.0
+        self.addCleanup(self.end_left_over, marker)
+        try:
+            return self.run_session(self.DETACHED, str(marker), str(self.LATER_S),
+                                    budget=Budget(wall_s=1, silence_s=60))
+        finally:
+            supervisor.GRACE_S = grace
+
+    @staticmethod
+    def end_left_over(marker):
+        pid = Path(f"{marker}.pid")
+        if pid.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pid.read_text(encoding="utf-8")), signal.SIGKILL)
+
+    @unittest.skipIf(supervisor.WINDOWS, "signals are a POSIX matter")
+    def test_a_process_that_left_the_group_does_not_hold_the_session_past_its_limit(self):
+        # session-P6: the supervisor waited on the output until that process ended.
+        marker = self.folder / "marker.txt"
+        outcome, took = self.run_detached(marker)
+        self.assertEqual((outcome.status, outcome.killed), ("timeout", True))
+        self.assertIn("started", outcome.stdout)
+        self.assertLess(took, self.LATER_S - 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a whole tree is ended on Linux")
+    def test_on_linux_a_process_that_left_the_group_is_ended_with_the_session(self):
+        marker = self.folder / "marker.txt"
+        began = time.monotonic()
+        outcome, _ = self.run_detached(marker)
+        self.assertEqual(outcome.status, "timeout")
+        self.assertTrue(Path(f"{marker}.pid").is_file(), "the detached process did not start")
+        time.sleep(max(0.0, self.LATER_S + 1.5 - (time.monotonic() - began)))
+        self.assertFalse(marker.exists(), "a process that left the group outlived the session")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the keeper is used on Linux")
+    def test_a_keeper_that_does_not_start_the_session_is_an_outcome(self):
+        with mock.patch.object(supervisor, "_KEEPER", "import sys; sys.exit('broken')"):
+            outcome, took = self.run_session("print('never')")
+        self.assertEqual((outcome.status, outcome.returncode, outcome.stdout),
+                         ("not_started", None, ""))
+        self.assertIn("keeper", outcome.detail)
+        self.assertIn("broken", outcome.detail)
+        self.assertLess(took, 20)
+
+    @unittest.skipIf(supervisor.WINDOWS, "signals are a POSIX matter")
+    def test_output_still_held_when_the_session_ends_is_said_not_waited_for(self):
+        # Where the tree cannot be ended, the supervisor returns and says so.
+        marker = self.folder / "marker.txt"
+        with mock.patch.object(supervisor, "TREE", False):
+            outcome, took = self.run_detached(marker)
+        self.assertEqual(outcome.status, "timeout")
+        self.assertLess(took, self.LATER_S - 1)
+        self.assertIn("still held open", outcome.detail)
 
     @unittest.skipIf(supervisor.WINDOWS, "signals are a POSIX matter")
     def test_a_session_asked_to_stop_may_close_itself_properly(self):

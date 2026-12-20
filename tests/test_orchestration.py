@@ -1,10 +1,12 @@
 """One step of the flow at a time, with scripted workers."""
 
+import dataclasses
 import unittest
 
 from _flow_world import FlowWorld
 
 from auditpapers import audit, flow
+from auditpapers.callguard import CallLimitReached
 from auditpapers.flow import Position
 from auditpapers.orchestration import advance, worker_for
 
@@ -73,6 +75,23 @@ class Stepping(WithWorld):
         self.assertEqual(self.world.calls, ["plan", "plan"])
         actions = [entry["action"] for entry in audit.tail(self.world.db, 10)]
         self.assertEqual(actions.count("flow:stalled"), 2)
+
+    def test_a_call_a_limit_refuses_ends_the_step_as_a_recorded_stop_and_not_an_error(self):
+        def refused(position):
+            self.world.calls.append("plan")
+            raise CallLimitReached("this run already made 300 agent calls (limit 300)")
+
+        self.workers = dataclasses.replace(self.workers, plan=refused)
+        step = self.step()
+        self.assertEqual((step.did, step.moved, step.refused_by_limit), ("plan", False, True))
+        self.assertIn("refused by a limit", step.note)
+        self.assertIn("already made 300 agent calls", step.note)
+        (entry,) = [e for e in audit.tail(self.world.db, 10) if e["action"] == "flow:stalled"]
+        self.assertIn("refused by a limit", entry["details"]["note"])
+        self.world.failing = {"plan"}
+        self.workers = dataclasses.replace(self.workers, plan=self.world.workers().plan)
+        failed = self.step()                       # a stall of another kind is not a stop
+        self.assertEqual((failed.moved, failed.refused_by_limit), (False, False))
 
     def test_every_step_is_in_the_audit_log_with_where_it_went(self):
         self.step()

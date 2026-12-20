@@ -14,18 +14,47 @@ runs first), each through `localrun.execute`, each carrying its plan key (ADR-05
     same planned run
   a run that fails is tried once more when the protocol says `retry_once_then_report`,
     then reported; the other runs are still made
+  before the first job of a model written by an agent in a call, the runner is asked to start
+    a probe job (`_cannot_start`). When it fails in its container (no docker, no image), or the
+    image holds other harness files than this code (it was not built again after a change), no
+    attempt is spent and nothing is recorded: those runs are left for another call. What the
+    image said it runs, and the id of the image when the runner can give it, is recorded with
+    each such run made in the call (`job` in its environment)
+  a job of a model written by an agent that failed outside its model (`ContainerFailed`: the
+    container could not start, or was stopped from outside, or ended before the harness said
+    it was loading the model's file) is not tried again in the same call, and no other job of
+    such a model is started in it (`runner` in the result says why); the attempt is recorded
+    as failed, so the next call takes the run up under the stopping rule. A model that ends
+    the interpreter itself is a failure of the model, tried again like any other: `sys.exit`
+    is said on the stream with its place, and a process that ends without a word (`os._exit`,
+    a crash) after the harness said it was loading the model's file is told from a container
+    that failed (`agentrun.job_failure`). An end the exit code cannot show to be the model's
+    own doing stays the container's: a time limit, a stop signal (`docker stop`), an error of
+    docker's own (the module docstring of `agentrun` says which code is read as which)
+  the probe and every job speak with this process on the job's stream (`agentjob`); what a
+    job's failure was is read from that stream and from the note the host itself writes of
+    the end of the process. No file a job wrote is read
   a call that stops early is taken up by the next one: finished runs are never made again
 
-What a study must say to be run here, checked before anything is written (`problems`):
-its data come from the dataset manifests it names (split and columns); every value a
+What a study must say to be run here, checked before anything is written: first what
+`study check` and `study sign` check (`design.file_problems`, through `static_problems`), but
+the tests it asks for, which `study conclude` refuses (`hypotheses.refused`): its
+data come from the dataset manifests it names (split and columns), each range of a split
+inside the dataset and holding a complete window where a run needs one; every value a
 trained model is trained with is in its `configuration`, with no default in this code; a
-tuning point replaces the same names of the configuration; real data need a signed study.
+tuning point replaces the same names of the configuration; a model trained elsewhere is one
+this code packages, for the look-back it was pinned for. Then what depends on the machine
+(`problems`): real data need a signed study, and each dataset must be found as its manifest
+pins it.
 
 The chosen point is the one whose tuning run has the lowest validation loss, read from
 the run manifest that was recorded; ties go to the point written first; the test metrics
 are not read. Points whose runs failed are left out and named. The choice is written once,
-as an analysis row (`tuning_selection`), and never made again. With no tuning run
-completed there is no point: the final runs of the model are not made, and that is recorded.
+as an analysis row (`tuning_selection`), and never made again for the same tuning runs; a
+choice made among other ones (another space or entry of the model, in an earlier version of
+the protocol) is not used, and the tuning runs listed now are chosen among (`grid.selections`).
+With no tuning run completed there is no point: the final runs of the model are not made,
+and that is recorded; `grid.state` reports them as `unchosen`, so the grid can be finished.
 
 Nothing here concludes: no claim, no test of a hypothesis, no comparison of models.
 """
@@ -35,7 +64,7 @@ from __future__ import annotations
 import json
 import math
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -54,15 +83,15 @@ from . import (
 )
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
-from .data import fetch
+from .data import fetch, windows
 from .data.ett import load_ett
 from .data.synthetic import make_series
 from .data.windows import Split, prepare
 from .db import Database
 from .executors import kaggle
 from .executors import manual as manual_executor
-from .executors.base import ExecutorError
-from .hashing import sha256_bytes, sha256_file
+from .executors.base import ExecutorError, package_files
+from .hashing import sha256_bytes, sha256_file, sha256_tree
 from .ids import new_id, utcnow
 from .models.dlinear import DLinear
 from .models.naive import repeat_last
@@ -71,7 +100,7 @@ from .provenance import Provenance
 ACTOR = "tool:gridrun"
 CONTRACT = "study_protocol"
 EXPERIMENT = "grid"
-SELECTION = "tuning_selection"
+SELECTION = grid.SELECTION
 RULE = ("the completed tuning run with the lowest best validation loss, read from its recorded run "
         "manifest; ties go to the point written first; the test metrics are not read")
 _TRAINING = ("learning_rate", "batch_size", "max_epochs", "early_stopping_patience", "drop_last_train")
@@ -86,6 +115,10 @@ _ROLE = {"studied": "paper", "baseline": "baseline", "ablation": "ablation", "re
 
 class GridError(RuntimeError):
     """The study cannot be run here, or a run of it cannot be trusted."""
+
+
+class ContainerFailed(GridError):
+    """The job of a model written by an agent failed outside its model: it says nothing of the model."""
 
 
 @dataclass(frozen=True)
@@ -124,15 +157,92 @@ def _series(home: Path, entry: dict, manifest: dict) -> _Data | str:
     return _Data(manifest, values, split)
 
 
-def problems(found: protocol_mod.Protocol, kinds_of: dict[str, str | None],
-             data: dict[str, _Data | str]) -> list[str]:
-    """Why this study cannot be run here. An empty list means every local run can be made."""
-    body = found.body
+def series(home: str | Path, found: protocol_mod.Protocol) -> dict[str, _Data | str]:
+    """The series of each dataset of the study, read as `run` reads it, or why it cannot be had."""
+    return {entry["name"]: _load(Path(home), found.directory, entry)[1] for entry in found.body["datasets"]}
+
+
+def pipeline_findings(data: _Data, cell: design.Cell) -> list[leakage.LeakFinding]:
+    """What the leak checks of the pipeline of one cell find (split, scaler, inputs): made before its first run."""
+    def prepare_fn(array: np.ndarray):
+        return prepare(array, data.split, cell.lookback, cell.horizon)
+
+    return leakage.run_all(data.values, prepare_fn, data.split, list(data.manifest["columns"])).findings
+
+
+SEGMENTS = ("train", "val", "test")
+
+
+def _manifests(body: dict, directory: Path) -> tuple[dict[str, dict], list[str]]:
+    """The dataset manifests of the study, read as `run` reads them, and the ones that cannot be read."""
+    found, said = {}, []
+    for entry in body["datasets"]:
+        try:
+            found[entry["name"]] = contracts.load_yaml(directory / entry["manifest"], "dataset_manifest")
+        except (OSError, ValueError) as error:
+            said.append(f"datasets.{entry['name']}: its manifest cannot be read: {error}")
+    return found, said
+
+
+def _smallest_batch(model: dict) -> int:
+    """The fewest training windows any run of a model trained here needs, whatever point it is run with:
+    one batch when the last short batch is dropped (`DLinear.fit`), one window otherwise."""
+    has = model.get("configuration") or {}
+    space = (model["tuning"].get("space") or {}) if model["tuning"]["budget_runs"] else {}
+    batches = space.get("batch_size") or [has.get("batch_size", 1)]
+    dropped = space.get("drop_last_train") or [has.get("drop_last_train", True)]
+    return min(batches) if all(dropped) else 1
+
+
+def _windows(rows: int, split: Split, cell: design.Cell) -> dict[str, int]:
+    """How many complete windows each range of the split holds for a cell, as the runs window it."""
+    ready = prepare(np.zeros((rows, 1)), split, cell.lookback, cell.horizon)
+    return {segment: len(ready.origins(segment)) for segment in SEGMENTS}
+
+
+def _range_problems(body: dict, manifests: dict[str, dict]) -> list[str]:
+    """A range of a split outside its dataset, or holding no complete window where a run needs one:
+    the test range always; the training and validation ranges when this code trains a model of the
+    study, which needs one training batch and one validation window (`DLinear.fit`)."""
     said = []
-    if not found.signed and "real" in kinds_of.values():
-        said.append("the study is not signed: real data are run only under a signed study protocol")
-    said += [item for item in data.values() if isinstance(item, str)]
-    said += design.file_problems(body, found.directory)
+    batches = {model["name"]: _smallest_batch(model) for model in body["models"]
+               if _local(model) and model["origin"]["kind"] != design.AGENT
+               and "batch_size" in TAKES.get(model["name"], ())}
+    for name, manifest in manifests.items():
+        rows = manifest["shape"]["rows"]
+        bounds = {segment: manifest["split"][segment] for segment in SEGMENTS}
+        wrong = [f"datasets.{name}: the {segment} range [{start}, {end}] is "
+                 + ("empty" if start >= end else f"outside its {rows} rows")
+                 for segment, (start, end) in bounds.items() if not 0 <= start < end <= rows]
+        said += wrong
+        if wrong:
+            continue
+        split = Split.from_dict(bounds)
+        for cell in (cell for cell in design.cells(body) if cell.dataset == name):
+            held = _windows(rows, split, cell)
+            said += [f"{cell.id}: the {segment} range holds no complete window"
+                     for segment in (SEGMENTS if batches else ("test",)) if held[segment] == 0]
+            said += [f"{cell.id}: the train range holds {held['train']} complete windows, fewer than one "
+                     f"training batch of models.{model} ({need})"
+                     for model, need in batches.items() if 0 < held["train"] < need]
+    return said
+
+
+def static_problems(body: dict, directory: str | Path | None = None, *, packaged: bool = True) -> list[str]:
+    """Why this study could not be run, known before any run and on any machine.
+
+    The models: one run here must be one this code has (`TAKES`), configured with what it
+    takes and no more; one trained elsewhere must be one this code packages (`PACKAGED`), with
+    only values of its pinned configuration that can be replaced. With the folder of the study
+    (``directory``) the files are read too: the pinned manifest of a model trained elsewhere
+    (its look-back) and the dataset manifests (a model trained elsewhere needs a dataset file;
+    each range of a split must lie inside the dataset and hold a complete window where a run
+    needs one). ``packaged=False`` leaves the models trained elsewhere out: `run` counts them
+    and leaves them while the study is not signed. `design.file_problems` calls this.
+    """
+    said, manifests = [], {}
+    if directory is not None:
+        manifests, said = _manifests(body, Path(directory))
     for model in body["models"]:
         if not _local(model):
             continue
@@ -150,37 +260,44 @@ def problems(found: protocol_mod.Protocol, kinds_of: dict[str, str | None],
                  for value in (model["tuning"].get("space") or {}) if value not in has]
     for model in body["models"]:
         # A run trained elsewhere is packaged only under a signed study: unsigned, it is counted and left.
-        if _local(model) or not found.signed:
+        if _local(model) or not packaged:
             continue
         name = model["name"]
         if name not in PACKAGED:
             said.append(f"models.{name}: '{name}' is not a model this code packages ({', '.join(PACKAGED)})")
             continue
-        try:
-            reference = third_party.load(found.directory / model["origin"]["manifest"])["reference_configuration"]
-        except (OSError, ValueError, KeyError, third_party.ThirdPartyError) as error:
-            said.append(f"models.{name}: its pinned manifest cannot be read: {error}")
-            continue
         stated = [*(model.get("configuration") or {}), *(model["tuning"].get("space") or {})]
         said += [f"models.{name}: configuration has {value}, which is not a value of the pinned configuration "
                  "that can be replaced" for value in stated if value not in training.REPLACEABLE]
+        if directory is None:
+            continue
+        try:
+            reference = third_party.load(Path(directory) / model["origin"]["manifest"])["reference_configuration"]
+        except (OSError, ValueError, KeyError, third_party.ThirdPartyError) as error:
+            said.append(f"models.{name}: its pinned manifest cannot be read: {error}")
+            continue
         said += [f"models.{name}: the pinned configuration is for a look-back of {reference['seq_len']}, "
                  f"the study has {lookback}" for lookback in body["task"]["lookbacks"]
                  if lookback != reference["seq_len"]]
-        said += [f"models.{name}: {entry['name']} is generated here: a model trained elsewhere needs a dataset file"
-                 for entry in body["datasets"] if kinds_of.get(entry["name"]) == "synthetic"]
-    for cell in design.cells(body):
-        series = data.get(cell.dataset)
-        if isinstance(series, _Data):
-            ready = prepare(series.values, series.split, cell.lookback, cell.horizon)
-            if len(ready.origins("test")) == 0:
-                said.append(f"{cell.id}: the test range holds no complete window")
-    return said
+        said += [f"models.{name}: {entry} is generated here: a model trained elsewhere needs a dataset file"
+                 for entry, manifest in manifests.items() if manifest["kind"] == "synthetic"]
+    return said + _range_problems(body, manifests)
+
+
+def problems(found: protocol_mod.Protocol, kinds_of: dict[str, str | None],
+             data: dict[str, _Data | str]) -> list[str]:
+    """Why this study cannot be run on this machine, once `static_problems` found nothing: real data
+    under a protocol that is not signed, a dataset that cannot be had here. ``kinds_of`` and ``data``
+    are what `_load` read of each dataset."""
+    said = []
+    if not found.signed and "real" in kinds_of.values():
+        said.append("the study is not signed: real data are run only under a signed study protocol")
+    return said + [item for item in data.values() if isinstance(item, str)]
 
 
 def _unit(body: dict, model: dict, cell: design.Cell) -> str:
     """What the tuning budget of a model is counted per, for one cell: the name `design.tuning` gives it."""
-    return {"cell": cell.id, "dataset": cell.dataset, "study": body["id"]}[model["tuning"].get("per", "cell")]
+    return design.tuning_unit(body, model, cell)
 
 
 def _validation_loss(db: Database, home: Path, run_id: str) -> float:
@@ -202,17 +319,17 @@ def _selection(db: Database, home: Path, found: protocol_mod.Protocol, model: di
 
     ``None`` while a tuning run of the model in that unit is not finished. Otherwise the
     id of the analysis row and the chosen candidate, or no candidate when no tuning run
-    completed. ``prov`` is ``None`` when nothing may be written (nothing was run yet).
+    completed. ``prov`` is ``None`` when nothing may be written (nothing was run yet). A
+    choice is read only when it was made among the tuning runs the plan lists now
+    (`grid.selections`): one made under another space or entry of the model is not used.
     """
     body = found.body
     project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
     if project is None:
         return None
-    for row in db.query("SELECT id, design_json, result_json FROM analysis WHERE project_id = ? AND test = ? "
-                        "ORDER BY created_at, id", (project["id"], SELECTION)):
-        said = json.loads(row["design_json"])
-        if (said["model"], said["unit"]) == (model["name"], unit):
-            return {"id": row["id"], "chosen": json.loads(row["result_json"])["chosen"]}
+    made = grid.selections(db, body).get((model["name"], unit))
+    if made is not None:
+        return made
     planned = {item.key: item for item in design.tuning(body) if item.model == model["name"] and item.unit == unit}
     rows = [row for row in grid.state(db, body).runs if row.key in planned]
     if any(row.status not in ("completed", "failed") for row in rows) or prov is None:
@@ -242,47 +359,41 @@ def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Prove
     return before["id"] if before else store.insert(db, table, {**match, **row}, prov)
 
 
-def _job_said(out: Path) -> str:
-    """What a failed job says of itself."""
-    path = out / agentjob.ERROR_FILE
-    if not path.is_file():
-        return "the job ended without predictions and without saying why"
-    try:
-        found = json.loads(path.read_text(encoding="utf-8"))
-        return f"{found['error']} at {found['where']}: {found['message']}"[:400]
-    except (ValueError, KeyError):
-        return "the job ended with an error file that cannot be read"
-
-
 def _agent_predictor(job: Path, source: Path, sha256: str, values: np.ndarray, split, cell: design.Cell,
                      seed: int, runner):
     """Run a file written by an agent through the harness of ADR-028, for one seed (ADR-058).
 
-    The job is given three folders: the file and the entry, the series and the job's description, and
-    an empty folder for what it writes. It never has the test targets: the predictions are read back
-    and scored outside it, like those of any local model.
+    The job is given three folders, in a folder only the owner opens: the file and the entry, the rows
+    of training and validation and the job's description, and an empty folder for what it writes. The
+    test inputs are sent to it one window at a time, in time order, each after its answer to the last
+    was read: it never has a test target before it has answered for that window. What it says of its
+    training, or of why it stopped, comes on the same stream: no file it wrote is read. The predictions
+    are scored outside it, like those of any local model.
     """
     def run_job():
+        from . import agentrun  # the runners' module; it does not import this one
+
         if job.exists():
             shutil.rmtree(job)
+        job.parent.mkdir(parents=True, exist_ok=True)
+        job.mkdir(mode=0o700)
         code, data, out = job / "code", job / "data", job / "out"
         for folder in (code, data, out):
-            folder.mkdir(parents=True)
+            folder.mkdir()
         shutil.copyfile(source, code / agentjob.MODEL_FILE)
         if sha256_file(code / agentjob.MODEL_FILE) != sha256:
             raise GridError(f"{source.name} is not the file the protocol pins: it is not run")
         (code / "run_job.py").write_text(agentjob.ENTRY, encoding="utf-8")
-        np.save(data / agentjob.VALUES_FILE, values, allow_pickle=False)
-        (data / agentjob.JOB_FILE).write_text(json.dumps({
-            "split": split.to_dict(), "lookback": cell.lookback, "horizon": cell.horizon, "seeds": [seed]}),
-            encoding="utf-8")
-        if not runner(code, data, out):
-            raise GridError(_job_said(out))
-        predicted, info = out / agentjob.prediction_file(seed), out / agentjob.INFO_FILE
-        if not predicted.is_file() or not info.is_file():
+        agentjob.write_data(data, values, split, cell.lookback, cell.horizon, seed)
+        ready = prepare(values, split, cell.lookback, cell.horizon)
+        feed = agentjob.Feed(ready.inputs(ready.origins("test")), cell.horizon)
+        if not runner(code, data, out, feed) or feed.failed is not None:
+            failure = agentrun.job_failure(out, feed)
+            # The model's own failure is a failed run like another; anything else is not the model's.
+            raise (GridError if isinstance(failure, agentrun.ModelFailed) else ContainerFailed)(str(failure))
+        if not feed.complete:
             raise GridError("the job said it ran and left no predictions")
-        training = json.loads(info.read_text(encoding="utf-8"))["seeds"][str(int(seed))]["training"]
-        return np.load(predicted, allow_pickle=False), training
+        return feed.predicted, feed.info.get("training")
     return run_job
 
 
@@ -307,12 +418,132 @@ def _checked(home: Path, directory: Path) -> tuple[protocol_mod.Protocol, dict[s
     wrong = design.problems(found.body)
     if wrong:
         raise GridError("the design has problems: " + "; ".join(wrong))
+    # What `study check` and `study sign` say too (`design.file_problems`), then what depends on this machine.
+    # The tests the study asks for are not looked at here: `hypotheses` and `conclude` refuse them.
+    wrong = [*design.agent_file_problems(found.body, directory),
+             *static_problems(found.body, directory, packaged=found.signed)]
+    if wrong:
+        raise GridError("this study cannot be run here: " + "; ".join(wrong))
     loaded = {entry["name"]: _load(home, directory, entry) for entry in found.body["datasets"]}
     wrong = problems(found, {name: kind for name, (kind, _) in loaded.items()}, {
         name: series for name, (_, series) in loaded.items()})
     if wrong:
         raise GridError("this study cannot be run here: " + "; ".join(wrong))
     return found, {name: series for name, (_, series) in loaded.items()}
+
+
+PROBE = "probe"     # the folder of the probe job; a plan key starts with `run-` or `tune-`
+# The files of the harness a job runs (ADR-028): `agentjob` and what it imports from this package.
+HARNESS = {"agentjob.py": agentjob, "data/windows.py": windows}
+
+# The entry of the probe job, written here, never by an agent. In a container it says what the job's
+# image runs: its versions and the sha256 of the harness files it holds. It says so on the job's stream,
+# as one last word (`agentjob.INFO`), written with nothing of the harness: an image built before the
+# harness had a stream still answers.
+PROBE_ENTRY = '''"""What the image of the jobs runs, asked by the grid runner before the first job of a call."""
+import hashlib
+import json
+import platform
+import sys
+from pathlib import Path
+
+import numpy
+
+from auditpapers import agentjob
+from auditpapers.data import windows
+
+said = {"python": sys.version.split()[0], "numpy": numpy.__version__, "system": platform.system(),
+        "machine": platform.machine(),
+        "harness": {name: hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+                    for name, module in (("agentjob.py", agentjob), ("data/windows.py", windows))}}
+words = json.dumps(said, sort_keys=True).encode("utf-8")
+sys.stdout.buffer.write(b"I" + len(words).to_bytes(4, "little") + words)
+sys.stdout.buffer.flush()
+'''
+
+
+def harness() -> dict[str, str]:
+    """The sha256 of the harness files this code holds, named as the probe names those of an image."""
+    return {name: sha256_file(Path(module.__file__)) for name, module in HARNESS.items()}
+
+
+class Probe:
+    """The host's side of the stream of the probe job: it sends nothing and reads the one word the job
+    says. ``said`` is what an image said it runs (`PROBE_ENTRY`); ``failed``, what the harness said when
+    a runner in this process ran it on the empty job."""
+
+    def __init__(self):
+        self.said: dict | None = None
+        self.failed: dict | None = None
+
+    def __call__(self, to_job, from_job) -> None:
+        tag, words = agentjob.read_frame(from_job, (agentjob.INFO, agentjob.FAILED))
+        if tag == agentjob.INFO:
+            self.said = words
+        else:
+            self.failed = words
+
+
+def _image(found) -> dict | None:
+    """What the probe said of the image, kept to the names and lengths it writes; None if it is not that."""
+    if not isinstance(found, dict) or not isinstance(found.get("harness"), dict):
+        return None
+    said = {name: str(found.get(name))[:40] for name in ("python", "numpy", "system", "machine")}
+    return {**said, "harness": {name: str(found["harness"].get(name))[:64] for name in HARNESS}}
+
+
+def _cannot_start(job: Path, runner) -> tuple[str | None, dict | None]:
+    """Whether the runner can start a job of this harness, asked before the first attempt of a model
+    written by an agent in a call, so that a runner that cannot spends no attempt.
+
+    The probe job has an entry written here (`PROBE_ENTRY`) and no model or data. Run in a container,
+    the entry says on the job's stream what the image runs. A runner that calls the harness in this
+    process runs no entry: the harness fails on the empty job and says so on the stream, which is the
+    answer wanted, and there is no image. Returns why the jobs cannot be run in this call, or None,
+    and what the image said, or None:
+      nothing came on the stream and the host's own note of the end says the container failed
+        (`where: container`): no docker, no image, an image without this package
+      the harness files of the image are not this code's: the image was not built again after a
+        change, and its jobs would prepare the windows with other code than the code that scores them
+    A runner that cannot be asked this is judged by its attempts. Nothing is recorded, no file the
+    job wrote is read, and the folder is removed. With what the image said goes the id of the image
+    (``image_id``) when the runner can give it (`agentrun.docker_runner`).
+    """
+    from . import agentrun  # the runners' module; it does not import this one
+
+    try:
+        if job.exists():
+            shutil.rmtree(job)
+        job.parent.mkdir(parents=True, exist_ok=True)
+        job.mkdir(mode=0o700)
+        code, data, out = job / "code", job / "data", job / "out"
+        for folder in (code, data, out):
+            folder.mkdir()
+        (code / "run_job.py").write_text(PROBE_ENTRY, encoding="utf-8")
+        probe = Probe()
+        runner(code, data, out, probe)
+        if probe.said is None and probe.failed is None:
+            note = agentrun.host_note(out)
+            if note is not None and note.get("where") == "container":
+                return ("the runner of the jobs could not start one: "
+                        + str(note.get("message") or "the container failed")[:400]), None
+            return None, None
+        image = _image(probe.said)
+        if image is None:
+            return None, None
+        ask = getattr(runner, "image_id", None)
+        named = ask() if callable(ask) else None
+        if named:
+            image["image_id"] = str(named)[:80]
+        other = [name for name, sha256 in harness().items() if image["harness"][name] != sha256]
+        if other:
+            return (f"the image of the jobs holds another harness than this code ({', '.join(other)} "
+                    "differ): build the image again before models written by an agent are run"), image
+        return None, image
+    except Exception:  # noqa: BLE001 - a runner that cannot be asked this is judged by its attempts
+        return None, None
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
 
 
 def _work(home: Path, body: dict) -> Path:
@@ -326,7 +557,8 @@ def _manifest_of(found: protocol_mod.Protocol, dataset: str) -> Path:
 
 def _package(home: Path, found: protocol_mod.Protocol, row, item, model: dict, point: dict | None,
              selection_id: str | None, download) -> dict:
-    """The by-hand package of one planned run, written once. Nothing is sent."""
+    """The by-hand package of one planned run, written once. Nothing is sent. Its plan names the version of
+    the protocol it was staged under: a return is a run of that version, whenever it is recorded."""
     work = _work(home, found.body)
     said = {"key": row.key, "kind": row.kind, "model": model["name"], "cell": item.cell.id, "seed": item.seed,
             "executor": model["executor"], "new": False}
@@ -339,12 +571,29 @@ def _package(home: Path, found: protocol_mod.Protocol, row, item, model: dict, p
                 horizon=item.cell.horizon, seed=item.seed, download=download,
                 replace={**(model.get("configuration") or {}), **(point or {})},
                 plan={"study": found.body["id"], "key": row.key, "kind": row.kind, "tuning_point": point,
-                      "selection": selection_id})
+                      "selection": selection_id, "protocol_sha256": found.sha256})
             staged = manual_executor.build_package(spec, row.key, work)["staged_dir"]
         except (ExecutorError, third_party.ThirdPartyError) as error:
             raise GridError(f"{row.key} cannot be packaged: {error}") from error
         said["new"] = True
     return {**said, "archive": str(staged / f"{kaggle.slug(row.key)}.zip")}
+
+
+def _package_changes(staged: Path, package: Path) -> list[str]:
+    """The files of a package folder that are not the ones staged and sent, by the hashes the staged
+    manifest keeps of them (`kaggle.stage`), and the hash of its code. `deeprun.record` reads the job
+    file and hashes the code of this folder: what it records must be what was sent."""
+    manifest = json.loads((staged / kaggle.MANIFEST).read_text(encoding="utf-8"))
+    said = []
+    for part in ("code", "data"):
+        folder = package / part
+        now = {path.relative_to(folder).as_posix(): sha256_file(path)
+               for path in package_files(folder)} if folder.is_dir() else {}
+        sent = manifest["files"].get(part) or {}
+        said += [f"{part}/{name}" for name in sorted(set(now) | set(sent)) if now.get(name) != sent.get(name)]
+    if not said and sha256_tree(package / "code", patterns=("**/*.py",)) != manifest["code_sha256"]:
+        said.append("the hash of its code")
+    return said
 
 
 def record(db: Database, home: str | Path, directory: str | Path, *, plan_key: str, returned: str | Path,
@@ -353,8 +602,10 @@ def record(db: Database, home: str | Path, directory: str | Path, *, plan_key: s
 
     ``returned`` is the folder the job left, or a zip of it. Refused: a key the plan does
     not have, the key of a run made on this machine, a run that was never packaged here, a
-    return of another package. What is recorded is what `deeprun.record` records: the run,
-    its prediction table, the metrics computed here, a failed run when the check fails.
+    package folder that is no longer what was staged and sent (the run would record its job
+    file and code), a return of another package. What is recorded is what `deeprun.record`
+    records: the run, its prediction table, the metrics computed here, a failed run when the
+    check fails.
     """
     home, directory = Path(home), Path(directory)
     found, _ = _checked(home, directory)
@@ -371,6 +622,10 @@ def record(db: Database, home: str | Path, directory: str | Path, *, plan_key: s
     staged = manual_executor.find(plan_key, work)
     if staged is None:
         raise GridError(f"no package was written here for {plan_key}: `auditpapers study run` writes it")
+    changed = _package_changes(staged, work / "packages" / plan_key)
+    if changed:
+        raise GridError(f"the package of {plan_key} is not what was staged and sent: {', '.join(changed)} "
+                        "changed: the return is not recorded")
     try:
         _, folder = manual_executor.accept(staged, returned)
         return deeprun.record(
@@ -393,7 +648,10 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
     ``unchosen`` because no tuning run of their model completed, ``stopped`` by the
     stopping rule. ``packaged`` lists the runs of other executors with the package of each
     (``new`` when this call wrote it); ``remote`` counts those left unpackaged because the
-    study is not signed. ``download`` fetches third-party code in tests.
+    study is not signed. ``runner`` says why the runs of models written by an agent were left
+    (the runner could not start a job, its image holds another harness, or a job failed
+    outside its model), None otherwise.
+    ``download`` fetches third-party code in tests.
     """
     log = log or (lambda message: None)
     home, directory = Path(home), Path(directory)
@@ -407,7 +665,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
     planned = {item.key: item for item in [*design.tuning(body), *design.runs(body)]}
     state = grid.state(db, body)
     result = {"made": [], "completed": 0, "failed": 0, "left": 0, "waiting": 0, "unchosen": 0, "remote": 0,
-              "stopped": 0, "packaged": [], "leak_findings": []}
+              "stopped": 0, "packaged": [], "leak_findings": [], "runner": None}
     source = f"protocol:{found.sha256}"
     ids: dict = {}
 
@@ -445,13 +703,8 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
         if cell.id not in settings:
             series = data[cell.dataset]
             manifest = series.manifest
-
-            def prepare_fn(array: np.ndarray):
-                return prepare(array, series.split, cell.lookback, cell.horizon)
-
-            ready = prepare_fn(series.values)
-            report = leakage.run_all(series.values, prepare_fn, series.split, list(manifest["columns"]))
-            result["leak_findings"] += [f"{cell.id}: {finding.message}" for finding in report.findings]
+            ready = prepare(series.values, series.split, cell.lookback, cell.horizon)
+            result["leak_findings"] += [f"{cell.id}: {finding.message}" for finding in pipeline_findings(series, cell)]
             known = registered()
             dataset_id = _get_or_create(
                 db, "dataset", {"project_id": known["project_id"], "sha256": manifest["sha256"]},
@@ -468,8 +721,11 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
         return settings[cell.id]
 
     retry = body["stopping_rule"]["on_failed_run"] == "retry_once_then_report"
-    attempted, taken = state.attempted, 0
+    attempted, taken, probed, image = state.attempted, 0, False, None
     for row in state.runs:
+        if row.status == "unchosen":            # recorded with no point: never made, already reported
+            result["unchosen"] += 1
+            continue
         if row.status not in ("missing", "retry"):
             continue
         item, model = planned[row.key], models[row.model]
@@ -482,6 +738,15 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             continue
         if local and limit is not None and taken >= limit:
             result["left"] += 1
+            continue
+        if model["origin"]["kind"] == design.AGENT and not probed:
+            probed = True                   # once per call, before the first job: can the runner start one?
+            said, image = _cannot_start(home / "jobs" / "study" / body["id"] / PROBE, runner)
+            if said is not None:
+                result["runner"] = said
+                log(result["runner"] + "; the runs of models written by an agent are left for another call")
+        if model["origin"]["kind"] == design.AGENT and result["runner"] is not None:
+            result["left"] += 1             # the runner cannot run it in this call: the next call takes it up
             continue
         # A point is chosen only when a final run is about to use it.
         point, selection_id = getattr(item, "point", None), None
@@ -511,6 +776,8 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             predict = _agent_predictor(
                 home / "jobs" / "study" / body["id"] / row.key, found.directory / model["origin"]["file"],
                 model["origin"]["sha256"], shared.values, shared.split, item.cell, seed, runner)
+            if image is not None:           # the job runs in the image the probe asked: its versions too
+                shared = replace(shared, env={**shared.env, "job": image})
         else:
             predict = _predictor(model["name"], configuration, shared.prepared, x_test, item.cell, seed)
         status = "failed"
@@ -526,6 +793,12 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             except Exception as error:  # noqa: BLE001
                 entry["error"] = f"{type(error).__name__}: {error}"
                 log(f"{row.key}  {row.kind}  {item.cell.id}  {model['name']}: failed: {entry['error']}")
+                # A job that failed outside its model says nothing of the model: no second attempt now,
+                # and no other job of a written model in this call. The attempt stays failed (P5 proposal).
+                if isinstance(error, ContainerFailed):
+                    result["runner"] = f"the job of {model['name']} failed in its container: {error}"
+                    log(result["runner"] + "; the runs of models written by an agent are left for another call")
+                    break
                 continue
             status = "completed"
             entry.update(run_id=made["run_id"], status=status, metrics=made["metrics"])

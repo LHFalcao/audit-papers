@@ -1,6 +1,7 @@
 """Project charter: one article, its venue, its constraints, signed by the owner."""
 
 import gc
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -129,6 +130,31 @@ class Signing(Directory):
         draft = charter.load(self.dir).sha256
         self.write(complete(status="signed"))
         self.assertEqual(charter.load(self.dir).sha256, draft)
+
+    def test_the_lock_says_who_signed_and_when(self):
+        self.write(complete())
+        signed = charter.sign(self.dir, "human:owner")
+        lock = json.loads((self.dir / charter.LOCK_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((signed.signed_by, signed.signed_at), ("human:owner", lock["signed_at"]))
+        self.assertEqual(charter.load(self.dir).signed_at, lock["signed_at"])
+
+    def test_the_body_signed_is_the_body_shown(self):
+        # cli-M1: the file is read again when signing; a body edited since it was shown is not signed.
+        self.write(complete())
+        shown = charter.load(self.dir).sha256
+        self.write(complete(budget_usd=99))
+        with self.assertRaisesRegex(charter.CharterError, "changed since it was shown"):
+            charter.sign(self.dir, "human:owner", expected_sha256=shown)
+        self.assertFalse((self.dir / charter.LOCK_NAME).exists())
+        signed = charter.sign(self.dir, "human:owner", expected_sha256=charter.load(self.dir).sha256)
+        self.assertTrue(signed.signed)
+
+    def test_an_edit_after_signing_leaves_no_signer_and_no_date(self):
+        self.write(complete())
+        charter.sign(self.dir, "human:owner")
+        self.write(complete(budget_usd=99))
+        edited = charter.load(self.dir)
+        self.assertEqual((edited.signed, edited.signed_by, edited.signed_at), (False, None, None))
 
 
 class CommandLine(Directory):

@@ -13,6 +13,9 @@ entries; models that print the same number at the digits shown are all marked.
 
 Rounding is done once, on the decimal expansion of the stored value, half to even. The
 text of a table depends only on the rows: the same rows give the same bytes.
+
+The aggregate of one model's seeds is `center`. The judge of gate 4 reads the numbers of a
+study through it, so that a claim, its table and the judge's arguments give the same number.
 """
 
 from __future__ import annotations
@@ -78,6 +81,25 @@ def _ordered(values) -> tuple:
     return tuple(seen)
 
 
+def center(values, aggregate: str = "mean_over_seeds") -> float:
+    """The aggregate of one model's values over its seeds: the number a table prints for them.
+
+    The judge of gate 4 reads a study's numbers through this function, so that a claim, its
+    table and the judge's argument give the same number.
+    """
+    if aggregate not in AGGREGATES:
+        raise TableError(f"unknown aggregate: {aggregate}")
+    values = [float(value) for value in values]
+    return math.fsum(values) / len(values) if aggregate == "mean_over_seeds" else statistics.median(values)
+
+
+def spread(values) -> float | None:
+    """The spread of one model's values over its seeds: the sample standard deviation (n - 1 in the
+    denominator, as ADR-057 has it), the number a table prints after +/-. None with fewer than two."""
+    values = [float(value) for value in values]
+    return statistics.stdev(values) if len(values) > 1 else None
+
+
 def build(rows: list[dict], metric: str, *, aggregate: str = "mean_over_seeds", lower_is_better: bool = True,
           planned: list[dict] | None = None) -> Table:
     """Aggregate the rows of one metric.
@@ -121,9 +143,8 @@ def build(rows: list[dict], metric: str, *, aggregate: str = "mean_over_seeds", 
             continue
         ordered = [runs[seed] for seed in sorted(runs, key=lambda seed: (seed is None, seed))]
         values = [float(row["value"]) for row in ordered]
-        center = math.fsum(values) / len(values) if aggregate == "mean_over_seeds" else statistics.median(values)
         entries[key] = Entry(
-            key[0], key[1], center, len(values), statistics.stdev(values) if len(values) > 1 else None,
+            key[0], key[1], center(values, aggregate), len(values), spread(values),
             min(values), max(values), tuple(row["metric_id"] for row in ordered),
             tuple(sorted(seed for seed in wanted.get(key, []) if seed not in runs and seed is not None)))
     return Table(metric, scales[0], aggregate, lower_is_better, _ordered(key[0] for key in keys),

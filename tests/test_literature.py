@@ -3,14 +3,16 @@
 import json
 import sqlite3
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 import yaml
 from _util import ROOT, agent, temp_home, tool, world
 
-from auditpapers import literature, protocol, store
+from auditpapers import callguard, calls, literature, protocol, store
 from auditpapers.contracts import ContractError, errors_for
 from auditpapers.provenance import PermissionDenied, Provenance
+from auditpapers.providers.base import Usage
 
 lit = literature
 
@@ -60,6 +62,14 @@ TEXT = (
     "while the Repeat baseline stays at 1.295.\n\n"
     "We release the code at a public repository \u201cfor reproducibility\u201d.\n"
 )
+
+
+def spend_the_day(db, project):
+    """A session spent the day's tokens: every call on the subscription is refused by the day lock."""
+    calls.record_task(db, project_id=project, role="agent:programmer", provider="claude-code", model="m",
+                      contract="session", prompt_sha256="7" * 64, input_sha256="8" * 64, status="ok",
+                      run_ref="ses_earlier", output={"result": "done"},
+                      usage=Usage(tokens_in=callguard.TOKENS_PER_DAY))
 
 
 class World(unittest.TestCase):
@@ -164,6 +174,42 @@ class Text(unittest.TestCase):
             with self.assertRaises(lit.QuoteNotFound):
                 lit.locate_quote(altered, passage)
 
+    def test_a_quote_that_starts_or_ends_inside_a_word_or_a_number_is_refused(self):
+        passage = lit.split_passages(TEXT)[2]["text"]
+        for cut in (
+            "On ETTh1 with horizon 9",                       # 96 cut to 9
+            "DLinear reaches an MSE of 0.37",                # 0.375 cut to 0.37
+            "DLinear reaches an MSE of 0.",                  # a number cut at its point
+            "375 and an MAE of 0.399, while",                # 0.375 cut to 375
+            ".375 and an MAE of 0.399, while",               # 0.375 cut to .375
+            "Linear reaches an MSE of 0.375",                # DLinear cut to Linear
+            "n ETTh1 with horizon 96, DLinear",              # On cut to n
+            "baseline stays at 1.2",                         # 1.295 cut to 1.2
+        ):
+            with self.assertRaises(lit.QuoteCut, msg=cut) as raised:
+                lit.locate_quote(cut, passage)
+            self.assertIn("inside a word or a number", str(raised.exception))
+            self.assertNotIsInstance(raised.exception, lit.QuoteNotFound)
+        for whole in ("DLinear reaches an MSE of 0.375", "0.375 and an MAE of 0.399, while",
+                      "On ETTh1 with horizon 96", "baseline stays at 1.295."):
+            self.assertEqual(lit.locate_quote(whole, passage)[0], whole)
+        first = lit.split_passages(TEXT)[1]["text"]
+        with self.assertRaises(lit.QuoteCut):                # LTSF-Linear cut to Linear
+            lit.locate_quote("Linear outperforms existing complex", first)
+
+    def test_a_dropped_prefix_sign_or_thousands_is_a_cut(self):
+        passage = lit.matching_form("The ineffective model on ETTh1 and the effective model on ETTh1 change the "
+                                    "MSE by −0.5 over 1,000 runs and non-stationary series.")
+        offset = lit.locate_quote("effective model on ETTh1", passage)[1]
+        self.assertEqual(offset, passage.index("the effective") + 4)      # the second place, on whole words
+        for cut in ("effective model on ETTh1 and the", "0.5 over 1,000 runs", "000 runs and non-stationary",
+                    "stationary series."):
+            with self.assertRaises(lit.QuoteCut, msg=cut):
+                lit.locate_quote(cut, passage, min_chars=1)
+        self.assertEqual(lit.locate_quote("-0.5 over 1,000 runs", passage)[0], "-0.5 over 1,000 runs")
+        context = lit.quote_context("effective model on ETTh1 and the", passage)   # a stored quote is still read
+        self.assertTrue(context["sentence"].startswith("The ineffective model"), context)
+
     def test_a_quote_too_short_to_mean_anything_is_refused(self):
         with self.assertRaises(lit.LiteratureError):
             lit.locate_quote("DLinear", lit.split_passages(TEXT)[2]["text"])
@@ -201,6 +247,117 @@ class Text(unittest.TestCase):
         self.assertTrue(lit._number_in(0.375, "MSE 0.3750"))
         self.assertTrue(lit._number_in(96.0, "horizon 96"))
         self.assertFalse(lit._number_in(96, "horizon 96.5"))
+
+    def test_digits_of_a_name_or_a_dropped_sign_are_not_the_number(self):
+        names = {1: "We train DLinear on ETTh1 with the default configuration", 4: "the M4 competition data",
+                 2: "an L2 penalty on the weights", 3: "a prompt for GPT-3 alone", 64: "PatchTST/64 is the stronger variant",
+                 5: "an error of 1e-5 at most", 96: "a model of 96M parameters"}
+        for value, quote in names.items():
+            self.assertFalse(lit._number_in(value, quote), (value, quote))
+        signed = lit.matching_form("the MSE changes by -0.5 and the MAE by −3.2% on Traffic, x=-1")
+        for value, written in ((0.5, False), (-0.5, True), (3.2, False), (-3.2, True), (1, False), (-1, True)):
+            self.assertEqual(lit._number_in(value, signed), written, value)
+        ranged = "horizons 96-720 and a 5% subset"
+        for value, written in ((96, True), (720, True), (-720, False), (5, True), (-3, False)):
+            self.assertEqual(lit._number_in(value, ranged + ", GPT-3"), written, value)
+        words = "twenty-five runs, five seeds"
+        for value, written in ((20, False), (25, False), (5, True)):
+            self.assertEqual(lit._number_in(value, words), written, value)
+        self.assertFalse(lit._number_in(5, "fifty-five runs"))
+
+    def test_a_statement_s_numbers_are_read_as_the_quote_s_are(self):
+        text = "Wu2021 reports that GPT-3 features change the MSE by -0.5 over horizons 96-720 on ETTh1 (5%)."
+        self.assertEqual(lit.numbers_written(text), ["-0.5", "96", "720", "5"])
+        self.assertEqual(lit.numbers_written("a ratio of 1/2, .5 and v1.2.3"), ["1", "2", ".5"])
+
+    def test_a_number_is_its_value_in_any_form_the_quote_writes_it(self):
+        # literature-M4: 0.00005 parses to 5e-05, and a quote that writes it out still proves it.
+        quote = lit.matching_form("a learning rate of 0.00005, a decay of 0.000025, a step of 1e-4 or "
+                                  "2.5E-3, and 3.0 seeds")
+        for value in (0.00005, 5e-05, 0.000025, 0.0001, 0.0025, 3, 3.0):
+            self.assertTrue(lit._number_in(value, quote), value)
+        for value in (0.0005, 1e-5, -0.0001, 4, 2.5, 25, 1, 5, float("nan"), float("inf"), True):
+            self.assertFalse(lit._number_in(value, quote), value)
+
+    def test_thousands_commas_and_exponents_are_read_in_a_statement_as_in_a_quote(self):
+        # literature-M3: "1,000" is one number, the one the quote's "1,000" proves; and a number
+        # in exponent form is a number of the statement, not skipped.
+        self.assertEqual(lit.numbers_written("Zeng2023 evaluates DLinear on 1,000 windows of 12,345,678 points."),
+                         ["1000", "12345678"])
+        self.assertEqual(lit.numbers_written("a rate of 1e-5, then -2.5E+3 and 0.00005"),
+                         ["1e-5", "-2.5E+3", "0.00005"])
+        self.assertTrue(lit._number_in(1000, "We evaluate DLinear on 1,000 windows drawn"))
+        self.assertFalse(lit._number_in(1, "We evaluate DLinear on 1,000 windows drawn"))
+        # A comma is a thousands comma only after a group of one to three digits that does not
+        # start with 0, and before exactly three: any other comma between digits joins them into
+        # one written form that proves no number (a decimal comma, or a list with no spaces).
+        self.assertEqual(lit.numbers_written("in 2019,2020 and 1,0000 runs"), ["2019,2020", "1,0000"])
+
+    def test_an_exponent_no_number_can_have_is_no_value_and_no_crash(self):
+        # A passage comes from a paper: an exponent past what a decimal holds is read, and matches nothing.
+        for quote in ("a rate of 1e999999999999999999999 here", "a rate of 1e-999999999999999999999 here"):
+            self.assertEqual(len(lit.numbers_written(quote)), 1)
+            self.assertFalse(lit._number_in(1.0, quote))
+            self.assertFalse(lit._number_in(0, quote))
+
+    def test_a_zero_padded_part_or_a_decimal_comma_proves_no_number(self):
+        # review of the fixes (1): a date, a time or a decimal comma is no number of the value its
+        # digits would give once read alone.
+        refused = ((7, "recorded hourly from 2016-07-01 to 2018-06-26"), (1, "data from 2016-07-01 onward"),
+                   (26, "recorded hourly from 2016-07-01 to 2018-06-26"), (2016, "data from 2016-07-01 onward"),
+                   (9, "logged at 09:30 every day"), (7, "see Table No. 07 for this"),
+                   (8, "with the seed fixed at 08 for all"), (375, "an MSE of 0,375 on ETTh1"),
+                   (0.375, "an MSE of 0,375 on ETTh1"), (0, "an MSE of 0,375 on ETTh1"),
+                   (5, "a ratio of 1,05 is used"), (1.05, "a ratio of 1,05 is used"),
+                   (0, "over 1,0000 runs in total"), (1, "over 1,0000 runs in total"), (2020, "in 2019,2020"))
+        for value, quote in refused:
+            self.assertFalse(lit._number_in(value, quote), (value, quote))
+        found = ((2016, "data from 2016 onward"), (30, "logged at 09:30 every day"), (0, "a loss of 0 here"),
+                 (720, "horizons 96-720 and 2016-07"), (96, "horizons 96-720 and 2016-07"),
+                 (0.5, "a rate of 0.5 here"), (1375, "over 1,375 runs"), (1000.5, "a sum of 1,000.5 here"),
+                 (1e-5, "a rate of 1e-05 here"))
+        for value, quote in found:
+            self.assertTrue(lit._number_in(value, quote), (value, quote))
+        self.assertEqual(lit.numbers_written("on 2016-07-01 at 09:30, 0,375"), ["2016-07-01", "09", "30", "0,375"])
+        for literal in ("07", "-07", "00.5", "0,375", "2019,2020", "2016-07-01", "1e999999999999999999999"):
+            self.assertIsNone(lit.number_value(literal), literal)
+        self.assertEqual([lit.number_value(literal) for literal in ("0", "-0.5", ".5", "1e-5", "1000")],
+                         [Decimal(0), Decimal("-0.5"), Decimal("0.5"), Decimal("0.00001"), Decimal(1000)])
+
+    def test_one_of_is_no_count(self):
+        # review of the fixes (4): "one of the strongest baselines" says nothing of a count of one.
+        for value, quote in ((1, "DLinear is one of the strongest baselines on ETTh1"),
+                             (1, "one of them diverged")):
+            self.assertFalse(lit._number_in(value, quote), (value, quote))
+        for value, quote in ((2, "two of the three runs diverged"), (3, "two of the three runs diverged"),
+                             (1, "with one seed only"), (5, "five runs")):          # a count of a group is a count
+            self.assertTrue(lit._number_in(value, quote), (value, quote))
+
+    def test_a_quote_may_not_start_inside_an_exponent_or_a_fraction(self):
+        # review of the fixes (3): "3 steps" out of "2.5E+3 steps" and "2 of the data" out of "1/2 of the data".
+        passage = lit.matching_form("The model was trained for 2.5E+3 steps with the Adam optimizer on 1/2 of the data.")
+        for cut in ("3 steps with the Adam optimizer", "E+3 steps with the Adam", "2 of the data.",
+                    "trained for 2.5E+", "trained for 2.5E", "Adam optimizer on 1/", "Adam optimizer on 1"):
+            with self.assertRaises(lit.QuoteCut, msg=cut):
+                lit.locate_quote(cut, passage, min_chars=1)
+        for whole in ("2.5E+3 steps with the Adam optimizer", "on 1/2 of the data.", "trained for 2.5E+3 steps"):
+            self.assertEqual(lit.locate_quote(whole, passage, min_chars=1)[0], whole)
+
+    def test_a_quote_cut_at_a_dash_with_no_space_says_so(self):
+        # review of the fixes (2): a long dash is "-" in matching form and joins the words around
+        # it; the refusal says how to quote whole words there.
+        passage = lit.matching_form("Transformers\u2014despite their success in language\u2014fail to beat a "
+                                    "linear model on ETTh1.")
+        for cut in ("despite their success in language", "fail to beat a linear model on ETTh1"):
+            with self.assertRaises(lit.QuoteCut, msg=cut) as raised:
+                lit.locate_quote(cut, passage)
+            self.assertIn("a dash with no space", str(raised.exception))
+        for whole in ("Transformers\u2014despite their success in language\u2014fail to beat",
+                      "language\u2014fail to beat a linear model on ETTh1"):
+            self.assertEqual(lit.locate_quote(whole, passage)[0], lit.matching_form(whole))
+        with self.assertRaises(lit.QuoteCut) as raised:              # a cut word says nothing of a dash
+            lit.locate_quote("ransformers-despite their success", passage)
+        self.assertNotIn("dash", str(raised.exception))
 
 
 class Contracts(unittest.TestCase):
@@ -419,6 +576,13 @@ class Extraction(World):
             self.extract("mse", value=0.357, passage_id=self.passages[2],
                          quote="DLinear reaches an MSE of 0.375")
 
+    def test_a_number_cut_short_by_its_quote_is_refused(self):
+        with self.assertRaises(lit.QuoteCut):
+            self.extract("mse", value=0.37, passage_id=self.passages[2], quote="DLinear reaches an MSE of 0.37")
+        with self.assertRaises(lit.QuoteCut):
+            self.extract("dataset", value="ETTh1", passage_id=self.passages[2], quote="On ETTh1 with horizon 9")
+        self.assertEqual(self.db.query("SELECT id FROM extraction"), [])
+
     def test_a_quote_that_is_not_in_the_passage_is_refused(self):
         with self.assertRaises(lit.QuoteNotFound):
             self.extract("mse", value=0.375, passage_id=self.passages[1],
@@ -484,6 +648,13 @@ class Citations(World):
         with self.assertRaises(PermissionDenied):
             store.insert(self.db, "citation_check", {"project_id": self.a}, agent("agent:reviewer"))
 
+    def test_a_quote_that_cuts_a_name_never_becomes_a_citation(self):
+        with self.assertRaises(lit.QuoteCut):
+            self.cite(quote="Linear outperforms existing complex Transformer-based models")
+        with self.assertRaises(lit.QuoteCut):
+            self.cite(quote="LTSF-Linear outperforms existing complex Transformer")
+        self.assertEqual(self.db.query("SELECT id FROM claim_passage"), [])
+
     def test_a_fabricated_quote_never_becomes_a_citation(self):
         with self.assertRaises(lit.QuoteNotFound):
             self.cite(quote="LTSF-Linear outperforms every Transformer-based model by a large margin")
@@ -512,6 +683,39 @@ class Citations(World):
         self.assertEqual(state["context"]["negations"], ["not"])
         self.assertEqual(state["levels"][3], "pass")
 
+    def test_the_owner_attests_which_version_a_file_registered_by_hand_is(self):
+        paper = self.paper(doi="10.5555/paywalled", arxiv_id=None, openalex_id="W88")
+        out = lit.add_document(self.db, project_id=self.a, paper_id=paper, text=TEXT, version="file:" + "ab" * 32,
+                               extractor="pdftotext 24.02", access="manual", prov=human())
+        link = self.cite(passage_id=out["passage_ids"][1])
+        lit.check(self.db, project_id=self.a, claim_passage_id=link, level=4, outcome="pass",
+                  method="human-judgment", prov=human())
+        (state,) = self.status()
+        self.assertEqual((state["levels"][2], state["verified"]), (None, False))
+        refused = {
+            "attested by the owner": {"prov": tool(name="tool:citations")},
+            "not an identifier of this paper": {"cite_as": "doi:10.1609/aaai.v37i9.26317"},
+            "a DOI or an arXiv identifier with its version": {"cite_as": "file:" + "ab" * 32},
+        }
+        for expected, changes in refused.items():
+            args = {"project_id": self.a, "claim_passage_id": link, "cite_as": "doi:10.5555/PAYWALLED",
+                    "prov": human(), **changes}
+            with self.assertRaises(lit.LiteratureError, msg=expected) as raised:
+                lit.attest_version(self.db, **args)
+            self.assertIn(expected, str(raised.exception))
+        check_id = lit.attest_version(self.db, project_id=self.a, claim_passage_id=link, cite_as="doi:10.5555/PAYWALLED",
+                                      prov=human(), note="first page and DOI line match the publisher's PDF")
+        row = self.db.one("SELECT method, outcome, actor, details_json FROM citation_check WHERE id = ?", (check_id,))
+        self.assertEqual((row["method"], row["outcome"], row["actor"]), ("version-match", "pass", human().actor))
+        self.assertEqual(json.loads(row["details_json"])["file"], "file:" + "ab" * 32)
+        (state,) = self.status()
+        self.assertEqual((state["levels"], state["verified"]), ({1: "pass", 2: "pass", 3: "pass", 4: "pass"}, True))
+        self.assertEqual(lit.verify(self.db, self.claim_id, project_id=self.a), [])
+        with self.assertRaises(lit.LiteratureError) as raised:            # a version known when it was cited
+            lit.attest_version(self.db, project_id=self.a, claim_passage_id=self.cite(), cite_as="arxiv:2205.13504v3",
+                               prov=human())
+        self.assertIn("not a file registered by hand", str(raised.exception))
+
     def test_a_hand_typed_record_does_not_prove_the_reference_exists(self):
         manual = lit.register_paper(self.db, self.a, record(registry="manual", doi="10.5555/manual"), human())
         _, out = self.document(manual)
@@ -538,6 +742,53 @@ class Citations(World):
         check(level=4, outcome="pass", method="human-judgment", prov=human())
         self.assertTrue(self.status()[0]["verified"])
         self.assertEqual(lit.verify(self.db, self.claim_id, project_id=self.a), [])
+
+    def test_a_model_reading_after_the_owners_judgment_does_not_replace_it(self):
+        link = self.cite()
+
+        def level4(outcome, method, prov):
+            lit.check(self.db, project_id=self.a, claim_passage_id=link, level=4, outcome=outcome, method=method,
+                      prov=prov)
+            (state,) = self.status()
+            return state["levels"][4], state["verified"]
+
+        reader = tool(name="tool:challenge")
+        self.assertEqual(level4("fail", "model-judgment", reader), ("fail", False))
+        self.assertEqual(level4("pass", "human-judgment", human()), ("pass", True))
+        self.assertEqual(level4("pass", "model-judgment", reader), ("pass", True))      # a reader that agrees
+        self.assertEqual(level4("fail", "model-judgment", reader), ("pass", True))      # one that does not
+        self.assertEqual(lit.verify(self.db, self.claim_id, project_id=self.a), [])
+        self.assertEqual(level4("fail", "human-judgment", human()), ("fail", False))    # the owner's own word
+        self.assertEqual(level4("pass", "model-judgment", reader), ("fail", False))
+
+    def test_a_level_4_pass_under_another_method_is_no_judgment(self):
+        """Migration 014 refuses such a row; one written before it settles nothing at level 4."""
+        link = self.cite()
+
+        def old_row(outcome):
+            return {"project_id": self.a, "claim_passage_id": link, "level": 4, "outcome": outcome,
+                    "method": "exact-substring", "details_json": "{}"}
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "level 4"):
+            store.insert(self.db, "citation_check", old_row("pass"), tool(name="tool:citations"))
+        self.db.execute("DROP TRIGGER citation_check_level_four_is_a_judgment")     # a database before 014
+        for outcome in ("pass", "fail"):
+            with self.subTest(outcome=outcome):
+                store.insert(self.db, "citation_check", old_row(outcome), tool(name="tool:citations"))
+                (state,) = self.status()
+                self.assertEqual((state["levels"][4], state["verified"]), (None, False))
+                self.assertIn("level 4 (the passage supports the claim) is not checked",
+                              "\n".join(lit.verify(self.db, self.claim_id, project_id=self.a)))
+        lit.check(self.db, project_id=self.a, claim_passage_id=link, level=4, outcome="pass",
+                  method="model-judgment", prov=tool(name="tool:challenge"))
+        store.insert(self.db, "citation_check", old_row("pass"), tool(name="tool:citations"))
+        self.assertEqual(self.status()[0]["levels"][4], "proposed")     # the reader's proposal, not the tool's row
+        store.insert(self.db, "citation_check", old_row("fail"), tool(name="tool:citations"))
+        self.assertEqual(self.status()[0]["levels"][4], "proposed")
+        lit.check(self.db, project_id=self.a, claim_passage_id=link, level=4, outcome="pass",
+                  method="human-judgment", prov=human())
+        store.insert(self.db, "citation_check", old_row("fail"), tool(name="tool:citations"))
+        self.assertEqual((self.status()[0]["levels"][4], self.status()[0]["verified"]), ("pass", True))
 
     def test_a_later_failure_withdraws_the_citation(self):
         link = self.cite()

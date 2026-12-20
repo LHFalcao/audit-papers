@@ -2,6 +2,12 @@
 
 Follows Demsar (2006), "Statistical Comparisons of Classifiers over Multiple
 Data Sets", JMLR 7. Rows are independent datasets, columns are models.
+
+ADR-042: the chi-square statistic of a score matrix is SciPy's (`friedmanchisquare`), checked
+against the own arithmetic below; the tails are SciPy's, checked against `dist.py`
+(`checked.py`). SciPy's function needs three models and divides by zero when every dataset
+ties every model: there, and for published mean ranks, the own statistic stands alone. The
+Iman-Davenport F and the Nemenyi critical difference are own code.
 """
 
 from __future__ import annotations
@@ -11,7 +17,8 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from .dist import chi2_sf, f_sf
+from . import checked
+from .checked import chi2_sf, f_sf
 
 # Critical values q_alpha for the two-tailed Nemenyi test (Demsar 2006, Table 5a).
 _Q = {
@@ -58,17 +65,38 @@ def rank_rows(scores: np.ndarray, *, higher_is_better: bool = False) -> np.ndarr
     return ranks
 
 
+def _chi2(ranks: list[float], n: int, tie_factor: float) -> float:
+    """The own Friedman statistic from the mean ranks, corrected for ties."""
+    k = len(ranks)
+    chi2 = 12.0 * n / (k * (k + 1)) * (sum(r * r for r in ranks) - k * (k + 1) ** 2 / 4.0)
+    return max(0.0, chi2 / tie_factor) if tie_factor else 0.0
+
+
+# The chi-square of datasets that all rank the models alike is n(k-1), its maximum, and the
+# Iman-Davenport denominator n(k-1) - chi2 is zero; computed, it can be a few units in the last
+# place off either way (SciPy's gives 34.99999999999997 for n = 7, k = 6). A denominator within
+# this share of n(k-1) is that zero, and the chi-square is recorded as its maximum. The next value below the maximum (one dataset swapping two
+# neighbours) is 24 / (n^2 k (k^2 - 1)) of it below, still 1.9e-14 at n = 100,000 and k = 50.
+_AT_MAXIMUM = 64.0 * 2.0**-52
+
+
+def _result(ranks: list[float], n: int, chi2: float) -> FriedmanResult:
+    k = len(ranks)
+    denominator = n * (k - 1) - chi2
+    if abs(denominator) <= _AT_MAXIMUM * n * (k - 1):
+        chi2, denominator = float(n * (k - 1)), 0.0
+    f_statistic = math.inf if denominator <= 0 else (n - 1) * chi2 / denominator
+    p_f = 0.0 if math.isinf(f_statistic) else f_sf(f_statistic, k - 1, (k - 1) * (n - 1))
+    return FriedmanResult(n, k, ranks, float(chi2), chi2_sf(chi2, k - 1), float(f_statistic), float(p_f))
+
+
 def friedman_from_mean_ranks(mean_ranks, n_datasets: int, *, tie_factor: float = 1.0) -> FriedmanResult:
+    """From published mean ranks: SciPy has no function for this, so the statistic is own code."""
     ranks = [float(r) for r in mean_ranks]
     k, n = len(ranks), int(n_datasets)
     if k < 2 or n < 2:
         raise ValueError("need at least 2 models and 2 datasets")
-    chi2 = 12.0 * n / (k * (k + 1)) * (sum(r * r for r in ranks) - k * (k + 1) ** 2 / 4.0)
-    chi2 = max(0.0, chi2 / tie_factor) if tie_factor else 0.0
-    denominator = n * (k - 1) - chi2
-    f_statistic = math.inf if denominator <= 0 else (n - 1) * chi2 / denominator
-    p_f = 0.0 if math.isinf(f_statistic) else f_sf(f_statistic, k - 1, (k - 1) * (n - 1))
-    return FriedmanResult(n, k, ranks, float(chi2), chi2_sf(chi2, k - 1), float(f_statistic), float(p_f))
+    return _result(ranks, n, _chi2(ranks, n, tie_factor))
 
 
 def friedman(scores, *, higher_is_better: bool = False) -> FriedmanResult:
@@ -81,7 +109,13 @@ def friedman(scores, *, higher_is_better: bool = False) -> FriedmanResult:
         _, counts = np.unique(row, return_counts=True)
         tie_sum += int(np.sum(counts**3 - counts))
     factor = 1.0 - tie_sum / (n * (k**3 - k))
-    return friedman_from_mean_ranks(ranks.mean(axis=0), n, tie_factor=factor)
+    mean_ranks = [float(r) for r in ranks.mean(axis=0)]
+    chi2 = _chi2(mean_ranks, n, factor)
+    if k >= 3 and factor > 0:
+        # ADR-042: SciPy's statistic (it ranks again, which leaves ranks as they are), the own as its check.
+        said = checked.scipy_stats().friedmanchisquare(*ranks.T)
+        chi2 = checked.confirm("friedman_chi2", (n, k), said.statistic, chi2, scale=1.0)
+    return _result(mean_ranks, n, chi2)
 
 
 def nemenyi_critical_difference(n_models: int, n_datasets: int, alpha: float = 0.05) -> float:

@@ -6,6 +6,7 @@ PyTorch is not installed here: the job's calls are checked on a stand-in, never 
 import inspect
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,7 +79,9 @@ def checked(folder, label, seed, mse, mae, *, mode=True, torch="2.11", device="T
             "machine": {"torch": torch, "device": device}}
 
 
-class Measurements(unittest.TestCase):
+class RecordedRuns:
+    """The returns of checked runs both classes below measure. It holds no test, so none runs twice."""
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="auditpapers-test-")
         self.addCleanup(self._tmp.cleanup)
@@ -100,6 +103,8 @@ class Measurements(unittest.TestCase):
                                 0.3990 + index / 2000))
         return rows
 
+
+class Measurements(RecordedRuns, unittest.TestCase):
     def test_the_same_executor_twice(self):
         found = training.measurements(self.runs())["same_executor_twice"]
         self.assertEqual(len(found), 1)
@@ -174,7 +179,7 @@ class Measurements(unittest.TestCase):
             training.measurements([])
 
 
-class TheRule(Measurements):
+class TheRule(RecordedRuns, unittest.TestCase):
     """ADR-057: two executors agree when, on one seed, every metric differs by less than its sample
     standard deviation across five seeds or more on one of them, and that one repeats itself."""
 
@@ -338,6 +343,16 @@ class ThePlace(unittest.TestCase):
                      "keeps no checkpoint", "AP_INPUT_DIR=input AP_OUT_DIR=out AP_JOB_DIR=job python run.py"):
             self.assertIn(said, manual._README)
 
+
+class NoTestRunsTwice(unittest.TestCase):
+    def test_no_test_class_here_inherits_the_tests_of_another(self):
+        # tests-suite-P12: TheRule derived from Measurements and ran its nine tests a second time.
+        module = sys.modules[__name__]
+        cases = [value for value in vars(module).values()
+                 if isinstance(value, type) and issubclass(value, unittest.TestCase) and value.__module__ == __name__]
+        inherited = sorted(f"{case.__name__}.{name}" for case in cases for base in case.__mro__[1:] if base in cases
+                           for name in vars(base) if name.startswith("test"))
+        self.assertEqual(inherited, [])
 
 if __name__ == "__main__":
     unittest.main()

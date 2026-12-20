@@ -5,18 +5,27 @@ be revoked. It only becomes usable after a human approves it. A rejected or
 revoked lesson leaves a tombstone, so it cannot return as a copy, a summary
 or a paraphrase. Contradictions are flagged and both sides are withheld until
 a human resolves them: recency and similarity never decide.
+
+A new version supersedes a lesson of its own project and scope only. Approving it
+revokes the old one the way ``revoke`` does: a human decision and a tombstone. Buried
+words come back only through a human decision meant as a reopening (``reopen``), made
+after the last time they were buried (P-10); the decision that approved a lesson before
+it was revoked is not one. A proposal that resembles several buried lessons (the older
+versions of a lesson it supersedes, say) names a reopening for each. Only a tool or a human declares a conflict, since a conflict
+holds two lessons back from every role.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 
 from . import audit, store
 from .db import Database
 from .hashing import sha256_bytes
 from .ids import utcnow
-from .provenance import Provenance, check_read
+from .provenance import Provenance, check_read, check_write
 
 _WORD = re.compile(r"[a-z0-9áàâãéêíóôõúüç]+")
 _STOP = frozenset(
@@ -45,12 +54,43 @@ def _jaccard(a: set, b: set) -> float:
     return 0.0 if not a or not b else len(a & b) / len(a | b)
 
 
-def _check_tombstones(db: Database, text: str, scope: str, project_id: str | None, reopen_decision_id: str | None) -> None:
+def _scope_key(lesson: dict) -> str:
+    return "global" if lesson["scope"] == "global" else lesson["project_id"]
+
+
+def _stone_id(stone: dict) -> str:
+    """How the store names a tombstone (it has no id column): what a reopening decision is about."""
+    return f"{stone['fingerprint']}:{stone['scope_key']}"
+
+
+def _reopened(db: Database, stone: dict, decision_id: str) -> bool:
+    """Whether a human decision lifts this tombstone.
+
+    It must be a reopening of this tombstone, and come after the last decision that buried
+    these words in this scope: a reopening does not outlive a later rejection or revocation.
+    Decision ids sort in the order they were written (ids.new_id).
+    """
+    reopening = db.one(
+        "SELECT id FROM decision WHERE id = ? AND subject_type = 'lesson_tombstone' AND subject_id = ? "
+        "AND verdict = 'approved' AND actor LIKE 'human:%'", (decision_id, _stone_id(stone)))
+    if reopening is None:
+        return False
+    burials = db.query(
+        "SELECT d.id FROM decision d JOIN lesson l ON l.id = d.subject_id WHERE d.subject_type = 'lesson' "
+        "AND d.verdict = 'rejected' AND l.fingerprint = ? "
+        "AND (CASE WHEN l.scope = 'global' THEN 'global' ELSE l.project_id END) = ?",
+        (stone["fingerprint"], stone["scope_key"]))
+    return all(burial["id"] < reopening["id"] for burial in burials)
+
+
+def _check_tombstones(db: Database, text: str, scope: str, project_id: str | None,
+                      reopen_decision_ids: Sequence[str]) -> None:
     """Refuse a proposal that repeats or resembles a rejected or revoked lesson.
 
     A global proposal is checked against every tombstone: a lesson rejected
     inside one project must not re-enter through the global scope. A project
-    proposal is checked against global tombstones and its own project's.
+    proposal is checked against global tombstones and its own project's. Each
+    tombstone the text resembles must be lifted by one of the reopenings named.
     """
     mine = set(tokens(text))
     digest = fingerprint(text)
@@ -62,22 +102,31 @@ def _check_tombstones(db: Database, text: str, scope: str, project_id: str | Non
         similarity = 1.0 if stone["fingerprint"] == digest else _jaccard(mine, set(json.loads(stone["tokens_json"])))
         if similarity < RESEMBLANCE_THRESHOLD:
             continue
-        if reopen_decision_id and db.one(
-            "SELECT id FROM decision WHERE id = ? AND subject_type = 'lesson' AND subject_id = ? "
-            "AND verdict = 'approved'", (reopen_decision_id, stone["lesson_id"]),
-        ):
+        if any(_reopened(db, stone, decision_id) for decision_id in reopen_decision_ids):
             continue
+        buried = db.one("SELECT status_reason FROM lesson WHERE id = ?", (stone["lesson_id"],))
+        reason = (buried or {}).get("status_reason") or ""
+        how = (f"which was revoked when it was {reason}: the words of a superseded version are buried too"
+               if reason.startswith("superseded by ") else "which a human rejected or revoked")
         raise RejectedLesson(
-            f"this text matches lesson {stone['lesson_id']} (similarity {similarity:.2f}), which a human "
-            "rejected or revoked. Only a human decision that reopens that lesson lets it be proposed again."
+            f"this text matches lesson {stone['lesson_id']} (similarity {similarity:.2f}), {how}. Only a human "
+            "decision that reopens that lesson (lessons.reopen), made after it was buried, lets it be proposed "
+            "again; a proposal names one reopening for each buried lesson it resembles."
         )
 
 
 def propose(
     db: Database, *, scope: str, text: str, conditions: str, evidence: list[dict], prov: Provenance,
-    project_id: str | None = None, supersedes_id: str | None = None, reopen_decision_id: str | None = None,
+    project_id: str | None = None, supersedes_id: str | None = None,
+    reopen_decision_id: str | Sequence[str] | None = None,
 ) -> str:
-    """Propose a lesson. It stays invisible to agents until a human approves it."""
+    """Propose a lesson. It stays invisible to agents until a human approves it.
+
+    ``supersedes_id`` names the lesson this one is a new version of: a lesson of the same
+    scope and, for a project lesson, the same project. ``reopen_decision_id`` names the
+    human decision that reopened buried words (``reopen``), or a list of them when the text
+    resembles several buried lessons (older versions of the same lesson, for instance).
+    """
     if scope not in ("project", "global"):
         raise LessonError("scope must be 'project' or 'global'")
     if scope == "project" and not project_id:
@@ -93,12 +142,14 @@ def propose(
         if db.one(f"SELECT id FROM {table} WHERE id = ?", (row_id,)) is None:  # nosec B608
             raise LessonError(f"evidence {table}:{row_id} does not exist")
     with db.tx():
-        _check_tombstones(db, text, scope, project_id, reopen_decision_id)
+        reopenings = [reopen_decision_id] if isinstance(reopen_decision_id, str) else list(reopen_decision_id or ())
+        _check_tombstones(db, text, scope, project_id, reopenings)
         version = 1
         if supersedes_id:
-            previous = db.one("SELECT version FROM lesson WHERE id = ?", (supersedes_id,))
+            previous = db.one("SELECT * FROM lesson WHERE id = ?", (supersedes_id,))
             if previous is None:
                 raise LessonError("superseded lesson not found")
+            _check_same_place(previous, scope, project_id)
             version = previous["version"] + 1
         return store.insert(db, "lesson", {
             "scope": scope, "project_id": project_id, "text": text, "conditions": conditions,
@@ -107,8 +158,19 @@ def propose(
         }, prov)
 
 
+def _check_same_place(previous: dict, scope: str, project_id: str | None) -> None:
+    """A new version stays where the lesson it replaces was: its scope and, for a project lesson, its project.
+
+    Otherwise approving it would revoke a lesson of another project, or a global one, that
+    nobody deciding this project's lessons looked at.
+    """
+    if previous["scope"] != scope or (scope == "project" and previous["project_id"] != project_id):
+        raise LessonError(f"lesson {previous['id']} is of another scope or project: a lesson supersedes only a "
+                          "lesson of its own scope and project")
+
+
 def _tombstone(db: Database, lesson: dict, prov: Provenance) -> None:
-    key = "global" if lesson["scope"] == "global" else lesson["project_id"]
+    key = _scope_key(lesson)
     if db.one("SELECT 1 AS x FROM lesson_tombstone WHERE fingerprint = ? AND scope_key = ?", (lesson["fingerprint"], key)):
         return
     store.insert(db, "lesson_tombstone", {"fingerprint": lesson["fingerprint"], "scope_key": key,
@@ -124,13 +186,13 @@ def _set_status(db: Database, lesson_id: str, status: str, prov: Provenance, rea
     allowed = {"proposed": {"approved", "rejected"}, "approved": {"revoked"}}
     if status not in allowed.get(lesson["status"], set()):
         raise LessonError(f"lesson is '{lesson['status']}': cannot become '{status}'")
-    db.execute("UPDATE lesson SET status = ?, decided_by = ?, decided_at = ?, status_reason = ? WHERE id = ?",
-               (status, prov.actor, utcnow(), reason, lesson_id))
     store.insert(db, "decision", {
         "project_id": lesson["project_id"] or _any_project(db), "subject_type": "lesson", "subject_id": lesson_id,
         "subject_sha256": lesson["fingerprint"], "verdict": "approved" if status == "approved" else "rejected",
         "rationale": reason,
     }, prov, audit_action=f"lesson:{status}")
+    db.execute("UPDATE lesson SET status = ?, decided_by = ?, decided_at = ?, status_reason = ? WHERE id = ?",
+               (status, prov.actor, utcnow(), reason, lesson_id))
     return lesson
 
 
@@ -142,7 +204,11 @@ def _any_project(db: Database) -> str:
 
 
 def decide(db: Database, lesson_id: str, verdict: str, prov: Provenance, reason: str | None = None) -> None:
-    """Gate 5. 'approved' makes the lesson usable; 'rejected' buries it."""
+    """Gate 5. 'approved' makes the lesson usable; 'rejected' buries it.
+
+    Approving a new version revokes the approved lesson it supersedes, with this human's
+    decision and a tombstone, as ``revoke`` would.
+    """
     if verdict not in ("approved", "rejected"):
         raise LessonError("verdict must be 'approved' or 'rejected'")
     with db.tx():
@@ -150,8 +216,12 @@ def decide(db: Database, lesson_id: str, verdict: str, prov: Provenance, reason:
         if verdict == "rejected":
             _tombstone(db, lesson, prov)
         elif lesson["supersedes_id"]:
-            db.execute("UPDATE lesson SET status = 'revoked', status_reason = ? WHERE id = ? AND status = 'approved'",
-                       (f"superseded by {lesson_id}", lesson["supersedes_id"]))
+            previous = db.one("SELECT * FROM lesson WHERE id = ?", (lesson["supersedes_id"],))
+            if previous is None:
+                raise LessonError("superseded lesson not found")
+            _check_same_place(previous, lesson["scope"], lesson["project_id"])
+            if previous["status"] == "approved":
+                _tombstone(db, _set_status(db, previous["id"], "revoked", prov, f"superseded by {lesson_id}"), prov)
 
 
 def revoke(db: Database, lesson_id: str, prov: Provenance, reason: str) -> None:
@@ -162,9 +232,42 @@ def revoke(db: Database, lesson_id: str, prov: Provenance, reason: str) -> None:
         _tombstone(db, lesson, prov)
 
 
+def reopen(db: Database, lesson_id: str, prov: Provenance, reason: str) -> str:
+    """A human lets the words of a rejected or revoked lesson be proposed again (P-10).
+
+    The decision is about the lesson's tombstone and is a reopening, not an approval: the
+    words come back only as a new proposal that names it (``propose(reopen_decision_id=...)``),
+    which a human then decides like any other. It holds until the words are buried again.
+    Returns the decision id.
+    """
+    if not prov.actor.startswith("human:"):
+        raise LessonError("only a human reopens a rejected or revoked lesson")
+    if not reason.strip():
+        raise LessonError("reopening a lesson needs a reason")
+    with db.tx():
+        lesson = db.one("SELECT * FROM lesson WHERE id = ?", (lesson_id,))
+        if lesson is None:
+            raise LessonError(f"lesson {lesson_id} not found")
+        stone = db.one("SELECT * FROM lesson_tombstone WHERE fingerprint = ? AND scope_key = ?",
+                       (lesson["fingerprint"], _scope_key(lesson)))
+        if lesson["status"] not in ("rejected", "revoked") or stone is None:
+            raise LessonError(f"lesson {lesson_id} is '{lesson['status']}' and no tombstone holds its words: "
+                              "there is nothing to reopen")
+        return store.insert(db, "decision", {
+            "project_id": lesson["project_id"] or _any_project(db), "subject_type": "lesson_tombstone",
+            "subject_id": _stone_id(stone), "subject_sha256": stone["fingerprint"], "verdict": "approved",
+            "rationale": reason,
+        }, prov, audit_action="lesson:reopened")
+
+
 def declare_conflict(db: Database, lesson_a: str, lesson_b: str, prov: Provenance, note: str = "") -> None:
-    """Two lessons contradict each other. Both are withheld until a human resolves it."""
+    """Two lessons contradict each other. Both are withheld until a human resolves it.
+
+    A conflict holds both lessons back from every role, so only a tool or a human declares
+    one: the actors that may write lessons (an agent may not, P-16).
+    """
     prov.validate()
+    check_write(prov.actor, "lesson")
     with db.tx():
         for lesson_id in (lesson_a, lesson_b):
             if not db.execute("UPDATE lesson SET in_conflict = 1 WHERE id = ?", (lesson_id,)):

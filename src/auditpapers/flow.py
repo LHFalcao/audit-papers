@@ -25,7 +25,29 @@ the programmer, with the failure as the finding; an execution that could not run
 another reason stays with the owner. The number of code proposals for one plan is the
 number of rounds; at the cap the position is blocked and belongs to the owner.
 
-STATUS: tested against a database with scripted records. Not yet used by a graph.
+The flow is done when the owner has decided its conclusions at gate 4, approved or rejected.
+It stays done when the approved conclusions change afterwards (a correction, another reading of
+the judge): no code cancels that approval, and the position says what changed since the request.
+A request on them that was cancelled decided nothing (a correction made one of its claims
+stale, an approval was refused because the conclusions had changed, or a newer request
+replaced it): the newest request on the same experiment is then the one that counts, whoever
+made it, and when that one was cancelled too the conclusions are proposed again. Only the
+claims that still stand are proposed: nothing in this flow writes a claim on a corrected value
+(`agentrun.conclude` writes claims once). So the position counts the experiment's stale claims
+and says that they are left out, also while the new request waits; and when no claim stands,
+nothing can be proposed and the position is blocked for the owner.
+
+The flow is the agents' flow. Its plan is a request at gate 1 that is not the outline of a
+manuscript: the outline is approved at gate 1 too (ADR-060), and it is the owner's writing,
+not a plan, so it neither opens nor reopens the flow. A study's project (the owner's
+signature of a study protocol, a recorded study protocol, or runs that answer the keys of
+its plan or name the study in their configuration) with no plan of the agents is in phase
+`study`: blocked, the owner's, with no worker to call. A signature recorded only in a lock
+file, with no decision in the database, is not seen.
+
+STATUS: tested against a database with scripted records, studies and manuscript outlines
+included; the orchestration graph reads its positions here. `measures` reads its results
+through `results.final_metrics`.
 """
 
 from __future__ import annotations
@@ -34,22 +56,31 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import store
+from . import approvals, conclusions, store
+from . import results as results_mod
 from .db import Database
 from .hashing import sha256_file, sha256_json
+from .manuscript import OUTLINE_SUBJECT
 from .provenance import Provenance
+from .session import records as session_records
+from .signing import RATIONALE
 
 MAX_ROUNDS = 3
+# How much of the reason of a cancelled gate 4 request the position shows: the longest refusal
+# `approvals.decide` records for changed conclusions names two parts and has 119 characters.
+_CANCELLED_CHARS = 200
 MODEL_FAILED = "ModelFailed:"       # how agentrun.execute starts the reason of such a failure
 OWNER, CODE, RUN = "human:owner", "code", "run"
 PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
+STUDY = "study"                     # the phase of a study's project, which this flow does not run
+STUDY_SIGNED = RATIONALE["study_protocol"]   # the rationale of the decision `study sign` records
 _PASSED = ("approved", "executing", "completed")
 _CLOSED = ("rejected", "cancelled", "failed")
 
 
 @dataclass(frozen=True)
 class Position:
-    phase: str                 # plan | code | review | execution | conclusions | done
+    phase: str                 # plan | code | review | execution | conclusions | done | study
     next: str                  # whose move it is: an agent role, human:owner, code, run
     what: str                  # one sentence, for a person or a cold session
     ids: dict = field(default_factory=dict)
@@ -67,6 +98,12 @@ def _latest(db: Database, project_id: str, gate: int, source: str | None = None)
         sql += " AND source = ?"
         params.append(source)
     return db.one(sql + " ORDER BY created_at DESC, id DESC LIMIT 1", params)
+
+
+def _plan(db: Database, project_id: str) -> dict | None:
+    """The newest plan of the agents: a request at gate 1 that is not a manuscript's outline."""
+    return db.one("SELECT * FROM approval WHERE project_id = ? AND gate = 1 AND subject_type <> ? "
+                  "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id, OUTLINE_SUBJECT))
 
 
 def record_review(db: Database, project_id: str, home: Path, code_sha256: str, report: dict,
@@ -106,10 +143,45 @@ def latest_review(db: Database, project_id: str, home: Path, code_sha256: str) -
             "findings": len(report.get("findings") or []), "report": report}
 
 
+def is_study(db: Database, project_id: str) -> bool:
+    """Whether the project is a study's: the owner's signature of a study protocol is recorded
+    in it (`study sign`), a protocol it recorded states hypotheses (the study_protocol
+    contract), one of its runs answers a key of a study's plan (ADR-054), or one names its
+    study in its configuration (as `conclusions.study_of` reads it)."""
+    if db.one("SELECT 1 AS yes FROM decision WHERE project_id = ? AND subject_type = 'protocol' "
+              "AND rationale = ? LIMIT 1", (project_id, STUDY_SIGNED)):
+        return True
+    if db.one("SELECT 1 AS yes FROM run WHERE project_id = ? AND plan_key IS NOT NULL LIMIT 1", (project_id,)):
+        return True
+    for row in db.query("SELECT config_json FROM run WHERE project_id = ? AND config_json LIKE ?",
+                        (project_id, '%"study"%')):
+        try:
+            config = json.loads(row["config_json"] or "{}")
+        except ValueError:
+            continue
+        if isinstance(config, dict) and config.get("study"):
+            return True
+    for row in db.query("SELECT body_json FROM protocol WHERE project_id = ?", (project_id,)):
+        try:
+            body = json.loads(row["body_json"] or "{}")
+        except ValueError:
+            continue
+        if isinstance(body, dict) and "hypotheses" in body:
+            return True
+    return False
+
+
 def position(db: Database, project_id: str, home: Path) -> Position:
     """Where the project's experiment stands and whose move it is."""
-    plan = _latest(db, project_id, 1)
+    plan = _plan(db, project_id)
     if plan is None:
+        if is_study(db, project_id):
+            # A study is not an agents' experiment: no planner is called for it.
+            return Position(STUDY, OWNER,
+                            "This is the project of a study: its runs follow its signed protocol, not the "
+                            "agents' flow. `auditpapers study status <folder>` says where it stands.",
+                            blocked="the agents' flow does not run a study: `study run`, `study conclude` "
+                                    "and `study submit` are the owner's commands")
         return Position("plan", PLANNER, "No plan has been proposed yet.")
     ids = {"plan": plan["id"]}
     if plan["state"] == "waiting":
@@ -185,51 +257,103 @@ def position(db: Database, project_id: str, home: Path) -> Position:
     if conclusion is None:
         return Position("conclusions", CODE,
                         "The execution is complete; its conclusions have not been proposed.", ids)
+    if conclusion["state"] == "cancelled":
+        # A cancelled request approved nothing. The newest request on the same experiment speaks
+        # for its conclusions, whoever made it: the command line asks with another source.
+        conclusion = approvals.latest_conclusions(db, project_id, conclusion["subject_id"]) or conclusion
     ids["conclusions"] = conclusion["id"]
+    standing, stale = _claims(db, project_id, conclusion)
     if conclusion["state"] == "waiting":
-        return Position("conclusions", OWNER, "Conclusions wait for the owner at gate 4.", ids)
-    return Position("done", OWNER, f"The conclusions were {conclusion['state']}.", ids)
+        left_out = f" {stale} stale claim(s) of the experiment are not among them." if stale else ""
+        return Position("conclusions", OWNER, f"Conclusions wait for the owner at gate 4.{left_out}", ids)
+    if conclusion["state"] == "cancelled":
+        # The reason says which parts of the conclusions changed (`approvals.decide` names up to two)
+        # and ends in what to do: it is given room to be read whole.
+        cancelled = f"The conclusions were cancelled{_why(conclusion, _CANCELLED_CHARS)}"
+        if stale and not standing:
+            return Position("conclusions", OWNER, f"{cancelled}; no claim of the experiment stands.", ids,
+                            blocked=f"the {stale} claim(s) of the experiment are all stale and the flow writes no "
+                                    f"claim on a corrected value: nothing can be sent to gate 4 as things are")
+        if stale:
+            return Position("conclusions", CODE,
+                            f"{cancelled}; the {standing} claim(s) that still stand are proposed again, "
+                            f"the {stale} stale claim(s) are not.", ids)
+        return Position("conclusions", CODE, f"{cancelled}; they are proposed again.", ids)
+    return Position("done", OWNER, f"The conclusions were {conclusion['state']}.{_changed_since(db, conclusion, stale)}",
+                    ids)
 
 
-def _why(approval: dict) -> str:
+def _changed_since(db: Database, conclusion: dict, stale: int) -> str:
+    """What is no longer as the owner approved it at gate 4, as a sentence; empty when nothing changed.
+
+    Nothing cancels an approval of conclusions (a correction cancels the requests that wait), so
+    the flow stays done; but 'done' does not hide that what was approved changed afterwards.
+    `conclusions.shown` is the reader of the request's hashes here too.
+    """
+    if (conclusion["state"], conclusion["action"], conclusion["subject_type"]) != (
+            "approved", "approve_conclusions", "experiment"):
+        return ""
+    changed = conclusions.shown(db, approvals.get(db, conclusion["id"]))["changed"]
+    if not changed:
+        return ""
+    now_stale = f" {stale} claim(s) of the experiment are stale." if stale else ""
+    return (f" Since the request, {' and '.join(changed)} changed: what was approved is no longer what the "
+            f"database holds.{now_stale}")
+
+
+def _claims(db: Database, project_id: str, conclusion: dict) -> tuple[int, int]:
+    """How many claims of the experiment of a gate 4 request stand, and how many are stale."""
+    if conclusion["subject_type"] != "experiment":
+        return 0, 0
+    stale = db.one("SELECT COUNT(*) AS n FROM claim WHERE project_id = ? AND experiment_id = ? AND stale <> 0",
+                   (project_id, conclusion["subject_id"]))["n"]
+    standing = db.one("SELECT COUNT(*) AS n FROM claim WHERE project_id = ? AND experiment_id = ? AND stale = 0",
+                      (project_id, conclusion["subject_id"]))["n"]
+    return standing, stale
+
+
+def _why(approval: dict, chars: int = 120) -> str:
     reason = (approval.get("state_reason") or "").strip()
-    return f" ({reason[:120]})" if reason else ""
+    return f" ({reason[:chars]})" if reason else ""
 
 
 def measures(db: Database, project_id: str, home: Path, reference: str | None = None) -> dict:
     """What a cycle cost and gave, counted from the records: nothing here is estimated.
 
-    Agent calls and tokens per role, tool calls allowed and blocked, the gates with who
+    Agent calls and tokens per role, tool calls allowed and blocked (a call the harness refused
+    after the hook allowed it is a blocked one, under `harness:permission`), the gates with who
     asked and how long the owner's review took as recorded, the rounds of write and
     review, and the mean of each metric per model (beside a reference project's, when one
-    is named). A value the records do not hold is reported as absent, never as zero.
+    is named). The results are those of `results.final_metrics` on real data: the current
+    value of each completed final run, counted by run, so a corrected value and the test
+    metric of a tuning run are not averaged in. A value the records do not hold is reported
+    as absent, never as zero.
     """
     calls = db.query(
-        "SELECT role, COUNT(*) AS calls, SUM(mode = 'fresh') AS fresh, "
-        "SUM(status = 'ok') AS ok, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, "
+        "SELECT role, COUNT(*) AS calls, SUM(CASE WHEN mode = 'fresh' THEN 1 ELSE 0 END) AS fresh, "
+        "SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, "
         "SUM(duration_ms) AS duration_ms FROM task WHERE project_id = ? GROUP BY role "
         "ORDER BY role", (project_id,))
-    tools = db.query(
-        "SELECT decision, COALESCE(rule, '') AS rule, COUNT(*) AS n FROM tool_call "
-        "WHERE project_id = ? AND phase = 'decision' GROUP BY decision, rule "
-        "ORDER BY decision, rule", (project_id,))
+    # A call the hook allowed and the harness then refused did not run: it is counted as blocked,
+    # as the session's runner and its judges count it (session.records).
+    decided: dict[tuple[str, str], int] = {}
+    for row in session_records.decisions(db.query(
+            "SELECT session_id, call_ref, phase, decision, rule FROM tool_call WHERE project_id = ? "
+            "ORDER BY id", (project_id,))):
+        key = (row["decision"], row["rule"] or "")
+        decided[key] = decided.get(key, 0) + 1
+    tools = [{"decision": decision, "rule": rule, "n": n} for (decision, rule), n in sorted(decided.items())]
     gates = db.query(
         "SELECT id, gate, state, requested_by, decided_by, review_seconds FROM approval "
         "WHERE project_id = ? ORDER BY created_at, id", (project_id,))
-    plan = _latest(db, project_id, 1)
+    plan = _plan(db, project_id)
     rounds = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 2 "
                     "AND source = ?", (project_id, f"plan:{plan['id']}"))["n"] if plan else 0
 
-    def results(project: str) -> list[dict]:
-        return db.query(
-            "SELECT d.name AS model, m.name AS metric, COUNT(*) AS runs, AVG(m.value) AS mean, "
-            "MIN(m.value) AS lowest, MAX(m.value) AS highest FROM metric m "
-            "JOIN run r ON r.id = m.run_id JOIN model d ON d.id = r.model_id "
-            "JOIN project p ON p.id = r.project_id JOIN dataset s ON s.id = r.dataset_id "
-            "WHERE p.name = ? AND r.status = 'completed' AND s.kind = 'real' "
-            "GROUP BY d.name, m.name ORDER BY d.name, m.name", (project,))
+    def results(project: str | None) -> list[dict]:
+        return results_mod.summary(results_mod.final_metrics(db, project, real_only=True)) if project else []
 
-    name = db.one("SELECT name FROM project WHERE id = ?", (project_id,))["name"]
+    named = db.one("SELECT id FROM project WHERE name = ?", (reference,)) if reference else None
     # A review time of zero means the timer was never started (`inbox show` was not
     # used), not that the review took no time.
     timed = [gate for gate in gates if gate["review_seconds"]]
@@ -241,7 +365,7 @@ def measures(db: Database, project_id: str, home: Path, reference: str | None = 
         "review_minutes": round(sum(g["review_seconds"] for g in timed) / 60.0, 1)
         if timed else None,
         "rounds_of_code": rounds,
-        "results": results(name),
-        "reference": {"project": reference, "results": results(reference)} if reference
-        else None,
+        "results": results(project_id),
+        "reference": {"project": reference, "results": results(named["id"] if named else None)}
+        if reference else None,
     }

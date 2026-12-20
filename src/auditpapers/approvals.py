@@ -4,6 +4,14 @@ An approval is bound to the exact artifact it was given for: project, action,
 hashes of code, data and configuration, budget ceiling, approver and protocol
 version. A material change invalidates it. Whoever generated the artifact
 cannot approve it, and only a human decides.
+
+An approval is born waiting. 'approved' means that a human decision approving this
+exact bundle is on record: ``decide`` writes the decision row before it moves the
+approval, the database refuses the move without it (migration 014), and
+``authorize_execution`` looks for it again before anything runs. A request on an
+experiment's conclusions (gate 4) is approved only while its claims, the judge's
+verdicts and arguments on them and the metrics behind them are the ones it hashed, and
+a newer request on the same conclusions cancels the one still waiting.
 """
 
 from __future__ import annotations
@@ -18,6 +26,8 @@ from .ids import utcnow
 from .provenance import Provenance
 
 GATES = {1: "plan", 2: "code", 3: "execution", 4: "conclusions", 5: "lessons", 6: "citations"}
+# A request on the conclusions of an experiment: (gate, action, subject_type).
+_CONCLUSIONS = (4, "approve_conclusions", "experiment")
 
 _TRANSITIONS = {
     "waiting": {"approved", "rejected", "cancelled"},
@@ -78,7 +88,13 @@ def request(
     estimated_cost_usd: float = 0.0,
     idempotency_key: str | None = None,
 ) -> str:
-    """Ask for approval of one exact artifact. Asking twice returns the same request."""
+    """Ask for approval of one exact artifact. Asking twice returns the same request.
+
+    A new request on an experiment's conclusions (gate 4) cancels the older ones on them that
+    are still waiting. Asking again for conclusions whose request was cancelled makes a new
+    request (or returns the newest one on the same bundle that was not cancelled): a cancelled
+    request is never handed back as if it could still be decided.
+    """
     if gate not in GATES:
         raise ApprovalError(f"unknown gate {gate}")
     digest = bundle_sha256(bundle)
@@ -87,17 +103,28 @@ def request(
                 "max_budget_usd": float(max_budget_usd), "estimated_cost_usd": float(estimated_cost_usd),
                 "protocol_sha256": protocol_sha256}
     key = idempotency_key or sha256_json(identity)
+    conclusions = (gate, action, subject_type) == _CONCLUSIONS
     with db.tx():
         existing = db.one("SELECT * FROM approval WHERE idempotency_key = ?", (key,))
         if not existing and idempotency_key is None:
             old_key = sha256_json([project_id, gate, action, subject_type, subject_id, digest])
             legacy = db.one("SELECT * FROM approval WHERE idempotency_key = ?", (old_key,))
             if legacy and all(legacy[field] == value for field, value in identity.items()):
-                return legacy["id"]
+                existing = legacy
         if existing:
             if any(existing[field] != value for field, value in identity.items()):
                 raise ApprovalError("this idempotency key already belongs to a different artifact")
-            return existing["id"]
+            if not (conclusions and existing["state"] == "cancelled"):
+                return existing["id"]
+            # The request on these conclusions was cancelled (a newer one replaced it, or what it
+            # hashed changed): asking again gives the newest request on the same bundle if it was
+            # not cancelled, and otherwise a new one, never the cancelled request.
+            where = " AND ".join(f"{field} = ?" for field in identity)
+            newest = db.one(f"SELECT * FROM approval WHERE {where} "  # nosec B608 - the fixed column names of identity
+                            "ORDER BY created_at DESC, id DESC LIMIT 1", tuple(identity.values()))
+            if newest["state"] != "cancelled":
+                return newest["id"]
+            key = sha256_json([key, "after", newest["id"]])
         approval_id = store.insert(db, "approval", {
             "project_id": project_id, "gate": gate, "action": action, "subject_type": subject_type,
             "subject_id": subject_id, "bundle_json": bundle, "bundle_sha256": digest,
@@ -106,7 +133,29 @@ def request(
             "idempotency_key": key,
         }, prov, audit_action="approval:requested")
         _event(db, approval_id, None, "waiting", None, prov)
+        if conclusions:
+            _replace_waiting_conclusions(db, approval_id, project_id, subject_id, prov)
     return approval_id
+
+
+def _replace_waiting_conclusions(db: Database, approval_id: str, project_id: str, experiment_id: str,
+                                 prov: Provenance) -> None:
+    """Cancel the requests still waiting on an experiment's conclusions once a newer one is made.
+
+    A newer request is what the conclusions are asked for now, so it replaces the older ones
+    (ADR-005: any change cancels the approval). The same conclusions give the same request
+    whatever shape the caller holds the judge's arguments in (``conclusions.request_gate``
+    hashes them as the recorded text), so a newer request is made only when something a
+    request is bound to changed: the claims, the verdicts, the metrics, the protocol version
+    or who asks. For a request of an earlier release, which hashed the judge's list with its
+    levels, this is what catches a verdict of the judge that changed alone: its hash cannot be
+    computed again at the decision.
+    """
+    canceller = Provenance("tool:gates", f"approval:{approval_id}", run_ref=prov.run_ref or approval_id)
+    for row in db.query("SELECT id FROM approval WHERE project_id = ? AND gate = ? AND action = ? AND subject_type = ? "
+                        "AND subject_id = ? AND state = 'waiting' AND id <> ?",
+                        (project_id, *_CONCLUSIONS, experiment_id, approval_id)):
+        invalidate(db, row["id"], f"a newer request on these conclusions replaces it: {approval_id}", canceller)
 
 
 def get(db: Database, approval_id: str) -> dict:
@@ -131,36 +180,83 @@ def transition(db: Database, approval_id: str, to_state: str, prov: Provenance, 
         _event(db, approval_id, row["state"], to_state, reason, prov)
 
 
+def _changed_conclusions(db: Database, row: dict) -> str | None:
+    """What changed under a request on an experiment's conclusions (gate 4) since it was made, or None.
+
+    `conclusions.shown` is the one reader of the three hashes the request keeps (the claims that
+    stand and their texts, the judge's verdicts and arguments, the metrics behind them): what it
+    calls changed is what the approval is refused for, in its words, so the inbox and the refusal
+    cannot name different parts. Every request made by ``conclusions.request_gate`` hashes the
+    arguments as the text the judge recorded, so a verdict that changed alone is caught here for
+    both shapes a caller holds them in. A request of an earlier release that hashed the judge's
+    list with its levels cannot be hashed again (the database keeps no levels): for it only a
+    newer request catches a verdict that changed alone.
+    """
+    if (row["gate"], row["action"], row["subject_type"]) != _CONCLUSIONS:
+        return None
+    from . import conclusions  # conclusions imports this module
+    changed = conclusions.shown(db, row)["changed"]
+    if not changed:
+        return None
+    return f"the conclusions changed after the request ({' and '.join(changed)}); ask again"
+
+
+def latest_conclusions(db: Database, project_id: str, experiment_id: str) -> dict | None:
+    """The newest request on an experiment's conclusions (gate 4), whoever made it and from where."""
+    return db.one("SELECT * FROM approval WHERE project_id = ? AND gate = ? AND action = ? AND subject_type = ? "
+                  "AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                  (project_id, *_CONCLUSIONS, experiment_id))
+
+
 def decide(
-    db: Database, approval_id: str, *, verdict: str, prov: Provenance, review_seconds: float,
+    db: Database, approval_id: str, *, verdict: str, prov: Provenance, review_seconds: float | None,
     rationale: str | None = None,
 ) -> str:
-    """Record a human decision. Returns the decision id."""
+    """Record a human decision. Returns the decision id.
+
+    ``review_seconds`` is the owner's time over the request, or None when it was not timed:
+    an untimed decision is stored with no time, so that it is not counted as a review of 0 s.
+
+    An approval of conclusions that changed after the request is refused and the request
+    cancelled (ADR-005: any change cancels the approval). A rejection is recorded whatever
+    changed.
+    """
     prov.validate()
     if verdict not in ("approved", "rejected"):
         raise ApprovalError("verdict must be 'approved' or 'rejected'")
     if not prov.actor.startswith("human:"):
         raise ApprovalError("only a human decides an approval")
-    if review_seconds < 0:
-        raise ApprovalError("review time cannot be negative")
+    if review_seconds is not None:
+        if not math.isfinite(review_seconds):
+            raise ApprovalError("review time must be a finite number of seconds")
+        if review_seconds < 0:
+            raise ApprovalError("review time cannot be negative")
     with db.tx():
         row = get(db, approval_id)
         if row["requested_by"] == prov.actor:
             raise SelfApproval("whoever generated the artifact cannot approve it")
         if row["state"] != "waiting":
             raise InvalidTransition(f"approval is '{row['state']}', not waiting")
-        db.execute(
-            "UPDATE approval SET state = ?, decided_by = ?, decided_at = ?, review_seconds = ?, state_reason = ? "
-            "WHERE id = ?",
-            (verdict, prov.actor, utcnow(), float(review_seconds), rationale, approval_id),
-        )
-        _event(db, approval_id, "waiting", verdict, rationale, prov)
-        # A decision is its own kind of information. It does not turn the subject into evidence.
-        return store.insert(db, "decision", {
-            "project_id": row["project_id"], "subject_type": row["subject_type"],
-            "subject_id": row["subject_id"], "subject_sha256": row["bundle_sha256"],
-            "verdict": verdict, "rationale": rationale, "approval_id": approval_id,
-        }, prov)
+        changed = _changed_conclusions(db, row) if verdict == "approved" else None
+        if changed is None:
+            # A decision is its own kind of information. It does not turn the subject into evidence.
+            # It is written first: the database moves an approval only with its decision on record.
+            decision_id = store.insert(db, "decision", {
+                "project_id": row["project_id"], "subject_type": row["subject_type"],
+                "subject_id": row["subject_id"], "subject_sha256": row["bundle_sha256"],
+                "verdict": verdict, "rationale": rationale, "approval_id": approval_id,
+            }, prov)
+            db.execute(
+                "UPDATE approval SET state = ?, decided_by = ?, decided_at = ?, review_seconds = ?, "
+                "state_reason = ? WHERE id = ?",
+                (verdict, prov.actor, utcnow(), None if review_seconds is None else float(review_seconds), rationale,
+                 approval_id),
+            )
+            _event(db, approval_id, "waiting", verdict, rationale, prov)
+            return decision_id
+        gate_prov = Provenance("tool:gates", f"actor:{prov.actor}", run_ref=prov.run_ref or approval_id)
+        invalidate(db, approval_id, changed, gate_prov)
+    raise StaleApproval(changed)
 
 
 def invalidate(db: Database, approval_id: str, reason: str, prov: Provenance) -> None:
@@ -173,6 +269,10 @@ def authorize_execution(
     cancel_on_stale: bool = True,
 ) -> dict:
     """Check the approval still covers this exact artifact, then move it to 'executing'.
+
+    The approval must carry the human decision that approved it: a decision row for this
+    approval, by the human named in it, for this bundle. An approval whose state says
+    'approved' without that row was not approved through the gate, and nothing runs.
 
     A changed bundle, a changed protocol or a cost above the ceiling makes the
     approval stale: the old 'yes' cannot be reused for a different artifact.
@@ -187,6 +287,11 @@ def authorize_execution(
             raise ApprovalError("execution requires gate 3 and a finite nonnegative cost")
         if row["state"] != "approved":
             raise ApprovalError(f"approval is '{row['state']}', not approved")
+        if db.one("SELECT id FROM decision WHERE approval_id = ? AND project_id = ? AND verdict = 'approved' "
+                  "AND actor = ? AND substr(actor, 1, 6) = 'human:' AND subject_sha256 = ?",
+                  (approval_id, row["project_id"], row["decided_by"], row["bundle_sha256"])) is None:
+            raise ApprovalError("no human decision approving this bundle is on record for the approval: "
+                                "it was not approved through the gate")
         problems = []
         if bundle_sha256(bundle) != row["bundle_sha256"]:
             changed = sorted(k for k in set(bundle) | set(row["bundle"]) if bundle.get(k) != row["bundle"].get(k))

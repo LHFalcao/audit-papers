@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     AUDITPAPERS_HOME=/work/var \
     AUDITPAPERS_DB_URL=sqlite:////work/var/auditpapers.sqlite
 
-RUN pip install --no-cache-dir uv
+RUN pip install --no-cache-dir uv==0.13.15
 
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE NOTICE ./

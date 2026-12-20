@@ -132,6 +132,16 @@ class PutTogether(unittest.TestCase):
 
 
 class Refused(unittest.TestCase):
+    def test_a_request_on_a_scale_this_code_does_not_compute_is_refused_before_any_model_is_asked(self):
+        # The draft copies metric_scale from the request: no proposal could make it pass.
+        request, _ = parts()
+        request["metric_scale"] = "original"
+        self.assertEqual(errors_for("study_request", request), [])
+        self.assertIn("metric_scale: 'original' is not computed by this code", " ".join(
+            studydraft.request_problems(request)))
+        request["metric_scale"] = "standardized"
+        self.assertEqual(studydraft.request_problems(request), [])
+
     def test_a_model_or_a_dataset_the_request_does_not_allow(self):
         request, proposal = parts()
         proposal["models"].append({"name": "Invented", "role": "baseline", "tuning": {"budget_runs": 0}})
@@ -166,6 +176,27 @@ class Refused(unittest.TestCase):
         proposal["stopping_rule"]["max_runs"] = 3
         problems = studydraft.assemble(request, proposal)[1]
         self.assertIn("stopping_rule: the design plans 10 runs and stops at 3", problems)
+
+    def test_a_proposal_that_leaves_out_a_cell_the_owners_hypothesis_names(self):
+        # H1 of the request names horizons 12 and 6: the draft may not test it on 6 alone.
+        request, proposal = parts()
+        proposal["task"]["horizons"] = [6]
+        self.assertIn("hypotheses.H1: names the horizon 12, which the grid does not have", said(request, proposal))
+        request, proposal = parts()
+        proposal["task"]["exclude"] = [{"horizon": 12, "reason": "A reason of the planner's own."}]
+        self.assertIn("hypotheses.H1: names the horizon 12, and task.exclude[0] removes every cell of the grid "
+                      "with it", said(request, proposal))
+
+    def test_a_metric_or_a_configuration_name_this_code_cannot_use(self):
+        request, proposal = parts()
+        proposal["metrics"] = ["mse", "mase"]
+        self.assertIn("metrics: 'mase' is not a metric this code computes", said(request, proposal))
+        request, proposal = parts()
+        proposal["models"][0]["tuning"] = {"budget_runs": 2, "per": "study", "selection": "validation",
+                                           "space": {"weight_decay": [0.0, 0.1]}}
+        proposal["models"][1]["tuning"]["reason"] = "Kept at the configuration written for it."
+        self.assertIn("models.DLinear: tuning.space names weight_decay, which its configuration does not have",
+                      said(request, proposal))
 
     def test_a_model_twice_in_the_proposal(self):
         request, proposal = parts()

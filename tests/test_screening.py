@@ -7,9 +7,9 @@ from unittest import mock
 
 from _util import HUMAN, tool
 from click.testing import CliRunner
-from test_literature import QUERY, World, record
+from test_literature import QUERY, World, record, spend_the_day
 
-from auditpapers import cli, roles, screening, store
+from auditpapers import callguard, cli, roles, screening, store
 from auditpapers import literature as lit
 from auditpapers.cli import main
 from auditpapers.db import connect
@@ -186,6 +186,37 @@ class TwoScreeners(World):
         self.assertEqual([(row["verdict"], row.get("stopped")) for row in found], [("include", None), (None, True)])
         self.assertEqual(len(given.calls), 2)
         self.assertEqual(len(screening.waiting(self.db, self.a, self.pid, screening.label(given))), 3)
+
+    def test_the_day_s_call_limit_ends_the_run_at_the_first_paper_and_is_recorded_once(self):
+        # agents-P4: the day lock holds every call that would follow, so the loop stops as at a usage limit.
+        spend_the_day(self.db, self.a)
+        given = provider(*[answer("include")] * 4)
+        found = self.run_screener(given)
+        self.assertEqual([(row["paper_id"], row["verdict"], row.get("stopped")) for row in found],
+                         [(self.papers[0], None, True)])
+        self.assertIn("a call limit was reached, stopped here", found[0]["error"])
+        self.assertIn("tokens", found[0]["error"])
+        self.assertEqual(given.calls, [])
+        self.assertEqual([row["status"] for row in self.db.query(
+            "SELECT status FROM task WHERE role = 'agent:screener'")], ["blocked"])
+        self.assertEqual(len(screening.waiting(self.db, self.a, self.pid, screening.label(given))), 4)
+
+    def test_a_lock_on_one_call_holds_that_paper_only_and_a_lock_on_the_run_stops_it(self):
+        def refuse_the_first(lock):
+            def propose(db, project_id, protocol_id, paper_id, **rest):
+                if paper_id == self.papers[0]:
+                    raise callguard.CallLimitReached("refused", lock=lock)
+                return {"paper_id": paper_id, "verdict": "include"}
+            return propose
+
+        with mock.patch.object(screening, "propose", refuse_the_first(callguard.SAME_CALL)):
+            found = self.run_screener(provider())
+        self.assertEqual([(row["verdict"], row.get("stopped")) for row in found],
+                         [(None, None), ("include", None), ("include", None), ("include", None)])
+        self.assertIn("CallLimitReached", found[0]["error"])
+        with mock.patch.object(screening, "propose", refuse_the_first(callguard.RUN)):
+            found = self.run_screener(provider())
+        self.assertEqual([(row["verdict"], row.get("stopped")) for row in found], [(None, True)])
 
     def test_a_call_that_fails_is_reported_and_the_rest_goes_on(self):
         given = provider(answer("include"), ProviderError("usage limit"), answer("include"), answer("include"))

@@ -3,13 +3,20 @@
 Every submission carries an idempotency key and the executor must be able to
 find a job by that key. That is what lets the system recover from a crash
 between "the job was sent" and "the job id was saved" without sending twice.
+
+Two rules shared by the executors that send files away and take files back:
+`package_files` says what a package may take from a folder, `inside` says where a name
+read from a return may lead.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Protocol
+
+from ..session.policy import PROTECTED_DIRS, SECRET_NAMES
 
 JOB_STATES = ("queued", "running", "completed", "failed", "cancelled")
 
@@ -20,6 +27,62 @@ class ExecutorError(RuntimeError):
 
 class NotSupported(ExecutorError):
     """The executor declared it lacks this capability."""
+
+
+def package_files(folder: str | Path) -> list[Path]:
+    """The files under ``folder`` that a package takes, in a fixed order. Refused otherwise.
+
+    A package leaves this machine (a shared cluster, a dataset on Kaggle, a zip carried by
+    hand), so the folder must hold the job and nothing beside it. Refused, naming what was
+    found: a symbolic link (its target may be anywhere), a name that starts with a dot
+    (`.env`, `.git/`), a folder the session policy protects (`private/`, `var/`, `notes/`)
+    and a name it takes for a secret, at any depth and in any case. ``__pycache__``
+    folders are left out without a word, as before. Nothing is written here.
+    """
+    folder = Path(folder)
+    taken, refused = [], []
+    for path in sorted(folder.rglob("*")):
+        relative = path.relative_to(folder)
+        if "__pycache__" in relative.parts:
+            continue
+        parts = [part.lower() for part in relative.parts]
+        if path.is_symlink() or any(part.startswith(".") or part in PROTECTED_DIRS
+                                    or any(fnmatch(part, pattern) for pattern in SECRET_NAMES) for part in parts):
+            refused.append(relative.as_posix())
+        elif path.is_file():
+            taken.append(path)
+    if refused:
+        shown = ", ".join(refused[:8]) + (f" and {len(refused) - 8} more" if len(refused) > 8 else "")
+        raise ExecutorError(f"{folder.name} holds what may not leave this machine in a package: {shown}. "
+                            "Give a folder that holds the job's own files only")
+    return taken
+
+
+def inside(folder: str | Path, name: str) -> Path:
+    """``folder / name`` for a name read from a return. Refused if it leads out or through a link.
+
+    A returned folder, and the names its report gives, are written by someone else. A name
+    that is absolute or climbs out with '..', or a path that is or passes through a symbolic
+    link, would let a file of this machine stand for an output of the job. A name the system
+    cannot look up (a NUL character, a part too long) is refused the same way, never raised
+    as another error. Names in sub-folders are fine. Whether the file exists is for the
+    caller to say.
+    """
+    folder, relative = Path(folder), Path(name)
+    if not relative.parts or relative.anchor or ".." in relative.parts:
+        raise ExecutorError(f"the return names a file outside itself: {name[:80]}")
+    try:
+        path = folder
+        for part in relative.parts:
+            path = path / part
+            if path.is_symlink():
+                raise ExecutorError(f"the return holds a link where a file of the job is expected: {name[:80]}")
+        outside = folder.resolve() not in path.resolve().parents   # a Windows junction is no link and leads out
+    except (OSError, ValueError) as error:
+        raise ExecutorError(f"the return names what cannot be a file of the job: {name[:80]!r}") from error
+    if outside:
+        raise ExecutorError(f"the return names a file outside itself: {name[:80]}")
+    return path
 
 
 @dataclass(frozen=True)

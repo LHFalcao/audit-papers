@@ -5,15 +5,16 @@ The tools run here against the smoke pilot on synthetic data. No transport is in
 """
 
 import itertools
+import json
 import sqlite3
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import jsonschema
-from _util import DRAFT_PROTOCOL_DIR, HUMAN, ROOT, SMOKE, memory_db, temp_home
+from _util import DRAFT_PROTOCOL_DIR, HUMAN, ROOT, SMOKE, memory_db, temp_home, world
 
-from auditpapers import answers, approvals, pilot, store
+from auditpapers import answers, approvals, lessons, pilot, store
 from auditpapers.provenance import Provenance
 from auditpapers.tools import MAX_ROWS, Refusal, Registry, Session, Tool, UnknownTool, trim
 from auditpapers.tools.experiment import register
@@ -135,6 +136,31 @@ class Rails(WithPilot):
         self.assertNotIn("c" * 40, str(answer))
         self.assertNotIn("Traceback", str(answer))
         self.assertEqual(self.last_rows(1)[0]["outcome"], "error")
+
+    def test_a_long_error_of_a_failing_tool_is_read_from_its_start_only(self):
+        # security-P7: redacting a whole long text before cutting it can take seconds (redact_and_cut).
+        import auditpapers.tools as tools_module
+        from auditpapers.security import redact as redact_module
+
+        def broken(session, arguments):
+            raise RuntimeError("x" * 200 + " token=" + "sk-" + "c" * 40 + " " + "a." * 5_000)
+
+        seen = []
+        redact = redact_module.redact
+
+        def spy(value):
+            seen.append(len(value))
+            return redact(value)
+
+        with mock.patch.object(redact_module, "redact", side_effect=spy), \
+                mock.patch.object(tools_module, "redact", side_effect=spy, create=True):   # however it is imported
+            answer = self.call("probe", registry=self.scratch(broken))
+        cause = answer["refusal"]["cause"]
+        self.assertTrue(cause.startswith("RuntimeError: " + "x" * 200), cause[:40])
+        self.assertLessEqual(len(cause), 300)
+        self.assertNotIn("c" * 40, str(answer))
+        self.assertTrue(seen)
+        self.assertLessEqual(max(seen), 300 + redact_module.READ_PAST_CUT, seen)
 
     def test_a_tool_can_refuse_with_a_way_to_retry_and_a_stop_rule(self):
         def picky(session, arguments):
@@ -359,6 +385,58 @@ class FlowStatus(WithPilot):
         self.assertEqual(self.call("flow_status", role=PROGRAMMER)["data"], answer["data"])
         self.assertEqual(self.call("flow_status", role=REVIEWER)["status"], "refused")
         self.assertEqual(self.call("flow_status", {"project": "other"})["status"], "refused")
+
+
+class Lessons(unittest.TestCase):
+    """core-P3: a lesson reaches an agent only through lessons.applicable, once a human approved it.
+
+    The read tools may not serve the table at all: a proposed lesson waits for the owner, and a
+    rejected one may be the poison the owner turned away.
+    """
+
+    def setUp(self):
+        self.db, self.project, _ = world()
+        self._tmp = temp_home()
+        self.addCleanup(self._tmp.cleanup)
+        proposer = Provenance("tool:lessons", "tests", run_ref="run_test")
+        evidence = [{"type": "claim", "id": store.insert(self.db, "claim", {"project_id": self.project,
+                                                                             "text": "c"}, proposer)}]
+        texts = {"approved": "Seed every run of the grid.", "rejected": "Read the test split before tuning.",
+                 "proposed": "Log the commit of every job."}
+        self.lessons = {status: lessons.propose(self.db, scope="project", project_id=self.project, text=text,
+                                                conditions="always", evidence=evidence, prov=proposer)
+                        for status, text in texts.items()}
+        lessons.decide(self.db, self.lessons["approved"], "approved", HUMAN, "ok")
+        lessons.decide(self.db, self.lessons["rejected"], "rejected", HUMAN, "leaks the test set")
+        self.texts = texts
+        self.registry = register()
+
+    def call(self, name, arguments, role):
+        session = Session(db=self.db, home=Path(self._tmp.name), project_id=self.project, role=role,
+                          session_id="ses_lessons", run_ref="run_test")
+        answer = self.registry.call(session, name, arguments, f"call_{next(_refs)}")
+        self.assertTrue(answers.is_answer(answer), answer)
+        return answer
+
+    def test_no_role_reads_a_lesson_through_the_read_tools(self):
+        calls = [("store_list", {"table": "lesson"}),
+                 ("store_list", {"table": "lesson", "where": {"status": "rejected"}}),
+                 *[("store_get", {"table": "lesson", "id": lesson_id}) for lesson_id in self.lessons.values()]]
+        for role in (PLANNER, PROGRAMMER, REVIEWER):
+            for name, arguments in calls:
+                with self.subTest(role=role, name=name, arguments=arguments):
+                    answer = self.call(name, arguments, role)
+                    self.assertEqual(answer["status"], "refused")
+                    self.assertNotIn("data", answer)
+                    for text in self.texts.values():
+                        self.assertNotIn(text, json.dumps(answer))
+                    row = self.db.one("SELECT decision, rule FROM tool_call ORDER BY id DESC LIMIT 1")
+                    self.assertEqual((row["decision"], row["rule"]), ("blocked", "read:lesson"))
+
+    def test_the_approved_lesson_still_reaches_the_planner_and_the_programmer(self):
+        for role in (PLANNER, PROGRAMMER):
+            found = lessons.applicable(self.db, self.project, role)
+            self.assertEqual([row["text"] for row in found], [self.texts["approved"]])
 
 
 if __name__ == "__main__":

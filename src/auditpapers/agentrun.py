@@ -9,15 +9,23 @@
   1. checks that the working copy is still the code that was approved, and moves the
      approval to "executing" (`approvals.authorize_execution`: a changed artifact or a
      changed protocol cancels the approval instead);
-  2. builds the three folders of the job: the code (the files of `analyses/agents/` and
-     the three-line entry file), the data (the series and the job description) and an
-     empty output folder;
-  3. hands them to a runner, which is the disposable container in real use and the same
-     harness in-process in tests (agentjob.py);
-  4. reads the predictions the job wrote. Everything that makes them evidence happens
-     here, outside the container, with the true values the job never had: the table,
-     its contract, the hashes, the metrics recomputed from the saved file, the leak
-     checks, and the run, artifact and metric rows;
+  2. builds, for each seed, the three folders of a job, in a folder only the owner opens:
+     the code (the files of `analyses/agents/` and the entry file), the data (the rows of
+     training and validation, and the job description) and an empty output folder;
+  3. hands them to a runner, which is the disposable container in real use, and talks to
+     the job through it: the test inputs go to the job one window at a time, in time
+     order, each after the answer to the last was read (agentjob.py). Every seed is a job
+     of its own, so nothing a model kept from one seed reaches the next; the runner's time
+     limit is still for the whole execution, and each seed's job gets what the ones before
+     it left. What the job says
+     of itself (its training, or why it stopped) comes on the same stream; the host reads
+     no file the job wrote. In the container the job's output folder is in memory, of a
+     fixed size, and the host's output folder holds only the host's note of a failure;
+  4. records the predictions the job answered. Everything that makes them evidence happens
+     here, outside the container, with the true values (the job sees a test row only in
+     the input of a later window, after it answered for the windows that row is a target
+     of): the table, its contract, the hashes, the metrics recomputed from the saved file,
+     the leak checks, and the run, artifact and metric rows;
   4b. runs the naive baseline of the protocol (Repeat) on the same test windows, by
      code, and the protocol's statistical comparison of the agent's model against it.
      The comparison is recorded as exploratory, never confirmatory: the model was
@@ -33,8 +41,50 @@ The agents' experiment lives in a project of its own (ADR-027) and every run of 
 marked assisted and exploratory. The record logic follows `pilot.run_pilot`, which does
 the same for the in-tree model.
 
-STATUS: tested in-process on synthetic data. `docker_runner` is tested for the command it
-builds; no container has been started by it, and nothing ran on the real dataset.
+Three runners: `docker_runner` (the container, for code an agent wrote), `process_runner`
+(a child process started the way the container starts it, without its isolation: for tests
+and trials) and `in_process` (a thread of this process: for the tests and the example model;
+not a boundary, since the model's code then shares the process that holds the database and
+the host's side of the stream).
+
+A job that fails goes back to the programmer (`ModelFailed`) when its model is the cause: an
+error of the model's code or of its interface, a process the model ended before its last
+word (with exit code 0, or with an exit code of its own once the harness had said it was
+loading the model's file: `agentjob.READY`), or the container's memory limit. A job that could
+not run (no container, the time limit, a stop from outside, a process that ended before the
+harness said anything) is the owner's to look at (`AgentRunError`). The host's note of a
+failure says which the host saw (`cause`), read from how the process ended:
+
+  start       `docker` cannot be started; or, with nothing said by the harness, docker's own
+              error code (125: no such image, no daemon) or a command the image cannot run
+              (126, 127)
+  time_limit  the host's limit; exit code 124 (`timeout` in the container); 137 at the end of
+              the limit's grace
+  memory      137 when the container says its memory limit killed it: the model's
+  killed      137 otherwise; an end by a signal that stops a process from outside (hangup,
+              interrupt, quit, kill, terminate: 129, 130, 131, 137, 143 from a container, a
+              child process ended by one of them); 125 once the harness had spoken (docker
+              lost the container)
+  exit        any other end: the process ended by itself, with a code of its own or by a
+              fault of its own code (a segmentation fault, an abort). The model's when the
+              harness had said it was loading the model's file; otherwise the owner's
+
+A model that sends itself a stop signal, or ends with 124, 125 or 137, is read as stopped: what
+the exit code cannot show to be the model's own doing is not counted against the model.
+
+STATUS: tested on synthetic data with the job in-process and in a child process, with models
+that try to reach the test targets, and with jobs that leave links and FIFOs where the host
+writes. `docker_runner` is tested for the command it builds, for what it makes of the exit
+codes (124, 125 to 127, 137 with and without the container's memory report, the stop signals;
+`docker` replaced: no container ended that way here), for the
+time a seed's container is given (what the seeds before it left; with `process_runner`, a job
+is stopped when two seeds together pass the limit), and, with
+a stand-in for `docker` that starts the same entry file as a local process, for the stream.
+Tried by hand on 2026-12-15 with real containers of the python:3.12-slim image, the source
+mounted read-only: an honest model, a full folder in memory, a link left in it, a process
+ended with 0, the time limit (124, and 137 after the grace) and the memory limit (137, the
+container's report). No container of the project's image has been started by it since the
+stream was written, and nothing ran on the real dataset.
 """
 
 from __future__ import annotations
@@ -44,13 +94,28 @@ import json
 import os
 import shutil
 import subprocess  # nosec B404 - fixed argv, no shell
+import sys
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 
-from . import agentjob, approvals, audit, conclusions, contracts, leakage, metrics, store
+from . import (
+    agentjob,
+    approvals,
+    audit,
+    conclusions,
+    contracts,
+    leakage,
+    localrun,
+    metrics,
+    results,
+    store,
+)
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data import fetch
@@ -65,6 +130,8 @@ from .ids import new_id, utcnow
 from .models.naive import repeat_last
 from .predictions import predictions_frame
 from .provenance import Provenance
+from .security.redact import READ_PAST_CUT, redact, redact_and_cut
+from .security.untrusted_files import read_plain, write_new
 from .stats.contract import Design, Unit
 from .stats.contract import run as run_stat
 from .tables import read_table, write_table
@@ -74,7 +141,27 @@ MODEL_DIR = "analyses/agents"
 MODEL_NAME = "AgentModel"
 BASELINE_NAME = "Repeat"
 JOB_IMAGE = "auditpapers-cpu:1"       # built from the Dockerfile at the root of the repository
-Runner = Callable[[Path, Path, Path], bool]
+JOB_OUT_MB = 256                      # the job's output folder in the container, in memory
+NOTE_FILE = agentjob.ERROR_FILE       # the host's note of a failed job, in the host's out folder
+_NOTE_LIMIT = 64 * 1024
+# What the host does with a running job: it is given the job's standard input and output.
+Talk = Callable[[BinaryIO, BinaryIO], None]
+# A runner starts the job of one seed on its three folders (code, data, out), lets ``talk``
+# speak with it while it runs, and says whether it ended well.
+Runner = Callable[[Path, Path, Path, Talk], bool]
+_STDERR_KEPT = 64 * 1024              # the end of what a job writes to standard error
+# The signals a process is stopped with from outside in ordinary use: hangup, interrupt, quit,
+# kill, terminate (`docker stop` sends 15, then 9; the kernel's memory killer sends 9). A process
+# ended by one of them was stopped, as far as the host can tell. A fault of the process's own
+# code (a segmentation fault, an abort) is not in the list: nobody stops a process with those.
+_STOP_SIGNALS = (1, 2, 3, 9, 15)
+_DOCKER_ERROR = 125                   # `docker run` ends with it for an error of docker's own
+_NOT_RUN = (126, 127)                 # the command of the container cannot be invoked, or is not found
+_FAILURE_READ = 4096                  # how much of the account of a failure is read: the harness and the host say less
+# What a passed leak report vouches for, written beside it in the summary.
+LEAK_SCOPE = ("the project's preparation of the data and the table of predictions; the model's "
+              "code is not examined: the harness sends it each test input only after its answers "
+              "to the windows before it")
 
 
 class AgentRunError(RuntimeError):
@@ -181,44 +268,318 @@ def setup_project(db: Database, name: str, inputs: Inputs) -> dict:
     return {"project_id": project_id, "dataset_id": dataset_id, "protocol_id": protocol_id}
 
 
-def in_process(code_dir: Path, data_dir: Path, out_dir: Path) -> bool:
-    """A runner without a container: for tests and for synthetic trials only."""
-    return agentjob.main(str(code_dir), str(data_dir), str(out_dir)) == 0
+def _talk(talk: Talk, to_job, from_job) -> str | None:
+    """Let the host speak with the job. Returns how the stream broke, or None; closes both ends."""
+    try:
+        talk(to_job, from_job)
+    except (OSError, agentjob.StreamError) as error:
+        return f"{type(error).__name__}: {error}"
+    finally:
+        for end in (to_job, from_job):
+            with contextlib.suppress(OSError, ValueError):
+                end.close()
+    return None
 
 
-def _build_job(job_dir: Path, workspace: Path, inputs: Inputs) -> tuple[Path, Path, Path]:
+def _ended(out_dir: Path, code: int, said: str, broken: str | None, *, cause: str | None = None,
+           kind: str = "exit", error: str = "JobFailed", where: str = "container") -> bool:
+    """Whether the job ended well. When it did not, the host writes its note of why.
+
+    ``said`` is the end of the job's standard error; ``cause``, the host's own account of
+    the end (a limit, a stop, a container that could not start), when it has one, and
+    ``kind`` its name in the note (`cause`: "start", "time_limit", "memory", "killed"; the
+    module's docstring says which end is read as which); a process that
+    ended by itself is "exit", and `job_failure` tells whose end that was. The note is a new
+    file of the host's: whatever the job left at its name (a link, a FIFO) is removed first,
+    never written through. A job that ends with exit code 0 before the stream ended was ended
+    by the model's own code (the harness ends with 0 only after the last window): that note
+    names the model, and the flow sends it back to the programmer.
+    """
+    if code == 0 and broken is None and cause is None:
+        return True
+    if code == 0 and cause is None:
+        error, where = "EndedEarly", "model"
+        cause = ("the job ended with exit code 0 before it answered every test window: the "
+                 "model's code ended its process")
+    parts = [cause or f"exit code {code}"]
+    if broken:
+        parts.append(f"the stream broke: {broken}")
+    if said.strip():
+        # Redacted before it is cut (security/redact.py): the cut may fall in a secret the job printed.
+        end = redact(said.strip()[-(300 + READ_PAST_CUT):])[0][-300:]
+        parts.append(f"standard error ended with: {end}")
+    # A note that cannot be written (a process the job left behind keeps a name taken) leaves
+    # the failure without its reason; it is still a failure.
+    with contextlib.suppress(OSError):
+        write_new(out_dir, NOTE_FILE, json.dumps({
+            "error": error, "message": "; ".join(parts)[:800], "where": where,
+            "cause": kind, "interface": False}, sort_keys=True).encode("utf-8"))
+    return False
+
+
+def host_note(out_dir: Path) -> dict | None:
+    """The host's note of a failed job, read as a plain file only (never through a link)."""
+    try:
+        found = json.loads(read_plain(out_dir, NOTE_FILE, limit=_NOTE_LIMIT).decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {"error": "JobFailed", "where": "container",
+                "message": "the host's note of the failure cannot be read"}
+    return found if isinstance(found, dict) else None
+
+
+def job_failure(out_dir: Path, feed: agentjob.Feed | None = None) -> AgentRunError:
+    """Why a job failed, as the error to raise.
+
+    What the job said on the stream comes first: it is the job's own account, and always the
+    model's side (`ModelFailed`). Then the host's note: the model's side when it says so
+    (`where` is not "container"), and when it says the process ended by itself (`cause` is
+    "exit": no limit, no stop signal, no error of docker's own, a process that did start)
+    after the harness had said on the stream that it was loading the model's file
+    (``feed.started``): only the model's code runs between that word and the last one, so it
+    ended the process (`os._exit`, a crash). Anything else is the owner's (`AgentRunError`):
+    the container, a stop from outside, or a process that ended before the harness said
+    anything.
+    """
+    said = feed.failed if feed is not None and feed.failed is not None else None
+    from_job = said is not None
+    if said is None:
+        said = host_note(out_dir)
+    if said is None:
+        return AgentRunError("the job ended without predictions and without saying why")
+    error, where = str(said.get("error", "JobFailed"))[:100], str(said.get("where", "?"))[:200]
+    message = str(said.get("message", ""))
+    if not from_job and where == "container" and said.get("cause") == "exit" \
+            and feed is not None and feed.started:
+        error, where = "EndedEarly", "model"
+        message = f"the model's code ended the job's process before its last word: {message}"
+    # What a model raised or printed may quote a credential. It is redacted before it is shortened,
+    # so that no cut leaves the beginning of one in the reason (security/redact.py).
+    text = _shortened(redact_and_cut(f"{error} at {where}: {message}", _FAILURE_READ))
+    return ModelFailed(text) if from_job or where != "container" else AgentRunError(text)
+
+
+def _shortened(text: str, size: int = 380) -> str:
+    """At most ``size`` characters, its beginning and its end: the cause comes first and the
+    job's last words last, and a reason is kept in 400 characters."""
+    if len(text) <= size:
+        return text
+    head = size // 3
+    return f"{text[:head]} [...] {text[-(size - head - 7):]}"
+
+
+def in_process(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> bool:
+    """A runner without a container or a process of its own: the job runs in a thread here.
+
+    For the tests and for the project's own example model (`job_trial`). It is not a
+    boundary: the model's code runs in the process that holds the database and the host's
+    side of the stream, and a model that searches this process finds the test rows there.
+    Code an agent wrote runs in the container (`docker_runner`).
+    """
+    job_reads, host_writes = os.pipe()
+    host_reads, job_writes = os.pipe()
+    ended: list[dict | None] = []
+
+    def job():
+        ended.append(agentjob.answer(code_dir, data_dir, out_dir, os.fdopen(job_reads, "rb"),
+                                     os.fdopen(job_writes, "wb")))
+
+    thread = threading.Thread(target=job, name="agentjob", daemon=True)
+    thread.start()
+    broken = _talk(talk, os.fdopen(host_writes, "wb"), os.fdopen(host_reads, "rb"))
+    thread.join()
+    if ended and ended[0] is None:
+        return _ended(out_dir, 0, "", broken)
+    # What the job's process would write last on its standard error (`agentjob.main`).
+    words = ended[0] if ended else None
+    said = f"{words['error']} at {words['where']}: {words['message']}" if words else ""
+    return _ended(out_dir, 1, said, broken)
+
+
+def _converse(argv: list[str], talk: Talk, *, limit_s: float, stop: Callable[[], object],
+              env: dict | None = None, cwd: Path | None = None) -> tuple[int, str, str | None, bool]:
+    """Start a job, let the host speak with it, and wait for its end, within ``limit_s``.
+
+    Returns the exit code, the end of what the job wrote to standard error (undecodable
+    bytes replaced), how the stream broke (or None), and whether the limit ended it. Standard
+    error is read as it comes and only its end is kept, so a talkative model neither blocks
+    on a full pipe nor fills this process's memory. At the limit, ``stop`` is called and
+    the process started here is killed.
+    """
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,  # nosec B603
+                               stderr=subprocess.PIPE, env=env, cwd=cwd)
+    kept = bytearray()
+
+    def drain():
+        for chunk in iter(lambda: process.stderr.read1(_STDERR_KEPT), b""):
+            kept.extend(chunk)
+            del kept[:-_STDERR_KEPT]
+
+    reading = threading.Thread(target=drain, name="agentjob-stderr", daemon=True)
+    reading.start()
+    late = threading.Event()
+
+    def at_the_limit():
+        late.set()
+        with contextlib.suppress(OSError):
+            stop()
+        with contextlib.suppress(OSError):
+            process.kill()
+
+    timer = threading.Timer(limit_s, at_the_limit)
+    timer.daemon = True
+    timer.start()
+    try:
+        broken = _talk(talk, process.stdin, process.stdout)
+        code = process.wait()
+    finally:
+        timer.cancel()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        reading.join(timeout=10)       # a process the job started may still hold standard error
+        if not reading.is_alive():
+            process.stderr.close()
+    return code, bytes(kept).decode("utf-8", "replace"), broken, late.is_set()
+
+
+def process_runner(*, timeout_s: int = 600) -> Runner:
+    """A runner that starts the job as a child process of this Python, as the container does.
+
+    The same entry file, stream and time limit as `docker_runner`, without its isolation:
+    for the tests of the stream and for trials. It is not a sandbox (the child has this
+    user's files and network); it is given no environment but what Python needs to start,
+    and it imports the project's code from where this process imports it. Its working
+    folder is the job's output folder. Like `docker_runner`, it carries its limit
+    (``timeout_s``) and gives a runner with less (``within``): the seeds of an execution
+    share the limit (`_sharing`). A child ended by a signal that stops a process from outside
+    (`_STOP_SIGNALS`) is noted as killed, not as a process that ended by itself.
+    """
+    source = str(Path(__file__).resolve().parents[1])
+
+    def limited(limit: float) -> Runner:
+        def run(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> bool:
+            env = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT") if name in os.environ}
+            env.update(PYTHONPATH=source, PYTHONDONTWRITEBYTECODE="1")
+            argv = [sys.executable, str(Path(code_dir) / "run_job.py"), str(code_dir),
+                    str(data_dir), str(out_dir)]
+            try:
+                code, said, broken, late = _converse(argv, talk, limit_s=limit, stop=lambda: None,
+                                                     env=env, cwd=out_dir)
+            except OSError as error:
+                return _ended(out_dir, 1, "", None, cause=f"the job could not be started: {error}",
+                              kind="start")
+            if late:
+                return _ended(out_dir, code, said, broken, kind="time_limit",
+                              cause=f"stopped after {_limit_said(limit, timeout_s)}")
+            if -code in _STOP_SIGNALS:                # a child a signal ended has minus its number
+                return _ended(out_dir, code, said, broken, kind="killed",
+                              cause=f"{_stopped_by(-code)} (exit code {code})")
+            return _ended(out_dir, code, said, broken)
+
+        return _carrying(run, limit, limited)
+
+    return limited(timeout_s)
+
+
+def _stopped_by(number: int) -> str:
+    """The host's account of a process ended by a signal that stops one from outside."""
+    return (f"stopped by signal {number}, which the job's own code is not known to have sent: "
+            "from outside, as far as the host can tell")
+
+
+def _limit_said(limit: float, whole: float) -> str:
+    """The limit a job was given, in words: the runner's, or what the seeds before it left."""
+    if limit >= whole:
+        return f"the {whole:g} s limit"
+    return f"the {int(limit)} s left of the execution's {whole:g} s limit"
+
+
+def _carrying(run, limit: float, limited) -> Runner:
+    """``run``, which knows its time limit (``timeout_s``) and how to give a runner with less
+    (``within(seconds)``)."""
+    run.timeout_s = limit
+    run.within = lambda seconds: limited(min(limit, seconds))
+    return run
+
+
+def _sharing(runner: Runner) -> Runner:
+    """The runner of the seeds of one execution, which share its time limit.
+
+    Each seed is a job of its own; the limit is still for the execution, as when one job held
+    every seed: each job is given what the jobs before it left. A runner that does not carry a
+    limit (``timeout_s`` and ``within``: a test's, `in_process`) is returned as it is.
+    """
+    within, whole = getattr(runner, "within", None), getattr(runner, "timeout_s", None)
+    if within is None or whole is None:
+        return runner
+    spent = 0.0
+
+    def run(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> bool:
+        nonlocal spent
+        left = whole - spent
+        if left < 1:
+            return _ended(out_dir, 1, "", None, kind="time_limit",
+                          cause=f"not started: the seeds before it used the execution's "
+                                f"{whole:g} s limit")
+        started = time.monotonic()
+        try:
+            return within(left)(code_dir, data_dir, out_dir, talk)
+        finally:
+            spent += time.monotonic() - started
+
+    return run
+
+
+def job_files(workspace: str | Path) -> list[Path]:
+    """The files of a working copy that a job runs: the regular Python files directly in the
+    model folder, in name order. A link is not one of them, nor a file in a folder below. The
+    one statement of the rule: the job is built from this list, and a review that must cover
+    every file the job runs reads it too."""
+    source = Path(workspace) / MODEL_DIR
+    if not source.is_dir():
+        return []
+    return [path for path in sorted(source.glob("*.py")) if path.is_file() and not path.is_symlink()]
+
+
+def _build_job(job_dir: Path, workspace: Path, inputs: Inputs, seed: int) -> tuple[Path, Path, Path]:
+    """The folders of the job of one seed: the model's files, the rows before the test, out.
+
+    The job's folder is the owner's alone (0700): the rows and the model's code are read by
+    no other user of the machine. The container reaches the code and the data through its
+    read-only mounts, not through this folder.
+    """
     if job_dir.exists():
         shutil.rmtree(job_dir)
+    job_dir.parent.mkdir(parents=True, exist_ok=True)
+    job_dir.mkdir(mode=0o700)
     code, data, out = job_dir / "code", job_dir / "data", job_dir / "out"
     for folder in (code, data, out):
-        folder.mkdir(parents=True)
-    source = workspace / MODEL_DIR
-    for path in sorted(source.glob("*.py")) if source.is_dir() else []:
-        if path.is_file() and not path.is_symlink():
-            shutil.copyfile(path, code / path.name)
+        folder.mkdir()
+    for path in job_files(workspace):
+        shutil.copyfile(path, code / path.name)
     (code / "run_job.py").write_text(agentjob.ENTRY, encoding="utf-8")
-    np.save(data / agentjob.VALUES_FILE, inputs.values, allow_pickle=False)
-    (data / agentjob.JOB_FILE).write_text(json.dumps({
-        "split": inputs.split.to_dict(), "lookback": inputs.lookback,
-        "horizon": inputs.horizon, "seeds": list(inputs.seeds)}), encoding="utf-8")
+    agentjob.write_data(data, inputs.values, inputs.split, inputs.lookback, inputs.horizon, seed)
     return code, data, out
 
 
-def _job_error(out: Path) -> str:
-    return str(_job_failure(out))
-
-
-def _job_failure(out: Path) -> AgentRunError:
-    """What a failed job says about itself, as the error to raise."""
-    path = out / agentjob.ERROR_FILE
-    if not path.is_file():
-        return AgentRunError("the job ended without predictions and without saying why")
-    try:
-        found = json.loads(path.read_text(encoding="utf-8"))
-        text = f"{found['error']} at {found['where']}: {found['message']}"[:400]
-    except (ValueError, KeyError):
-        return AgentRunError("the job ended with an error file that cannot be read")
-    return AgentRunError(text) if found["where"] == "container" else ModelFailed(text)
+def _run_seed(runner: Runner, job_dir: Path, workspace: Path, inputs: Inputs, seed: int,
+              x_test: np.ndarray) -> tuple[np.ndarray, object]:
+    """The job of one seed, run and read back: its predictions and what its training said."""
+    code_dir, data_dir, out_dir = _build_job(job_dir, workspace, inputs, seed)
+    if not (code_dir / agentjob.MODEL_FILE).is_file():
+        raise AgentRunError(f"the working copy has no {MODEL_DIR}/{agentjob.MODEL_FILE}")
+    feed = agentjob.Feed(x_test, inputs.horizon)
+    if not runner(code_dir, data_dir, out_dir, feed) or feed.failed is not None:
+        raise job_failure(out_dir, feed)
+    if not feed.complete:
+        raise AgentRunError("the job said it ended well and did not answer every test window")
+    training = feed.info.get("training")
+    if training is not None and not isinstance(training, dict):
+        # The harness sends None or a dict: anything else was written by the model's code.
+        raise ModelFailed("the job's last word says its training was neither nothing nor a dict")
+    return feed.predicted, training
 
 
 def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
@@ -229,6 +590,11 @@ def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
     approval = approvals.get(db, approval_id)
     if approval["project_id"] != project_id or approval["gate"] != 3:
         raise AgentRunError("that is not an execution request of this project")
+    scale = inputs.body.get("metric_scale", localrun.SCALE)
+    if scale != localrun.SCALE:
+        # As `localrun` refuses it, and before anything is written: the approval stays as it is.
+        raise AgentRunError(f"the metrics are computed on the {localrun.SCALE} series: labelled '{scale}', "
+                            "they would claim a scale the numbers are not on")
     prov = Provenance(ACTOR, f"execution:{approval_id}", run_ref=new_id("pip"))
     bundle = {**approval["bundle"], "code": sha256_tree(workspace, patterns=("**/*.py",)),
               "data": inputs.dataset_sha256}
@@ -242,11 +608,16 @@ def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
     except BaseException as error:
         # Also an interruption (Ctrl+C, a closed window): an approval left in "executing"
         # would look like a run that is still going, for ever.
-        reason = f"{type(error).__name__}: {error}"[:400] if str(error) \
+        # The reason quotes what the model's code raised: it is redacted before it is cut, so that a
+        # secret a cut falls in leaves no beginning behind (security/redact.py).
+        whole = f"{type(error).__name__}: {error}" if str(error) \
             else f"interrupted ({type(error).__name__})"
-        approvals.transition(db, approval_id, "failed", prov, reason)
+        approvals.transition(db, approval_id, "failed", prov, redact_and_cut(whole, 400))
+        # The audit log keeps a string of up to `audit.MAX_STRING` characters as words and a longer
+        # one as its hash only: the reason is cut to that there (the approval keeps the longer one).
         audit.append(db, actor=ACTOR, action="agentrun:failed", subject_type="approval",
-                     subject_id=approval_id, project_id=project_id, details={"reason": reason})
+                     subject_id=approval_id, project_id=project_id,
+                     details={"reason": localrun.as_words(whole)})
         raise
     approvals.transition(db, approval_id, "completed", prov)
     return summary
@@ -254,20 +625,22 @@ def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
 
 def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, executor_name,
                     job_dir, prov) -> dict:
-    code_dir, data_dir, out_dir = _build_job(job_dir, workspace, inputs)
-    if not (code_dir / agentjob.MODEL_FILE).is_file():
-        raise AgentRunError(f"the working copy has no {MODEL_DIR}/{agentjob.MODEL_FILE}")
-    if not runner(code_dir, data_dir, out_dir):
-        raise _job_failure(out_dir)
-    info = json.loads((out_dir / agentjob.INFO_FILE).read_text(encoding="utf-8"))
-
     def prepare_fn(array: np.ndarray):
         return prepare(array, inputs.split, inputs.lookback, inputs.horizon)
 
     prepared = prepare_fn(inputs.values)
+    origins = prepared.origins("test")
+    if not len(origins):
+        raise AgentRunError("the split leaves no test window")
+    x_test = prepared.inputs(origins)
+    # One job per seed, each a process of its own in real use: what a model kept from the
+    # test windows of one seed cannot reach the next.
+    # The seeds share the runner's time limit.
+    shared = _sharing(runner)
+    answers = {seed: _run_seed(shared, job_dir / f"seed-{seed}", workspace, inputs, seed, x_test)
+               for seed in inputs.seeds}
     channels = list(inputs.channels)
     leak_report = leakage.run_all(inputs.values, prepare_fn, inputs.split, channels)
-    origins = prepared.origins("test")
     y_test = prepared.targets(origins)
     ids = setup_project(db, db.one("SELECT name FROM project WHERE id = ?",
                                    (project_id,))["name"], inputs)
@@ -311,11 +684,12 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
                                     y_pred(), training, inputs, prepared, origins, y_test,
                                     channels, code, {**env, "executor": where}, leak_report,
                                     frames, run_prov)
-        except BaseException:
+        except BaseException as error:
             db.execute("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?",
                        (utcnow(), run_id))
             audit.append(db, actor=ACTOR, action="run:failed", subject_type="run",
-                         subject_id=run_id, project_id=project_id)
+                         subject_id=run_id, project_id=project_id,
+                         details={"reason": localrun.reason(error)})
             raise
         db.execute("UPDATE run SET status = 'completed', finished_at = ? WHERE id = ?",
                    (utcnow(), run_id))
@@ -324,13 +698,10 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
                      details={"predictions_sha256": recorded["predictions_sha256"]})
         return recorded
 
-    runs = [one_run(MODEL_NAME, seed,
-                    lambda seed=seed: np.load(out_dir / agentjob.prediction_file(seed),
-                                              allow_pickle=False),
-                    info["seeds"].get(str(seed), {}).get("training"), executor_name)
+    runs = [one_run(MODEL_NAME, seed, lambda seed=seed: answers[seed][0], answers[seed][1],
+                    executor_name)
             for seed in inputs.seeds]
     # The naive baseline of the protocol, on the same test windows, by the project's code.
-    x_test = prepared.inputs(origins)
     baseline = one_run(BASELINE_NAME, 0, lambda: repeat_last(x_test, inputs.horizon), None,
                        "host")
     analysis = _compare(db, project_id, experiment_id, inputs, runs, baseline, frames,
@@ -338,7 +709,7 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
     summary = {"execution_approval": approval["id"], "experiment_id": experiment_id,
                "code_sha256": approval["bundle"]["code"], "data_kind": inputs.data_kind,
                "protocol_sha256": inputs.protocol_sha256, "runs": runs, "baseline": baseline,
-               "analysis": analysis, "leak": leak_report.to_dict(),
+               "analysis": analysis, "leak": {**leak_report.to_dict(), "scope": LEAK_SCOPE},
                "deviations": list(inputs.deviations), "assisted": True, "exploratory": True}
     path = home / "agent-jobs" / approval["id"] / "summary.json"
     path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -411,7 +782,7 @@ def _record_seed(db, home, project_id, run_id, model_name, seed, config, y_pred,
         store.insert(db, "metric", {
             "project_id": project_id, "run_id": run_id, "predictions_artifact_id": artifact_id,
             "name": name, "value": item["value"],
-            "scale": body.get("metric_scale", "standardized"), "n_obs": item["n_obs"],
+            "scale": body.get("metric_scale", localrun.SCALE), "n_obs": item["n_obs"],
             "formula_ref": item["formula_ref"], "formula_sha256": item["formula_sha256"],
         }, run_prov)
     frames[run_id] = saved
@@ -476,45 +847,125 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
     """A runner that starts the job in a disposable container with no network.
 
     The isolation is the executor's (`local_docker.build_command`): no network, read-only
-    root, no capabilities, an unprivileged user, the code and the data mounted read-only.
-    The time limit is kept twice: inside the container, by `timeout`, and here, a minute
-    later, for a container that would not even start its clock.
+    root, no capabilities, an unprivileged user, the code and the data mounted read-only,
+    and the job's output folder in memory (`JOB_OUT_MB`): the host's output folder is not
+    given to the container, and what the job writes cannot fill the host's disk.
+    The container's standard input stays open: the stream goes through it and through its
+    standard output. The time limit is kept twice: inside the container, by `timeout`, and
+    here, a minute later, for a container that would not even start its clock.
+
+    ``timeout_s`` is the limit of one execution: its seeds, one container each, share it
+    (`_sharing` gives each container what the ones before it left, through ``within``). The
+    study grid calls the runner once per job, and there it is the limit of each job.
+
+    Exit code 124 is the time limit (`timeout`). 137 is a kill: by the memory limit when
+    the container says so (`docker inspect`, read before the container is removed), which
+    goes back to the programmer; by `timeout` after its grace when the limit was reached;
+    otherwise the owner is told it was killed and when. The other signals that stop a
+    container from outside (`docker stop` sends 15: exit code 143) are a kill too. 125 is
+    docker's own error: the container did not start when the harness had said nothing (no
+    such image, no daemon), and was lost when it had. 126 and 127 with nothing said are a
+    command the image cannot run. Every other code is the process's own (`exit`).
     """
 
-    def run(code_dir: Path, data_dir: Path, out_dir: Path) -> bool:
-        key = new_id("job")
-        spec = JobSpec(run_id=key, code_dir=str(code_dir), entrypoint="run_job.py",
-                       code_sha256=sha256_tree(code_dir, patterns=("*.py",)),
-                       data_dir=str(data_dir), cpus=cpus, memory_mb=memory_mb,
-                       timeout_s=timeout_s)
-        if os.name == "posix":
-            out_dir.chmod(0o777)  # nosec B103 - the one folder the container's user writes
-        said, code = "", 1
-        try:
-            done = subprocess.run(  # nosec B603 - argv built by build_command
-                build_command(spec, out_dir, key, image=image, python_entrypoint=True,
-                              deadline_s=timeout_s),
-                capture_output=True, text=True, timeout=timeout_s + 60, check=False)
-            said, code = done.stderr, done.returncode
-            if code in (124, 137):                       # ended by `timeout` in the container
-                said = f"stopped inside the container after the {timeout_s} s limit"
-        except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "kill", _name(key)],  # nosec B603 B607
-                           capture_output=True, check=False)
-            said = f"stopped after the {timeout_s} s limit"
-        except OSError as error:
-            said = f"docker could not be started: {error}"
-        finally:
-            with contextlib.suppress(OSError):
-                subprocess.run(["docker", "rm", "--force", _name(key)],  # nosec B603 B607
-                               capture_output=True, check=False)
-        if code != 0 and not (out_dir / agentjob.ERROR_FILE).is_file():
-            (out_dir / agentjob.ERROR_FILE).write_text(json.dumps({
-                "error": "JobFailed", "message": said.strip()[-400:] or f"exit code {code}",
-                "where": "container", "interface": False}), encoding="utf-8")
-        return code == 0
+    def limited(limit: float) -> Runner:
+        deadline = max(1, int(limit))
 
-    return run
+        def run(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> bool:
+            key = new_id("job")
+            spec = JobSpec(run_id=key, code_dir=str(code_dir), entrypoint="run_job.py",
+                           code_sha256=sha256_tree(code_dir, patterns=("*.py",)),
+                           data_dir=str(data_dir), cpus=cpus, memory_mb=memory_mb,
+                           timeout_s=deadline)
+            said, code, broken, cause, error, where = "", 1, None, None, "JobFailed", "container"
+            kind = "exit"
+            the_limit = _limit_said(deadline, timeout_s)
+
+            def loading() -> bool:
+                # Whether the harness said on the stream that it was loading the model's file.
+                return bool(getattr(talk, "started", False))
+
+            try:
+                started = time.monotonic()
+                code, said, broken, late = _converse(
+                    build_command(spec, out_dir, key, image=image, python_entrypoint=True,
+                                  deadline_s=deadline, interactive=True, out_tmpfs_mb=JOB_OUT_MB),
+                    talk, limit_s=deadline + 60,
+                    stop=lambda: subprocess.run(["docker", "kill", _name(key)],  # nosec B603 B607
+                                                capture_output=True, check=False))
+                took = time.monotonic() - started
+                if late:
+                    kind, cause = "time_limit", f"stopped after {the_limit}"
+                elif code == 124:                            # ended by `timeout` in the container
+                    kind, cause = "time_limit", f"stopped inside the container after {the_limit}"
+                elif code == 137 and _killed_for_memory(key):
+                    kind, error, where = "memory", "MemoryLimit", "model"
+                    cause = f"killed by the container's memory limit of {memory_mb} MB"
+                elif code == 137 and took >= deadline:      # `timeout` killed it after its grace
+                    kind, cause = "time_limit", f"stopped inside the container after {the_limit}"
+                elif code == 137:
+                    kind = "killed"
+                    cause = (f"killed (exit code 137) after {took:.0f} s, before {the_limit}; "
+                             f"the container does not say it reached its memory limit of "
+                             f"{memory_mb} MB")
+                elif code - 128 in _STOP_SIGNALS:           # a signal ends a container with 128 + n
+                    kind = "killed"
+                    cause = (f"{_stopped_by(code - 128)} (exit code {code}), after {took:.0f} s, "
+                             f"before {the_limit}")
+                elif code == _DOCKER_ERROR and not loading():
+                    kind = "start"
+                    cause = (f"docker could not start the container (its own exit code {code}: "
+                             f"no such image, or no daemon)")
+                elif code == _DOCKER_ERROR:
+                    kind = "killed"
+                    cause = (f"docker lost the container after {took:.0f} s (its own exit code "
+                             f"{code}), before {the_limit}")
+                elif code in _NOT_RUN and not loading():
+                    kind = "start"
+                    cause = (f"the job's command could not be run in the container (exit code "
+                             f"{code}: the image cannot run it)")
+            except OSError as failure:
+                kind, cause = "start", f"docker could not be started: {failure}"
+            finally:
+                with contextlib.suppress(OSError):
+                    subprocess.run(["docker", "rm", "--force", _name(key)],  # nosec B603 B607
+                                   capture_output=True, check=False)
+            return _ended(out_dir, code, said, broken, cause=cause, kind=kind, error=error,
+                          where=where)
+
+        run = _carrying(run, limit, limited)
+        run.image_id = lambda: image_id(image)      # what the tag names now, for the record of a run
+        return run
+
+    return limited(timeout_s)
+
+
+def image_id(image: str) -> str | None:
+    """The id Docker gives the image a tag names now (`sha256:...`), or None when it cannot be
+    asked. A tag moves at every build; the id says which build ran. Nothing is pulled."""
+    try:
+        done = subprocess.run(  # nosec B603 B607 - fixed argv
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image], capture_output=True,
+            check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    said = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) \
+        else str(done.stdout or "")
+    said = said.strip()
+    return said[:80] if done.returncode == 0 and said.startswith("sha256:") else None
+
+
+def _killed_for_memory(key: str) -> bool:
+    """Whether Docker says the container of ``key`` was killed by its memory limit."""
+    try:
+        done = subprocess.run(  # nosec B603 B607 - fixed argv
+            ["docker", "inspect", "--type", "container", "--format", "{{.State.OOMKilled}}",
+             _name(key)], capture_output=True, check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    said = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) \
+        else str(done.stdout or "")
+    return done.returncode == 0 and said.strip() == "true"
 
 
 def _summary(db: Database, home: Path, project_id: str, approval_id: str) -> dict:
@@ -528,17 +979,19 @@ def _summary(db: Database, home: Path, project_id: str, approval_id: str) -> dic
 
 
 def reference_value(db: Database, project: str, model: str, metric: str) -> dict | None:
-    """What another project obtained for a model: mean over its completed runs on real data."""
-    rows = db.query(
-        "SELECT m.value FROM metric m JOIN run r ON r.id = m.run_id "
-        "JOIN model d ON d.id = r.model_id JOIN project p ON p.id = r.project_id "
-        "JOIN dataset s ON s.id = r.dataset_id "
-        "WHERE p.name = ? AND d.name = ? AND m.name = ? AND r.status = 'completed' "
-        "AND s.kind = 'real'", (project, model, metric))
+    """What another project obtained for a model on real data: the mean of the current metric of
+    its completed final runs, read as every reader of results reads them (`results.final_metrics`,
+    `results.summary`). A value that was corrected is not averaged with the one that replaced it,
+    a tuning run is not a result, and a run is counted once. ``metric_ids`` are the rows read."""
+    found = db.one("SELECT id FROM project WHERE name = ?", (project,))
+    if found is None:
+        return None
+    rows = [row for row in results.final_metrics(db, found["id"], metric=metric, real_only=True)
+            if row["model"] == model]
     if not rows:
         return None
-    values = [row["value"] for row in rows]
-    return {"mean": float(np.mean(values)), "runs": len(values)}
+    (told,) = results.summary(rows)
+    return {"mean": told["mean"], "runs": told["runs"], "metric_ids": [row["metric_id"] for row in rows]}
 
 
 def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, inputs: Inputs,
@@ -618,8 +1071,8 @@ def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, 
                         mechanism += (f" {BASELINE_NAME} missed its registered tolerance; this "
                                       f"target cannot be interpreted.")
                     written.append(("mechanism", mechanism))
-                metric_ids = [db.one("SELECT id FROM metric WHERE run_id = ? AND name = ?",
-                                     (run["run_id"], name))["id"]
+                metric_ids = [db.one("SELECT id FROM metric WHERE run_id = ? AND name = ? "
+                                     "AND status = 'current'", (run["run_id"], name))["id"]
                               for run in groups[target["model"]]]
                 for kind, claim_text in written:
                     claim_id = store.insert(db, "claim", {
@@ -643,7 +1096,8 @@ def job_trial(inputs: Inputs, runner: Runner, scratch: str | Path) -> dict:
     """Run the example model through a runner and through the harness in-process.
 
     No agent, no approval and no database: this shows that the runner (the container, in
-    real use) gives the predictions the harness gives here. Returns what was compared.
+    real use) gives the predictions the harness gives here, seed by seed. Returns what was
+    compared.
     """
     scratch = Path(scratch)
     workspace = scratch / "copy"
@@ -652,21 +1106,25 @@ def job_trial(inputs: Inputs, runner: Runner, scratch: str | Path) -> dict:
                                                              encoding="utf-8")
     found = {"seeds": list(inputs.seeds), "ran": False, "same": False, "error": None,
              "largest_difference": None}
-    code, data, out = _build_job(scratch / "job-runner", workspace, inputs)
-    if not runner(code, data, out):
-        found["error"] = _job_error(out)
+    prepared = prepare(inputs.values, inputs.split, inputs.lookback, inputs.horizon)
+    x_test = prepared.inputs(prepared.origins("test"))
+    if not len(x_test):
+        found["error"] = "the split leaves no test window"
         return found
-    found["ran"] = True
-    code, data, here = _build_job(scratch / "job-here", workspace, inputs)
-    if not in_process(code, data, here):
-        found["error"] = "in-process: " + _job_error(here)
-        return found
-    largest = 0.0
+    largest, shared = 0.0, _sharing(runner)
     for seed in inputs.seeds:
-        theirs = np.load(out / agentjob.prediction_file(seed), allow_pickle=False)
-        ours = np.load(here / agentjob.prediction_file(seed), allow_pickle=False)
-        if theirs.shape != ours.shape:
-            found["error"] = f"seed {seed}: shapes {theirs.shape} and {ours.shape}"
+        try:
+            theirs, _ = _run_seed(shared, scratch / "job-runner" / f"seed-{seed}", workspace,
+                                  inputs, seed, x_test)
+        except AgentRunError as error:
+            found["error"] = str(error)
+            return found
+        found["ran"] = True
+        try:
+            ours, _ = _run_seed(in_process, scratch / "job-here" / f"seed-{seed}", workspace,
+                                inputs, seed, x_test)
+        except AgentRunError as error:
+            found["error"] = f"in-process: {error}"
             return found
         largest = max(largest, float(np.abs(theirs - ours).max()))
     found["largest_difference"] = largest

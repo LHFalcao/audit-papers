@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 # Parquet is the format of record. Where pyarrow is missing, tests run on the CSV fallback.
 os.environ.setdefault("AUDITPAPERS_ALLOW_CSV", "1")
+os.environ.pop("AUDITPAPERS_DB_URL", None)  # the suite never uses a database named in the shell
 
 from auditpapers import store
 from auditpapers.db import connect

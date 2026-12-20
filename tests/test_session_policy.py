@@ -93,6 +93,29 @@ class Reading(WithWorkspace):
         for path in ("docs/environment.md", "analyses/keys_of_the_table.py", "docs/author.json"):
             self.assertAllowed("Read", {"file_path": path})
 
+    def test_a_padded_path_is_refused_by_the_rule_of_what_it_names(self):
+        # session-P7: the name rules compare parts as written, so " private/x" passed them.
+        # Were a path trimmed before it is opened, the hook would have allowed the file.
+        for rule, path in (("deny:private", " private/probe.txt"),
+                           ("deny:private", "\tprivate/probe.txt"),
+                           ("deny:private", "private /probe.txt"),
+                           ("deny:private", "\ufeffprivate/probe.txt"),
+                           ("deny:secret-file", " .env"), ("deny:secret-file", ".env "),
+                           ("deny:reference-code", " src/auditpapers/models/dlinear.py"),
+                           ("deny:outside-workspace", " /etc/passwd"),
+                           ("deny:outside-workspace", " ~/.ssh/id_rsa"),
+                           ("deny:no-path", " analyses/plan.md"),
+                           ("deny:no-path", "analyses/plan.md\r"),
+                           ("deny:no-path", "analyses/\u200bplan.md"),
+                           ("deny:no-path", "analyses/pl\x1ban.md")):
+            self.assertDenied(rule, "Read", {"file_path": path})
+        for rule, path in (("deny:read-only", " tests/test_core.py"),
+                           ("deny:read-only", " protocols/p/protocol.yaml"),
+                           ("deny:no-path", "analyses/model.py ")):
+            self.assertDenied(rule, "Write", {"file_path": path})
+        self.assertDenied("deny:private", "Grep", {"pattern": "x", "path": " private"})
+        self.assertAllowed("Read", {"file_path": "analyses/my plan.md"})  # a blank inside a name
+
     def test_a_call_without_a_usable_path_is_refused(self):
         for tool_input in ({}, {"file_path": ""}, {"file_path": "   "}, {"file_path": None},
                            {"file_path": 7}, {"file_path": ["README.md"]}, {"path": "README.md"}):
@@ -139,6 +162,25 @@ class Searching(WithWorkspace):
             self.assertDenied("deny:search-over-protected", "Glob", {"pattern": pattern})
         self.assertDenied("deny:private", "Glob", {"pattern": "private/**"})
         self.assertDenied("deny:outside-workspace", "Glob", {"pattern": "analyses/../**"})
+
+    def test_every_pattern_of_a_grep_glob_says_where_the_search_goes(self):
+        # session-P8: the harness gives a Grep glob to ripgrep as several patterns, split
+        # at blanks and at commas outside braces. The first one confines nothing else.
+        (self.workspace / "private").mkdir()
+        for rule, glob in (("deny:private", "analyses/*.py,private/*"),
+                           ("deny:private", "analyses/*.py private/*"),
+                           ("deny:search-over-protected", "analyses/a.py,**/*.py"),
+                           ("deny:search-over-protected", "analyses/a.py\t**/*.py"),
+                           ("deny:reference-code", "analyses/*.md,src/auditpapers/models/*.py"),
+                           ("deny:reference-code", "analyses/x src/auditpapers/models/*.py"),
+                           ("deny:outside-workspace", "analyses/*.py ../x/*"),
+                           ("deny:search-over-protected", "{analyses,private}/*")):
+            self.assertDenied(rule, "Grep", {"pattern": ".", "glob": glob})
+        found = self.assertAllowed("Grep", {"pattern": ".", "glob": "analyses/*.py,docs/*.md"})
+        self.assertEqual(sorted(found.paths), [".", "analyses", "docs"])
+        for glob in ("analyses/*.{py,md} docs/*.txt", "analyses/*.py,!analyses/x.py", " analyses/*"):
+            self.assertAllowed("Grep", {"pattern": ".", "glob": glob})
+        self.assertDenied("deny:search-over-protected", "Grep", {"pattern": ".", "glob": "!a,!b"})
 
 
 class SeenFromAContainer(WithWorkspace):
@@ -382,6 +424,26 @@ class ReferenceCode(unittest.TestCase):
         self.assertFalse(self.decide("Glob", {"pattern": "!analyses/**"}).allowed)
         inside = self.decide("Grep", {"pattern": "x", "path": "analyses", "glob": "!*.md"})
         self.assertTrue(inside.allowed)
+
+    def test_a_recursive_listing_is_a_search_and_starts_where_a_search_may(self):
+        # session-P10: `ls -R` printed the names a Glob from the same place may not.
+        (self.workspace / ".git" / "objects").mkdir(parents=True)
+        for command in ("ls -R", "ls -aR", "ls -R src", "ls -lR .", "ls -Ra src/auditpapers",
+                        "ls -R analyses src", "ls -R -- src"):
+            found = self.decide("Bash", {"command": command})
+            self.assertEqual((found.allowed, found.rule),
+                             (False, "deny:search-over-protected"), command)
+        for command in ("ls -R analyses", "ls -aR analyses/agents", "ls -la src", "ls -a"):
+            self.assertTrue(self.decide("Bash", {"command": command}).allowed, command)
+        # A copy without the reference still has its history, which a listing of hidden
+        # names would show.
+        (self.workspace / "src" / "auditpapers" / "models").rmdir()
+        for command in ("ls -aR", "ls -AR .", "ls -R -a"):
+            found = self.decide("Bash", {"command": command})
+            self.assertEqual((found.allowed, found.rule),
+                             (False, "deny:search-over-protected"), command)
+        for command in ("ls -R", "ls -R src", "ls -aR src"):
+            self.assertTrue(self.decide("Bash", {"command": command}).allowed, command)
 
     def test_the_harness_and_the_agent_s_own_folder_stay_readable(self):
         for path in ("src/auditpapers/agentjob.py", "AGENTS.md", "analyses/agents/model.py"):

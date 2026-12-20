@@ -1,5 +1,6 @@
 """The manuscript check: where the text holds a number, a citation or a quotation without evidence."""
 
+import time
 import unittest
 
 from _util import ROOT  # noqa: F401 - puts src on the path
@@ -64,6 +65,44 @@ class Text(unittest.TestCase):
         self.assertEqual(rules(body(r"We write $x_{t+1}$ and $\sum_{i=1}^{96} e_i$.")), [])
         self.assertEqual(rules(body(r"The gain is $12\%$.")), ["M001"])
 
+    def test_a_decimal_in_a_formula_is_a_value_however_it_is_spaced(self):
+        """M1: TeX drops spaces in mathematics, and braces or a thin space do not show between digits."""
+        for formula in (r"$0. 375$", r"$0{.}375$", r"$0.\!375$", r"$0.\,375$", r"$0{,}375$", r"$0 {.} 375$",
+                        r"$12{\%}$", r"$12\,\%$"):
+            with self.subTest(formula=formula):
+                self.assertEqual(rules(body(f"The error is {formula} on every series.")), ["M001"])
+        for formula in (r"$x_{1,2}$", r"$f(1, 2)$", r"$\{1,2\}$", r"$10\,000$", r"$1, \ldots, n$", r"$a_{1}.b_{2}$"):
+            with self.subTest(formula=formula):
+                self.assertEqual(rules(body(f"We write {formula} for it.")), [])
+
+    def test_a_braced_comma_between_thousands_is_notation(self):
+        """RL-4: in English typesetting `{,}` also groups thousands; an integer in a formula is notation."""
+        for formula in (r"$10{,}000$", r"$1{,}000{,}000$", r"$336{,}000$", r"$10{ , }000$"):
+            with self.subTest(formula=formula):
+                self.assertEqual(rules(body(f"We trained for {formula} steps.")), [])
+        for formula in (r"$0{,}375$", r"$12{,}5$", r"$10{,}0005$", r"$1{,}000{,}5$", r"$1{,}000.5$",
+                        r"$1{,}000\%$", r"$0{,}375{,}000$"):
+            with self.subTest(formula=formula):
+                self.assertEqual(rules(body(f"The error is {formula} on every series.")), ["M001"])
+
+    def test_a_number_in_square_brackets_is_a_number(self):
+        """P8: square brackets were blanked everywhere, so an interval typed by hand passed."""
+        for text in (r"The error is \res{etth1-96-dlinear-mse} [0.370, 0.381] over the seeds.",
+                     r"The error is \res{etth1-96-dlinear-mse}, in $[0.370, 0.381]$.",
+                     "Five seeds [0.370, 0.381] were run.",
+                     r"The error is \[ \mathrm{MSE} = 0.375 \]",
+                     "\\begin{figure}\n\\caption[MSE 0.375 on ETTh1]{The error of each model.}\n\\end{figure}"):
+            with self.subTest(text=text):
+                found = lint(body(text), results=RESULTS, citations=CITATIONS)
+                self.assertIn("M001", [f.rule for f in found])
+                self.assertTrue(any("0.37" in f.message for f in found), [f.message for f in found])
+
+    def test_the_options_of_a_command_are_not_text(self):
+        self.assertEqual(rules(body(r"As shown \citep[p.~5]{nie2023patchtst} and \citet[see][Sec.~3]{zeng2023dlinear}.")),
+                         [])
+        self.assertEqual(rules(body(r"A line\\[0.5em] and the next.")), [])
+        self.assertEqual(rules(body(r"In $\sqrt[3]{x}$ the index is notation.")), [])
+
     def test_a_result_id_that_does_not_exist(self):
         found = lint(body(r"The error is \res{etth1-720-dlinear-mse}."), results=RESULTS, citations=CITATIONS)
         self.assertEqual([f.rule for f in found], ["M002"])
@@ -99,7 +138,9 @@ class Text(unittest.TestCase):
     def test_an_included_file_and_a_macro_defined_again_are_reported(self):
         self.assertEqual(rules(body(r"\input{sections/extra}")), ["M007"])
         self.assertEqual(rules(body(r"\renewcommand{\res}[1]{0.1}")), ["M001", "M008"])
-        self.assertEqual(rules(body(r"\renewcommand{\citep}[1]{[1]}")), ["M008"])
+        # The [1] after the name is the count of parameters; the body prints "[1]" at each citation.
+        self.assertEqual(rules(body(r"\renewcommand{\citep}[1]{[1]}")), ["M001", "M008"])
+        self.assertEqual(rules(body(r"\renewcommand{\citep}[1]{see}")), ["M008"])
 
     def test_comments_the_preamble_and_verbatim_are_not_text(self):
         self.assertNotIn("M001", rules(GOOD))
@@ -110,6 +151,86 @@ class Text(unittest.TestCase):
     def test_a_text_with_no_document_environment_is_checked_whole(self):
         self.assertEqual(rules("The error is 0.3.", require_ai_statement=False), ["M001"])
         self.assertEqual(rules(r"The error is \res{n-seeds}.", require_ai_statement=False), [])
+
+
+QUOTED = "a very simple linear model outperforms all of them"
+# Each form of quotation, with @ where the quoted words go.
+FORMS = ("``@''", '"@"',
+         "\u201c@\u201d", "\u201e@\u201c", "\u00ab@\u00bb", "\u00bb@\u00ab", "\u2039@\u203a",
+         "\u2018@\u2019", "`@'",
+         "<<@>>", ">>@<<", ",,@``", ",,@''",          # what the T1 encoding of the build prints as guillemets and quotes
+         r"\textquotedblleft @\textquotedblright{}", r"\textquoteleft @\textquoteright{}",
+         r"\enquote{@}", r"\enquote*{@}", r"\textquote{@}", r"\textquote[][.]{@}", r"\blockquote{@}",
+         "\\begin{quote}\n@\n\\end{quote}", "\\begin{quotation}\n@\n\\end{quotation}",
+         "\\begin{displayquote}\n@\n\\end{displayquote}")
+
+
+class Quotations(unittest.TestCase):
+    """M006 (P9): a quotation of five words or more needs a citation in its sentence, whatever its marks."""
+
+    def test_every_form_of_quotation_needs_its_citation(self):
+        for form in FORMS:
+            quoted = form.replace("@", QUOTED)
+            with self.subTest(form=form):
+                self.assertEqual(rules(body(f"The authors write {quoted}, which we test.")), ["M006"])
+                self.assertEqual(rules(body(f"The authors write {quoted} \\citep{{zeng2023dlinear}}, which we test.")),
+                                 [])
+                self.assertEqual(rules(body(f"The authors write {form.replace('@', 'simple and fast')}.")), [])
+
+    def test_an_apostrophe_does_not_close_a_quotation(self):
+        # A single closing mark is also the apostrophe: one that a letter follows does not close.
+        self.assertEqual(rules(body("They write \u2018the model\u2019s error is lower than any baseline\u2019 here.")),
+                         ["M006"])
+        self.assertEqual(rules(body(r"They write \textquoteleft the model\textquoteright{}s error is lower than the "
+                                    r"baseline\textquoteright s error\textquoteright{} here.")), ["M006"])
+        self.assertEqual(rules(body("The model\u2019s error and the baseline\u2019s error are low, as the authors\u2019 "
+                                    "own table shows for every one of the series.")), [])
+        self.assertEqual(rules(body("The model's error and the `best' baseline's error are low, as the authors' "
+                                    "own table shows for every one of the series.")), [])
+
+    def test_in_mathematics_two_angle_brackets_compare(self):
+        self.assertEqual(rules(body(r"Here $a << b$ holds for every one of the series, and $c >> d$ too.")), [])
+
+    def test_an_accent_is_not_a_quotation_mark(self):
+        self.assertEqual(rules(body(r"The method of G\"odel and the model of Kr\"uger are compared on each series.")),
+                         [])
+        self.assertEqual(rules(body(r"The m\`ethode of Cr\`emer and the model of the others are compared on each "
+                                    r"s\'erie.")), [])
+
+    def test_a_quotation_inside_a_cited_quotation_is_cited_with_it(self):
+        text = ("The authors write ``It is simple. They call it \u2018a very simple linear model of the series\u2019. "
+                r"It wins.'' \citep{zeng2023dlinear}.")
+        self.assertEqual(rules(body(text)), [])
+        self.assertEqual(rules(body(text.replace(r" \citep{zeng2023dlinear}", ""))), ["M006"])
+
+    def test_the_words_of_a_quotation_are_counted_without_marks_and_braces(self):
+        self.assertEqual(rules(body(r"They call it \textquotedblleft{} simple, fast and cheap \textquotedblright{}.")),
+                         [])
+        self.assertEqual(rules(body("They call it ``simple -- fast -- and cheap''.")), [])
+
+    def test_many_marks_that_never_close_take_time_in_proportion_to_the_text(self):
+        """RL-5: each unclosed mark was read up to the end of its paragraph, so time grew with its square.
+
+        The build checks the whole main.tex, where a section's statements are one paragraph.
+        """
+        for unit in ("The model\u2019s \u2018error ", "a `b ", "\u201c x ", "<< x ", ",, x ", "\u00ab x ",
+                     "\\textquoteleft x "):
+            text = unit * 2000
+            with self.subTest(unit=unit):
+                began = time.perf_counter()
+                lint(body(text), results=RESULTS, citations=CITATIONS)
+                self.assertLess(time.perf_counter() - began, 1.5)
+
+    def test_many_quotations_take_time_in_proportion_to_the_text(self):
+        """RL-5: the sentence of each quotation was found by reading the text from its start."""
+        for text in ("They write ``one two three four five'' here. " * 2000,
+                     "They write ``one two three four five'' here \\citep{zeng2023dlinear} and " * 2000):
+            with self.subTest(text=text[:40]):
+                began = time.perf_counter()
+                lint(body(text), results=RESULTS, citations=CITATIONS)
+                self.assertLess(time.perf_counter() - began, 1.5)
+        self.assertEqual(rules(body("A word.``one two three four five'' \\citep{zeng2023dlinear}.")), [])
+        self.assertEqual(rules(body("A word \\citep{zeng2023dlinear}.``one two three four five''.")), ["M006"])
 
 
 if __name__ == "__main__":

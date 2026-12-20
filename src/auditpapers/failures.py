@@ -19,7 +19,12 @@ stopped instead of being asked again.
 STATUS: nothing calls `decide` yet. The callers still do what they did (one bounded
 second attempt, a batch stopped at the first usage limit). Wiring it in, declaring the
 policy in each role's contract and injecting each failure into a whole run are the next
-parts (notes: backlog B-01).
+parts (notes: backlog B-01). One rule of ADR-046 is kept without it: when the reviewer
+agent fails, the flow's review worker (orchestration/workers.py) marks the file "not
+reviewed by an agent". A failing checklist is recorded with the mark and sends the code
+back; a passing one is not recorded, and the step stops for the owner with the mark in
+its note (the agent is asked again on the next run). A stop by a call guard
+lock or a budget ends a flow step as refused by a limit, and is not retried.
 """
 
 from __future__ import annotations

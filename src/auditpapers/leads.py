@@ -17,13 +17,15 @@ measurement of that channel.
 
 A title is resolved only by an exact match (letters and digits, case folded) to exactly
 one work. A near match is not a match: the nearest real paper to an invented title is
-exactly the wrong thing to register.
+exactly the wrong thing to register. A title that several works carry exactly (a paper and
+its extended version) is not resolved either, and it is not counted as naming nothing.
 """
 
 from __future__ import annotations
 
 import re
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 from . import store
@@ -53,7 +55,8 @@ _ARXIV_IN_URL = re.compile(r"^https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|
 
 # Reasons a lead stays a lead. The first word is what a report counts.
 NOT_FOUND = "not-found"                   # the issuer has no such identifier
-NO_TITLE_MATCH = "no-exact-title-match"   # no single work with exactly this title
+NO_TITLE_MATCH = "no-exact-title-match"   # no work with exactly this title
+SEVERAL_TITLE_MATCHES = "several-exact-title-matches"  # real works, more than one with this title
 UNSUPPORTED = "unsupported"               # a link nobody can resolve to an identifier
 OTHER_AGENCY = "other-agency"             # a real DOI whose record no client here can read
 NO_CLIENT = "no-client"                   # no registry client for this kind of identifier
@@ -64,7 +67,8 @@ def parse(given: str) -> tuple[str, str]:
     """``(kind, identifier)`` of what a channel gave: a DOI, an arXiv id, a link or a title.
 
     Links to doi.org and arxiv.org are read as the identifier they carry. Any other link
-    stays a link. Text that is none of these is a title.
+    stays a link. Text that is none of these is a title. A DOI taken from a link loses its
+    percent escapes (``%28`` is ``(``): a browser writes an old DOI with parentheses that way.
     """
     text = " ".join(given.split())
     if not text:
@@ -75,7 +79,7 @@ def parse(given: str) -> tuple[str, str]:
         return "arxiv", f"{base}v{version}" if version else base
     url = _DOI_IN_URL.match(text)
     if url or text.lower().startswith(("doi:", "10.")):
-        doi = normalize_doi(url.group(1) if url else text)
+        doi = normalize_doi(urllib.parse.unquote(url.group(1)) if url else text)
         if doi.startswith(_ARXIV_DOI):
             base, version = normalize_arxiv_id(doi[len(_ARXIV_DOI):])
             return "arxiv", f"{base}v{version}" if version else base
@@ -130,7 +134,12 @@ def _ask(lead: dict, clients: dict, retrieved_at: str, answers: list):
             answers.append(client.find_title(lead["given"], retrieved_at=retrieved_at))
             if answers[-1].record is not None:
                 return answers[-1], None
-        return answers[-1], f"{NO_TITLE_MATCH}: asked {', '.join(client.name for client in asked)}"
+        names = ", ".join(client.name for client in asked)
+        several = sorted({found.registry for found in answers if (found.matches or 0) > 1})
+        if several:
+            return answers[-1], (f"{SEVERAL_TITLE_MATCHES}: {' and '.join(several)} carry this exact title "
+                                 f"more than once (asked {names}); give the DOI or the arXiv identifier")
+        return answers[-1], f"{NO_TITLE_MATCH}: asked {names}"
     issuer = "arxiv" if lead["kind"] == "arxiv" else "crossref"
     if issuer not in clients:
         return None, f"{NO_CLIENT}: no client for {issuer}"
@@ -242,12 +251,19 @@ def channel_report(db: Database, project_id: str) -> list[dict]:
     """Per channel: leads, how they ended, and the papers no other channel or search gave.
 
     ``named_nothing`` counts leads whose identifier or exact title no registry has: from a
-    model, fabrications. ``only_here`` counts papers that reached the project through this
-    channel alone, with no other channel and no recorded search returning them.
+    model, fabrications. A title that several works carry exactly is counted with the other
+    unresolved leads: it names real works. ``new_papers`` counts the resolved leads that
+    brought a paper the project did not have, whenever that was: asking about a lead again
+    finds the paper already there and does not take the count back. ``only_here`` counts
+    papers that reached the project through this channel alone, with no other channel and no
+    recorded search returning them.
     """
     rows = latest(db, project_id)
     searched = {row["paper_id"] for row in db.query(
         "SELECT DISTINCT paper_id FROM search_hit WHERE project_id = ?", (project_id,))}
+    brought = {row["lead_id"] for row in db.query(
+        "SELECT DISTINCT lead_id FROM lead_resolution WHERE project_id = ? AND outcome = 'resolved' "
+        "AND is_new = 1", (project_id,))}
     channels_of: dict[str, set] = {}
     for row in rows:
         if row["outcome"] == "resolved":
@@ -261,7 +277,7 @@ def channel_report(db: Database, project_id: str) -> list[dict]:
             "channel": channel,
             "leads": len(own),
             "resolved": sum(row["outcome"] == "resolved" for row in own),
-            "new_papers": sum(bool(row["is_new"]) for row in own if row["outcome"] == "resolved"),
+            "new_papers": sum(row["id"] in brought for row in own if row["outcome"] == "resolved"),
             "named_nothing": sum(reason in (NOT_FOUND, NO_TITLE_MATCH) for reason in unresolved),
             "other_unresolved": sum(reason not in (NOT_FOUND, NO_TITLE_MATCH) for reason in unresolved),
             "not_asked": sum(row["outcome"] is None for row in own),

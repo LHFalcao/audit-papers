@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -55,10 +56,20 @@ class Lookup:
     record: dict | None
     # Requests made before the one above when a question took more than one: (url, raw).
     earlier: list[tuple[str, bytes]] = field(default_factory=list)
+    # For a question by title: how many returned works carry exactly that title. Two or more
+    # is an answer too (real works, too many to choose from), not "no such work".
+    matches: int | None = None
 
 
 def http_get(url: str, headers: dict, *, name: str, timeout: int = 60) -> bytes:
-    """One https GET. Anything but a 2xx answer raises ``RegistryError`` with the status."""
+    """One https GET. Anything but a 2xx answer raises ``RegistryError`` with the status.
+
+    A failure on the wire is a ``RegistryError`` too, without a status: a stall while the
+    answer is read (``TimeoutError``), an answer cut short (``IncompleteRead``), a connection
+    dropped or reset. ``urlopen`` turns only the failures of the request into ``URLError``,
+    not those of reading the answer. Callers then record the registry as not reachable and
+    ask again later, instead of stopping with a traceback.
+    """
     if not url.startswith("https://"):
         raise RegistryError("registries are queried over https only")
     request = urllib.request.Request(url, headers=headers)
@@ -70,3 +81,5 @@ def http_get(url: str, headers: dict, *, name: str, timeout: int = 60) -> bytes:
         raise RegistryError(f"{name} answered {error.code}: {detail}", status=error.code) from error
     except urllib.error.URLError as error:
         raise RegistryError(f"{name} could not be reached: {error.reason}") from error
+    except (OSError, http.client.HTTPException) as error:   # TimeoutError and ConnectionError are OSError
+        raise RegistryError(f"{name} could not be read: {type(error).__name__}: {error}"[:500]) from error

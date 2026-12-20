@@ -8,7 +8,20 @@ results 40%) are a local choice. Two rules keep the number honest:
     cannot be classified as reproduced, whatever the total score;
   - a leaf without a judgement makes the result inconclusive, and a leaf
     judged only by the automatic judge keeps the result provisional until a
-    human has reviewed it.
+    human has reviewed it. A judgement whose scores are absent or None is no
+    judgement.
+
+The classification is not yet the verdict on a reproduction. The pilot's rubric
+marks only the cells of the studied model central; a leaf whose failure makes
+the pilot's result inconclusive (`pilot._classification`: the leak check, the
+train-only scaling, the cells of the reference) is weighed here like any other,
+so a run with a detected leak can still total 'reproduced'. Which leaves gate
+the result is the owner's to decide (review-lint-P4); nothing in the source
+calls `score` yet.
+
+STATUS: tested on the pilot's rubric with made-up judgements
+(`tests/test_executors.py`, `tests/test_conclusions_rubric.py`); never on a
+real case.
 """
 
 from __future__ import annotations
@@ -51,19 +64,20 @@ def score(rubric: dict, judgements: dict[str, dict], *, threshold: float = 0.8) 
     """Aggregate leaf judgements.
 
     A judgement is ``{"judge_score": 0..1, "human_score": 0..1 or absent, "note": ...}``.
-    The human score wins when present; a disagreement with the judge is listed.
+    The human score wins when present; a disagreement with the judge is listed. A leaf with
+    neither score, or with both None, is missing.
     """
     sections, missing, unreviewed, disagreements, central_failed = {}, [], [], [], []
     for name in SECTIONS:
         total_weight = weighted = 0.0
         for leaf in rubric[name]:
             weight = float(leaf.get("weight", 1))
-            judgement = judgements.get(leaf["id"])
+            judgement = judgements.get(leaf["id"]) or {}
             total_weight += weight
-            if judgement is None or ("judge_score" not in judgement and "human_score" not in judgement):
+            judge, human = judgement.get("judge_score"), judgement.get("human_score")
+            if judge is None and human is None:
                 missing.append(leaf["id"])
                 continue
-            judge, human = judgement.get("judge_score"), judgement.get("human_score")
             if human is None:
                 unreviewed.append(leaf["id"])
             elif judge is not None and abs(judge - human) > 1e-9:

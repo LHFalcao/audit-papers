@@ -123,6 +123,25 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(other.exit_code, 0, other.output)
         self.assertEqual(self.calls[-1][-2:], ["--accelerator", "NvidiaTeslaT4"])
 
+    def test_a_push_that_does_not_answer_is_a_message_and_status_then_finds_the_job(self):
+        def kaggle_program(args, **kwargs):
+            """Stands for the `kaggle` program as `subprocess.run` starts it: the push never answers."""
+            if args[1:3] == ["kernels", "push"]:
+                raise subprocess.TimeoutExpired(args, 900)
+            if args[1:3] == ["kernels", "status"]:
+                return subprocess.CompletedProcess(args, 0, f'{args[3]} has status "KernelWorkerStatus.RUNNING"', "")
+            return subprocess.CompletedProcess(args, 0, "ok", "")
+
+        def run_cli(step):
+            return CliRunner().invoke(main, ["remote", "try-kaggle", step, "--user", "some-user"], env=self.env)
+        with mock.patch("shutil.which", return_value="kaggle"), mock.patch("subprocess.run", side_effect=kaggle_program):
+            sent = run_cli("submit")
+            self.assertIsInstance(sent.exception, SystemExit, sent.output)
+            self.assertIn("did not answer within 900 s", sent.output)
+            asked = run_cli("status")
+        self.assertEqual(asked.exit_code, 0, asked.output)
+        self.assertIn(": running", asked.output)
+
     def test_a_bad_username_is_an_error_message_not_a_traceback(self):
         with mock.patch.object(kaggle.KaggleExecutor, "_program", staticmethod(self.program)):
             out = CliRunner().invoke(main, ["remote", "try-kaggle", "submit", "--user", "Not A User"], env=self.env)

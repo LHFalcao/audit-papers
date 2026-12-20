@@ -29,7 +29,7 @@ from pathlib import Path
 
 import yaml
 
-from . import audit, contracts, leakage, metrics, store, training
+from . import audit, contracts, leakage, localrun, metrics, store, training
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data.ett import ETT_COLUMNS
@@ -78,6 +78,10 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
     """
     home, returned_dir, package_root = Path(home), Path(returned_dir), Path(package_root)
     description = json.loads((package_root / "data" / "job.json").read_text(encoding="utf-8"))
+    if plan_key is not None and isinstance(description.get("plan"), dict):
+        staged_plan_key = description["plan"].get("key")
+        if staged_plan_key != plan_key:
+            raise ValueError(f"plan key {plan_key!r} does not match the package's planned run {staged_plan_key!r}")
     manifest = yaml.safe_load(Path(dataset_manifest).read_text(encoding="utf-8"))
     proto = protocol_mod.load(protocol_dir, contract)
     try:
@@ -147,10 +151,10 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
     try:
         found = _score(db, home, project_id, run_id, model_name, checked, description, manifest, proto, config,
                        config_sha, {**code, "tree_sha256": trained_by}, env, prov)
-    except BaseException:
+    except BaseException as error:
         db.execute("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
         audit.append(db, actor=ACTOR, action="run:failed", subject_type="run", subject_id=run_id,
-                     project_id=project_id)
+                     project_id=project_id, details={"reason": localrun.reason(error)})
         raise
     db.execute("UPDATE run SET status = 'completed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
     audit.append(db, actor=ACTOR, action="run:completed", subject_type="run", subject_id=run_id,

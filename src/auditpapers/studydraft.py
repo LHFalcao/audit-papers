@@ -12,10 +12,14 @@ code between them, and calls no model:
 - a proposal may use only the datasets, the models and the executors the request allows, and
   must give each hypothesis exactly one test, of a kind this code can run;
 - what is put together is a study protocol marked as a draft, checked by the study contract and
-  by the checks of the design. It is never signed here.
+  by `design.preflight` without the folder (the design, the metrics, the tests, the models and
+  what each takes): what `study check` and `study sign` say of a protocol before they read its
+  folder. It is never signed here.
 
 `write` puts a draft with no problem in a new folder: the protocol, marked at its top as a draft
-a model proposed, the request as it was and the model's reasons beside them. `adopt` copies a
+a model proposed, the request as it was and the model's reasons beside them, and the manifests
+the draft names that sit in the request's folder, with the lock beside a pinned manifest (the
+files are checked by `study check`, since the request's folder is not always given). `adopt` copies a
 file written by an agent under a study's folder and returns the origin that pins it (ADR-058);
 the file is read as text and never run here.
 
@@ -30,11 +34,11 @@ import ast
 import copy
 import re
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
-from . import design, hypotheses
+from . import design, third_party
 from .contracts import errors_for
 from .hashing import sha256_file
 
@@ -95,8 +99,13 @@ def _fit(request: dict, proposal: dict) -> list[str]:
 
 
 def request_problems(request: object) -> list[str]:
-    """What a request has wrong against its contract."""
-    return errors_for(REQUEST, request)
+    """What a request has wrong against its contract, and what of it the draft copies as written and this
+    code refuses (its `metric_scale`): no proposal could make such a request pass, so it is said before
+    any model is asked."""
+    wrong = errors_for(REQUEST, request)
+    if wrong or not isinstance(request, dict):
+        return wrong
+    return design.scale_problems(request["metric_scale"])
 
 
 def assemble(request: dict, proposal: dict) -> tuple[dict | None, list[str]]:
@@ -145,7 +154,7 @@ def assemble(request: dict, proposal: dict) -> tuple[dict | None, list[str]]:
         return draft, said
     said = [f"protocol: {error}" for error in errors_for(PROTOCOL, draft)]
     if not said:
-        said = [*design.problems(draft), *hypotheses.refused(draft)]
+        said = design.preflight(draft)      # what check and sign say of the protocol itself
     return draft, said
 
 
@@ -160,12 +169,16 @@ def write(directory: str | Path, draft: dict, *, request: dict, reasons: dict,
     """Write a draft that has no problem in a new (or empty) folder. Returns the files written.
 
     ``source``: the folder of the request. The file of a model written by an agent is copied from
-    there when it is the one the request pins; otherwise `study check` will say it is missing.
+    there when it is the one the request pins, and so are the dataset manifests and the pinned
+    manifests of third-party models that sit inside it (a path with no `..`), since the draft names
+    them relative to its own folder; a pinned manifest comes with the lock beside it, if it has one
+    (`third_party.LOCK`: the hashes of the files the owner pinned). Whatever is not copied, `study
+    check` says is missing (`design.file_problems`).
     """
     directory = Path(directory)
     if in_use(directory):
         raise StudyDraftError(f"{directory} holds something already: a draft is written in a new folder")
-    wrong = [*errors_for(PROTOCOL, draft)] or [*design.problems(draft), *hypotheses.refused(draft)]
+    wrong = [*errors_for(PROTOCOL, draft)] or design.preflight(draft)
     if draft.get("status") != "draft":
         wrong.append("status: what is written here is a draft")
     if wrong:
@@ -191,7 +204,24 @@ def write(directory: str | Path, draft: dict, *, request: dict, reasons: dict,
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(found, target)
             files.append(target)
+    manifests = [entry["manifest"] for entry in draft["datasets"]]
+    pinned = [model["origin"].get("manifest") for model in draft["models"]
+              if model["origin"]["kind"] == "third_party" and model["origin"].get("manifest")]
+    manifests += pinned + [str(PurePosixPath(path).with_name(third_party.LOCK)) for path in pinned]
+    for relative in dict.fromkeys(manifests) if source is not None else []:
+        found, target = Path(source) / relative, directory / relative
+        if _beside(relative) and found.is_file() and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(found, target)
+            files.append(target)
     return files
+
+
+def _beside(path: str) -> bool:
+    """Whether a path a draft names lies inside the folder it names it from: relative, with no `..`."""
+    parts = PurePosixPath(path).parts
+    return bool(parts) and not PurePosixPath(path).is_absolute() and ".." not in parts and "\\" not in path \
+        and ":" not in path
 
 
 def _is_a_model(path: Path) -> str | None:

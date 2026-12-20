@@ -3,6 +3,12 @@
 Automation is not allowed on this cluster. The system builds a package the
 owner submits by hand, and validates what comes back by hash before accepting
 any of it. Nothing here opens a connection to the cluster.
+
+The package takes the job's own files only: a code folder that holds a link, a
+dot-file, a protected folder or a secret-looking name is refused before anything is
+written. The hashes of a return are the ones the job computed on the cluster: they
+show that the outputs came back as written there and that the return echoes this
+package, not that the job computed what the package asks.
 """
 
 from __future__ import annotations
@@ -13,7 +19,7 @@ import shutil
 from pathlib import Path
 
 from ..hashing import sha256_file, sha256_json
-from .base import Capabilities, ExecutorError, JobSpec
+from .base import Capabilities, ExecutorError, JobSpec, inside, package_files
 
 NAME = "apuana-manual"
 CAPABILITIES = Capabilities(cancel=False, gpu=True, network=False, automated=False, billing="gpu")
@@ -59,21 +65,25 @@ def _hms(seconds: int) -> str:
 
 
 def build_package(destination: str | Path, spec: JobSpec, *, idempotency_key: str, environment: list[str]) -> dict:
-    """Write the package directory. Returns its manifest."""
+    """Write the package directory. Returns its manifest, whose ``files`` lists every file packed.
+
+    The code folder goes through `base.package_files`: a folder holding a link, a dot-file,
+    a protected folder or a secret-looking name is refused before anything is written.
+    """
     destination = Path(destination)
     if destination.exists() and any(destination.iterdir()):
         raise ExecutorError(f"{destination} is not empty")
-    destination.mkdir(parents=True, exist_ok=True)
     source = Path(spec.code_dir)
-    files = {}
-    for path in sorted(source.rglob("*")):
-        if path.is_file() and "__pycache__" not in path.parts:
-            target = destination / path.relative_to(source)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-            files[path.relative_to(source).as_posix()] = sha256_file(target)
-    if spec.entrypoint not in files:
+    taken = package_files(source)
+    if spec.entrypoint not in {path.relative_to(source).as_posix() for path in taken}:
         raise ExecutorError(f"entrypoint {spec.entrypoint} not found in {source}")
+    destination.mkdir(parents=True, exist_ok=True)
+    files = {}
+    for path in taken:
+        target = destination / path.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+        files[path.relative_to(source).as_posix()] = sha256_file(target)
     (destination / "ENVIRONMENT.txt").write_text("\n".join(environment) + "\n", encoding="utf-8")
     (destination / "EXPECTED_OUTPUTS.json").write_text(
         json.dumps(sorted(spec.expected_outputs), indent=2) + "\n", encoding="utf-8")
@@ -102,12 +112,13 @@ def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[d
 
     Rejected when: the returned manifest is not the one that was sent, an
     expected output is missing, an output is not listed in OUTPUTS.sha256 or
-    its hash differs from the one computed on the cluster.
+    its hash differs from the one computed on the cluster, an output or the
+    `outputs` folder is a symbolic link.
     """
     package_dir, returned_dir = Path(package_dir), Path(returned_dir)
     manifest = json.loads((package_dir / "MANIFEST.json").read_text(encoding="utf-8"))
-    outputs_dir = returned_dir / "outputs" if (returned_dir / "outputs").is_dir() else returned_dir
-    echoed = outputs_dir / "MANIFEST.returned.json"
+    outputs_dir = inside(returned_dir, "outputs") if (returned_dir / "outputs").is_dir() else returned_dir
+    echoed = inside(outputs_dir, "MANIFEST.returned.json")
     if not echoed.exists():
         raise ExecutorError("return has no MANIFEST.returned.json: it cannot be tied to the package that was sent")
     returned = json.loads(echoed.read_text(encoding="utf-8"))
@@ -119,9 +130,9 @@ def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[d
         local = package_dir / name
         if not local.exists() or sha256_file(local) != digest:
             raise ExecutorError(f"package file changed since it was built: {name}")
-    sums_path = returned_dir / "OUTPUTS.sha256"
+    sums_path = inside(returned_dir, "OUTPUTS.sha256")
     if not sums_path.exists():
-        sums_path = outputs_dir.parent / "OUTPUTS.sha256"
+        sums_path = inside(outputs_dir.parent, "OUTPUTS.sha256")
     if not sums_path.exists():
         raise ExecutorError("return has no OUTPUTS.sha256")
     declared = {}
@@ -131,7 +142,7 @@ def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[d
             declared[name.strip().lstrip("*")] = digest
     accepted = []
     for name in manifest["expected_outputs"]:
-        path = outputs_dir / name
+        path = inside(outputs_dir, name)
         if not path.exists():
             raise ExecutorError(f"expected output missing: {name}")
         if name not in declared:

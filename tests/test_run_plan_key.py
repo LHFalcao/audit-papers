@@ -9,29 +9,12 @@ from pathlib import Path
 
 from _runs import a_run
 from _util import HUMAN, temp_home, world
+from test_claim_kind import database_before, pending_from
 
 from auditpapers import audit, store
-from auditpapers.db import SQL_DIR, Database
-from auditpapers.hashing import sha256_text_normalized
+from auditpapers.db import SQL_DIR
 
 NEW = ("core/012_run_plan_key.sql", "sqlite/012_run_plan_key_guard.sql")
-
-
-def database_before(path: Path) -> Database:
-    """A database with every migration except the one of the plan key, as the main one is."""
-    db = Database(f"sqlite:///{path}")
-    db._conn.execute(
-        "CREATE TABLE schema_migration (name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)"
-    )
-    for file in sorted((SQL_DIR / "core").glob("*.sql")) + sorted((SQL_DIR / "sqlite").glob("*.sql")):
-        name = f"{file.parent.name}/{file.name}"
-        if name in NEW:
-            continue
-        text = file.read_text(encoding="utf-8")
-        db._conn.executescript(text)
-        db.execute("INSERT INTO schema_migration (name, sha256, applied_at) VALUES (?, ?, ?)",
-                   (name, sha256_text_normalized(text), "2026-12-13T00:00:00Z"))
-    return db
 
 
 def key_of(db, run_id):
@@ -75,14 +58,16 @@ class PlanKey(unittest.TestCase):
 class MigrationOverExistingRuns(unittest.TestCase):
     def test_runs_written_before_keep_every_value_and_get_no_plan_key(self):
         with temp_home() as home:
-            db = database_before(Path(home) / "before.sqlite")
+            db = database_before(Path(home) / "before.sqlite", "012")
             project = store.ensure_project(db, "alpha", HUMAN)
             ids = [a_run(db, project), a_run(db, project, status="failed")]
             before = db.query("SELECT * FROM run ORDER BY id")
             self.assertNotIn("plan_key", before[0])
             log_before = db.query("SELECT * FROM audit_log ORDER BY seq")
 
-            self.assertEqual(db.migrate(), list(NEW))
+            applied = db.migrate()
+            self.assertEqual(applied, pending_from("012"))      # 012, then every later one
+            self.assertEqual([name for name in applied if name in NEW], list(NEW))
 
             after = db.query("SELECT * FROM run ORDER BY id")
             self.assertEqual([row.pop("plan_key") for row in after], [None, None])

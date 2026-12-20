@@ -10,6 +10,17 @@ from auditpapers import flow
 HAS_LANGGRAPH = importlib.util.find_spec("langgraph") is not None
 
 
+def refused_plan(world):
+    """A planner whose call the outer lock refuses, every time it is called."""
+    from auditpapers.callguard import CallLimitReached
+
+    def plan(position):
+        world.calls.append("plan")
+        raise CallLimitReached("the subscription calls of all projects used 7000001 tokens")
+
+    return plan
+
+
 @unittest.skipUnless(HAS_LANGGRAPH, "langgraph is not installed")
 class Graph(unittest.TestCase):
     def setUp(self):
@@ -75,7 +86,7 @@ class Graph(unittest.TestCase):
         self.module.start(self.graph, self.world.project, "t1")
         state = self.graph.get_state({"configurable": {"thread_id": "t1"}}).values
         self.assertLessEqual(set(state), {"project_id", "steps", "phase", "next", "ids",
-                                          "blocked", "note", "stalls", "decision"})
+                                          "blocked", "note", "stalls", "decision", "refused"})
         self.assertEqual(state["project_id"], self.world.project)
         self.assertEqual(set(state["ids"]), {"plan"})
 
@@ -102,6 +113,19 @@ class Graph(unittest.TestCase):
         paused = self.module.resume(self.graph, "t1")
         self.assertEqual((paused["phase"], paused["next"], paused["note"]),
                          ("plan", flow.OWNER, None))
+
+    def test_a_call_a_limit_refuses_stops_the_flow_for_the_owner_and_raises_nothing(self):
+        from dataclasses import replace
+
+        workers = self.world.workers()
+        graph = self.module.build(self.world.db, self.world.home,
+                                  replace(workers, plan=refused_plan(self.world)),
+                                  checkpointer=self.saver)
+        paused = self.module.go(graph, self.world.project, "t1")
+        self.assertIn("refused by a limit", paused["note"])
+        self.assertEqual(self.world.calls, ["plan"])
+        again = self.module.go(graph, self.world.project, "t1")       # still refused, still no error
+        self.assertIn("refused by a limit", again["note"])
 
     def test_the_cap_of_rounds_ends_in_a_wait_and_not_in_a_loop(self):
         self.world.verdicts = ["fail"] * 10
@@ -215,6 +239,64 @@ class WithConductor(unittest.TestCase):
             self.assertEqual((paused["phase"], paused["next"]), ("plan", flow.OWNER))
         self.assertEqual(self.world.db.one(
             "SELECT COUNT(*) AS n FROM approval WHERE state != 'waiting'")["n"], 0)
+
+    def test_a_call_a_limit_refuses_is_not_retried_and_the_conductor_is_not_asked(self):
+        from dataclasses import replace
+
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        workers = replace(self.world.workers(), plan=refused_plan(self.world))
+        graph = self.module.build(self.world.db, self.world.home, workers,
+                                  checkpointer=InMemorySaver(), conductor=self.conductor)
+        paused = self.module.start(graph, self.world.project, "t1")
+        self.assertEqual((self.world.calls, self.asked), (["plan"], []))
+        self.assertIn("refused by a limit", paused["note"])
+
+    def test_a_conductor_a_limit_refuses_is_recorded_as_not_asked_and_the_pause_says_so(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from auditpapers import audit, callguard, calls
+        from auditpapers.orchestration import conductor as flow_conductor
+        from auditpapers.providers.base import Capabilities, FakeProvider, RunContext, Usage
+
+        provider = FakeProvider(capabilities=Capabilities(
+            billing="subscription", family="anthropic", auth_context="cli-login"), script=[])
+        calls.record_task(self.world.db, project_id=self.world.project, role="agent:programmer",
+                          provider="claude-code", model="m", contract="session",
+                          prompt_sha256="7" * 64, input_sha256="8" * 64, status="ok",
+                          run_ref="ses_earlier", output={"result": "done"},
+                          usage=Usage(tokens_in=callguard.TOKENS_PER_DAY))     # the day is spent
+
+        def conductor(position, note, stalls):
+            ctx = RunContext(db=self.world.db, run_id="run_flow", project_id=self.world.project,
+                             agent=flow_conductor.ROLE)
+            return flow_conductor.choose(ctx, [provider],
+                                         flow_conductor.situation(position, note, stalls))
+
+        self.world.failing = {"plan"}                       # a stall: the conductor is asked
+        graph = self.module.build(self.world.db, self.world.home, self.world.workers(),
+                                  checkpointer=InMemorySaver(), conductor=conductor)
+        paused = self.module.start(graph, self.world.project, "t1")
+        self.assertEqual(provider.calls, [])
+        (entry,) = [entry for entry in audit.tail(self.world.db, 50)
+                    if entry["action"].startswith("flow:conductor")]
+        self.assertEqual((entry["action"], entry["details"]["asked"],
+                          entry["details"]["refused_by_limit"]),
+                         ("flow:conductor-escalate", False, True))
+        self.assertTrue(paused["refused_by_limit"])
+        self.assertIn("a limit refused the call", paused["note"])
+
+    def test_a_conductor_that_answered_is_recorded_as_asked(self):
+        from auditpapers import audit
+
+        self.world.failing = {"plan"}
+        self.module.start(self.graph, self.world.project, "t1")
+        entries = [entry for entry in reversed(audit.tail(self.world.db, 50))
+                   if entry["action"].startswith("flow:conductor")]
+        # Asked once (proceed); then code stops the flow without asking.
+        self.assertEqual([(e["action"], e["details"]["asked"]) for e in entries],
+                         [("flow:conductor-proceed", True), ("flow:conductor-escalate", False)])
+        self.assertFalse(any(e["details"]["refused_by_limit"] for e in entries))
 
     def test_what_the_conductor_chose_is_in_the_audit_log(self):
         from auditpapers import audit

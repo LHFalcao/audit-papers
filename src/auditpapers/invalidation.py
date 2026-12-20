@@ -3,19 +3,25 @@
 A metric is never edited. A correction inserts a superseding row, and every
 conclusion, figure and report that depended on the old number is marked stale.
 Nothing is deleted, so the old chain stays queryable.
+
+A request still waiting on what went stale is cancelled (ADR-005: any change cancels
+the approval): the approval asked for a build that went stale, and the gate 4 requests
+waiting on the conclusions of an experiment one of whose claims went stale.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
 
-from . import audit, metrics, store
+from . import approvals, audit, metrics, store
 from .db import Database
 from .hashing import sha256_file
 from .provenance import Provenance
 from .tables import read_table
 
-_STALE_TABLES = {"claim": "claim", "artifact": "artifact"}
+_STALE_TABLES = {"claim": "claim", "artifact": "artifact", "statement": "statement",
+                 "manuscript_build": "manuscript_build"}
 
 
 def _mark_stale(db: Database, kind: str, row_id: str, reason: str, prov: Provenance) -> bool:
@@ -28,11 +34,46 @@ def _mark_stale(db: Database, kind: str, row_id: str, reason: str, prov: Provena
     if changed:
         audit.append(db, actor=prov.actor, action="mark_stale", subject_type=kind, subject_id=row_id,
                      details={"reason": reason, "run_ref": prov.run_ref})
+        if table == "manuscript_build":
+            _cancel_approvals(db, kind, row_id, reason, prov)
+        elif table == "claim":
+            _cancel_conclusions(db, row_id, reason, prov)
     return bool(changed)
 
 
-def propagate(db: Database, project_id: str, root_type: str, root_id: str, reason: str, prov: Provenance) -> list[tuple[str, str]]:
-    """Mark everything that depends, directly or not, on (root_type, root_id) as stale."""
+def _cancel_approvals(db: Database, kind: str, row_id: str, reason: str, prov: Provenance) -> None:
+    """Cancel the approval asked for a build that went stale: it was asked for a text that no longer holds."""
+    canceller = Provenance("tool:invalidation", f"{kind}:{row_id}", run_ref=prov.run_ref or row_id)
+    for row in db.query("SELECT id FROM approval WHERE subject_type = ? AND subject_id = ? "
+                        "AND state IN ('waiting', 'approved')", (kind, row_id)):
+        approvals.invalidate(db, row["id"], f"the build is stale: {reason}", canceller)
+
+
+def _cancel_conclusions(db: Database, claim_id: str, reason: str, prov: Provenance) -> None:
+    """Cancel the gate 4 requests waiting on the conclusions of the experiment of a claim that went stale.
+
+    Such a request hashed the claims that stood when it was made: once one of them is stale,
+    what it would approve is no longer what the database holds.
+    """
+    claim = db.one("SELECT project_id, experiment_id FROM claim WHERE id = ?", (claim_id,))
+    if claim is None or claim["experiment_id"] is None:
+        return
+    canceller = Provenance("tool:invalidation", f"claim:{claim_id}", run_ref=prov.run_ref or claim_id)
+    for row in db.query("SELECT id FROM approval WHERE project_id = ? AND gate = 4 AND action = 'approve_conclusions' "
+                        "AND subject_type = 'experiment' AND subject_id = ? AND state = 'waiting'",
+                        (claim["project_id"], claim["experiment_id"])):
+        approvals.invalidate(db, row["id"], f"a claim of these conclusions is stale: {reason}", canceller)
+
+
+def propagate(db: Database, project_id: str, root_type: str, root_id: str, reason: str, prov: Provenance,
+              *, only: Collection[str] | None = None) -> list[tuple[str, str]]:
+    """Mark everything that depends, directly or not, on (root_type, root_id) as stale.
+
+    ``only`` names the kinds of dependents the change reaches, for a change that leaves the others
+    as true as they were (a claim judged again with another grade reaches the statements written
+    on its grade, not a report that lists the claim). A dependent of another kind is neither
+    marked nor followed. Without it every dependent is reached, as a correction needs.
+    """
     marked: list[tuple[str, str]] = []
     queue = [(root_type, root_id)]
     seen = set(queue)
@@ -53,7 +94,7 @@ def propagate(db: Database, project_id: str, root_type: str, root_id: str, reaso
             ]
         for dep in dependents:
             key = (dep["dependent_type"], dep["dependent_id"])
-            if key in seen:
+            if key in seen or (only is not None and key[0] not in only):
                 continue
             seen.add(key)
             if _mark_stale(db, key[0], key[1], reason, prov):

@@ -27,6 +27,7 @@ from pathlib import Path
 
 from .. import answers, approvals, contracts, store
 from ..hashing import sha256_file, sha256_json, sha256_tree
+from ..manuscript import OUTLINE_SUBJECT
 from ..provenance import Provenance
 from ..security.static_checks import check_code
 from . import Refusal, Registry, Session, Tool
@@ -146,9 +147,11 @@ def _code_propose(session: Session, arguments: dict) -> dict:
     db, project_id = session.db, session.project_id
     plan = db.one("SELECT * FROM approval WHERE id = ? AND project_id = ?",
                   (arguments["plan_approval_id"], project_id))
-    if plan is None or plan["gate"] != 1:
+    # Gate 1 has two subjects: the agents' plan and the outline of a manuscript (the same
+    # rule as flow._plan). Code is proposed for a plan.
+    if plan is None or plan["gate"] != 1 or plan["subject_type"] == OUTLINE_SUBJECT:
         raise Refusal("That is not a plan approval of this project.",
-                      cause="unknown id, or a request of another gate",
+                      cause="unknown id, a request of another gate, or the outline of a manuscript",
                       retry="Take the id from approval_status; do not write it from memory.",
                       stop="Stop after one more attempt.")
     if plan["state"] not in _OPEN:

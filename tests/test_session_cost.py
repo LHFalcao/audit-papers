@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 from _util import ROOT
 from click.testing import CliRunner
@@ -33,20 +34,13 @@ class HookCost(unittest.TestCase):
             self.assertLessEqual(row["p95_ms"], row["max_ms"])
 
     def test_a_hook_that_does_not_run_is_reported_and_not_timed_as_if_it_had(self):
-        broken = {**self.env, "PYTHONPATH": "nowhere-that-holds-the-package"}
-        rows = cost.measure(runs=1, env=broken)
-        if all(row["as_expected"] for row in rows):
-            self.skipTest("the package is installed in this interpreter, so the hook still runs")
-        self.assertFalse(any(row["as_expected"] for row in rows))
-        saved = os.environ.get("PYTHONPATH")
-        os.environ["PYTHONPATH"] = "nowhere-that-holds-the-package"
-        try:
+        # tests-suite-P8: a hook that fails on purpose, whether the package is installed or not.
+        broken = {"hooks": {"PreToolUse": [{"hooks": [{"command": sys.executable,
+                                                       "args": ["-c", "raise SystemExit(3)"]}]}]}}
+        with mock.patch.object(cost.files, "settings", return_value=broken):
+            rows = cost.measure(runs=1, env=self.env)
             done = CliRunner().invoke(main, ["session", "hook-cost", "--runs", "1"])
-        finally:
-            if saved is None:
-                os.environ.pop("PYTHONPATH", None)
-            else:
-                os.environ["PYTHONPATH"] = saved
+        self.assertFalse(any(row["as_expected"] for row in rows))
         self.assertNotEqual(done.exit_code, 0)
         self.assertIn("did not run properly", done.output)
 

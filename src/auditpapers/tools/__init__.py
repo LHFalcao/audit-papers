@@ -30,7 +30,7 @@ import jsonschema
 from .. import answers, tool_log
 from ..db import Database
 from ..provenance import PermissionDenied
-from ..security.redact import redact
+from ..security.redact import redact_and_cut
 
 MAX_ROWS = 50
 _TEXT_LIMIT = 2000
@@ -132,9 +132,11 @@ class Registry:
             return answers.refused(refusal.summary, cause=refusal.cause, retry=refusal.retry,
                                    stop=refusal.stop)
         except Exception as error:  # noqa: BLE001 - a tool never shows a traceback to an agent
+            # Read from its start only: a long error is not redacted whole (security-P7). When a secret
+            # runs past what is read, the cause ends at its placeholder and the words after it are lost.
             return answers.refused(
                 f"{tool.name} failed inside the tool.",
-                cause=redact(f"{type(error).__name__}: {error}")[0][:300],
+                cause=redact_and_cut(f"{type(error).__name__}: {error}", 300),
                 stop="Stop: this is a fault of the tool; leave the item for the owner.")
         if not answers.is_answer(answer):
             return answers.refused(

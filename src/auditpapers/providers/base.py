@@ -1,18 +1,18 @@
 """Provider interfaces.
 
-Three interfaces, because the sources do not share one surface:
+Two interfaces, because the sources do not share one surface:
   1. structured generation   prompt -> output validated against a schema
-  2. code agent              workspace, tools, diff and result
-  3. executor                runs experiments (see auditpapers.executors)
+  2. executor                runs experiments (see auditpapers.executors)
 
-They share the run id, the event stream, the budget and the data policy.
-Each adapter declares its capabilities and raises the errors below.
+They share the run id, the event stream, the budget and the data policy. An agent that
+works with tools in a working copy is not a provider here: it is a session under the
+rails (roles.run_session, session/runner.py). Each adapter declares its capabilities and
+raises the errors below.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Protocol
 
 from ..db import Database
@@ -87,14 +87,6 @@ class Generation:
     attempts: int
 
 
-@dataclass(frozen=True)
-class CodeResult:
-    diff: str
-    files_changed: tuple[str, ...]
-    summary: str
-    usage: Usage
-
-
 class StructuredProvider(Protocol):
     name: str
     model: str
@@ -102,15 +94,6 @@ class StructuredProvider(Protocol):
 
     def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
         """Return the raw text of the answer (expected to be JSON) and the usage."""
-        ...
-
-
-class CodeAgentProvider(Protocol):
-    name: str
-    model: str
-    capabilities: Capabilities
-
-    def run(self, task: str, workspace: Path, *, allowed_tools: tuple[str, ...], timeout_s: int) -> CodeResult:
         ...
 
 

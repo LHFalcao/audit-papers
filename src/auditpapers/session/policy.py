@@ -22,18 +22,23 @@ database and the stored evidence are reached through tools only), `notes/`, `.gi
 and files that look like secrets. Read-only places can be read and never written: the
 tests, the code of the tools, the benchmarks, the signed protocols, the session's own
 configuration. A check an agent could edit is not a check. Both lists go by name at
-any depth: a folder called `private` is protected wherever it is.
+any depth: a folder called `private` is protected wherever it is. A path whose parts
+have a blank at either end, or that holds a control or format character, is refused:
+names are compared as written, and " private" is not "private".
 
 The command list is narrow on purpose. A list of forbidden commands can always be
 walked around; a list of allowed ones cannot. Running code an agent wrote is not on it:
 that goes through the executor, in a sandbox.
 
 Known limit: a recursive search (Grep, Glob) is decided by where it starts, not file by
-file. So a search is refused when the place it starts in holds a protected directory,
+file; a Grep glob that holds several patterns starts where each of them starts. So a
+search is refused when a place it starts in holds a protected directory,
 which means a session cannot search from the top of a working copy that has `private/`,
 `var/` or `notes/` in it. A session's working copy is a separate checkout without them;
 the owner's own folder is not a place to run a session. `.git/` and secret-looking files
-are not filtered inside a recursive search.
+are not filtered inside a recursive search. A recursive listing (`ls -R`) is a search
+for names and is decided the same way; with `-a` or `-A` it also lists `.git/`, so a
+start above `.git/` is refused too.
 
 Rule names are stable: they are what the measurements count.
 """
@@ -44,6 +49,7 @@ import fnmatch
 import os
 import re
 import shlex
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -160,28 +166,51 @@ class Policy:
     def _files(self, tool: str, tool_input: dict, fields: tuple, *, write: bool) -> Decision:
         given = [tool_input.get(field) for field in fields]
         search = tool in ("Glob", "Grep")
+        starts = []                      # where a search really starts, one per pattern
         if search:
             # No path means the working directory. A pattern can walk out on its own, or
             # name a protected place directly.
             given = [value if value is not None else "." for value in given]
+            base = given[0] if isinstance(given[0], str) else "."
             field = "pattern" if tool == "Glob" else "glob"   # Grep's pattern is an expression
             pattern = tool_input.get(field)
-            if isinstance(pattern, str) and pattern:
+            # Grep's glob goes to ripgrep as several patterns, split at blanks and at commas
+            # outside braces (the harness's own description of the field). Each one says
+            # where the search may go; the first confines nothing of the others.
+            pieces = _patterns(pattern) if tool == "Grep" else [pattern]
+            for piece in pieces:
+                if not isinstance(piece, str) or not piece:
+                    continue
                 if self.seen_as:
-                    pattern = _relative_to(pattern, self.seen_as) or pattern
-                if _walks_out(pattern):
-                    return _deny("deny:outside-workspace", (pattern,))
-                literal = _GLOB_CHARS.split(pattern.replace("\\", "/"), maxsplit=1)[0]
-                literal = literal if literal.endswith("/") or literal == pattern \
-                    else literal.rpartition("/")[0]
+                    piece = _relative_to(piece, self.seen_as) or piece
+                if _walks_out(piece):
+                    return _deny("deny:outside-workspace", (piece,))
                 # An exclusion ("!dir/**") confines nothing: the search still starts where
                 # it starts. Taken for a directory, it let a search over the whole working
                 # copy through (seen in a real session on 2026-12-06).
-                if pattern.lstrip().startswith("!"):
-                    literal = ""
+                if piece.lstrip().startswith("!"):
+                    continue
+                norm = piece.replace("\\", "/")
+                if tool == "Grep" and "/" not in norm:
+                    # Ripgrep matches a slashless --glob at any depth under base, so it
+                    # never narrows where the search starts (SEC-01).
+                    given.append(f"{base.rstrip('/')}/{norm}")
+                    starts.append(base)
+                    continue
+                literal = _GLOB_CHARS.split(norm, maxsplit=1)[0]
+                literal = literal if literal.endswith("/") or literal == norm \
+                    else literal.rpartition("/")[0]
                 if literal.strip("/"):
-                    base = given[0] if isinstance(given[0], str) else "."
-                    given.append(f"{base.rstrip('/')}/{literal.strip('/')}")
+                    target_dir = f"{base.rstrip('/')}/{literal.strip('/')}"
+                    given.append(target_dir)
+                    if tool == "Grep" and literal == norm and not norm.endswith("/") \
+                            and not (Path(self.workspace).resolve() / target_dir).exists():
+                        starts.append(base)
+                    else:
+                        starts.append(target_dir)
+                else:
+                    starts.append(base)
+            starts = starts or [base]
         seen = []
         for value in given:
             rule, shown = self.path_rule(value, write=write)
@@ -189,18 +218,18 @@ class Policy:
             if rule:
                 return _deny(rule, seen)
         # A pattern that begins with a plain directory confines the search to it: that
-        # directory, the last path checked above, is where the search really starts.
-        if search and self._starts_above_protected(given[-1]):
+        # directory, checked above, is where the search really starts.
+        if search and any(self._starts_above_protected(start) for start in starts):
             return _deny("deny:search-over-protected", seen)
         return _allow(seen)
 
-    def _starts_above_protected(self, start: str) -> bool:
+    def _starts_above_protected(self, start: str, also: tuple = ()) -> bool:
         if self.seen_as:
             start = _relative_to(start, self.seen_as) or start
         root = Path(self.workspace).resolve()
         begin = (root / start).resolve()
         return any((root / name).exists() and (root / name).resolve().is_relative_to(begin)
-                   for name in (*_SEARCH_SHIELDED, *REFERENCE_CODE))
+                   for name in (*_SEARCH_SHIELDED, *REFERENCE_CODE, *also))
 
     def path_rule(self, value, *, write: bool) -> tuple[str | None, str]:
         """The rule that refuses this path (None when none does), and the path as recorded."""
@@ -208,6 +237,16 @@ class Policy:
             return "deny:no-path", str(value)[:200]
         if "\x00" in value or value.startswith(("\\\\", "//", "~")) or ":" in value[2:]:
             return "deny:outside-workspace", value[:200]      # UNC, home, data streams
+        if _odd(value):
+            # A name with a blank at either end, or with a control or format character, is
+            # not the name the rules compare: " private/x" is not "private/x", and a program
+            # that trims it would open the protected file. Refused whatever it names; when
+            # its trimmed form is refused too, that rule is kept, so the record says what
+            # the call aimed at.
+            trimmed = _trimmed(value)
+            rule, shown = self.path_rule(trimmed, write=write) if trimmed.strip() \
+                else (None, value[:200])
+            return rule or "deny:no-path", shown
         if self.seen_as:
             local = _relative_to(value, self.seen_as)
             if local is None:
@@ -256,7 +295,16 @@ class Policy:
         if program == "pwd" and not arguments:
             return _allow()
         if program == "ls":
-            return self._arguments(arguments, _LS_OPTIONS)
+            decided = self._arguments(arguments, _LS_OPTIONS)
+            options = [word for word in arguments if word.startswith("-") and word != "--"]
+            if decided.allowed and any("R" in word for word in options):
+                # A recursive listing is a search for names, decided as one: by where it
+                # starts. With -a or -A it also goes into `.git/`.
+                hidden = (".git",) if any(set(word) & set("aA") for word in options) else ()
+                starts = [word for word in arguments if not word.startswith("-")] or ["."]
+                if any(self._starts_above_protected(start, also=hidden) for start in starts):
+                    return _deny("deny:search-over-protected", decided.paths)
+            return decided
         if program == "git" and arguments and arguments[0] in _GIT_READ:
             return self._git(arguments[0], arguments[1:])
         return _deny("deny:shell")
@@ -308,6 +356,41 @@ def _relative_to(value: str, seen_as: str) -> str | None:
         return path.relative_to(seen_as).as_posix()
     except ValueError:
         return None
+
+
+def _patterns(glob) -> list:
+    """The patterns of a Grep glob: split at blanks, and at commas outside braces."""
+    if not isinstance(glob, str):
+        return [glob]
+    pieces, current, depth = [], "", 0
+    for character in glob:
+        if character == "{":
+            depth += 1
+        elif character == "}" and depth:
+            depth -= 1
+        if character.isspace() or (character == "," and depth == 0):
+            pieces.append(current)
+            current = ""
+        else:
+            current += character
+    return [piece for piece in [*pieces, current] if piece]
+
+
+def _hidden(character: str) -> bool:
+    """A control or format character: no name of a working copy holds one."""
+    return unicodedata.category(character) in ("Cc", "Cf")
+
+
+def _odd(value: str) -> bool:
+    """True when a part of the path has a blank at either end or a hidden character."""
+    return (any(part != part.strip() for part in re.split(r"[\\/]", value))
+            or any(_hidden(character) for character in value))
+
+
+def _trimmed(value: str) -> str:
+    """The path with each part trimmed and hidden characters taken out."""
+    clean = "".join(character for character in value if not _hidden(character))
+    return "/".join(part.strip() for part in re.split(r"[\\/]", clean))
 
 
 def _holds(parts: list, area: list) -> bool:

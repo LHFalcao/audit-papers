@@ -10,6 +10,18 @@ other for the project of the study:
   retry       one run answered it and failed, and the protocol allows one more attempt
   failed      the runs that answered it failed and no attempt is left (two, or one when the
               protocol says `report_as_failed`): reported, not tried again
+  unchosen    a final run no run answers, of a model none of whose tuning runs in its unit
+              completed: the choice of a point was recorded with none (`selections`), so the
+              run is never made. Reported, like a failed one: the grid can be finished without it
+
+A cancelled run is not an answer, but it is an attempt: it counts in `attempts`, its key counts
+in `attempted` (what the stopping rule is set against), and a key whose only rows are cancelled
+is given one attempt per call, not two. No code writes `cancelled` yet: a run left `running` by a
+process that was killed stays `running` until the owner has an act to close it.
+
+`selections` reads the point chosen for each model and unit, when the grid runner recorded
+one for the tuning runs the plan lists now. A choice made among other tuning runs (another
+space, another entry of the model, an earlier version of the protocol) is not this plan's.
 
 Nothing is run and nothing is written here: a study that has no project in the database
 has every run missing and gets no project from being asked.
@@ -17,12 +29,16 @@ has every run missing and gets no project from being asked.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 from . import design
 from .db import Database
 
-STATUSES = ("completed", "running", "retry", "failed", "missing")
+STATUSES = ("completed", "running", "retry", "failed", "unchosen", "missing")
+# What answers a planned run for good: a grid is finished when every final run has one of these.
+REPORTED = ("completed", "failed", "unchosen")
+SELECTION = "tuning_selection"     # the test of the analysis row that records the point chosen
 
 
 @dataclass(frozen=True)
@@ -59,6 +75,33 @@ def _status(rows: list[dict], retry: bool = True) -> str:
     return "missing" if not failed else "retry" if failed == 1 and retry else "failed"
 
 
+def _selections(db: Database, project_id: str, body: dict) -> dict[tuple[str, str], dict]:
+    planned: dict[tuple[str, str], set[str]] = {}
+    for item in design.tuning(body):
+        planned.setdefault((item.model, item.unit), set()).add(item.key)
+    found = {}
+    for row in db.query("SELECT id, design_json, result_json FROM analysis WHERE project_id = ? AND test = ? "
+                        "ORDER BY created_at, id", (project_id, SELECTION)):
+        said = json.loads(row["design_json"])
+        unit = (said["model"], said["unit"])
+        among = {item["key"] for item in said["candidates"]} | set(said["failed"])
+        if unit in planned and unit not in found and among == planned[unit]:
+            found[unit] = {"id": row["id"], "chosen": json.loads(row["result_json"])["chosen"]}
+    return found
+
+
+def selections(db: Database, body: dict) -> dict[tuple[str, str], dict]:
+    """The point chosen for each model and unit of the plan as it is now, where one was recorded.
+
+    By (model, unit): the id of the `tuning_selection` row and its chosen candidate (None when no
+    tuning run completed). A row is this plan's only when the tuning runs it chose among, completed
+    and failed, are the tuning runs the plan lists now for that model and unit; the first such row
+    is the choice, and it is never made again.
+    """
+    project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
+    return _selections(db, project["id"], body) if project else {}
+
+
 def state(db: Database, body: dict) -> State:
     """Every planned run of the study with what the database has for its key, tuning runs first."""
     project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
@@ -70,9 +113,15 @@ def state(db: Database, body: dict) -> State:
     plan = [("tuning", run) for run in design.tuning(body)] + [("final", run) for run in design.runs(body)]
     found, counts = [], {"tuning": {}, "final": {}}
     retry = body["stopping_rule"]["on_failed_run"] == "retry_once_then_report"
+    models = {model["name"]: model for model in body["models"]}
+    unchosen = {unit for unit, picked in (_selections(db, project["id"], body) if project else {}).items()
+                if picked["chosen"] is None}
     for kind, run in plan:
         answers = by_key.get(run.key, [])
         status = _status(answers, retry)
+        if status == "missing" and kind == "final" and models[run.model]["tuning"]["budget_runs"] and \
+                (run.model, design.tuning_unit(body, models[run.model], run.cell)) in unchosen:
+            status = "unchosen"
         counts[kind][status] = counts[kind].get(status, 0) + 1
         found.append(Planned(run.key, kind, run.cell.id, run.model, run.seed, run.executor, status,
                              len(answers), tuple(row["id"] for row in answers)))

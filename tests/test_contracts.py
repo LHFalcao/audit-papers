@@ -138,11 +138,13 @@ class Tables(unittest.TestCase):
         with temp_home() as tmp:
             self.assertEqual(tables.write_table(_good_frame(), Path(tmp) / "p")[1], "parquet")
 
-    @unittest.skipIf(tables.parquet_available(), "pyarrow installed")
     def test_csv_needs_explicit_opt_in(self):
+        from unittest.mock import patch
+
         previous = os.environ.pop("AUDITPAPERS_ALLOW_CSV", None)
         try:
-            with temp_home() as tmp, self.assertRaises(RuntimeError):
+            with temp_home() as tmp, patch.object(tables, "parquet_available", return_value=False), \
+                    self.assertRaises(RuntimeError):
                 tables.write_table(_good_frame(), Path(tmp) / "p")
         finally:
             if previous is not None:

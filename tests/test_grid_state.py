@@ -12,7 +12,7 @@ from unittest import mock
 
 import yaml
 from _runs import a_run
-from _util import HUMAN, ROOT, memory_db
+from _util import HUMAN, ROOT, memory_db, tool
 from click.testing import CliRunner
 
 from auditpapers import design, grid, store
@@ -98,6 +98,33 @@ class State(unittest.TestCase):
         a_run(self.db, self.project, plan_key=self.final[0], status="cancelled")
         row = self.status(self.final[0])
         self.assertEqual((row.status, row.attempts), ("missing", 1))
+
+    def choice(self, chosen, keys):
+        """A tuning selection of PatchTST for the study, as the grid runner writes it, among ``keys``."""
+        store.insert(self.db, "analysis", {
+            "project_id": self.project, "experiment_id": None, "kind": "confirmatory", "test": grid.SELECTION,
+            "design_json": {"study": self.body["id"], "model": "PatchTST", "unit": self.body["id"],
+                            "rule": "lowest validation loss", "candidates": [], "failed": list(keys)},
+            "result_json": {"chosen": chosen}, "protocol_sha256": "9" * 64, "deviation": None},
+            tool(name="tool:gridrun"))
+
+    def test_a_final_run_left_with_no_tuning_point_is_reported_as_unchosen(self):
+        for key in self.tuning:
+            a_run(self.db, self.project, plan_key=key, status="failed")
+            a_run(self.db, self.project, plan_key=key, status="failed")
+        self.choice(None, self.tuning)
+        found = grid.state(self.db, self.body)
+        patchtst = [row for row in found.runs if row.kind == "final" and row.model == "PatchTST"]
+        self.assertEqual({row.status for row in patchtst}, {"unchosen"})
+        self.assertEqual(found.counts["final"], {"unchosen": 20, "missing": 44})
+        self.assertIn("unchosen", grid.REPORTED)
+        self.assertEqual(grid.selections(self.db, self.body),
+                         {("PatchTST", self.body["id"]): {"id": mock.ANY, "chosen": None}})
+
+    def test_a_choice_made_among_other_tuning_runs_is_not_of_this_plan(self):
+        self.choice(None, ["tune-of-an-earlier-space", "tune-of-another"])
+        self.assertEqual(grid.selections(self.db, self.body), {})
+        self.assertEqual(grid.state(self.db, self.body).counts["final"], {"missing": 64})
 
     def test_a_key_completed_twice_is_reported(self):
         a_run(self.db, self.project, plan_key=self.final[0])

@@ -8,7 +8,10 @@ segments may reach back into earlier rows: that is past data, not leakage.
 
 from __future__ import annotations
 
+import math
+import numbers
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -27,9 +30,39 @@ class Split:
         return cls(tuple(data["train"]), tuple(data["val"]), tuple(data["test"]))
 
 
+def _exact(ratio) -> Fraction:
+    """A ratio as the fraction it was written as, not the double nearest to it.
+
+    A Fraction or an int is taken as given. A float is read as the nearest fraction whose
+    denominator is at most a million, when that fraction rounds to the same double: 0.7 is seven
+    tenths, 1/3 one third, 1/6 one sixth. Any decimal of up to six places is read exactly this way
+    (two such fractions are at least 1e-12 apart, far more than the rounding of a double). When no
+    such fraction rounds to it, the float is read as the shortest decimal that does (0.123456789).
+    """
+    if isinstance(ratio, numbers.Rational):
+        return Fraction(ratio)
+    value = float(ratio)
+    simple = Fraction(value).limit_denominator(10**6)
+    if float(simple) == value:
+        return simple
+    return Fraction(repr(value))
+
+
 def proportional_split(n_rows: int, ratios: tuple[float, float, float] = (0.6, 0.2, 0.2)) -> Split:
-    a = int(n_rows * ratios[0])
-    b = int(n_rows * (ratios[0] + ratios[1]))
+    """Train, validation and test ranges of ``n_rows`` rows, in this order, by ``ratios``.
+
+    The borders are the floors of the exact products: training ends at floor(n * r0),
+    validation at floor(n * (r0 + r1)), and the test range takes the rest. The arithmetic is
+    exact on the fractions the ratios were written as (see `_exact`): with 0.7, 0.1, 0.2 the
+    borders of 1,000 rows are 700 and 800, not 700 and 799, and with 1/3 each three rows get
+    one row each. For the default ratios it gives the borders the floating-point version gave. This is not
+    the convention of the benchmark loaders, which floor the size of the test range and give
+    validation the rest: a registered dataset takes its ranges from its manifest, not from here.
+    """
+    n_rows = int(n_rows)
+    train, validation = _exact(ratios[0]), _exact(ratios[1])
+    a = math.floor(n_rows * train)
+    b = math.floor(n_rows * (train + validation))
     return Split((0, a), (a, b), (b, n_rows))
 
 

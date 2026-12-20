@@ -176,6 +176,19 @@ class AFailure(Runner):
         self.assertEqual((again["made"], again["completed"], again["failed"]), ([], 0, 0))
         self.assertEqual(self.count("run"), 12)
 
+    def test_why_each_attempt_failed_is_kept_in_the_database(self):
+        # executors-G6: the reason is not only in the returned entry and the terminal's log line.
+        self.study()
+        with mock.patch.object(gridrun, "repeat_last", _breaks):
+            found = self.run_grid()
+        failed = [made["run_id"] for made in found["made"] if made["status"] == "failed"]
+        self.assertEqual(failed, [None] * 4)            # the entry has no run id: the database is where it is
+        rows = self.db.query("SELECT a.details_json AS details FROM audit_log a JOIN run r ON r.id = a.subject_id "
+                             "WHERE a.action = 'run:failed' AND r.status = 'failed'")
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({json.loads(row["details"])["reason"] for row in rows}, {"ValueError: the model broke"})
+        self.assertEqual(audit.verify(self.db), (True, None))
+
     def test_a_run_that_failed_once_in_an_earlier_call_gets_its_one_retry(self):
         self.study()
         key = design.runs(self.body)[0].key
@@ -189,6 +202,18 @@ class AFailure(Runner):
         after = self.run_grid()
         self.assertEqual((after["completed"], after["failed"]), (9, 0))
         self.assertEqual(self.count("run", "plan_key = ?", (key,)), 2)
+
+    def test_a_key_whose_only_run_was_cancelled_is_made_again_one_attempt_per_call(self):
+        # study-run-G5, as grid.py says it: a cancelled run is not an answer, but it is an attempt.
+        self.study()
+        key = design.runs(self.body)[0].key
+        a_run(self.db, store.ensure_project(self.db, "small-study", HUMAN), status="cancelled", plan_key=key)
+        self.assertEqual((self.state().attempted, self.state().counts), (1, {"final": {"missing": 10}}))
+        with mock.patch.object(gridrun.DLinear, "fit", side_effect=ValueError("the training broke")):
+            found = self.run_grid(limit=1)
+        self.assertEqual([made["key"] for made in found["made"]], [key])        # one attempt, not two
+        self.assertEqual(self.state().counts, {"final": {"retry": 1, "missing": 9}})
+        self.assertEqual(self.run_grid()["completed"], 10)
 
     def test_a_study_that_says_report_as_failed_is_not_tried_again(self):
         body = _study.body()
@@ -316,9 +341,50 @@ class Tuning(Runner):
         found = self.run_grid()
         self.assertEqual((found["completed"], found["unchosen"], found["waiting"]), (2, 8, 0))
         self.assertEqual([row["result"]["chosen"] for row in self.selections()], [None, None])
-        self.assertEqual(self.state().counts, {"tuning": {"failed": 4}, "final": {"completed": 2, "missing": 8}})
+        # Not made, and reported as such: the grid is finished (`hypotheses` reads it), not waiting for ever.
+        self.assertEqual(self.state().counts, {"tuning": {"failed": 4}, "final": {"completed": 2, "unchosen": 8}})
         again = self.run_grid()
         self.assertEqual((again["made"], again["unchosen"], len(self.selections())), ([], 8, 2))
+
+    def space(self, values):
+        body = _study.body(tuned=True)
+        for item in body["models"][:2]:
+            item["tuning"]["space"] = {"learning_rate": list(values)}
+        return body
+
+    def test_a_choice_made_among_other_points_is_not_used(self):
+        # Version 1 chooses among 0.01 and 0.001; version 2 of the protocol searches another space.
+        self.study(_study.body(tuned=True))
+        self.run_grid()
+        self.assertEqual(len(self.selections()), 2)
+        self.study(self.space([0.05, 0.0005]))
+        found = self.run_grid()
+        self.assertEqual((found["completed"], found["failed"], found["unchosen"]), (4 + 8, 0, 0))
+        chosen = self.selections()[2:]
+        self.assertEqual([(row["design"]["model"], row["design"]["unit"]) for row in chosen],
+                         [("DLinear", "small-study"), ("Linear", "small-study")])
+        keys = {run.key for run in design.tuning(self.body)}
+        for row in chosen:
+            self.assertEqual({item["key"] for item in row["design"]["candidates"]} | set(row["design"]["failed"]),
+                             {run.key for run in design.tuning(self.body) if run.model == row["design"]["model"]})
+            self.assertTrue({item["key"] for item in row["design"]["candidates"]} <= keys)
+            self.assertIn(row["result"]["chosen"]["point"]["learning_rate"], (0.05, 0.0005))
+        finals = {run.key for run in design.runs(self.body) if run.model != "Repeat"}
+        for row in self.db.query("SELECT plan_key, config_json FROM run WHERE status = 'completed'"):
+            if row["plan_key"] in finals:
+                config = json.loads(row["config_json"])
+                self.assertIn(config["configuration"]["learning_rate"], (0.05, 0.0005))
+                self.assertIn(config["selection"], [item["id"] for item in chosen])
+
+    def test_a_model_left_with_no_point_is_tuned_again_in_a_new_space(self):
+        self.study(_study.body(tuned=True))
+        with mock.patch.object(gridrun.DLinear, "fit", side_effect=ValueError("the training broke")):
+            self.run_grid()
+        self.assertEqual(self.state().counts["final"], {"completed": 2, "unchosen": 8})
+        self.study(self.space([0.02, 0.002]))
+        found = self.run_grid()
+        self.assertEqual((found["completed"], found["unchosen"]), (4 + 8, 0))
+        self.assertEqual(self.state().counts, {"tuning": {"completed": 4}, "final": {"completed": 10}})
 
     def test_a_choice_is_never_made_again(self):
         self.study(_study.body(tuned=True))
@@ -386,6 +452,13 @@ class Refused(Runner):
         self.study(body)
         self.refused("models.DLinear: tuning.space names weight_decay, which its configuration does not have")
 
+    def test_metrics_asked_on_the_original_scale(self):
+        # conclusions-P9: no code puts predictions back on the original scale; the label would be wrong.
+        body = _study.body()
+        body["metric_scale"] = "original"
+        self.study(body)
+        self.refused("metric_scale: 'original' is not computed by this code")
+
     def test_a_generated_dataset_that_is_not_the_one_of_its_manifest(self):
         data = _study.manifest()
         data["sha256"] = "0" * 64
@@ -403,10 +476,20 @@ class Command(unittest.TestCase):
     def call(self, *args, home=True):
         env = {"AUDITPAPERS_HOME": str(self.root / "home")} if home else {}
         with mock.patch.dict(os.environ, env):
-            if not home:
-                os.environ.pop("AUDITPAPERS_HOME", None)
             os.environ.pop("AUDITPAPERS_DB_URL", None)
-            return CliRunner().invoke(main, ["study", "run", self.directory, *args])
+            if home:
+                return CliRunner().invoke(main, ["study", "run", self.directory, *args])
+            os.environ.pop("AUDITPAPERS_HOME", None)
+            # A guard that regressed would fall back to ./var: run in an empty folder of this test.
+            here, cwd = os.getcwd(), self.root / "cwd"
+            cwd.mkdir(exist_ok=True)
+            os.chdir(cwd)
+            try:
+                out = CliRunner().invoke(main, ["study", "run", self.directory, *args])
+            finally:
+                os.chdir(here)
+            self.assertFalse((cwd / "var").exists())
+            return out
 
     def test_it_runs_only_in_a_scratch_home(self):
         out = self.call(home=False)

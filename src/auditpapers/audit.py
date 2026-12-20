@@ -1,8 +1,15 @@
 """Append-only, hash-chained audit log.
 
 Entries hold references and hashes instead of raw content. Each entry commits
-to the previous one, so removing or editing a row breaks the chain and
-``verify`` reports where.
+to the previous one, so removing or editing an entry that has others after it
+breaks the chain and ``verify`` reports where.
+
+The chain has no key and no anchor outside the table. A log cut at the end, an
+empty log, or a log whose hashes were all computed again after an edit still
+verifies: that takes dropping the guards of the table, which someone with the
+database file can do. ``head`` gives the number of entries and the hash of the
+last one; a copy of it kept outside the database shows such a log when the two
+are compared later. Where that copy is kept is not decided here.
 """
 
 from __future__ import annotations
@@ -16,7 +23,9 @@ from .ids import utcnow
 from .security.redact import redact, sensitive_field
 
 GENESIS = "0" * 64
-_MAX_STRING = 160
+# A text of up to this many characters is kept as words (redacted); a longer one as its length
+# and hash. Code that writes a reason meant to be read here cuts it to fit (localrun).
+MAX_STRING = 160
 
 
 def _minimize(value: Any) -> Any:
@@ -30,7 +39,7 @@ def _minimize(value: Any) -> Any:
         return [_minimize(v) for v in value]
     if isinstance(value, str):
         clean, _ = redact(value)
-        if len(clean) > _MAX_STRING:
+        if len(clean) > MAX_STRING:
             return {"chars": len(value), "sha256": sha256_bytes(value.encode("utf-8"))}
         return clean
     if isinstance(value, (int, float, bool)) or value is None:
@@ -105,6 +114,18 @@ def verify(db: Database) -> tuple[bool, int | None]:
         prev_hash = row["entry_hash"]
         expected_seq += 1
     return True, None
+
+
+def head(db: Database) -> dict:
+    """What the log holds now: the number of entries, the last seq and the hash of the last entry.
+
+    An empty log has the genesis hash. ``verify`` cannot see a log cut at the end, emptied
+    or chained again; this value, kept outside the database and compared later, can.
+    """
+    count = db.one("SELECT COUNT(*) AS n FROM audit_log")["n"]
+    last = db.one("SELECT seq, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+    return {"entries": count, "last_seq": last["seq"] if last else 0,
+            "head": last["entry_hash"] if last else GENESIS}
 
 
 def tail(db: Database, limit: int = 20) -> list[dict]:

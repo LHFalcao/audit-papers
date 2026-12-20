@@ -8,6 +8,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from _util import HUMAN, temp_home
 
@@ -65,6 +66,9 @@ class WithService(unittest.TestCase):
         base = Path(self._tmp.name).resolve()
         self.workspace = base / "copy"
         (self.workspace / "analyses").mkdir(parents=True)
+        patch = mock.patch.dict(os.environ)    # the pop below ends with this test
+        patch.start()
+        self.addCleanup(patch.stop)
         os.environ.pop("AUDITPAPERS_DB_URL", None)
         self.url = f"sqlite:///{(base / 'auditpapers.sqlite').as_posix()}"
         self.db = connect(self.url)

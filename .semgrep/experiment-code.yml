@@ -1,4 +1,5 @@
-# NOT VERIFIED: written without semgrep available; never executed.
+# Run once by hand on the development scripts of the reviewer benchmark (one finding: the
+# planted whole-data scaler). In no workflow and no hook (SECURITY.md).
 # Extra layer for experiment code written by agents. It complements
 # src/auditpapers/security/static_checks.py and does not replace the sandbox.
 rules:

@@ -5,6 +5,15 @@ runner of roles. This wrapper is the deterministic part around it: it checks the
 tells the model what the code can run, puts the answer together with the owner's parts
 (studydraft.assemble) and, when the result does not pass, asks once more with what was wrong.
 
+A request no proposal could make pass is refused before any model is asked
+(studydraft.request_problems): one outside its contract, or one whose `metric_scale` this
+code does not compute, which the draft copies as written. What the code can run includes
+what the checks after the model refuse: the metrics this code computes, the one scale they
+are computed on, and the settings each model that runs here takes.
+
+STATUS: tested with scripted providers. No real model has proposed a study since the
+metrics, the scale and the settings were added to what it is told.
+
 Nothing is written here but the record of the calls: no file, no approval, no protocol. The
 draft is returned to whoever called; signing a study is the owner's act.
 """
@@ -13,8 +22,8 @@ from __future__ import annotations
 
 import json
 
-from .. import hypotheses, roles, studydraft
-from ..contracts import errors_for, schema
+from .. import design, gridrun, hypotheses, metrics, roles, studydraft
+from ..contracts import schema
 from ..providers.base import RunContext, StructuredProvider
 
 ROLE = "agent:study-planner"
@@ -31,7 +40,10 @@ def can_run() -> str:
     return json.dumps({
         "statistics": list(hypotheses.STATISTICS),
         "units_of_analysis": list(hypotheses.UNITS),
+        "metrics": sorted(metrics.METRICS),
+        "metric_scale": design.SCALE,
         "metrics_a_hypothesis_can_be_tested_on": sorted(hypotheses.LOSS),
+        "settings_a_model_run_here_takes": {name: list(takes) for name, takes in gridrun.TAKES.items()},
         "corrections": protocol["analysis"]["properties"]["multiple_comparisons"]["properties"]["correction"]["enum"],
         "aggregates": protocol["analysis"]["properties"]["aggregate"]["enum"],
         "model_roles": protocol["models"]["items"]["properties"]["role"]["enum"],
@@ -43,8 +55,9 @@ def propose(ctx: RunContext, providers: list[StructuredProvider], request: dict)
     """The draft, what is wrong with it, the model's reasons and how many times it was asked."""
     if ctx.agent != ROLE:
         raise PermissionError(f"the study planner runs as {ROLE}")
-    wrong = errors_for(studydraft.REQUEST, request)
+    wrong = studydraft.request_problems(request)
     if wrong:
+        # Said before any call: no proposal has a field that could change these.
         raise StudyPlannerError("the request does not meet its contract: " + "; ".join(wrong))
     contract = roles.load("study-planner")
     inputs = {"request": json.dumps(request, indent=2, sort_keys=True), "can_run": can_run()}

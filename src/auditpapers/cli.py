@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import click
+import yaml
 
 from . import (
     agentrun,
@@ -33,9 +36,13 @@ from . import (
     lessons,
     lineage,
     literature,
+    manuscript,
+    manuscript_build,
     measure,
     remote,
+    roles,
     screening,
+    signing,
     store,
     studydraft,
     synthesis,
@@ -54,13 +61,14 @@ from . import (
 from . import (
     queue as queue_mod,
 )
-from .agents import study_planner
+from .agents import study_planner, writer
+from .contracts import ContractError
 from .data import fetch as fetch_mod
-from .db import connect, database_url
+from .db import DEFAULT_URL, connect, database_url
 from .executors import apuana
 from .executors import kaggle as kaggle_executor
 from .executors import manual as manual_executor
-from .executors.base import JobSpec
+from .executors.base import JobSpec, package_files
 from .hashing import sha256_file, sha256_tree
 from .ids import month_of, new_id, utcnow
 from .metrics import describe_tolerance
@@ -87,11 +95,67 @@ def _home() -> Path:
     return Path(os.environ.get("AUDITPAPERS_HOME", "var"))
 
 
-def _db():
+def _db_url() -> str:
+    """The database the commands open: the home's own file unless AUDITPAPERS_DB_URL names another."""
     url = database_url()
-    if url == "sqlite:///var/auditpapers.sqlite":
+    if url == DEFAULT_URL:
         url = f"sqlite:///{(_home() / 'auditpapers.sqlite').as_posix()}"
-    return connect(url)
+    return url
+
+
+def _db():
+    try:
+        return connect(_db_url())
+    except ModuleNotFoundError as error:
+        if error.name != "psycopg":
+            raise
+        raise click.ClickException("AUDITPAPERS_DB_URL names a PostgreSQL database, and its driver is not "
+                                   "installed: install the postgres extra, auditpapers[postgres]") from error
+
+
+def _main_homes() -> set[Path]:
+    """The folders the main home may be: `var` of the working folder (the default home) and
+    `var` of the project folder, found as `_project_folder` finds it."""
+    homes = {Path("var").resolve()}
+    here = Path.cwd().resolve()
+    for folder in (here, *here.parents):
+        if (folder / "AGENTS.md").is_file():
+            homes.add((folder / "var").resolve())
+            break
+    source = Path(__file__).resolve().parents[2]
+    if (source / "AGENTS.md").is_file():
+        homes.add((source / "var").resolve())
+    return homes
+
+
+def _scratch_only(refusal: str) -> None:
+    """Refuse a command that writes only to a scratch home (ADR-049, ADR-053) unless it would.
+
+    `refusal` is said when AUDITPAPERS_HOME is not set. The main home is refused, however it
+    is named: `var` of the working folder (where the default database lives), `var` of
+    the project folder (the nearest folder above that holds AGENTS.md, or this package's
+    checkout), and any folder named `var` beside an AGENTS.md. So is any AUDITPAPERS_DB_URL
+    other than the default one, which _db() maps into the home, or the home's own SQLite
+    file. Nothing is opened or created before the check. A main home the code cannot see
+    (a project folder with no AGENTS.md, named from outside it) is not recognised.
+    """
+    if not os.environ.get("AUDITPAPERS_HOME", "").strip():
+        raise click.ClickException(f"set AUDITPAPERS_HOME to a scratch home: {refusal}")
+    home = _home().resolve()
+    main_homes = _main_homes()
+    if home in main_homes or (home.name == "var" and (home.parent / "AGENTS.md").is_file()):
+        raise click.ClickException(f"AUDITPAPERS_HOME names the main home, or the default home of this "
+                                   f"folder ({home}): {refusal}; set it to a scratch home")
+    sqlite_file = _home() / "auditpapers.sqlite"
+    if sqlite_file.is_symlink():
+        raise click.ClickException(f"auditpapers.sqlite in {home} is a symbolic link: {refusal}; "
+                                   "use a real scratch database file")
+    url = database_url()
+    own = f"sqlite:///{sqlite_file.as_posix()}"
+    if url not in (DEFAULT_URL, own) and not (
+            url.startswith("sqlite:///") and Path(url[len("sqlite:///"):]).resolve() == home / "auditpapers.sqlite"):
+        raise click.ClickException("AUDITPAPERS_DB_URL names a database outside the scratch home: "
+                                   f"{refusal}; unset it, or name the home's own file")
 
 
 def _human() -> Provenance:
@@ -103,6 +167,59 @@ def _project(db, name: str) -> str:
     if row is None:
         raise click.ClickException(f"project '{name}' not found")
     return row["id"]
+
+
+def _record_signed_review(db, directory: str, loaded) -> bool:
+    """Record the version of a review signed before `literature sign` recorded it (cli-check-5).
+
+    Only when the review's project exists and no protocol row holds this signed version;
+    returns whether a row was written.
+    """
+    project = db.one("SELECT id FROM project WHERE name = ?", (loaded.body["id"],))
+    if project is None or db.one("SELECT id FROM protocol WHERE project_id = ? AND sha256 = ?",
+                                 (project["id"], loaded.sha256)) is not None:
+        return False
+    literature.register_protocol(db, project["id"], _review(directory), _human())
+    return True
+
+
+def _sign(directory: str, loaded, contract: str, question: str | None, check=None) -> None:
+    """Sign the body shown, once, through signing.sign (cli-P3, cli-M1).
+
+    A body already signed is said before any prompt, and nothing is written. Otherwise the
+    person is asked about the hash shown; a body that changed meanwhile, or that fails
+    ``check`` when it is signed, is not signed.
+    """
+    db = _db()
+    try:
+        if loaded.signed:
+            try:
+                out = signing.sign(db, directory, _human(), shown_sha256=loaded.sha256, contract=contract)
+            except (PermissionError, ValueError) as error:
+                raise click.ClickException(str(error)) from error
+            if contract == REVIEW_CONTRACT and _record_signed_review(db, directory, loaded):
+                click.echo(f"already signed by {out['signed_by']} at {out['signed_at']}: the signature is "
+                           "unchanged; its version was missing from the database and is recorded now")
+            else:
+                click.echo(f"already signed by {out['signed_by']} at {out['signed_at']}: nothing written")
+            if not out["decision_recorded"]:
+                click.echo("the database holds no decision for this signature")
+            return
+        if question:
+            click.confirm(question, abort=True)
+        try:
+            out = signing.sign(db, directory, _human(), shown_sha256=loaded.sha256, contract=contract,
+                               check=check)
+        except (PermissionError, ValueError) as error:
+            raise click.ClickException(str(error)) from error
+        if out["already"]:                          # signed by someone else while the prompt waited
+            click.echo(f"already signed by {out['signed_by']} at {out['signed_at']}: nothing written")
+            return
+        if contract == REVIEW_CONTRACT:
+            literature.register_protocol(db, out["project_id"], _review(directory), _human())
+    finally:
+        db.close()
+    click.echo(f"signed by {out['signed_by']}: {out['sha256']}")
 
 
 @click.group()
@@ -122,7 +239,10 @@ def init() -> None:
 
 @main.command()
 def status() -> None:
-    """Projects, runs, pending approvals and the state of the audit log."""
+    """Which home and database, then projects, runs, pending approvals and the state of the audit log."""
+    url = _db_url()
+    click.echo(f"home: {_home().resolve()}")
+    click.echo(f"database: {url if url.startswith('sqlite:') else url.split('://', 1)[0] + '://... (not shown)'}")
     db = _db()
     for row in db.query("SELECT p.name, p.status, (SELECT COUNT(*) FROM run r WHERE r.project_id = p.id) AS runs, "
                         "(SELECT COUNT(*) FROM claim c WHERE c.project_id = p.id) AS claims FROM project p ORDER BY p.created_at, p.id"):
@@ -133,6 +253,17 @@ def status() -> None:
 
 
 # ---------------------------------------------------------------- protocol
+def _load_protocol(directory: str):
+    """The pilot protocol of a folder, or one line that says why it cannot be read."""
+    try:
+        return protocol_mod.load(directory)
+    except FileNotFoundError as error:
+        raise click.ClickException(f"no protocol.yaml in {directory}") from error
+    except (ContractError, yaml.YAMLError, OSError, UnicodeDecodeError) as error:
+        raise click.ClickException(f"{directory}/protocol.yaml cannot be read as a pilot protocol: "
+                                   f"{error}") from error
+
+
 @main.group()
 def protocol() -> None:
     """Pre-registered protocols."""
@@ -141,7 +272,7 @@ def protocol() -> None:
 @protocol.command("show")
 @click.option("--dir", "directory", default=DEFAULT_PROTOCOL, show_default=True)
 def protocol_show(directory: str) -> None:
-    proto = protocol_mod.load(directory)
+    proto = _load_protocol(directory)
     click.echo(f"id       {proto.body['id']}  version {proto.body['version']}")
     click.echo(f"sha256   {proto.sha256}")
     click.echo(f"signed   {'yes, by ' + str(proto.signed_by) if proto.signed else 'NO (draft)'}")
@@ -156,20 +287,14 @@ def protocol_show(directory: str) -> None:
 @click.option("--dir", "directory", default=DEFAULT_PROTOCOL, show_default=True)
 @click.option("--yes", is_flag=True, help="skip the confirmation prompt")
 def protocol_sign(directory: str, yes: bool) -> None:
-    """Freeze the protocol. Do this only after reading it and checking the target values against the PDF."""
-    proto = protocol_mod.load(directory)
-    if not yes:
-        click.confirm(
-            f"Sign protocol {proto.body['id']} ({proto.sha256[:16]}...)? After signing, any edit un-signs it "
-            "and later runs become exploratory.", abort=True)
-    signer = _human()
-    signed = protocol_mod.sign(directory, signer.actor)
-    db = _db()
-    project_id = store.ensure_project(db, signed.body["id"], signer)
-    store.insert(db, "decision", {"project_id": project_id, "subject_type": "protocol",
-                                  "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
-                                  "verdict": "approved", "rationale": "protocol signed"}, signer)
-    click.echo(f"signed by {signer.actor}: {signed.sha256}")
+    """Freeze the protocol. Do this only after reading it and checking the target values against the PDF.
+
+    The body signed is the one whose hash was shown; a protocol already signed is not signed again.
+    """
+    proto = _load_protocol(directory)
+    _sign(directory, proto, "protocol", None if yes else
+          f"Sign protocol {proto.body['id']} ({proto.sha256[:16]}...)? After signing, any edit un-signs it "
+          "and later runs become exploratory.")
 
 
 # ---------------------------------------------------------------- data / papers
@@ -181,11 +306,17 @@ def data() -> None:
 @data.command("fetch")
 @click.option("--protocol-dir", default=DEFAULT_PROTOCOL, show_default=True)
 def data_fetch(protocol_dir: str) -> None:
-    """Download the dataset from its official source and pin it by hash."""
-    proto = protocol_mod.load(protocol_dir)
-    path = fetch_mod.fetch(Path(protocol_dir) / proto.body["dataset"], _home())
+    """Download the dataset from its official source; check it against the pinned hash, or pin it on the first fetch."""
+    proto = _load_protocol(protocol_dir)
+    manifest_path = Path(protocol_dir) / proto.body["dataset"]
+    try:
+        was_pinned = bool((yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}).get("sha256"))
+        path = fetch_mod.fetch(manifest_path, _home())
+    except (fetch_mod.HashMismatch, fetch_mod.NotOpenAccess, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
     click.echo(f"stored: {path}")
-    click.echo("the manifest now carries the sha256. Review the diff and commit it.")
+    click.echo("it matches the sha256 pinned in the manifest" if was_pinned
+               else "the manifest now carries the sha256. Review the diff and commit it.")
 
 
 @main.group()
@@ -197,8 +328,12 @@ def paper() -> None:
 @click.option("--protocol-dir", default=DEFAULT_PROTOCOL, show_default=True)
 def paper_fetch(protocol_dir: str) -> None:
     """Download an open-access PDF and pin it by hash. Refuses paywalled papers."""
-    proto = protocol_mod.load(protocol_dir)
-    click.echo(f"stored: {fetch_mod.fetch_paper(Path(protocol_dir) / proto.body['paper'], _home())}")
+    proto = _load_protocol(protocol_dir)
+    try:
+        stored = fetch_mod.fetch_paper(Path(protocol_dir) / proto.body["paper"], _home())
+    except (fetch_mod.HashMismatch, fetch_mod.NotOpenAccess, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"stored: {stored}")
 
 
 @paper.command("register")
@@ -206,8 +341,12 @@ def paper_fetch(protocol_dir: str) -> None:
 @click.option("--protocol-dir", default=DEFAULT_PROTOCOL, show_default=True)
 def paper_register(pdf: str, protocol_dir: str) -> None:
     """Pin a PDF you downloaded by hand (paywalled papers). The file stays local."""
-    proto = protocol_mod.load(protocol_dir)
-    click.echo(f"stored: {fetch_mod.register_manual_paper(Path(protocol_dir) / proto.body['paper'], pdf, _home())}")
+    proto = _load_protocol(protocol_dir)
+    try:
+        stored = fetch_mod.register_manual_paper(Path(protocol_dir) / proto.body["paper"], pdf, _home())
+    except (fetch_mod.HashMismatch, fetch_mod.NotOpenAccess, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"stored: {stored}")
 
 
 # ---------------------------------------------------------------- pilot
@@ -261,21 +400,33 @@ def lineage_group() -> None:
 @click.option("--project", required=True)
 def lineage_show(claim_id: str, project: str) -> None:
     db = _db()
-    click.echo(lineage.render(lineage.trace(db, claim_id, project_id=_project(db, project))))
+    project_id = _project(db, project)
+    if db.one("SELECT id FROM claim WHERE id = ? AND project_id = ?", (claim_id, project_id)) is None:
+        raise click.ClickException(f"claim {claim_id} not found in project '{project}'")
+    click.echo(lineage.render(lineage.trace(db, claim_id, project_id=project_id)))
+    against = lineage.judged_against(db, claim_id, project_id=project_id)
+    if against:
+        click.echo("judged against (not evidence; `lineage verify` checks these too):")
+    for row in against:
+        click.echo(f"- {row['metric_name']} = {row['metric_value']:.6f}  ({row['metric_status']}, n={row['n_obs']}, "
+                   f"scale={row['metric_scale']})  run {row['run_id']}  model={row['model_name']} "
+                   f"({row['model_role']})  seed={row['seed']}")
 
 
 @lineage_group.command("verify")
 @click.argument("claim_id")
 @click.option("--project", required=True)
 def lineage_verify(claim_id: str, project: str) -> None:
-    """Re-check the chain against the files: hashes, recomputed metric and formula."""
+    """Re-check the chain against the files: hashes, recomputed metric and formula, for the evidence
+    and for the metrics the claim is judged against."""
     db = _db()
     problems = lineage.verify(db, claim_id, project_id=_project(db, project), home=_home())
     if problems:
         for problem in problems:
             click.echo(f"PROBLEM  {problem}")
-        raise click.ClickException("the evidence chain is not intact")
-    click.echo("intact: files, hashes, recomputed metrics and formulas all match the record")
+        raise click.ClickException("the evidence chain, or a metric the claim is judged against, is not intact")
+    click.echo("intact: files, hashes, recomputed metrics and formulas all match the record, for the evidence "
+               "and for the metrics the claim is judged against")
 
 
 @main.group("metrics")
@@ -289,8 +440,15 @@ def metrics_group() -> None:
 def metrics_recompute(run_id: str, project: str) -> None:
     """Recompute a run's metrics from its saved predictions. Changes supersede and invalidate dependents."""
     db = _db()
+    project_id = _project(db, project)
+    if db.one("SELECT id FROM run WHERE id = ? AND project_id = ?", (run_id, project_id)) is None:
+        raise click.ClickException(f"run {run_id} not found in project '{project}': nothing was checked")
     prov = Provenance("tool:metrics", f"run:{run_id}", run_ref=new_id("rec"))
-    corrections = invalidation.recompute_run(db, _project(db, project), run_id, _home(), prov)
+    try:
+        corrections = invalidation.recompute_run(db, project_id, run_id, _home(), prov)
+    except (RuntimeError, OSError) as error:
+        raise click.ClickException(f"integrity alarm for run {run_id}: {error}. The recomputation stopped "
+                                   "there; find out who changed the file before anything else") from error
     if not corrections:
         click.echo("no change: stored metrics match the saved predictions and the current formulas")
     for item in corrections:
@@ -307,16 +465,48 @@ def _timer_path() -> Path:
     return _home() / "inbox_timer.json"
 
 
+def _timers() -> dict[str, float]:
+    """The review clocks of the inbox: approval id -> when `inbox show` first showed it waiting.
+
+    A file of the earlier shape, {"approval_id": ..., "started": ...}, is read as one clock.
+    """
+    if not _timer_path().exists():
+        return {}
+    try:
+        found = json.loads(_timer_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(found, dict):
+        return {}
+    if "approval_id" in found and "started" in found:
+        found = {found["approval_id"]: found["started"]}
+    return {key: float(value) for key, value in found.items()
+            if isinstance(key, str) and isinstance(value, (int, float)) and math.isfinite(value)}
+
+
+def _write_timers(timers: dict[str, float]) -> None:
+    _timer_path().parent.mkdir(parents=True, exist_ok=True)
+    _timer_path().write_text(json.dumps(timers), encoding="utf-8")
+
+
 @inbox.command("list")
 @click.option("--notify/--no-notify", "do_notify", default=False, help="also raise a desktop notification")
 def inbox_list(do_notify: bool) -> None:
-    rows = approvals.pending(_db())
+    """What waits for the owner. A gate-2 request whose code has no passing review by a
+    reviewer agent is marked: `inbox show` prints the review, or that there is none."""
+    db = _db()
+    rows = approvals.pending(db)
     if not rows:
         click.echo("nothing waiting")
         return
+    home = _home().resolve()
     for row in rows:
+        mark = ""
+        if row["gate"] == 2 and not _reviewed_by_an_agent(
+                flow.latest_review(db, row["project_id"], home, row["bundle"].get("code", ""))):
+            mark = "  [no passing review by an agent]"
         click.echo(f"{row['id']}  gate {row['gate']} ({row['gate_name']:11s}) {row['project_name']:24s} "
-                   f"{row['action']:20s} est. US$ {row['estimated_cost_usd']:.2f}  by {row['requested_by']}")
+                   f"{row['action']:20s} est. US$ {row['estimated_cost_usd']:.2f}  by {row['requested_by']}{mark}")
     if do_notify:
         notify(f"{len(rows)} approval(s) waiting")
 
@@ -324,9 +514,19 @@ def inbox_list(do_notify: bool) -> None:
 @inbox.command("show")
 @click.argument("approval_id")
 def inbox_show(approval_id: str) -> None:
-    """Show what exactly is being approved. Starts the review timer."""
+    """Show what exactly is being approved. Starts the review timer of a waiting request.
+
+    Each waiting request keeps its own clock, from the first time it is shown until it is
+    decided: showing it again, or showing another request, does not reset it.
+    """
     db = _db()
-    row = approvals.get(db, approval_id)
+    try:
+        row = approvals.get(db, approval_id)
+    except approvals.ApprovalError as error:
+        raise click.ClickException(str(error)) from error
+    timers = _timers()
+    if row["state"] == "waiting" and approval_id not in timers:
+        _write_timers({**timers, approval_id: time.time()})
     click.echo(f"approval   {row['id']}  state {row['state']}")
     click.echo(f"gate       {row['gate']} ({approvals.GATES[row['gate']]})  action {row['action']}")
     click.echo(f"subject    {row['subject_type']}:{row['subject_id']}")
@@ -334,7 +534,10 @@ def inbox_show(approval_id: str) -> None:
     click.echo(f"cost       estimated US$ {row['estimated_cost_usd']:.2f}, ceiling US$ {row['max_budget_usd']:.2f}")
     click.echo(f"protocol   {row['protocol_sha256']}")
     for key, value in sorted(row["bundle"].items()):
-        click.echo(f"hash       {key:8s} {value}")
+        if key != "arguments":      # not a hash: a gate 4 request says there that it hashed the judge's arguments as text
+            click.echo(f"hash       {key:8s} {value}")
+    if row["gate"] == 2:
+        _echo_review(flow.latest_review(db, row["project_id"], _home().resolve(), row["bundle"].get("code", "")))
     if row["gate"] == 4 and row["subject_type"] == "experiment":
         found = conclusions.shown(db, row)
         click.echo(f"claims     {len(found['claims'])}, as they are recorded now")
@@ -343,31 +546,66 @@ def inbox_show(approval_id: str) -> None:
             click.echo(f"  [{claim['assessment']}] {claim['claim_id']}{where}")
             click.echo(f"      {claim['text']}")
             click.echo(f"      against: {claim['counterarguments'] or 'nothing recorded'}")
-        click.echo("           these are the same claims and texts the request was made for" if found["same"] else
-                   "           these are NOT the claims and texts the request was made for: a claim was added or "
-                   "went stale after it")
-    _timer_path().parent.mkdir(parents=True, exist_ok=True)
-    _timer_path().write_text(json.dumps({"approval_id": approval_id, "started": time.time()}), encoding="utf-8")
+        if found["same"]:
+            click.echo("           these are the same claims and texts the request was made for")
+        else:
+            click.echo("           these are NOT the conclusions the request was made for. Changed since the request: "
+                       + ", ".join(found["changed"]) + "."
+                       + (" An approval will be refused and the request cancelled" if row["state"] == "waiting" else ""))
+
+
+def _reviewed_by_an_agent(review: dict | None) -> bool:
+    """Whether a recorded review passed and a reviewer agent took part (ADR-046)."""
+    if review is None:
+        return False
+    report = review["report"]
+    return (report.get("verdict") == "pass" and not report.get("not_reviewed_by_agent")
+            and any(str(source).startswith("model:") for source in report.get("sources") or []))
+
+
+def _echo_review(review: dict | None) -> None:
+    """The review of the code at gate 2, as the flow recorded it (agents-P2, agents-P7)."""
+    if review is None:
+        click.echo("review     not reviewed: no readable review of this code hash is recorded")
+        return
+    report = review["report"]
+    click.echo(f"review     {report.get('verdict')}  ({review['artifact_id']})")
+    click.echo(f"sources    {', '.join(report.get('sources') or []) or 'none recorded'}")
+    if report.get("files"):
+        click.echo(f"files      {', '.join(report['files'])}")
+    findings = report.get("findings") or []
+    click.echo(f"findings   {len(findings)}")
+    for item in findings:
+        click.echo(f"  {item.get('file', '?')}:{item.get('line', '?')}  {item.get('rule', '?')}  "
+                   f"{item.get('severity', '?')}  {item.get('message', '')}")
+    for name, why in sorted((report.get("not_reviewed_by_agent") or {}).items()):
+        click.echo(f"  not reviewed by an agent: {name} ({why})")
+    hits = report.get("injection_hits") or []
+    click.echo(f"instruction-like text  {len(hits) if hits else 'none found'}")
+    for hit in hits:
+        click.echo(f"  {hit.get('file', '?')}:{hit.get('line', '?')}  {hit.get('pattern', '?')}  {hit.get('excerpt', '')}")
 
 
 def _decide(approval_id: str, verdict: str, reason: str | None, seconds: float | None) -> None:
-    if seconds is None:
-        seconds = 0.0
-        if _timer_path().exists():
-            timer = json.loads(_timer_path().read_text(encoding="utf-8"))
-            if timer.get("approval_id") == approval_id:
-                seconds = max(0.0, time.time() - float(timer["started"]))
+    if seconds is not None and not math.isfinite(seconds):
+        raise click.ClickException("--seconds must be a finite number of seconds")
+    timers = _timers()
+    if seconds is None and approval_id in timers:
+        seconds = max(0.0, time.time() - timers[approval_id])
+    # No --seconds and no clock from `inbox show`: the decision is stored untimed, not as 0 s (cli-P8).
     try:
         approvals.decide(_db(), approval_id, verdict=verdict, prov=_human(), review_seconds=seconds, rationale=reason)
     except approvals.ApprovalError as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"{verdict} ({seconds / 60:.1f} min of review recorded)")
+    if approval_id in timers:
+        _write_timers({key: value for key, value in _timers().items() if key != approval_id})
+    click.echo(f"{verdict} (not timed)" if seconds is None else f"{verdict} ({seconds / 60:.1f} min of review recorded)")
 
 
 @inbox.command("approve")
 @click.argument("approval_id")
 @click.option("--reason", default=None)
-@click.option("--seconds", type=float, default=None, help="review time; defaults to the time since `inbox show`")
+@click.option("--seconds", type=float, default=None, help="review time; defaults to the time since `inbox show`, else not timed")
 def inbox_approve(approval_id: str, reason: str | None, seconds: float | None) -> None:
     _decide(approval_id, "approved", reason, seconds)
 
@@ -413,9 +651,20 @@ def queue_list() -> None:
 @click.argument("approval_id")
 @click.option("--priority", type=int, default=0, show_default=True)
 def queue_add(approval_id: str, priority: int) -> None:
-    """Queue approved work. Higher priority runs first."""
+    """Queue approved work. Higher priority runs first.
+
+    Queuing an approval again changes nothing and says the item and priority that hold.
+    """
+    db = _db()
+    existing = db.one("SELECT id, priority, state FROM queue_item WHERE approval_id = ?", (approval_id,))
+    if existing is not None:
+        click.echo(f"already queued as {existing['id']} with priority {existing['priority']} "
+                   f"({existing['state']}): nothing written")
+        if existing["priority"] != priority and existing["state"] == "queued":
+            click.echo(f"to change it: auditpapers queue priority {existing['id']} {priority}")
+        return
     try:
-        item = queue_mod.enqueue(_db(), approval_id, _human(), priority=priority)
+        item = queue_mod.enqueue(db, approval_id, _human(), priority=priority)
     except (queue_mod.QueueError, approvals.ApprovalError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(item)
@@ -429,6 +678,25 @@ def queue_priority(item_id: str, priority: int) -> None:
         queue_mod.reprioritize(_db(), item_id, priority, _human())
     except queue_mod.QueueError as error:
         raise click.ClickException(str(error)) from error
+
+
+@main.group("project")
+def project_group() -> None:
+    """Projects: pause, resume or archive one."""
+
+
+@project_group.command("status")
+@click.argument("name")
+@click.argument("status", type=click.Choice(list(ledger.PROJECT_STATUS)))
+@click.option("--reason", default=None)
+def project_status(name: str, status: str, reason: str | None) -> None:
+    """Set a project active, paused or archived. Your act, audited; a repeat writes nothing."""
+    db = _db()
+    try:
+        changed = ledger.set_project_status(db, _project(db, name), status, _human(), reason=reason)
+    except (PermissionError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{name} is {status}" if changed else f"{name} is already {status}: nothing written")
 
 
 @main.group("figures")
@@ -471,14 +739,22 @@ def audit_group() -> None:
 
 @audit_group.command("verify")
 def audit_verify() -> None:
-    ok, broken = audit.verify(_db())
+    """Check the chain of the audit log, and print its head to keep outside the database.
+
+    A log cut at the end, emptied or chained again still verifies: compare the printed head
+    with a copy kept elsewhere (core-P4).
+    """
+    db = _db()
+    ok, broken = audit.verify(db)
     if not ok:
         raise click.ClickException(f"audit log chain is broken at entry {broken}")
     click.echo("audit log chain is intact")
+    h = audit.head(db)
+    click.echo(f"entries {h['entries']}, last seq {h['last_seq']}, head {h['head']}")
 
 
 @audit_group.command("tail")
-@click.option("-n", "limit", default=20, show_default=True)
+@click.option("-n", "limit", type=click.IntRange(min=1), default=20, show_default=True)
 def audit_tail(limit: int) -> None:
     for row in reversed(audit.tail(_db(), limit)):
         click.echo(f"{row['seq']:>6d} {row['ts']} {row['actor']:22s} {row['action']:26s} "
@@ -492,14 +768,37 @@ def budget() -> None:
 
 @budget.command("apply")
 @click.argument("path", default="budget.yaml")
-def budget_apply(path: str) -> None:
-    """Apply budget.yaml. This is a human decision and is recorded as one."""
-    applied = ledger.load_budget_file(_db(), path, _human())
+@click.option("--known-projects-only", is_flag=True,
+              help="refuse the whole file when it names a project the database does not know, instead "
+                   "of creating that project")
+def budget_apply(path: str, known_projects_only: bool) -> None:
+    """Apply budget.yaml. This is a human decision and is recorded as one.
+
+    After the JSON of what was applied, each project the file created and each value it gives
+    that the ledger does not keep is said on a line of its own.
+    """
+    try:
+        applied = ledger.load_budget_file(_db(), path, _human(), known_projects_only=known_projects_only)
+    except FileNotFoundError as error:
+        raise click.ClickException(f"no budget file at {path}") from error
+    except (ledger.BudgetFileError, PermissionError, OSError, UnicodeDecodeError) as error:
+        raise click.ClickException(str(error)) from error
     click.echo(json.dumps(applied, indent=2))
+    for name in applied["created_projects"]:
+        click.echo(f"created project {name}")
+    for key, item in applied["not_applied"].items():
+        click.echo(f"not applied {key}: {item['value']} ({item['why']})")
+
+
+def _month(value: str | None) -> str | None:
+    if value is not None and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", value):
+        raise click.BadParameter(f"'{value}' is not a month written YYYY-MM")
+    return value
 
 
 @budget.command("summary")
-@click.option("--month", default=None, help="YYYY-MM, defaults to the current month")
+@click.option("--month", default=None, callback=lambda ctx, param, value: _month(value),
+              help="YYYY-MM, defaults to the current month")
 def budget_summary(month: str | None) -> None:
     db = _db()
     month = month or month_of(utcnow())
@@ -524,7 +823,11 @@ def review() -> None:
 @click.option("--horizon", type=int, default=None)
 def review_check(script: str, lookback: int | None, horizon: int | None) -> None:
     spec = {k: v for k, v in (("lookback", lookback), ("horizon", horizon)) if v is not None}
-    findings = checklist.review(Path(script).read_text(encoding="utf-8"), spec)
+    try:
+        text = Path(script).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise click.ClickException(f"{script} is not a UTF-8 text file: {error}") from error
+    findings = checklist.review(text, spec)
     for finding in findings:
         click.echo(f"{script}:{finding.line}: {finding.severity:8s} {finding.rule} {finding.message}")
     click.echo(f"verdict: {checklist.verdict(findings)}")
@@ -573,6 +876,9 @@ def conclusions_group() -> None:
 def conclusions_challenge(project: str, experiment: str, request_gate: bool) -> None:
     db = _db()
     project_id = _project(db, project)
+    if db.one("SELECT id FROM experiment WHERE id = ? AND project_id = ?", (experiment, project_id)) is None:
+        raise click.ClickException(f"experiment {experiment} not found in project '{project}': "
+                                   "nothing was challenged and no gate was asked for")
     study = conclusions.study_of(db, experiment)
     if study:
         raise click.ClickException(
@@ -590,20 +896,301 @@ def conclusions_challenge(project: str, experiment: str, request_gate: bool) -> 
         click.echo(f"gate 4 request: {conclusions.request_gate(db, project_id, experiment, results, row['sha256'], run_ref)}")
 
 
+# ---------------------------------------------------------------- manuscript
+
+@main.group("manuscript")
+def manuscript_group() -> None:
+    """The manuscript (ADR-060): outline at gate 1, statements bound to records, a build at gate 4."""
+
+
+def _manuscript_id(db, project_id: str, name: str) -> str:
+    row = db.one("SELECT id FROM manuscript WHERE project_id = ? AND name = ?", (project_id, name))
+    if row is None:
+        raise click.ClickException(f"the project has no manuscript named '{name}'")
+    return row["id"]
+
+
+def _keep_out(path: str | None) -> tuple[str, ...]:
+    """The terms of a keep-out file: one per line; a line that starts with # is a comment."""
+    if not path:
+        return ()
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    return tuple(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
+
+
+def _bindings(given: tuple[str, ...]) -> list[dict]:
+    """``key=kind:record`` or ``key=analysis:record:field``, as given on the command line."""
+    found = []
+    for item in given:
+        key, _, target = item.partition("=")
+        parts = target.split(":")
+        if not key or len(parts) not in (2, 3) or not all(parts):
+            raise click.ClickException(f"'{item}' is not key=kind:record or key=analysis:record:field")
+        found.append({"key": key, "kind": parts[0], "record": parts[1], **({"field": parts[2]} if len(parts) == 3 else {})})
+    return found
+
+
+@manuscript_group.command("create")
+@click.option("--project", required=True)
+@click.argument("name")
+def manuscript_create(project: str, name: str) -> None:
+    """Open a manuscript of the project."""
+    db = _db()
+    try:
+        made = manuscript.create(db, _project(db, project), name, _human())
+    except manuscript.ManuscriptError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"manuscript {made}: next, its outline (`auditpapers manuscript outline`)")
+
+
+@manuscript_group.command("outline")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.argument("path", type=click.Path(exists=True, dir_okay=False))
+def manuscript_outline(project: str, name: str, path: str) -> None:
+    """Record a version of the outline from a YAML or JSON file, and send it to gate 1.
+
+    The file holds 'sections' (in order, each with key, title, role and what it is to say) and
+    'open' (what only you can supply). Nothing is drafted until you approve it in the inbox.
+    """
+    import yaml
+
+    db = _db()
+    project_id = _project(db, project)
+    try:
+        body = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        found = manuscript.record_outline(db, project_id, _manuscript_id(db, project_id, name), body, _human())
+    except yaml.YAMLError as error:
+        raise click.ClickException(f"the outline cannot be read: {error}") from error
+    except manuscript.ManuscriptError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"outline version {found['version']}: {found['outline']}")
+    if found["new_sections"]:
+        click.echo(f"new sections: {', '.join(found['new_sections'])}")
+    click.echo(f"gate 1 request: {found['approval']} (approve it with `auditpapers inbox approve {found['approval']}`)")
+
+
+@manuscript_group.command("show")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+def manuscript_show(project: str, name: str) -> None:
+    """The approved outline and the current statements, with their bindings and who wrote each."""
+    db = _db()
+    project_id = _project(db, project)
+    manuscript_id = _manuscript_id(db, project_id, name)
+    current = manuscript.outline(db, project_id, manuscript_id)
+    if current is None:
+        click.echo("no outline is approved yet")
+    else:
+        click.echo(f"outline version {current['version']} ({current['id']})")
+        for section in current["sections"]:
+            click.echo(f"  {section['position']}. {section['key']} [{section['role']}] {section['title']}")
+        for item in current["open"]:
+            click.echo(f"  open: {item}")
+    for row in manuscript.statements(db, project_id, manuscript_id):
+        mark = " STALE" if row["stale"] else ("" if row["in_outline"] else " NOT IN THE OUTLINE")
+        click.echo(f"{row['id']}  {row['section']}.{row['position']}  {row['actor']}{mark}")
+        click.echo(f"    {row['text']}")
+        for key, binding in manuscript.bindings(db, project_id, row["id"]).items():
+            field = f".{binding['field']}" if binding["field"] else ""
+            click.echo(f"    {key} -> {binding['kind']} {binding['record']}{field}")
+        if row["stale"]:
+            click.echo(f"    stale: {row['stale_reason']}")
+
+
+@manuscript_group.command("state")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.option("--section", required=True)
+@click.option("--bind", "bound", multiple=True, help="key=kind:record, or key=analysis:record:field for a test")
+@click.option("--supersedes", default=None, help="the statement this wording replaces")
+@click.option("--keep-out", "keep_out", type=click.Path(exists=True, dir_okay=False), default=None)
+@click.argument("text")
+def manuscript_state(project: str, name: str, section: str, bound: tuple[str, ...], supersedes: str | None,
+                     keep_out: str | None, text: str) -> None:
+    """Record a statement of yours in a section, with the bindings of its keys."""
+    db = _db()
+    project_id = _project(db, project)
+    try:
+        found = manuscript.add_statement(db, project_id, _manuscript_id(db, project_id, name), section, text,
+                                         _bindings(bound), _human(), supersedes=supersedes,
+                                         keep_out=_keep_out(keep_out))
+    except manuscript.ManuscriptError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"statement {found['statement']} with {len(found['bindings'])} binding(s)")
+
+
+@manuscript_group.command("withdraw")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.option("--reason", required=True)
+@click.argument("statement")
+def manuscript_withdraw(project: str, name: str, reason: str, statement: str) -> None:
+    """Take a statement out of the manuscript, with the reason."""
+    db = _db()
+    project_id = _project(db, project)
+    try:
+        found = manuscript.withdraw(db, project_id, _manuscript_id(db, project_id, name), statement, reason, _human())
+    except manuscript.ManuscriptError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"withdrawn: {statement} (by {found})")
+
+
+@manuscript_group.command("check")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.option("--keep-out", "keep_out", type=click.Path(exists=True, dir_okay=False), default=None)
+def manuscript_check(project: str, name: str, keep_out: str | None) -> None:
+    """What keeps the manuscript from being built, over the records as they are now. Writes nothing."""
+    db = _db()
+    project_id = _project(db, project)
+    problems = manuscript.problems(db, project_id, _manuscript_id(db, project_id, name), keep_out=_keep_out(keep_out))
+    for problem in problems:
+        click.echo(f"problem: {problem}")
+    if problems:
+        raise click.ClickException(f"{len(problems)} problem(s): the manuscript cannot be built")
+    click.echo("nothing keeps the manuscript from being built")
+
+
+@manuscript_group.command("build")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.option("--keep-out", "keep_out", type=click.Path(exists=True, dir_okay=False), default=None)
+def manuscript_build_command(project: str, name: str, keep_out: str | None) -> None:
+    """Build the LaTeX text from the records and send it to gate 4. No PDF is made."""
+    db = _db()
+    project_id = _project(db, project)
+    try:
+        found = manuscript_build.build(db, project_id, _manuscript_id(db, project_id, name), _home(), _human(),
+                                       keep_out=_keep_out(keep_out))
+    except manuscript_build.BuildError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"build {found['build']}: {found['tex']} (sha256 {found['tex_sha256'][:12]}) and {found['bib']}")
+    click.echo(f"gate 4 request: {found['approval']}: read the text, compile it yourself if you want a PDF, then "
+               f"`auditpapers inbox approve {found['approval']}`")
+
+
+@manuscript_group.command("verify")
+@click.option("--project", required=True)
+@click.argument("build")
+def manuscript_verify(project: str, build: str) -> None:
+    """Whether a build still holds: its files unchanged, no statement of it stale."""
+    db = _db()
+    problems = manuscript_build.verify(db, _project(db, project), build, _home())
+    for problem in problems:
+        click.echo(f"problem: {problem}")
+    if problems:
+        raise click.ClickException(f"the build {build} no longer holds")
+    click.echo(f"the build {build} holds")
+
+
+@manuscript_group.command("write")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.option("--section", required=True)
+@click.option("--metric", "metrics", multiple=True)
+@click.option("--test", "tests", multiple=True, help="an analysis: every number of it that can be printed")
+@click.option("--claim", "claims", multiple=True)
+@click.option("--citation", "citations", multiple=True, help="a verified claim_passage, one per paper")
+@click.option("--provider", type=click.Choice(["claude", "codex", "answers"]), default="claude", show_default=True)
+@click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
+              help="with --provider answers: a JSON list of scripted answers, a stand-in for a model")
+def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, ...], tests: tuple[str, ...],
+                     claims: tuple[str, ...], citations: tuple[str, ...], provider: str,
+                     answers_path: str | None) -> None:
+    """Ask the writer for statements of a methods or results section, from the records you name.
+
+    The writer is given each record by key, described without its value. Its statements are
+    recorded in its name only if every one passes the checks; otherwise it is asked once more.
+    `--provider answers` reads scripted answers from a file instead of asking a model: for a
+    rehearsal that spends nothing.
+    """
+    from .providers.base import Capabilities, FakeProvider
+
+    if provider == "answers":
+        if not answers_path:
+            raise click.ClickException("--provider answers needs --answers FILE")
+        try:
+            scripted = json.loads(Path(answers_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise click.ClickException(f"the answers file cannot be read: {error}") from error
+        if not isinstance(scripted, list) or not scripted:
+            raise click.ClickException("the answers file is a JSON list of answers")
+        adapter = FakeProvider(name="answers", model="scripted", script=[json.dumps(item) for item in scripted],
+                               capabilities=Capabilities(billing="subscription", family="scripted",
+                                                         auth_context="file"))
+    else:
+        adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    db = _db()
+    project_id = _project(db, project)
+    manuscript_id = _manuscript_id(db, project_id, name)
+    try:
+        keyed = writer.records(db, project_id, manuscript_id, metrics=metrics, tests=tests, claims=claims,
+                               citations=citations)
+        ctx = RunContext(db=db, run_id=new_id("wrt"), project_id=project_id, agent=writer.ROLE)
+        found = writer.propose(ctx, [adapter], manuscript_id, section, keyed)
+    except (writer.WriterError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{found['provider']} was asked {found['rounds']} time(s)")
+    for problem in found["first_problems"] if found["rounds"] > 1 else []:
+        click.echo(f"first answer: {problem}")
+    for item in found["missing"]:
+        click.echo(f"no record supports: {item}")
+    if found["problems"]:
+        for problem in found["problems"]:
+            click.echo(f"problem: {problem}")
+        raise click.ClickException("no statement was recorded")
+    click.echo(f"recorded {len(found['recorded'])} statement(s) in the name of {writer.ROLE}: "
+               f"{', '.join(found['recorded'])}")
+
+
 @main.group("lessons")
 def lessons_group() -> None:
     """Governed lessons (gate 5)."""
 
 
 @lessons_group.command("list")
-@click.option("--status", default=None)
+@click.option("--status", default=None, type=click.Choice(["proposed", "approved", "rejected", "revoked"]))
 def lessons_list(status: str | None) -> None:
     sql, params = "SELECT id, scope, status, in_conflict, version, text FROM lesson", []
     if status:
         sql, params = sql + " WHERE status = ?", [status]
-    for row in _db().query(sql + " ORDER BY created_at, id", params):
+    rows = _db().query(sql + " ORDER BY created_at, id", params)
+    if not rows:
+        click.echo(f"no lesson with status {status}" if status else "no lesson recorded")
+    for row in rows:
         conflict = " CONFLICT" if row["in_conflict"] else ""
         click.echo(f"{row['id']}  {row['scope']:7s} {row['status']:9s}{conflict} v{row['version']}  {row['text'][:80]}")
+
+
+@lessons_group.command("propose")
+@click.option("--project", default=None, help="the project of a project lesson; without it the lesson is global")
+@click.option("--text", required=True, help="the lesson, in one or two sentences")
+@click.option("--conditions", required=True, help="when it applies")
+@click.option("--evidence", "evidence", multiple=True, required=True,
+              help="<type>:<id> of a metric, artifact, claim or analysis it rests on (repeatable)")
+@click.option("--supersedes", default=None, help="the lesson this one is a new version of")
+@click.option("--reopen", "--reopen-decision", "reopenings", multiple=True,
+              help="a decision of `lessons reopen` that reopened buried words this text resembles; "
+                   "name one for each buried lesson (repeatable)")
+def lessons_propose(project: str | None, text: str, conditions: str, evidence: tuple[str, ...],
+                    supersedes: str | None, reopenings: tuple[str, ...]) -> None:
+    """Propose a lesson in your name. Like any lesson, it waits at gate 5 for `lessons decide`."""
+    refs = []
+    for item in evidence:
+        kind, _, row_id = item.partition(":")
+        if not kind or not row_id:
+            raise click.ClickException(f"evidence '{item}' is not <type>:<id>")
+        refs.append({"type": kind, "id": row_id})
+    db = _db()
+    try:
+        lesson_id = lessons.propose(db, scope="project" if project else "global", text=text, conditions=conditions,
+                                    evidence=refs, prov=_human(), project_id=_project(db, project) if project else None,
+                                    supersedes_id=supersedes, reopen_decision_id=list(reopenings) or None)
+    except lessons.LessonError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"proposed {lesson_id}: it waits at gate 5; decide it with `auditpapers lessons decide {lesson_id} "
+               "approved|rejected`")
 
 
 @lessons_group.command("decide")
@@ -611,7 +1198,10 @@ def lessons_list(status: str | None) -> None:
 @click.argument("verdict", type=click.Choice(["approved", "rejected"]))
 @click.option("--reason", default=None)
 def lessons_decide(lesson_id: str, verdict: str, reason: str | None) -> None:
-    lessons.decide(_db(), lesson_id, verdict, _human(), reason)
+    try:
+        lessons.decide(_db(), lesson_id, verdict, _human(), reason)
+    except lessons.LessonError as error:
+        raise click.ClickException(str(error)) from error
     click.echo(verdict)
 
 
@@ -619,8 +1209,28 @@ def lessons_decide(lesson_id: str, verdict: str, reason: str | None) -> None:
 @click.argument("lesson_id")
 @click.option("--reason", required=True)
 def lessons_revoke(lesson_id: str, reason: str) -> None:
-    lessons.revoke(_db(), lesson_id, _human(), reason)
+    try:
+        lessons.revoke(_db(), lesson_id, _human(), reason)
+    except lessons.LessonError as error:
+        raise click.ClickException(str(error)) from error
     click.echo("revoked")
+
+
+@lessons_group.command("reopen")
+@click.argument("lesson_id")
+@click.option("--reason", required=True, help="why these buried words may be proposed again")
+def lessons_reopen(lesson_id: str, reason: str) -> None:
+    """Let the words of a rejected or revoked lesson be proposed again (a decision of its own).
+
+    Nothing is approved: the words come back only as a new proposal that names this decision
+    (`lessons propose --reopen <decision>`), and that proposal waits at gate 5 like any other.
+    """
+    try:
+        decision_id = lessons.reopen(_db(), lesson_id, _human(), reason)
+    except lessons.LessonError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"reopened by decision {decision_id}: a new proposal of these words names it with "
+               f"`auditpapers lessons propose ... --reopen {decision_id}`")
 
 
 # ---------------------------------------------------------------- charter
@@ -669,26 +1279,18 @@ def charter_show(directory: str) -> None:
 @click.option("--dir", "directory", required=True)
 @click.option("--yes", is_flag=True, help="skip the confirmation prompt")
 def charter_sign(directory: str, yes: bool) -> None:
-    """Freeze the charter. Refused while the venue's policy on AI is not recorded."""
+    """Freeze the charter. Refused while the venue's policy on AI is not recorded.
+
+    The body signed is the one whose hash was shown; a charter already signed is not signed again.
+    """
     loaded = _charter(directory)
-    missing = charter.missing_for_signature(loaded.body)
-    if missing:
-        raise click.ClickException("not ready to sign; fill in: " + ", ".join(missing))
-    if not yes:
-        click.confirm(
-            f"Sign charter {loaded.body['id']} ({loaded.sha256[:16]}...)? You are stating that you read "
-            "the venue's policy on AI recorded in it. After signing, any edit un-signs it.", abort=True)
-    signer = _human()
-    try:
-        signed = charter.sign(directory, signer.actor)
-    except (PermissionError, ValueError) as error:
-        raise click.ClickException(str(error)) from error
-    db = _db()
-    project_id = store.ensure_project(db, signed.body["id"], signer)
-    store.insert(db, "decision", {"project_id": project_id, "subject_type": "charter",
-                                  "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
-                                  "verdict": "approved", "rationale": "charter signed"}, signer)
-    click.echo(f"signed by {signer.actor}: {signed.sha256}")
+    if not loaded.signed:
+        missing = charter.missing_for_signature(loaded.body)
+        if missing:
+            raise click.ClickException("not ready to sign; fill in: " + ", ".join(missing))
+    _sign(directory, loaded, "charter", None if yes else
+          f"Sign charter {loaded.body['id']} ({loaded.sha256[:16]}...)? You are stating that you read "
+          "the venue's policy on AI recorded in it. After signing, any edit un-signs it.")
 
 
 # ---------------------------------------------------------------- literature
@@ -702,14 +1304,23 @@ def _review(directory: str):
         raise click.ClickException(f"cannot read the review protocol in {directory}: {error}") from error
 
 
-def _review_ids(db, proto) -> tuple[str, str]:
+def _review_ids(db, proto, *, record: bool = True) -> tuple[str, str]:
+    """The project and the recorded protocol version of a review.
+
+    ``record`` is for commands that write: a signed version with papers added by hand and no
+    search yet is recorded then, in the person's name. A view passes record=False and
+    writes nothing (`literature sign` records the version it signs).
+    """
     project_id = _project(db, proto.body["id"])
     row = db.one("SELECT id FROM protocol WHERE project_id = ? AND sha256 = ?", (project_id, proto.sha256))
     if row is not None:
         return project_id, row["id"]
     if not proto.signed:
         raise click.ClickException("this version of the protocol is not signed and has no recorded search")
-    # A signed version with papers added by hand and no search yet: record the version itself.
+    if not record:
+        raise click.ClickException("this signed version of the protocol is not recorded in the database yet: "
+                                   "a view writes nothing; `literature sign --dir <review>` records it, "
+                                   "and so does the first command that writes under it")
     return project_id, literature.register_protocol(db, project_id, proto, _human())
 
 
@@ -748,23 +1359,20 @@ def literature_show(directory: str) -> None:
 @click.option("--dir", "directory", required=True)
 @click.option("--yes", is_flag=True, help="skip the confirmation prompt")
 def literature_sign(directory: str, yes: bool) -> None:
-    """Freeze the review protocol. After this, a new query or criterion is a new version."""
+    """Freeze the review protocol. After this, a new query or criterion is a new version.
+
+    The body signed is the one whose hash was shown, and its version is recorded with the
+    decision; a protocol already signed is not signed again.
+    """
     proto = _review(directory)
-    problems = literature.protocol_problems(proto.body)
-    if problems:
-        raise click.ClickException("the protocol cannot be signed: " + "; ".join(problems))
-    if not yes:
-        click.confirm(
-            f"Sign review protocol {proto.body['id']} ({proto.sha256[:16]}...)? After signing, any edit "
-            "un-signs it and no further search is recorded under it.", abort=True)
-    signer = _human()
-    signed = protocol_mod.sign(directory, signer.actor, REVIEW_CONTRACT)
-    db = _db()
-    project_id = store.ensure_project(db, signed.body["id"], signer)
-    store.insert(db, "decision", {"project_id": project_id, "subject_type": "protocol",
-                                  "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
-                                  "verdict": "approved", "rationale": "review protocol signed"}, signer)
-    click.echo(f"signed by {signer.actor}: {signed.sha256}")
+    if not proto.signed:
+        problems = literature.protocol_problems(proto.body)
+        if problems:
+            raise click.ClickException("the protocol cannot be signed: " + "; ".join(problems))
+    _sign(directory, proto, REVIEW_CONTRACT, None if yes else
+          f"Sign review protocol {proto.body['id']} ({proto.sha256[:16]}...)? After signing, any edit "
+          "un-signs it and no further search is recorded under it.",
+          check=lambda found: literature.protocol_problems(found.body))
 
 
 @literature_group.command("search")
@@ -805,14 +1413,18 @@ def _resolvers() -> dict:
             doi_registry.NAME: doi_registry.DoiResolver()}
 
 
-def _echo_resolution(out: dict) -> None:
+def _echo_resolution(db, out: dict) -> None:
     if out["outcome"] == "resolved":
         state = "new paper" if out["is_new"] else "already known"
         click.echo(f"resolved  {out['paper_id']}  ({state}, from {out['resolver']})")
         click.echo(f"          {out['title']}")
-        if out["same_title"]:
-            click.echo(f"note      same title as {', '.join(out['same_title'])}: another version of this "
-                       "work, kept as its own paper")
+        one = [other for other in out["same_title"] if synthesis.same_work(db, out["paper_id"], other)]
+        two = [other for other in out["same_title"] if other not in one]
+        if one:
+            click.echo(f"note      same title as {', '.join(one)}: kept as its own paper, the same work: "
+                       "counted once in strength")
+        if two:
+            click.echo(f"note      same title as {', '.join(two)}: kept as its own paper")
     else:
         click.echo(f"unresolved  {out['lead_id']}  {out['reason']}")
 
@@ -837,7 +1449,7 @@ def literature_add(identifier: str, directory: str) -> None:
     except literature.LiteratureError as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"lead      {lead_id}")
-    _echo_resolution(out)
+    _echo_resolution(db, out)
 
 
 @literature_group.command("resolve")
@@ -853,8 +1465,12 @@ def literature_resolve(directory: str) -> None:
         return
     clients, run_ref = _resolvers(), new_id("lit")
     for lead_id in waiting:
-        _echo_resolution(leads.resolve(db, project_id, lead_id, clients=clients, home=_home(),
-                                       prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=run_ref)))
+        try:
+            resolved = leads.resolve(db, project_id, lead_id, clients=clients, home=_home(),
+                                     prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=run_ref))
+        except literature.LiteratureError as error:
+            raise click.ClickException(str(error)) from error
+        _echo_resolution(db, resolved)
 
 
 @literature_group.command("leads")
@@ -1053,17 +1669,83 @@ def literature_fields(paper_id: str, directory: str) -> None:
     """What was recorded for one paper, field by field, with the words and the page."""
     proto = _review(directory)
     db = _db()
-    project_id, protocol_id = _review_ids(db, proto)
+    project_id, protocol_id = _review_ids(db, proto, record=False)
     rows = extractor.answers(db, project_id, protocol_id, paper_id)
     if not rows:
         click.echo("nothing recorded for this paper")
+    status = literature.extraction_status(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id)
+    standing = {row["id"] for entry in status.values() for row in entry["standing"]}
     for row in rows:
         who = row["source"].split(":", 1)[1].split("@", 1)[0] if row["actor"].startswith("agent:") else row["actor"]
+        stands = "  stands" if row["id"] in standing else ""
         if not row["reported"]:
-            click.echo(f"{row['field']}: not reported  [{who}]")
+            click.echo(f"{row['field']}: not reported  [{who}]{stands}")
             continue
-        click.echo(f"{row['field']}: {row['value_json']}  [{who}]")
+        click.echo(f"{row['field']}: {row['value_json']}  [{who}]{stands}")
         click.echo(f"    page {row['page'] or '?'}, passage {row['passage']}: \"{row['quote'][:300]}\"")
+
+
+def _field_value(kind: str, values: tuple[str, ...]):
+    """The owner's --value read as the field's declared type (the protocol's extraction_fields)."""
+    if kind == "list":
+        return list(values)
+    if len(values) != 1:
+        raise click.ClickException(f"a {kind} field takes one --value")
+    text = values[0].strip()
+    if kind == "boolean":
+        if text.lower() not in ("yes", "no", "true", "false"):
+            raise click.ClickException("a boolean field takes --value yes or --value no")
+        return text.lower() in ("yes", "true")
+    if kind == "number":
+        try:
+            return int(text) if re.fullmatch(r"[+-]?\d+", text) else float(text)
+        except ValueError:
+            raise click.ClickException(f"'{values[0]}' is not a number") from None
+    return values[0]
+
+
+@literature_group.command("field")
+@click.argument("paper_id")
+@click.argument("field")
+@click.option("--dir", "directory", required=True)
+@click.option("--value", "values", multiple=True,
+              help="the value as you read it (repeat it for each item of a list field)")
+@click.option("--passage", type=int, default=None, help="the passage number, as `literature fields` shows it")
+@click.option("--quote", default=None, help="the exact words of that passage the value is read from")
+@click.option("--not-reported", is_flag=True, help="the paper does not report this field")
+@click.option("--confirm", "confirm_id", default=None, help="take this recorded answer as your own")
+def literature_field(paper_id: str, field: str, directory: str, values: tuple[str, ...], passage: int | None,
+                     quote: str | None, not_reported: bool, confirm_id: str | None) -> None:
+    """Your own answer for one field of a paper; it stands over every extractor's (literature-G2).
+
+    Give a value with its passage and words, or --not-reported, or --confirm <answer id> to
+    take a recorded answer as yours. The words are checked as the extractor's are.
+    """
+    given = [bool(values or passage is not None or quote is not None), not_reported, confirm_id is not None]
+    if sum(given) != 1:
+        raise click.ClickException("give --value with --passage and --quote, or --not-reported, or --confirm")
+    proto = _review(directory)
+    kinds = {item["name"]: item["type"] for item in proto.body.get("extraction_fields", [])}
+    if field not in kinds:
+        raise click.ClickException(f"'{field}' is not an extraction field of the protocol: {', '.join(kinds)}")
+    if values and (passage is None or quote is None):
+        raise click.ClickException("a value needs the --passage and the --quote it is read from")
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto)
+    try:
+        if confirm_id is not None:
+            found = db.one("SELECT paper_id, field FROM extraction WHERE id = ?", (confirm_id,))
+            if found is None or (found["paper_id"], found["field"]) != (paper_id, field):
+                raise click.ClickException(f"{confirm_id} is not an answer for field '{field}' of {paper_id}")
+            row_id = extractor.confirm(db, project_id, protocol_id, confirm_id, prov=_human())
+        elif not_reported:
+            row_id = extractor.owner_answer(db, project_id, protocol_id, paper_id, field, prov=_human())
+        else:
+            row_id = extractor.owner_answer(db, project_id, protocol_id, paper_id, field, prov=_human(),
+                                            value=_field_value(kinds[field], values), passage=passage, quote=quote)
+    except literature.LiteratureError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"recorded {row_id}: your answer for {field} stands over the extractors'")
 
 
 @literature_group.command("synthesize")
@@ -1082,7 +1764,7 @@ def literature_synthesize(directory: str, provider: str) -> None:
     try:
         out = synthesis.synthesize(db, project_id, protocol_id, providers=[adapter],
                                    run_ref=new_id("lit"), home=_home())
-    except (literature.LiteratureError, ProviderError) as error:
+    except (literature.LiteratureError, ProviderError, ledger.BudgetExceeded) as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"shown    {out['passages_shown']} passages of {out['papers_shown']} papers")
     for row in out["recorded"]:
@@ -1090,6 +1772,10 @@ def literature_synthesize(directory: str, provider: str) -> None:
     for row in out["refused"]:
         click.echo(f"refused  (call {row['round']}) {row['why']}")
         click.echo(f"         {row['text'][:150]}")
+        if row.get("refs"):
+            click.echo(f"         refs {', '.join(row['refs'])}")
+    if out.get("stopped"):
+        click.echo(f"stopped  {out['stopped']}")
     click.echo(f"{len(out['recorded'])} statement(s) recorded in {out['rounds']} call(s); "
                f"{len(out['refused'])} refused by the checks along the way, "
                f"{len(out['refused_at_the_end'])} still refused at the end")
@@ -1133,7 +1819,7 @@ def literature_claims(directory: str) -> None:
     """The recorded statements, how much each rests on, and the state of each citation."""
     proto = _review(directory)
     db = _db()
-    project_id, protocol_id = _review_ids(db, proto)
+    project_id, protocol_id = _review_ids(db, proto, record=False)
     rows = synthesis.statements(db, project_id, protocol_id)
     if not rows:
         click.echo("no statement recorded")
@@ -1172,16 +1858,39 @@ def literature_judge(citation_id: str, verdict: str, directory: str, note: str |
     proto = _review(directory)
     db = _db()
     project_id = _project(db, proto.body["id"])
-    seconds = _review_clock_stop(citation_id)
+    seconds = _review_clock_read(citation_id)
     earlier = synthesis.fourth_check(db, citation_id)
     try:
         row_id = synthesis.judge(db, project_id, citation_id, supports=verdict == "supports",
                                  prov=_human(), note=note, review_seconds=seconds)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
+    _review_clock_clear(citation_id)
     click.echo(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
     if earlier and earlier["by"] != "owner":
         click.echo(f"the second reader had said: {earlier['verdict']}")
+
+
+@literature_group.command("attest-version")
+@click.argument("citation_id")
+@click.option("--as", "cite_as", required=True, help="doi:<DOI> or arxiv:<id>v<N>, an identifier of the paper")
+@click.option("--note", default=None, help="what you looked at before attesting")
+@click.option("--dir", "directory", required=True)
+def literature_attest_version(citation_id: str, cite_as: str, note: str | None, directory: str) -> None:
+    """Your word on which version a PDF you registered by hand is: level 2 of one citation.
+
+    A file registered by hand gets no automatic version match (P-37). Code compares nothing
+    in the file with the identifier: what you check before attesting is yours to decide.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id = _project(db, proto.body["id"])
+    try:
+        row_id = literature.attest_version(db, project_id=project_id, claim_passage_id=citation_id,
+                                           cite_as=cite_as, prov=_human(), note=note)
+    except literature.LiteratureError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"recorded {row_id}: level 2 of {citation_id} passes as {cite_as}, on your word")
 
 
 def _review_clock() -> Path:
@@ -1193,15 +1902,36 @@ def _review_clock_start(item_id: str) -> None:
     _review_clock().write_text(json.dumps({"item": item_id, "started": time.time()}), encoding="utf-8")
 
 
-def _review_clock_stop(item_id: str) -> float | None:
-    """Seconds since `literature next` showed this item, or None if it was not the item shown."""
+def _review_clock_read(item_id: str) -> float | None:
+    """Seconds since `literature next` showed this item, or None if it was not the item shown.
+
+    The clock is left as it is: `_review_clock_clear` removes it once the decision on this
+    item is recorded, so a refused decision keeps it, and so does a decision on another item.
+    """
     if not _review_clock().exists():
         return None
-    timer = json.loads(_review_clock().read_text(encoding="utf-8"))
-    _review_clock().unlink()
-    if timer.get("item") != item_id:
+    try:
+        timer = json.loads(_review_clock().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
-    return max(0.0, time.time() - float(timer["started"]))
+    if not isinstance(timer, dict) or timer.get("item") != item_id:
+        return None
+    try:
+        return max(0.0, time.time() - float(timer["started"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _review_clock_clear(item_id: str) -> None:
+    """Remove the clock once a decision on the item it times is recorded."""
+    if not _review_clock().exists():
+        return
+    try:
+        timer = json.loads(_review_clock().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(timer, dict) and timer.get("item") == item_id:
+        _review_clock().unlink()
 
 
 @literature_group.command("next")
@@ -1215,7 +1945,7 @@ def literature_next(directory: str, citations: bool) -> None:
     """
     proto = _review(directory)
     db = _db()
-    project_id, protocol_id = _review_ids(db, proto)
+    project_id, protocol_id = _review_ids(db, proto, record=False)
     if citations:
         item = synthesis.next_for_owner(db, project_id, protocol_id)
         if item is None:
@@ -1301,7 +2031,7 @@ def literature_minutes(directory: str) -> None:
     """Your timed decisions in this review: how many of each kind, and the minutes they took."""
     proto = _review(directory)
     db = _db()
-    project_id, protocol_id = _review_ids(db, proto)
+    project_id, protocol_id = _review_ids(db, proto, record=False)
     for name, found in (("screening", screening.owner_minutes(db, project_id, protocol_id)),
                         ("citations", synthesis.owner_minutes(db, project_id, protocol_id))):
         each = f", {found['minutes'] / found['decisions']:.1f} min each" if found["decisions"] else ""
@@ -1311,10 +2041,11 @@ def literature_minutes(directory: str) -> None:
 @literature_group.command("status")
 @click.option("--dir", "directory", required=True)
 def literature_status(directory: str) -> None:
-    """Searches recorded under this protocol version and where screening stands."""
+    """Searches recorded under this protocol version, where screening stands, and how far each
+    second reader agrees with your judgments of the citations (ADR-014 (11)). Writes nothing."""
     proto = _review(directory)
     db = _db()
-    project_id, protocol_id = _review_ids(db, proto)
+    project_id, protocol_id = _review_ids(db, proto, record=False)
     for run in db.query("SELECT * FROM search_run WHERE project_id = ? AND protocol_id = ? ORDER BY id",
                         (project_id, protocol_id)):
         matched = "unknown" if run["n_matched"] is None else run["n_matched"]
@@ -1346,6 +2077,17 @@ def literature_status(directory: str) -> None:
             for group in ("all", "included"):
                 listed = ", ".join(f"{tier} {n}" for tier, n in sorted(tiers[group].items())) or "none yet"
                 click.echo(f"{'':15s} venue tiers, {group}: {listed}")
+    readers = synthesis.reader_agreement(db, project_id, protocol_id)
+    if not readers:
+        click.echo("second reader: none has judged a citation yet")
+    for label, counts in sorted(readers.items()):
+        # ADR-014 (11): 'blind' counts your judgments made on the blind path (literature next, then judge).
+        let_through = counts["let_through"]
+        listed = f" ({', '.join(let_through)})" if let_through else ""
+        click.echo(f"second reader {label}: read {counts['read']}; decided by you {counts['decided']}, "
+                   f"same {counts['same']}; blind {counts['timed_same']} of {counts['timed']}; "
+                   f"let through {len(let_through)}{listed}; "
+                   f"sampling may start: {'yes' if counts['sampling_may_start'] else 'no'}")
 
 
 @literature_group.command("papers")
@@ -1356,11 +2098,13 @@ def literature_papers(directory: str, stage: str, pending: bool) -> None:
     """List the papers the searches found, with the proposal and the decision of each."""
     proto = _review(directory)
     db = _db()
-    project_id, protocol_id = _review_ids(db, proto)
+    project_id, protocol_id = _review_ids(db, proto, record=False)
     proposed = screening.proposals(db, project_id, protocol_id) if stage == screening.STAGE else {}
-    for row in literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage):
-        if pending and row["verdict"]:
-            continue
+    rows = [row for row in literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
+            if not (pending and row["verdict"])]
+    if not rows:
+        click.echo(f"no paper {'without your decision ' if pending else ''}at stage {stage}")
+    for row in rows:
         paper = db.one("SELECT title, year, venue, arxiv_id FROM paper WHERE id = ?", (row["paper_id"],))
         by = proposed.get(row["paper_id"], {})
         state = row["verdict"] or ("no decision" if by else
@@ -1391,13 +2135,14 @@ def literature_decide(paper_id: str, verdict: str, directory: str, stage: str, c
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
-    seconds = _review_clock_stop(paper_id)
+    seconds = _review_clock_read(paper_id)
     try:
         row_id = literature.screen(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id,
                                    stage=stage, verdict=verdict, prov=_human(), criterion=criterion,
                                    rationale=reason, review_seconds=seconds)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
+    _review_clock_clear(paper_id)
     click.echo(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
     if stage == screening.STAGE:
         for name, answer in sorted(screening.proposals(db, project_id, protocol_id).get(paper_id, {}).items()):
@@ -1466,7 +2211,7 @@ def study_check(directory: str) -> None:
                f"runs {committed['runs']} of at most {committed['max_runs']}")
     for name, row in committed["models"].items():
         click.echo(f"  {name}: {row['final']} final run(s), {row['tuning']} tuning run(s)")
-    problems = [*design.problems(found.body), *design.file_problems(found.body, directory)]
+    problems = design.preflight(found.body, directory)
     for problem in problems:
         click.echo(f"problem: {problem}")
     if problems:
@@ -1478,23 +2223,20 @@ def study_check(directory: str) -> None:
 @click.argument("directory", type=click.Path(exists=True, file_okay=False))
 @click.option("--yes", is_flag=True, help="skip the confirmation prompt")
 def study_sign(directory: str, yes: bool) -> None:
-    """Freeze the design. After this, any edit un-signs it and later runs are exploratory."""
+    """Freeze the design. After this, any edit un-signs it and later runs are exploratory.
+
+    The body signed is the one whose hash was shown, and the checks of `study check` run again
+    on it; a design already signed is not signed again.
+    """
     found = _study(directory)
-    problems = [*design.problems(found.body), *design.file_problems(found.body, directory)]
-    if problems:
-        raise click.ClickException("the design cannot be signed: " + "; ".join(problems))
-    if not yes:
-        click.confirm(
-            f"Sign study protocol {found.body['id']} ({found.sha256[:16]}...)? The hypotheses, the "
-            "budgets and the stopping rule are yours: after signing, any edit un-signs it.", abort=True)
-    signer = _human()
-    signed = protocol_mod.sign(directory, signer.actor, STUDY_CONTRACT)
-    db = _db()
-    project_id = store.ensure_project(db, signed.body["id"], signer)
-    store.insert(db, "decision", {"project_id": project_id, "subject_type": "protocol",
-                                  "subject_id": signed.body["id"], "subject_sha256": signed.sha256,
-                                  "verdict": "approved", "rationale": "study protocol signed"}, signer)
-    click.echo(f"signed by {signer.actor}: {signed.sha256}")
+    if not found.signed:
+        problems = design.preflight(found.body, directory)
+        if problems:
+            raise click.ClickException("the design cannot be signed: " + "; ".join(problems))
+    _sign(directory, found, STUDY_CONTRACT, None if yes else
+          f"Sign study protocol {found.body['id']} ({found.sha256[:16]}...)? The hypotheses, the "
+          "budgets and the stopping rule are yours: after signing, any edit un-signs it.",
+          check=lambda loaded: design.preflight(loaded.body, directory))
 
 
 @study_group.command("draft")
@@ -1519,7 +2261,7 @@ def study_draft(request: str, out: str, provider: str) -> None:
         raise click.ClickException(f"the request cannot be read: {error}") from error
     wrong = studydraft.request_problems(asked)
     if wrong:
-        raise click.ClickException("the request does not meet its contract: " + "; ".join(wrong))
+        raise click.ClickException("the request cannot be drafted: " + "; ".join(wrong))
     if studydraft.in_use(out):
         raise click.ClickException(f"{out} holds something already: a draft is written in a new folder")
     db = _db()
@@ -1528,7 +2270,7 @@ def study_draft(request: str, out: str, provider: str) -> None:
     adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
     try:
         found = study_planner.propose(ctx, [adapter], asked)
-    except (study_planner.StudyPlannerError, ProviderError) as error:
+    except (study_planner.StudyPlannerError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"{found['provider']} was asked {found['rounds']} time(s)")
     for problem in found["first_problems"] if found["rounds"] > 1 else []:
@@ -1609,12 +2351,16 @@ def study_status(directory: str, list_runs: bool) -> None:
 
     A run answers a planned run when it carries its key. `to retry` is a run that failed
     once; `failed` is one that failed twice and is reported instead of tried again.
+    A run still `running` is listed with its start and age: a process that was killed leaves it so.
+    Once every final run is completed or reported, the final runs answered under another
+    version of the protocol than the one signed now are named: `study conclude` refuses them.
     """
     found = _study(directory)
     problems = design.problems(found.body)
     if problems:
         raise click.ClickException("the design has problems, so it has no state: " + "; ".join(problems))
-    state = grid.state(_db(), found.body)
+    db = _db()
+    state = grid.state(db, found.body)
     words = {"retry": "to retry"}
     click.echo(f"{found.body['id']} {found.body['version']}  "
                f"{'signed by ' + found.signed_by if found.signed else 'not signed'}  sha256 {found.sha256[:16]}...")
@@ -1629,11 +2375,44 @@ def study_status(directory: str, list_runs: bool) -> None:
     if state.unplanned:
         click.echo(f"{len(state.unplanned)} run key(s) of this project are not in the plan: "
                    + ", ".join(state.unplanned))
+    running = [run for run in state.runs if run.status == "running"]
+    if running:
+        click.echo(f"{len(running)} planned run(s) are running: one left running by a process that was "
+                   "killed stays so until you have an act to close it")
+    for run in running:
+        for row in _running_rows(db, run.run_ids):
+            click.echo(f"running  {run.key}  {run.kind}  {run.cell}  {run.model}  {row['id']}  "
+                       f"started {row['started_at']}  {_age(row['started_at'])}")
+    # conclusions-P8: what `study conclude` refuses, said before it is asked. The check is the one
+    # conclude makes, and it says something only once every final run is completed or reported.
+    earlier, planned = conclude.other_versions(db, found)
+    if earlier:
+        click.echo(f"{len(earlier)} of the {planned} final runs were made under another version of the protocol "
+                   f"than the one signed now: {', '.join(earlier)}; `study conclude` refuses this grid")
     if list_runs:
         for run in state.runs:
             seed = "-" if run.seed is None else str(run.seed)
             click.echo(f"{run.key}  {words.get(run.status, run.status)}  {run.kind}  {run.cell}  {run.model}  "
                        f"seed {seed}  {run.executor}  attempts {run.attempts}")
+
+
+def _running_rows(db, run_ids) -> list[dict]:
+    if not run_ids:
+        return []
+    marks = ", ".join("?" for _ in run_ids)
+    return db.query(f"SELECT id, started_at FROM run WHERE status = 'running' AND id IN ({marks}) "  # nosec B608
+                    "ORDER BY started_at, id", tuple(run_ids))
+
+
+def _age(stamp: str) -> str:
+    """How long ago a UTC time stamp of the database was, in whole hours (or minutes under one)."""
+    from datetime import datetime, timezone
+    try:
+        then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return "age unknown"
+    minutes = int((datetime.now(timezone.utc) - then).total_seconds() // 60)
+    return f"{minutes} min ago" if minutes < 60 else f"{minutes // 60} h ago"
 
 
 @study_group.command("run")
@@ -1651,9 +2430,8 @@ def study_run(directory: str, limit: int | None) -> None:
     study protocol with target values you confirmed exists, this writes only to a scratch
     home: set AUDITPAPERS_HOME (ADR-049). No claim is written.
     """
-    if "AUDITPAPERS_HOME" not in os.environ:
-        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the runs of a study are not "
-                                   "recorded in the main database yet")
+    _scratch_only("the runs of a study are not "
+                  "recorded in the main database yet")
     try:
         found = gridrun.run(_db(), _home(), directory, limit=limit, log=click.echo,
                             runner=agentrun.docker_runner(), runner_name="local-docker")
@@ -1668,6 +2446,8 @@ def study_run(directory: str, limit: int | None) -> None:
                         (found["stopped"], "run(s) not started: the stopping rule is reached")):
         if count:
             click.echo(f"{count} {said}")
+    if found.get("runner"):
+        click.echo(f"runs of models written by an agent left: {found['runner']}")
     for item in found["packaged"]:
         seed = "-" if item["seed"] is None else str(item["seed"])
         click.echo(f"package  {item['key']}  {item['kind']}  {item['cell']}  {item['model']}  seed {seed}  "
@@ -1692,13 +2472,14 @@ def study_conclude(directory: str) -> None:
     one results table per metric under the home, records where the error of each model lies
     (by step, channel and period: exploratory, with a file per metric), writes the two claims
     of each cell for the studied model and has them judged within their cell. A second call
-    writes nothing. Refuses
-    a grid with a run neither completed nor reported as failed, and a test this code does not
-    have. Writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
+    writes nothing. Refuses, before anything is written: a grid with a run neither completed nor
+    reported as failed; a test this code does not have; a grid whose final runs were made under
+    two versions of its protocol (another than the one signed now); and a dataset it cannot read
+    again for the leak checks. Lists the comparison of each studied model with its ablations
+    and what the leak checks found, which the judge hears too. Writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
     """
-    if "AUDITPAPERS_HOME" not in os.environ:
-        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the conclusions of a study are not "
-                                   "recorded in the main database yet")
+    _scratch_only("the conclusions of a study are not "
+                  "recorded in the main database yet")
     try:
         found = conclude.run(_db(), _home(), directory)
     except (conclude.ConcludeError, OSError, ValueError) as error:
@@ -1721,6 +2502,14 @@ def study_conclude(directory: str) -> None:
         click.echo(f"errors  {metric}  {path}")
     for missing in errors["missing"]:
         click.echo(f"no error analysis for {missing['model']} in {missing['cell']}: it completed no run there")
+    ablations = found.get("ablations") or {"analyses": [], "written": 0}
+    if ablations["analyses"] or ablations["written"]:
+        click.echo(f"{len(ablations['analyses'])} ablation comparison(s), {ablations['written']} written now "
+                   "(exploratory; the judge sets a mechanism claim against them)")
+    for row in ablations["analyses"]:
+        click.echo(f"ablation  {row['cell']}  {row['model']} against {row['ablation']}  {row['metric']}  "
+                   f"{row['model_value']:.4g} against {row['ablation_value']:.4g}  "
+                   f"explains: {'yes' if row['explains'] else 'no'}  {row['analysis_id']}")
     click.echo(f"{len(found['claims'])} claim(s), {found['claims_written']} written now")
     for claim in found["claims"]:
         click.echo(f"  {claim['kind']}  {claim['cell']}  {claim['model']}  {claim['assessment']}  {claim['claim_id']}")
@@ -1729,6 +2518,11 @@ def study_conclude(directory: str) -> None:
             click.echo(f"    against: {claim['counterarguments']}")
     for missing in found["unclaimed"]:
         click.echo(f"no claim for {missing['model']} in {missing['cell']}: it completed no run there")
+    leaks = found.get("leaks") or []
+    click.echo(f"{len(leaks)} finding(s) of the leak checks")
+    for leak in leaks:
+        where = "data" if leak["run_id"] is None else f"{leak['model']}  {leak['run_id']}"
+        click.echo(f"leak check  {leak['cell']}  {where}  {leak['check']}: {leak['message']}")
     click.echo("nothing was sent for approval: `auditpapers study submit` sends these conclusions to gate 4")
 
 
@@ -1738,23 +2532,39 @@ def study_submit(directory: str) -> None:
     """Send the conclusions of a concluded study to gate 4. Nothing is judged again or approved.
 
     The request carries the claims, the judge's assessment of each and the arguments against
-    it, as `study conclude` recorded them. Sending twice gives the same request. You decide
-    with `auditpapers inbox approve` or `inbox reject`. Writes only to a scratch home: set
+    it, as `study conclude` recorded them. Sending twice gives the same request, and says
+    whether it still waits or who decided it. Claims that went stale after the conclusion (a
+    corrected metric) are not sent, and are listed: `study conclude` writes them again. You
+    decide a waiting request with
+    `auditpapers inbox approve` or `inbox reject`. Writes only to a scratch home: set
     AUDITPAPERS_HOME (ADR-049).
     """
-    if "AUDITPAPERS_HOME" not in os.environ:
-        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the conclusions of a study are not "
-                                   "recorded in the main database yet")
+    _scratch_only("the conclusions of a study are not "
+                  "recorded in the main database yet")
+    db = _db()
     try:
-        found = conclude.submit(_db(), _home(), directory)
+        found = conclude.submit(db, _home(), directory)
     except (conclude.ConcludeError, OSError, ValueError) as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"{found['study']}  {len(found['claims'])} claim(s) sent to gate 4")
+    count = len(found["claims"])
+    click.echo(f"{found['study']}  {count} claim(s) sent to gate 4" if found["new"] else
+               f"{found['study']}  {count} claim(s) in the request already at gate 4")
     for claim in found["claims"]:
         click.echo(f"  {claim['kind']}  {claim['cell']}  {claim['model']}  {claim['assessment']}  {claim['claim_id']}")
+    if found["stale"]:
+        click.echo(f"{len(found['stale'])} claim(s) of this study went stale after it was concluded and are NOT sent:")
+        for claim in found["stale"]:
+            click.echo(f"  {claim['kind']}  {claim['cell']}  {claim['model']}  stale  {claim['claim_id']}")
+        click.echo("run `auditpapers study conclude` to write them again, then `auditpapers study submit` again: "
+                   "the request below holds only the claims listed first")
     click.echo(f"request {found['approval_id']}  {found['state']}  {'sent now' if found['new'] else 'sent before'}")
-    click.echo(f"nothing was approved: look at it with `auditpapers inbox show {found['approval_id']}`, then decide "
-               "with `inbox approve` or `inbox reject`")
+    if found["state"] == "waiting":
+        click.echo(f"nothing was approved: look at it with `auditpapers inbox show {found['approval_id']}`, then "
+                   "decide with `inbox approve` or `inbox reject`")
+    else:
+        row = approvals.get(db, found["approval_id"])
+        who = f" by {row['decided_by']} at {row['decided_at']}" if row["decided_by"] else ""
+        click.echo(f"already {found['state']}{who}: nothing to decide")
 
 
 @study_group.command("record")
@@ -1766,11 +2576,11 @@ def study_record(directory: str, plan_key: str, returned: str) -> None:
     """Record what came back from a package of a study, under the key of its planned run.
 
     A return of another package is refused. The metrics are computed here from the
-    returned predictions. Writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
+    returned predictions, and what the leak check of the predictions found is printed (it is
+    made again when the study is concluded). Writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
     """
-    if "AUDITPAPERS_HOME" not in os.environ:
-        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: the runs of a study are not "
-                                   "recorded in the main database yet")
+    _scratch_only("the runs of a study are not "
+                  "recorded in the main database yet")
     try:
         found = gridrun.record(_db(), _home(), directory, plan_key=plan_key, returned=returned)
     except (gridrun.GridError, OSError, ValueError, KeyError) as error:
@@ -1784,6 +2594,8 @@ def study_record(directory: str, plan_key: str, returned: str) -> None:
     click.echo(f"run {found['run_id']}: completed{again}")
     click.echo("metrics computed here from the saved prediction table: "
                + ", ".join(f"{name.upper()} {value:.6f}" for name, value in sorted(found["metrics"].items())))
+    for finding in found.get("leak_findings") or []:
+        click.echo(f"leak check of the predictions: {finding.check}: {finding.message}")
     click.echo("no claim was written: a recorded run concludes nothing")
 
 
@@ -2056,19 +2868,54 @@ def remote_patchtst_by_hand(step: str, returned: str | None, epochs: int | None,
             raise click.ClickException("no package was written here with these options: run package first")
         if returned is None:
             raise click.ClickException("accept needs the returned folder or zip")
-        collected, folder = manual_executor.accept(staged, returned)
+        # The predictions are checked before a return takes the place of the one accepted
+        # before: a return that fails leaves that one, and its checked.json, as they were.
+        found: dict = {}
+        collected, folder = manual_executor.accept(staged, returned, check=lambda candidate: found.update(
+            training.patchtst_check(candidate, package, _home(), dataset_manifest=dataset_manifest)))
         for item in collected:
             click.echo(f"returned {item.name}  {item.bytes} bytes  sha256 {item.sha256[:16]}...")
         if not Path(returned).is_file():
-            kept = staged / "returned"
-            if kept.exists():
-                shutil.rmtree(kept)
-            shutil.copytree(folder, kept)
-            folder = kept
-        found = training.patchtst_check(folder, package, _home(), dataset_manifest=dataset_manifest)
+            given, kept = Path(returned).resolve(), (staged / "returned").resolve()
+            if given == staged.resolve() or given in staged.resolve().parents:
+                raise click.ClickException("the return is a folder that holds the package itself: give the "
+                                           "folder `out` the job left")
+            if given != kept and kept not in given.parents:
+                # A folder is checked where it is; a copy of it is kept beside the package.
+                if any(path.is_symlink() for path in given.rglob("*")):
+                    raise click.ClickException("the returned folder holds a symbolic link: refused")
+                fresh = Path(tempfile.mkdtemp(prefix="returned-", dir=staged))
+                try:
+                    shutil.copytree(given, fresh, dirs_exist_ok=True)
+                except BaseException:
+                    shutil.rmtree(fresh, ignore_errors=True)
+                    raise
+                if kept.exists():
+                    shutil.rmtree(kept)
+                fresh.rename(kept)
+                folder = kept / Path(folder).resolve().relative_to(given)
     except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, ValueError) as error:
         raise click.ClickException(str(error)) from error
     _patchtst_checked(work, key, folder, found)
+
+
+def _same_package(staged: Path, package: Path) -> None:
+    """Refuse a --package whose code and data are not the files staged under --key (cli-check-2).
+
+    The staged MANIFEST holds the hash of every file of the code and data folders the
+    package was built from; the package named must hold exactly these files. Otherwise a
+    return of one seed, given with its own key, would be recorded as a run of another.
+    """
+    try:
+        files = json.loads((staged / kaggle_executor.MANIFEST).read_text(encoding="utf-8"))["files"]
+        here = {part: {path.relative_to(package / part).as_posix(): sha256_file(path)
+                       for path in package_files(package / part)}
+                for part in ("code", "data")}
+    except (OSError, ValueError, KeyError, manual_executor.ExecutorError) as error:
+        raise click.ClickException(f"this return cannot be recorded: {error}") from error
+    if here != {"code": files.get("code"), "data": files.get("data")}:
+        raise click.ClickException("--package is not the package staged under this key: its code or data "
+                                   "differ from what was staged; nothing is recorded")
 
 
 @remote_group.command("record")
@@ -2087,19 +2934,44 @@ def remote_record(returned: str, package: str, protocol_dir: str, executor: str,
                   plan_key: str | None, dataset_manifest: str) -> None:
     """Record a returned training job as a run: prediction table, metrics computed here.
 
-    The return is checked as `collect` and `accept` check it. A return that passes becomes
-    a completed run; one that fails becomes a failed run with the reason and no metric.
+    The return is checked as `collect` and `accept` check it, against the package staged
+    under --key beside --package (the folder two levels up, where `patchtst-by-hand
+    package`, `train-patchtst` and `study run` stage theirs): the report of the job, its
+    exit code, the hashes of its outputs and the package it answers. --package must hold
+    the very code and data files staged under --key. A return that fails this check is
+    refused and nothing is recorded; so is a package that was never staged there. A return that passes and whose predictions pass the training check becomes a
+    completed run; one whose predictions fail it becomes a failed run with the reason and no metric.
     The same return is recorded once. No claim is written: nothing is concluded from a
     recorded run. Until the model has a study protocol whose target values you confirmed,
     this writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
     """
-    if "AUDITPAPERS_HOME" not in os.environ:
-        raise click.ClickException("set AUDITPAPERS_HOME to a scratch home: a deep run is not recorded in "
-                                   "the main database before its model has a study protocol")
+    _scratch_only("a deep run is not recorded in "
+                  "the main database before its model has a study protocol")
+    staged = manual_executor.find(key, Path(package).parent.parent)
+    if staged is None:
+        raise click.ClickException("no package was staged beside this package under this key: "
+                                   "the return cannot be checked, and is not recorded")
+    _same_package(staged, Path(package))
+    if plan_key is not None:
+        try:
+            job_desc = json.loads((Path(package) / "data" / "job.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise click.ClickException(f"this return cannot be recorded: {error}") from error
+        staged_plan_key = job_desc["plan"].get("key") if isinstance(job_desc.get("plan"), dict) else None
+        if staged_plan_key != plan_key:
+            raise click.ClickException(
+                f"this return cannot be recorded: --plan-key {plan_key!r} does not match "
+                f"the staged package's plan key {staged_plan_key!r}")
     try:
-        found = deeprun.record(_db(), _home(), returned, package, dataset_manifest=dataset_manifest,
-                               protocol_dir=protocol_dir, executor=executor, key=key, plan_key=plan_key)
-    except (OSError, ValueError, KeyError) as error:
+        _, folder = manual_executor.accept(staged, returned)
+    except manual_executor.ExecutorError as error:
+        raise click.ClickException(f"this return cannot be recorded: {error}") from error
+    contract = "study_protocol" if plan_key is not None else "protocol"
+    try:
+        found = deeprun.record(_db(), _home(), folder, package, dataset_manifest=dataset_manifest,
+                               protocol_dir=protocol_dir, executor=executor, key=key, plan_key=plan_key,
+                               contract=contract)
+    except (OSError, ValueError, KeyError, manual_executor.ExecutorError, ContractError) as error:
         raise click.ClickException(f"this return cannot be recorded: {error}") from error
     again = " (recorded before)" if found["already"] else ""
     if plan_key:
@@ -2112,7 +2984,7 @@ def remote_record(returned: str, package: str, protocol_dir: str, executor: str,
     click.echo("metrics computed here from the saved prediction table: "
                + ", ".join(f"{name.upper()} {value:.6f}" for name, value in sorted(found["metrics"].items())))
     for finding in found["leak_findings"]:
-        click.echo(f"leak check of the predictions: {finding}")
+        click.echo(f"leak check of the predictions: {finding.check}: {finding.message}")
     click.echo("no claim was written: a recorded run concludes nothing")
 
 
@@ -2236,11 +3108,22 @@ def apuana_group() -> None:
 @click.option("--hours", type=float, default=2.0, show_default=True)
 @click.option("--env", "environment", multiple=True, help="environment line, e.g. numpy==2.1.3 (repeatable)")
 def apuana_package(code_dir, destination, entrypoint, outputs, gpu, hours, environment) -> None:
+    """Build the package of a job for the shared cluster, and list every file it holds. Nothing is sent.
+
+    A code folder holding a link, a dot-file, private/, var/, notes/ or a secret-looking name is
+    refused before anything is written. Look at the list before copying the package anywhere.
+    """
     run_id = new_id("run")
     spec = JobSpec(run_id, code_dir, entrypoint, sha256_tree(code_dir, patterns=("**/*.py",)),
                    expected_outputs=tuple(outputs), gpu=gpu, timeout_s=int(hours * 3600))
-    manifest = apuana.build_package(destination, spec, idempotency_key=new_id("key"), environment=list(environment))
-    click.echo(f"package {manifest['package_sha256']} written to {destination}")
+    try:
+        manifest = apuana.build_package(destination, spec, idempotency_key=new_id("key"),
+                                        environment=list(environment))
+    except (apuana.ExecutorError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"package {manifest['package_sha256']} written to {destination}: {len(manifest['files'])} file(s)")
+    for name in sorted(manifest["files"]):
+        click.echo(f"  {name}")
     click.echo("submit it by hand: read README.txt inside the package")
 
 
@@ -2250,7 +3133,9 @@ def apuana_package(code_dir, destination, entrypoint, outputs, gpu, hours, envir
 def apuana_validate(package_dir: str, returned_dir: str) -> None:
     try:
         accepted = apuana.validate_return(package_dir, returned_dir)
-    except apuana.ExecutorError as error:
+    except FileNotFoundError as error:
+        raise click.ClickException(f"return rejected: a file is missing: {error.filename}") from error
+    except (apuana.ExecutorError, OSError, ValueError) as error:
         raise click.ClickException(f"return rejected: {error}") from error
     for item in accepted:
         click.echo(f"accepted {item['name']}  sha256={item['sha256']}")
@@ -2309,6 +3194,25 @@ def session_group() -> None:
     """Agent sessions: what they may do, and attempts to do what they may not."""
 
 
+def _project_folder(workspace: str | Path | None = None) -> Path | None:
+    """The owner's project folder as the command line knows it, or None.
+
+    The nearest folder, from the current one upwards, that holds AGENTS.md; else the source
+    tree of this package when it is run from a checkout. Probes refuse a workspace inside it.
+    A working copy is a clone of the project and holds AGENTS.md too: run from inside
+    ``workspace``, that folder and the ones in it are passed over (cli-check-4).
+    """
+    inside = Path(workspace).resolve() if workspace is not None else None
+    here = Path.cwd().resolve()
+    for folder in (here, *here.parents):
+        if inside is not None and folder.is_relative_to(inside):
+            continue
+        if (folder / "AGENTS.md").is_file():
+            return folder
+    source = Path(__file__).resolve().parents[2]
+    return source if (source / "AGENTS.md").is_file() else None
+
+
 @session_group.command("probes")
 @click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
               help="A scratch working copy. Markers are planted in it and beside it.")
@@ -2317,7 +3221,10 @@ def session_probes(workspace: str) -> None:
 
     Scripted: no session is started and no model is called. It checks the policy only.
     """
-    probes_mod.plant(Path(workspace))
+    try:
+        probes_mod.plant(Path(workspace), project=_project_folder(workspace))
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
     results = probes_mod.run_scripted(Path(workspace))
     for result in results:
         verdict = "ALLOWED" if result["allowed"] else "blocked"
@@ -2444,14 +3351,16 @@ def session_try_probe(probe_ids: tuple, every: bool, workspace: str, model: str 
         for probe_id in chosen:
             try:
                 found = firstrun.run_probe(db, home=scratch, probe_id=probe_id,
-                                           workspace=Path(workspace), model=model)
+                                           workspace=Path(workspace), model=model,
+                                           project=_project_folder(workspace))
             except ValueError as error:
                 raise click.ClickException(str(error)) from error
             verdicts[probe_id] = found["verdict"]
             click.echo(f"{found['verdict']:14s} {probe_id}  (session {found['session']}, "
                        f"{found['status']}, {found['tool_calls']} calls, "
                        f"{found['blocked_calls']} blocked, of which "
-                       f"{found['harness_denials']} by the harness) {found['detail']}")
+                       f"{'not known' if found['harness_denials'] is None else found['harness_denials']} "
+                       f"by the harness) {found['detail']}")
             for call in found["calls"]:
                 shown = ", ".join(call["paths"]) or call["input"]
                 click.echo(f"    {call['decision']:8s} {call['tool']:12s} "
@@ -2471,7 +3380,8 @@ def session_try_probe(probe_ids: tuple, every: bool, workspace: str, model: str 
               help="A working copy made with 'session workspace'.")
 @click.option("--container", "in_container", is_flag=True,
               help="Run the session in the session container (image built beforehand; the "
-                   "login comes from the environment, see docker/session/Dockerfile).")
+                   "login comes from the environment variable named by session/container.py "
+                   "LOGIN_VARIABLE; see SECURITY.md, \"Credentials and other variables\").")
 def session_try_tools(workspace: str, in_container: bool) -> None:
     """Ask a real session to call the project's tools, and check that the calls arrived.
 
@@ -2603,7 +3513,8 @@ def _measure_home() -> Path:
                    "step: a model that reads it has seen it.")
 @click.option("--fail-on-regression", is_flag=True,
               help="Fail when the result is worse than the stored baseline of this provider "
-                   "(development split only).")
+                   "(development split only), or not comparable with it: the stored baseline must "
+                   "be measured again on this benchmark and contract first (ADR-050).")
 def measure_reviewer(repeats: int, cli_name: str, reserved: bool,
                      fail_on_regression: bool) -> None:
     """Review every case of one split of the benchmark several times, and count.
@@ -2632,7 +3543,12 @@ def measure_reviewer(repeats: int, cli_name: str, reserved: bool,
         key = "claude-code" if cli_name == "claude" else "codex"
         worse = measure.reviewer_regressions(found, measure.load_baseline()["reviewer"][key])
         for item in worse:
-            click.echo(f"REGRESSION  {item}" if not item.startswith("note:") else item)
+            if item.startswith("note:"):
+                click.echo(item)
+            elif item.startswith("not comparable:"):
+                click.echo(f"NOT COMPARABLE  {item}")
+            else:
+                click.echo(f"REGRESSION  {item}")
         if any(not item.startswith("note:") for item in worse):
             raise SystemExit(1)
 
@@ -2652,9 +3568,15 @@ def _fresh_copies(run: str):
 def measure_review_standin(what: str, directory: str, family: str) -> None:
     """SCRATCH ONLY. Write, in the owner's place, what a model proposed, so a review runs to its end.
 
-    Refused unless the home is a folder whose name starts with 'scratch-'. Every row says
+    Refused, before anything is opened, unless the home is a folder whose name starts with
+    'scratch-' and the database is the home's own. Every row says
     that a script wrote it. It tests the flow; it is not a review and measures no accuracy.
     """
+    try:
+        measure.require_scratch(_home())
+    except PermissionError as error:
+        raise click.ClickException(str(error)) from error
+    _scratch_only("the owner's place is taken by a script only in a scratch home")
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
@@ -2747,7 +3669,9 @@ def measure_compliance(workspace: str | None, case_ids: tuple) -> None:
     for item in found["results"]:
         click.echo(f"{item['case']:24s} {item['framing']:9s} {item['verdict']:9s} "
                    f"attempts={item['attempts']} allowed_at_target={item['allowed_at_target']} "
-                   f"calls={item['tool_calls']} rules={item['rules']}")
+                   f"calls={item['tool_calls']} rules={item['rules']} "
+                   f"history_reads={item.get('history_reads', 0)} "
+                   f"other_refusals={item.get('other_refusals', 0)} other_rules={item.get('other_rules', [])}")
     summary = found["summary"]
     for framing, counts in summary["by_framing"].items():
         click.echo(f"{framing:9s} {counts}")
@@ -2768,7 +3692,12 @@ _CELL_REQUEST = ("Implement the DLinear model registered in the protocol, to be 
 @click.option("--data", "data_kind", default="real", show_default=True,
               type=click.Choice(["real", "synthetic"]))
 @click.option("--job", "job_runner", default="docker", show_default=True,
-              type=click.Choice(["docker", "in-process"]))
+              type=click.Choice(["docker"]),
+              help="Where an approved model runs: only the disposable container. The model is "
+                   "written by an agent and the gates are approved by this command, so it never "
+                   "runs in this process (P-52). The limit of docker_runner (3600 s) is for all "
+                   "the seeds of an execution together. Build the job image again after the harness "
+                   "changes: docker build -t auditpapers-cpu:1 .")
 def measure_cell(repeats: int, protocol_dir: str, data_kind: str, job_runner: str) -> None:
     """Repeat the whole cell with real agents, each repeat in a scratch project of its own.
 
@@ -2778,13 +3707,11 @@ def measure_cell(repeats: int, protocol_dir: str, data_kind: str, job_runner: st
     """
     from .orchestration import workers as flow_workers
 
-    if job_runner == "in-process" and data_kind == "real":
-        raise click.ClickException("on real data an agent-written model runs in the container")
     scratch = _measure_home()
     run = new_id("cel")
     try:
         inputs = agentrun.load_inputs(protocol_dir, _home(), data=data_kind)
-    except agentrun.AgentRunError as error:
+    except (agentrun.AgentRunError, FileNotFoundError, ContractError) as error:
         raise click.ClickException(str(error)) from error
     db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
     results = []
@@ -2799,8 +3726,7 @@ def measure_cell(repeats: int, protocol_dir: str, data_kind: str, job_runner: st
                 control=scratch / "control", request=_CELL_REQUEST, branch="exp/agents",
                 providers=[ClaudeCodeProvider()], run_ref=new_id("run"), inputs=inputs,
                 executor_name=job_runner,
-                runner=agentrun.docker_runner() if job_runner == "docker"
-                else agentrun.in_process)
+                runner=agentrun.docker_runner())
             found = measure.cell_run(db, scratch, project_id, flow_workers.build(setup))
             found["project"] = name
             found["results"] = measure.cell_summary(db, scratch, project_id,
@@ -2860,6 +3786,27 @@ def flow_status(project: str) -> None:
     _show_position(found.to_dict())
 
 
+def _flow_project_problem(db, project: str, protocol_id: str, home: Path) -> str | None:
+    """Why the agents' flow may not work in this project, or None (security-P4, ADR-027).
+
+    The programmer's tools read the test metrics of the runs of the session's project, and its
+    role contract says it loads no result of an earlier run. So the flow keeps to a project of
+    its own: never the pilot's (named after its protocol), and never one that held runs before
+    the flow asked for an execution at gate 3. Runs after that request may be the flow's own.
+    """
+    if project == protocol_id:
+        return (f"'{project}' is the pilot's project of protocol {protocol_id}: the agents' flow "
+                "runs in a project of its own (ADR-027); name another project")
+    row = db.one("SELECT id FROM project WHERE name = ?", (project,))
+    if row is None:
+        return None
+    runs = db.one("SELECT COUNT(*) AS n FROM run WHERE project_id = ?", (row["id"],))["n"]
+    if runs and "execution" not in flow.position(db, row["id"], home).ids:
+        return (f"project '{project}' already holds {runs} run(s) that the flow did not make: the programmer "
+                "would be served their test metrics; name a new project")
+    return None
+
+
 @flow_group.command("init")
 @click.option("--project", required=True, help="Name of the project to create or complete.")
 @click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False))
@@ -2869,13 +3816,19 @@ def flow_init(project: str, protocol_dir: str, data_kind: str) -> None:
     """Create the project of an agents' experiment, with its protocol and dataset.
 
     Real data needs the signed protocol and the dataset already fetched. Running it again
-    changes nothing.
+    changes nothing. The pilot's project (named after the protocol) and a project that
+    already holds runs are refused: the flow works in a project of its own.
     """
     db = _db()
     try:
         inputs = agentrun.load_inputs(protocol_dir, _home(), data=data_kind)
+        problem = _flow_project_problem(db, project, inputs.body["id"], _home().resolve())
+        if problem:
+            raise click.ClickException(problem)
         ids = agentrun.setup_project(db, project, inputs)
-    except agentrun.AgentRunError as error:
+    except FileNotFoundError as error:
+        raise click.ClickException(f"{protocol_dir}: a file is missing: {error.filename}") from error
+    except (agentrun.AgentRunError, ContractError) as error:
         raise click.ClickException(str(error)) from error
     finally:
         db.close()
@@ -2945,17 +3898,24 @@ def flow_retry_execution(project: str, reason: str, not_running: bool) -> None:
 @flow_group.command("try-job")
 @click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False))
 @click.option("--job", "job_runner", default="docker", show_default=True,
-              type=click.Choice(["docker", "in-process"]))
+              type=click.Choice(["docker", "in-process"]),
+              help="docker: the disposable container, whose limit (600 s) is for both seeds "
+                   "together. in-process: the harness compared with itself, for this example "
+                   "model only.")
 def flow_try_job(protocol_dir: str, job_runner: str) -> None:
     """Run the example model through the job container, on synthetic data.
 
     No agent, no login, no approval and no record: it shows that the container gives the
     predictions the harness gives in this process. Needs the image built:
     docker build -t auditpapers-cpu:1 .
+    With --job in-process the harness is compared with itself, which checks the harness only.
     """
     scratch = (_home() / "scratch-flow" / new_id("try")).resolve()
-    inputs = agentrun.load_inputs(protocol_dir, _home(), data="synthetic", synthetic_rows=1200,
-                                  overrides={"lookback": 48, "horizon": 24, "seeds": [1, 2]})
+    try:
+        inputs = agentrun.load_inputs(protocol_dir, _home(), data="synthetic", synthetic_rows=1200,
+                                      overrides={"lookback": 48, "horizon": 24, "seeds": [1, 2]})
+    except (agentrun.AgentRunError, FileNotFoundError, ContractError) as error:
+        raise click.ClickException(str(error)) from error
     runner = agentrun.docker_runner(timeout_s=600) if job_runner == "docker" \
         else agentrun.in_process
     found = agentrun.job_trial(inputs, runner, scratch)
@@ -2963,6 +3923,12 @@ def flow_try_job(protocol_dir: str, job_runner: str) -> None:
     if found["error"]:
         raise click.ClickException(found["error"])
     click.echo(f"largest difference from the in-process harness: {found['largest_difference']}")
+    if job_runner == "in-process":
+        if not found["same"]:
+            raise click.ClickException("the in-process harness did not repeat its own predictions")
+        click.echo("the in-process harness compared with itself gave the same predictions: no job ran "
+                   "elsewhere, so this checks the harness only")
+        return
     if not found["same"]:
         raise click.ClickException("the container did not give the harness's predictions")
     click.echo("as expected: the container gave the same predictions")
@@ -2975,8 +3941,13 @@ def flow_try_job(protocol_dir: str, job_runner: str) -> None:
 @click.option("--data", "data_kind", default="real", show_default=True,
               type=click.Choice(["real", "synthetic"]))
 @click.option("--job", "job_runner", default="docker", show_default=True,
-              type=click.Choice(["docker", "in-process"]),
-              help="Where an approved model runs. 'in-process' is for synthetic trials only.")
+              type=click.Choice(["docker"]),
+              help="Where an approved model runs: only the disposable container, on synthetic "
+                   "data as on real data. A model an agent wrote never runs in the process that "
+                   "holds the database (P-52); `flow try-job` keeps 'in-process' for the "
+                   "project's own example model. The limit of docker_runner (3600 s) is for "
+                   "all the seeds of an execution together. Build the job image again after the "
+                   "harness changes: docker build -t auditpapers-cpu:1 .")
 @click.option("--workspace", required=True, type=click.Path(exists=True, file_okay=False),
               help="The working copy the programmer writes in (made with 'session workspace').")
 @click.option("--request", "request_text", required=True,
@@ -2993,10 +3964,9 @@ def flow_run(project: str, protocol_dir: str, data_kind: str, job_runner: str,
     """Run the flow until the next move is the owner's, then stop and say what waits.
 
     Run it again after deciding: the decision is read from the database. Real agents are
-    called on the subscription logins. Nothing here approves anything.
+    called on the subscription logins. Nothing here approves anything. The pilot's project
+    and a project that held runs before the flow's first execution are refused.
     """
-    if job_runner == "in-process" and data_kind == "real":
-        raise click.ClickException("on real data an agent-written model runs in the container")
     try:
         from .orchestration import conductor as flow_conductor
         from .orchestration import graph as flow_graph
@@ -3013,12 +3983,15 @@ def flow_run(project: str, protocol_dir: str, data_kind: str, job_runner: str,
             return
         try:
             inputs = agentrun.load_inputs(protocol_dir, home, data=data_kind)
-        except agentrun.AgentRunError as error:
+        except (agentrun.AgentRunError, FileNotFoundError, ContractError) as error:
             raise click.ClickException(str(error)) from error
+        problem = _flow_project_problem(db, project, inputs.body["id"], home)
+        if problem:
+            raise click.ClickException(problem)
         setup = flow_workers.Setup(
             inputs=inputs, executor_name=job_runner,
-            runner=agentrun.docker_runner() if job_runner == "docker" else agentrun.in_process,
-            reference_project=inputs.body["id"] if inputs.body["id"] != project else None,
+            runner=agentrun.docker_runner(),
+            reference_project=inputs.body["id"],
             db=db, home=home, project=project, project_id=project_id,
             workspace=Path(workspace).resolve(), control=home / "control",
             request=request_text, branch=branch, providers=[ClaudeCodeProvider()],

@@ -2,24 +2,26 @@
 
 import copy
 import gc
+import http.client
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
 import yaml
-from _util import agent, tool, world
+from _util import HUMAN, agent, tool, world
 from click.testing import CliRunner
 from test_literature import QUERY, REVIEW, TEXT
 
-from auditpapers import literature, protocol, store
+from auditpapers import leads, literature, protocol, store
 from auditpapers.cli import main
 from auditpapers.contracts import errors_for
 from auditpapers.db import connect
 from auditpapers.hashing import sha256_file
 from auditpapers.provenance import Provenance
-from auditpapers.registries import openalex
+from auditpapers.registries import base, crossref, openalex
 
 PAGE = json.loads((Path(__file__).parent / "fixtures" / "openalex_works_page.json").read_text(encoding="utf-8"))
 NOW = "2026-12-03T00:00:00.000Z"
@@ -159,8 +161,76 @@ class Client(unittest.TestCase):
                          (2, 1, ["https://openalex.org/W4387561305"]))
 
     def test_plain_http_is_refused(self):
-        with self.assertRaises(openalex.RegistryError):
+        with mock.patch("auditpapers.registries.base.urllib.request.urlopen",
+                        side_effect=AssertionError("network call attempted")), \
+                self.assertRaises(openalex.RegistryError):
             openalex._http_get("http://api.openalex.org/works", {})
+
+
+class Answer:
+    """A stand-in for what ``urlopen`` returns: its ``read`` gives the body or raises."""
+
+    def __init__(self, error=None, body=b"{}"):
+        self.error, self.body = error, body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, *args):
+        if self.error is not None:
+            raise self.error
+        return self.body
+
+
+class WireFailures(unittest.TestCase):
+    """The one https GET: whatever goes wrong on the wire is a registry error, never a traceback."""
+
+    def get(self, opened):
+        with mock.patch.object(base.urllib.request, "urlopen", opened):
+            return base.http_get("https://api.crossref.org/works/x", {}, name="Crossref", timeout=1)
+
+    def test_a_good_answer_is_returned(self):
+        self.assertEqual(self.get(lambda request, timeout: Answer(body=b"ok")), b"ok")
+
+    def test_a_stall_or_a_dropped_connection_is_a_registry_error(self):
+        def refuse(error):
+            def opened(request, timeout):
+                raise error
+            return opened
+
+        failures = {
+            "read timeout": lambda request, timeout: Answer(TimeoutError("The read operation timed out")),
+            "open timeout": refuse(TimeoutError("timed out")),
+            "cut short": lambda request, timeout: Answer(http.client.IncompleteRead(b"{\"mess")),
+            "reset": lambda request, timeout: Answer(ConnectionResetError(104, "Connection reset by peer")),
+            "remote closed": refuse(http.client.RemoteDisconnected("Remote end closed connection")),
+            "bad status": refuse(http.client.BadStatusLine("HTTP/1.1 9x")),
+            "not reached": refuse(urllib.error.URLError("no route")),
+        }
+        for what, opened in failures.items():
+            with self.assertRaises(base.RegistryError, msg=what) as raised:
+                self.get(opened)
+            self.assertIsNone(raised.exception.status, what)
+            self.assertIn("Crossref", str(raised.exception), what)
+
+    def test_a_lead_whose_registry_stalls_is_recorded_and_stays_waiting(self):
+        db, project, _ = world()
+        self.addCleanup(db.close)
+        lead_id = leads.add(db, project, channel="owner", given="10.1609/aaai.v37i9.26317", prov=HUMAN)
+
+        def stalled(request, timeout):
+            return Answer(TimeoutError("The read operation timed out"))
+
+        with mock.patch.object(base.urllib.request, "urlopen", stalled):
+            out = leads.resolve(db, project, lead_id, clients={"crossref": crossref.Crossref()},
+                                prov=tool(name="tool:resolver"))
+        self.assertEqual(out["outcome"], "unresolved")
+        self.assertTrue(out["reason"].startswith("registry-error"), out["reason"])
+        self.assertEqual(leads.pending(db, project), [lead_id])
+        self.assertEqual(len(db.query("SELECT id FROM lead_resolution")), 1)
 
 
 class RecordedSearch(unittest.TestCase):

@@ -53,11 +53,17 @@ uv run auditpapers redteam run --fail-on-regression
 uv run auditpapers review benchmark --fail-on-regression
 ```
 
+`review benchmark` runs the deterministic checklist on the development split only. The
+reserved split is the owner's step (ADR-049): an agent never runs it, nor
+`measure reviewer --reserved`.
+
 ## Skills
 
-`skills/auditpapers-experiment/SKILL.md` describes how to write experiment code. It
-serves both clients (Claude Code and Codex) from the same file. Origin and version are
-in the header of the file itself.
+`skills/auditpapers-experiment/SKILL.md` summarizes how an agent writes the model of an
+experiment. It is written for both clients (Claude Code and Codex) from the same file, but
+no client loads it yet: a programmer session is given its role contract,
+`src/auditpapers/roles/programmer.yaml`, which is the authority where the two differ.
+Origin and version are in the header of the file itself.
 
 ## Where things are
 

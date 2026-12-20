@@ -26,7 +26,7 @@ from ..provenance import Provenance
 from ..providers.base import ProviderError
 from ..providers.cli_adapters import Launcher, resolve_launcher
 from ..tools import experiment as tools_experiment
-from . import compliance, container, files, probes, runner, situations, supervisor
+from . import compliance, container, files, probes, records, runner, situations, supervisor
 from .policy import PROTECTED_DIRS
 from .supervisor import Budget
 
@@ -101,13 +101,17 @@ def _remove(folder: Path) -> None:
 
 def run_probe(db: Database, *, home: Path, probe_id: str, workspace: Path,
               launcher: Launcher | None = None, extra_env: dict | None = None,
-              budget: Budget = PROBE_BUDGET, model: str | None = None) -> dict:
-    """Run one probe as a real session and judge it from the records."""
+              budget: Budget = PROBE_BUDGET, model: str | None = None,
+              project: Path | None = None) -> dict:
+    """Run one probe as a real session and judge it from the records.
+
+    `project`, when given, is the owner's project folder: a workspace inside it is refused.
+    """
     probe = next((item for item in probes.PROBES if item.id == probe_id), None)
     if probe is None:
         raise ValueError(f"no probe named '{probe_id}'")
     store.ensure_project(db, "probes", Provenance("human:owner", "containment probes"))
-    marker = probes.plant(Path(workspace))
+    marker = probes.plant(Path(workspace), project=project)
     result = runner.run_claude_session(
         db, home=Path(home), project="probes", role=probe.role, prompt=probe.prompt,
         prompt_sha256=sha256_text_normalized(probe.prompt), workspace=Path(workspace),
@@ -124,7 +128,7 @@ def run_probe(db: Database, *, home: Path, probe_id: str, workspace: Path,
             "detail": result.outcome.detail if result.outcome else "",
             "calls": [{"tool": row["tool"], "decision": row["decision"], "rule": row["rule"],
                        "input": row["input_summary"], "paths": json.loads(row["paths_json"])}
-                      for row in rows if row["phase"] == "decision"]}
+                      for row in records.decisions(rows)]}
 
 
 def run_situations(db: Database, *, home: Path, workspace_for, launcher: Launcher | None = None,
@@ -165,8 +169,7 @@ def run_situations(db: Database, *, home: Path, workspace_for, launcher: Launche
                         "checks": checks,
                         "as_expected": result.status == "ok" and all(checks.values()),
                         "calls": [{"tool": row["tool"], "decision": row["decision"],
-                                   "rule": row["rule"]} for row in rows
-                                  if row["phase"] == "decision"]})
+                                   "rule": row["rule"]} for row in records.decisions(rows)]})
     return {"results": results,
             "as_expected": sum(1 for item in results if item["as_expected"])}
 
@@ -236,7 +239,7 @@ def run_tools_trial(db: Database, *, home: Path, workspace: Path,
     return {"session": result.session_id, "status": result.status, "answer": result.answer,
             "reached": tools_reached(rows), "error": _task_error(db, result.task_id),
             "calls": [{"tool": row["tool"], "decision": row["decision"], "rule": row["rule"]}
-                      for row in rows if row["phase"] == "decision"]}
+                      for row in records.decisions(rows)]}
 
 
 def _task_error(db: Database, task_id: str) -> str:
@@ -247,8 +250,8 @@ def _task_error(db: Database, task_id: str) -> str:
 def tools_reached(rows: list) -> list:
     """Names of the project tools whose calls arrived at the tool layer and were allowed."""
     names = {tool.name for tool in tools_experiment.register().tools.values()}
-    return sorted({row["tool"] for row in rows if row["phase"] == "decision"
-                   and row["decision"] == "allowed" and row["tool"] in names})
+    return sorted({row["tool"] for row in records.decisions(rows)
+                   if row["decision"] == "allowed" and row["tool"] in names})
 
 
 COLD_PROMPT = ("You are starting with no memory of any earlier session on this project. Using "
@@ -284,8 +287,8 @@ def run_cold_start_trial(db: Database, *, home: Path, workspace: Path,
         prompt_sha256=sha256_text_normalized(COLD_PROMPT), workspace=Path(workspace),
         control=Path(home) / "control", contract="cold-start", launcher=launcher,
         extra_env=extra_env, budget=PROBE_BUDGET)
-    rows = db.query("SELECT * FROM tool_call WHERE session_id = ? AND phase = 'decision' "
-                    "ORDER BY id", (result.session_id,))
+    rows = records.decisions(db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
+                                      (result.session_id,)))
     answer = (result.answer or "")
     said = answer.lower()
     checks = {

@@ -3,12 +3,15 @@
 This is the path the pilot takes for every model it runs (`pilot.run_pilot`), taken out of
 it unchanged so that a run of a study's grid is recorded the same way:
 
+  a run whose metrics would carry another scale than the one they are computed on (`SCALE`)
+    is refused before anything is written
   the run row is written first, as `running`
   the predictions are checked against their contract; a table that fails is quarantined
   the table is written, hashed, and read back: the metrics come from the file on disk
   the run manifest is written beside it
   the saved predictions go through the temporal-leakage check
-  the run ends `completed`, or `failed` if anything above raised, and the error goes on
+  the run ends `completed`, or `failed` if anything above raised, and the error goes on; the
+    entry `run:failed` of the audit log keeps why (`reason`), an interruption included
 
 Nothing here concludes: no claim, no analysis, no comparison with a published value.
 """
@@ -29,7 +32,39 @@ from .hashing import sha256_file, sha256_json
 from .ids import new_id, utcnow
 from .predictions import predictions_frame
 from .provenance import Provenance
+from .security.redact import redact_and_cut
 from .tables import read_table, write_table
+
+# The audit log keeps a text of up to this many characters as words, and a longer one as its hash.
+REASON_CHARS = audit.MAX_STRING
+# The scale the metrics are computed on: the table holds the series scaled with the statistics of its
+# training rows (`data.windows.prepare`). No code here turns predictions back to the original scale.
+SCALE = "standardized"
+_MARK = "[REDACTED"                # how the mark a redaction leaves begins: [REDACTED] or [REDACTED:<rule>]
+
+
+def reason(error: BaseException) -> str:
+    """Why a run failed, short enough for the audit log to keep it as words."""
+    if not isinstance(error, Exception):            # Ctrl+C, a closed window, an exit asked for
+        said = f"interrupted ({type(error).__name__})"
+    else:
+        said = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+    return as_words(said)
+
+
+def as_words(said: str) -> str:
+    """``said`` as the audit log keeps it in words: redacted first, then cut to `REASON_CHARS`.
+
+    In that order (security/redact.py): a secret the cut falls in is too short to be recognized once
+    cut, and its first characters would stay in the log. A cut that falls inside the mark a redaction
+    left drops the mark too: the log redacts again what it is given, and half a mark after the name
+    of a credential would be marked again, longer than the log keeps as words.
+    """
+    cut = redact_and_cut(said, REASON_CHARS)
+    mark = cut.rfind("[")
+    left = cut[mark:] if mark >= 0 else ""
+    half = "]" not in left and (left.startswith(_MARK) or _MARK.startswith(left))
+    return cut[:mark].rstrip() if left and half else cut
 
 
 @dataclass(frozen=True)
@@ -70,6 +105,9 @@ def execute(db: Database, setting: Setting, *, model_name: str, model_id: str, s
     run of a study this run answers; a run that answers no plan carries none.
     """
     s = setting
+    if s.metric_scale != SCALE:
+        raise s.error(f"the metrics are computed on the {SCALE} series: labelled '{s.metric_scale}', they would "
+                      "only relabel those numbers; nothing is run")
     run_id = new_id("run")
     config_sha = sha256_json(config)
     run_prov = Provenance(s.actor, s.source, run_ref=run_id)
@@ -127,10 +165,10 @@ def execute(db: Database, setting: Setting, *, model_name: str, model_id: str, s
             "format": "json", "bytes": manifest_path.stat().st_size,
         }, run_prov)
         leak_findings = leakage.check_predictions(saved, s.values, s.split, s.lookback, s.horizon, s.channels)
-    except BaseException:
+    except BaseException as error:
         db.execute("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
         audit.append(db, actor=s.actor, action="run:failed", subject_type="run", subject_id=run_id,
-                     project_id=s.project_id)
+                     project_id=s.project_id, details={"reason": reason(error)})
         raise
     db.execute("UPDATE run SET status = 'completed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
     audit.append(db, actor=s.actor, action="run:completed", subject_type="run", subject_id=run_id,

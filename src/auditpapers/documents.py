@@ -16,6 +16,7 @@ Reading the PDF (turning it into text and passages) is another step: see ``liter
 
 from __future__ import annotations
 
+import http.client
 import tempfile
 import urllib.parse
 import urllib.request
@@ -51,14 +52,30 @@ def _open_host(url: str) -> bool:
 
 
 def _http_download(url: str, target: Path, timeout: int = 120) -> None:
-    """One https GET to a file, refused past the size limit or if it lands on another host."""
+    """One https GET to a file, refused past the size limit or if it lands on another host.
+
+    A failure on the wire (not reached, a stall, a connection dropped, an answer cut short, a
+    broken TLS record: any ``OSError`` or ``http.client.HTTPException`` of the request or the
+    answer) is a ``LiteratureError`` of this paper: fetching every waiting paper goes on to the
+    next. Writing the local file is outside that: a disk error is not read as a download error.
+    """
+    def failed(error: Exception) -> LiteratureError:
+        return LiteratureError(f"{url} could not be downloaded: {type(error).__name__}: {error}"[:500])
+
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:  # nosec B310
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)  # nosec B310
+    except (OSError, http.client.HTTPException) as error:            # URLError and TimeoutError are OSErrors
+        raise failed(error) from error
+    with response, open(target, "wb") as out:
         if not _open_host(response.geturl()):
             raise NotOpen(f"the download was redirected off the open archive: {response.geturl()}")
         taken = 0
         while True:
-            chunk = response.read(1 << 16)
+            try:
+                chunk = response.read(1 << 16)
+            except (OSError, http.client.HTTPException) as error:
+                raise failed(error) from error
             if not chunk:
                 break
             taken += len(chunk)

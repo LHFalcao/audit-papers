@@ -3,6 +3,12 @@
 Regularized incomplete beta and gamma functions (continued fractions and
 series), from which the normal, Student t, chi-square and F tail
 probabilities follow. Checked against published table values in the tests.
+
+Since ADR-042 they are the check, not the source, of the tails the tests
+report: `checked.py` takes SciPy's number and stops the test when these give
+another. Nothing else calls them. Known weakness: near t = 0 with many degrees
+of freedom `t_sf` rounds df / (df + t^2) to 1, which costs digits (2.2e-6
+relative to SciPy at df 67,112, 6.9e-5 at df 1e8).
 """
 
 from __future__ import annotations

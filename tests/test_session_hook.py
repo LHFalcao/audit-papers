@@ -124,6 +124,20 @@ class Before(WithSession):
             self.assertEqual((code, out), (2, ""), changes)
         self.assertEqual(self.rows(), [])
 
+    def test_a_home_without_a_database_blocks_and_gets_none(self):
+        # session-G3: a hook pointed at the wrong home must not make a database there.
+        empty = Path(self._tmp.name) / "empty-home"
+        empty.mkdir()
+        good = event("Read", {"file_path": "analyses/plan.md"})
+        code, out, err = self.run_hook("pre", good, home=str(empty))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("blocked", err)
+        code, _, err = self.run_hook("post", good, home=str(empty))
+        self.assertEqual(code, 0)
+        self.assertIn("could not be recorded", err)
+        self.assertEqual(list(empty.iterdir()), [])
+        self.assertEqual(self.rows(), [])
+
     def test_a_call_that_was_already_recorded_cannot_run_under_the_same_id(self):
         first = self.run_hook("pre", event("Read", {"file_path": "analyses/a.md"}, "toolu_same"))
         again = self.run_hook("pre", event("Read", {"file_path": "analyses/b.md"}, "toolu_same"))

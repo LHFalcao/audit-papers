@@ -1,7 +1,10 @@
 """Reading a PDF: three readings of one file put together, in a container, as data."""
 
 import gc
+import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -114,6 +117,16 @@ class Together(unittest.TestCase):
         self.assertNotIn("--privileged", argv)
         self.assertEqual(sum(part.startswith("--volume") for part in argv), 2)
 
+    def test_no_file_the_reader_writes_on_the_host_grows_past_the_reading_limit(self):
+        # security-G7: /out is a folder of the host. A PDF whose text never ends (a compressed
+        # stream that unfolds to gigabytes) would fill its disk within the time limit; every file
+        # is held at the size a reading may have, and the reader writes four of them.
+        argv = extraction.command("/tmp/in", "/tmp/out", "ap-read-x", deadline_s=90)
+        limit = getattr(extraction, "READING_LIMIT", 64 * 1024 * 1024)
+        self.assertEqual(argv[argv.index("--ulimit") + 1] if "--ulimit" in argv else None,
+                         f"fsize={limit}")
+        self.assertLess(argv.index("--ulimit"), argv.index(extraction.IMAGE))
+
 
 class Reading(unittest.TestCase):
     def setUp(self):
@@ -205,6 +218,104 @@ class Reading(unittest.TestCase):
         document = self.db.one("SELECT * FROM document WHERE id = ?", (out["document_id"],))
         self.assertEqual((document["access"], document["version"]), ("manual", kept["version"]))
         self.assertIn("on the host", document["extractor"])
+
+
+def hostile_reader(leave):
+    """A reader taken over by its PDF: it writes the four readings, then ``leave(out_dir)``
+    changes what the folder holds (security-P13, literature-P7)."""
+    honest = fake_reader()
+
+    def read(pdf_dir, out_dir):
+        honest(pdf_dir, out_dir)
+        leave(out_dir)                # and says nothing went wrong
+    return read
+
+
+SECRET = "A file of the host that the reader was never given, with words a passage could hold."
+
+
+@unittest.skipIf(os.name == "nt", "links and FIFOs as a POSIX container leaves them")
+class HostileReader(Reading):
+    """The host reads what the container left as data: plain files of the expected names only."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = self.home / "outside.txt"           # beside the reader's folder, never in it
+        self.outside.write_text(SECRET + "\n", encoding="utf-8")
+
+    def refused(self, leave, said):
+        with self.assertRaises(literature.LiteratureError) as caught:
+            self.read(hostile_reader(leave))
+        self.assertIn(said, str(caught.exception))
+        self.assertEqual(self.db.query("SELECT id FROM document"), [])
+        self.assertFalse(any(SECRET[:40] in row["text"] for row in self.db.query("SELECT text FROM passage")))
+        return str(caught.exception)
+
+    def replaced(self, name, make):
+        def leave(out_dir):
+            (out_dir / name).unlink()
+            make(out_dir / name)
+        return leave
+
+    def test_a_reading_left_as_a_link_to_a_file_outside_is_not_followed(self):
+        self.refused(self.replaced("default.txt", lambda path: path.symlink_to(self.outside)), "not a plain file")
+        relative = os.path.relpath(self.outside, tempfile.gettempdir())
+        self.refused(self.replaced("raw.txt", lambda path: path.symlink_to(Path("..") / ".." / relative)),
+                     "not a plain file")
+
+    @unittest.skipUnless(Path("/proc/self/environ").exists(), "no /proc here")
+    def test_a_link_to_the_environment_of_the_reading_process_is_not_followed(self):
+        self.refused(self.replaced("default.txt", lambda path: path.symlink_to("/proc/self/environ")),
+                     "not a plain file")
+
+    def test_a_fifo_in_place_of_a_reading_does_not_hold_the_host(self):
+        fifo, done = [], threading.Event()
+
+        def leave(out_dir):
+            self.replaced("layout.txt", os.mkfifo)(out_dir)
+            fifo.append(out_dir / "layout.txt")
+
+        def release():                  # should the host wait on the FIFO, a writer comes and goes
+            if not done.wait(timeout=10) and fifo:
+                try:
+                    os.close(os.open(fifo[0], os.O_WRONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass
+
+        helper = threading.Thread(target=release, daemon=True)
+        helper.start()
+        started = time.monotonic()
+        try:
+            said = self._caught(leave)
+        finally:
+            done.set()
+            helper.join()
+        self.assertLess(time.monotonic() - started, 10, "the host waited on a FIFO the reader left")
+        self.assertIn("not a plain file", said)
+
+    def _caught(self, leave):
+        try:
+            self.read(hostile_reader(leave))
+        except literature.LiteratureError as error:
+            return str(error)
+        except OSError as error:
+            return f"OSError: {error}"
+        return "read"
+
+    def test_a_reading_larger_than_the_limit_is_refused_unread(self):
+        def huge(out_dir):
+            with (out_dir / "default.txt").open("r+b") as handle:   # text first, then a sparse tail
+                handle.truncate(getattr(extraction, "READING_LIMIT", 64 * 1024 * 1024) + 1)
+        self.assertIn("more than", self.refused(huge, "more than"))
+
+    def test_what_the_reader_was_not_asked_for_is_refused(self):
+        self.refused(lambda out_dir: (out_dir / "notes.txt").write_text(SECRET, encoding="utf-8"),
+                     "not asked for")
+        self.refused(lambda out_dir: (out_dir / "more").mkdir(), "not asked for")
+
+    def test_an_honest_reader_still_gives_the_same_passages(self):
+        out = self.read(hostile_reader(lambda out_dir: None))
+        self.assertEqual(out["passages"], 3)
 
 
 class CommandLine(unittest.TestCase):

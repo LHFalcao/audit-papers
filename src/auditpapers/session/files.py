@@ -15,7 +15,10 @@ STATUS: the settings keys, the hook entries, the MCP configuration and the flags
 Claude Code's documentation as read on 2026-12-05 (permissions, hooks, mcp, headless,
 cli-reference). Tested for their content; never yet given to a real session. Several
 keys need a recent version: `onFailure` 2.1.295, `blockWritesOutsideWorkingDirectories`
-2.1.314. MIN_CLAUDE_CODE is the lowest version a session may be started with.
+2.1.314. MIN_CLAUDE_CODE is the lowest version a session may be started with. The hook
+and the tool server are started in isolated mode (`-I`), so that nothing the agent
+writes in its working copy is imported by them: tested with a `json.py` and an
+`auditpapers/` planted there, through the generated commands and a stand-in harness.
 
 A session may instead be bound to the session service (service.py): give the spec a
 `ServiceLink` and both files point at its HTTP endpoints, with no command of this project
@@ -39,6 +42,12 @@ MIN_CLAUDE_CODE = (2, 1, 314)
 SERVER_NAME = "auditpapers"               # tools appear as mcp__auditpapers__<tool>
 HOOK_TIMEOUT_S = 60
 TICKET_VARIABLE = "AUDITPAPERS_SESSION_TICKET"
+# The harness starts the hook and the tool server in the session's working copy, where
+# the agent writes. `python -m` would put that folder first on the import path, so a
+# `json.py` or an `auditpapers/` written there would run in place of the real ones, as
+# the owner, outside every rail. Isolated mode (-I) leaves the current folder and the
+# PYTHON* variables out; the package is still found where it is installed.
+ISOLATED = "-I"
 _INSTRUCTION = "Follow the instructions given on standard input."
 _VARIABLE_NAME = re.compile(r"[A-Z][A-Z0-9_]*\Z")
 
@@ -112,8 +121,9 @@ def settings(spec: SessionSpec) -> dict:
         else:
             entry = {"type": "command", "command": spec.python, "timeout": HOOK_TIMEOUT_S,
                      # Exec form: no shell reads these arguments.
-                     "args": ["-m", "auditpapers.session.hook", *words, *spec.identity(),
-                              "--workspace", str(spec.workspace), "--home", str(spec.home)]}
+                     "args": [ISOLATED, "-m", "auditpapers.session.hook", *words,
+                              *spec.identity(), "--workspace", str(spec.workspace),
+                              "--home", str(spec.home)]}
         if block_on_failure:
             entry["onFailure"] = "block"          # a hook that cannot run blocks the call
         return {"matcher": "*", "hooks": [entry]}
@@ -143,7 +153,7 @@ def mcp_config(spec: SessionSpec) -> dict:
         }}}
     return {"mcpServers": {SERVER_NAME: {
         "command": spec.python,
-        "args": ["-m", "auditpapers.cli", "mcp", "serve", *spec.identity(),
+        "args": [ISOLATED, "-m", "auditpapers.cli", "mcp", "serve", *spec.identity(),
                  "--workspace", str(spec.workspace)],
         "env": {"AUDITPAPERS_HOME": str(spec.home)},
     }}}

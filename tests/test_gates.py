@@ -4,7 +4,7 @@ from pathlib import Path
 
 from _util import BUNDLE, HUMAN, PROTOCOL_SHA, agent, temp_home, tool, world
 
-from auditpapers import approvals, audit, execution, ledger, lessons, memory, store
+from auditpapers import approvals, audit, execution, hashing, ledger, lessons, memory, store
 from auditpapers.executors.base import Capabilities, FakeExecutor, JobSpec, NotSupported
 from auditpapers.ids import utcnow
 
@@ -116,6 +116,58 @@ class Approvals(unittest.TestCase):
         self.assertEqual(rows[("alpha", 2)]["decisions"], 2)
         self.assertAlmostEqual(rows[("alpha", 2)]["minutes"], 3.0)
         self.assertAlmostEqual(rows[("beta", 3)]["minutes"], 0.5)
+
+    # tests-suite-P3: the four protections of a request that no other test reached.
+    def test_a_bundle_without_code_data_and_config_hashes_is_refused(self):
+        for missing in ("code", "data", "config"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(approvals.ApprovalError, "bundle must carry"):
+                ask(self.db, self.alpha, bundle={**BUNDLE, missing: ""})
+        with self.assertRaisesRegex(approvals.ApprovalError, "bundle must carry"):
+            ask(self.db, self.alpha, bundle={})
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM approval")["n"], 0)
+
+    def test_an_explicit_key_of_another_artifact_is_refused(self):
+        def keyed(bundle, budget=5.0):
+            return approvals.request(self.db, project_id=self.alpha, gate=3, action="run_experiment",
+                                     subject_type="experiment", subject_id="exp_x", bundle=bundle,
+                                     max_budget_usd=budget, protocol_sha256=PROTOCOL_SHA,
+                                     prov=agent("agent:planner"), idempotency_key="retry-1")
+        first = keyed(BUNDLE)
+        self.assertEqual(keyed(BUNDLE), first)
+        for bundle, budget in (({**BUNDLE, "code": "a" * 64}, 5.0), (BUNDLE, 6.0)):
+            with self.subTest(budget=budget), \
+                    self.assertRaisesRegex(approvals.ApprovalError, "different artifact"):
+                keyed(bundle, budget)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM approval")["n"], 1)
+
+    def test_a_request_of_the_earlier_key_is_reused_only_for_the_same_identity(self):
+        # A request of an earlier release has the key of the project, gate, action, subject and
+        # bundle alone; it is reused only when the ceiling, the requester and the protocol match.
+        first = ask(self.db, self.alpha)
+        old_key = hashing.sha256_json([self.alpha, 3, "run_experiment", "experiment", "exp_x",
+                                       approvals.bundle_sha256(BUNDLE)])
+        self.db.execute("DROP TRIGGER approval_bundle_immutable")       # make it a row of the earlier release
+        self.db.execute("UPDATE approval SET idempotency_key = ? WHERE id = ?", (old_key, first))
+        self.assertEqual(ask(self.db, self.alpha), first)
+        others = {
+            "budget": ask(self.db, self.alpha, budget=6.0),
+            "requester": ask(self.db, self.alpha, requester=agent("agent:programmer")),
+            "protocol": approvals.request(self.db, project_id=self.alpha, gate=3, action="run_experiment",
+                                          subject_type="experiment", subject_id="exp_x", bundle=BUNDLE,
+                                          max_budget_usd=5.0, protocol_sha256="8" * 64,
+                                          prov=agent("agent:planner")),
+        }
+        for what, approval_id in others.items():
+            with self.subTest(changed=what):
+                self.assertNotEqual(approval_id, first)
+        self.assertEqual(len(set(others.values())), 3)
+
+    def test_a_negative_review_time_is_refused(self):
+        approval_id = ask(self.db, self.alpha)
+        with self.assertRaisesRegex(approvals.ApprovalError, "negative"):
+            approve(self.db, approval_id, seconds=-1)
+        self.assertEqual(approvals.get(self.db, approval_id)["state"], "waiting")
+        self.assertIsNone(self.db.one("SELECT id FROM decision WHERE approval_id = ?", (approval_id,)))
 
     def test_every_state_change_is_in_the_event_history_and_the_audit_log(self):
         approval_id = ask(self.db, self.alpha)

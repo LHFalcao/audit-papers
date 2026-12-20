@@ -198,6 +198,57 @@ class Locks(unittest.TestCase):
         self.assertEqual((found["same_call_failures"], found["calls_in_run"]), (2, 3))
         self.assertGreater(found["tokens_in_window"], 0)
 
+    def test_a_refusal_names_its_lock_and_whether_the_rest_of_the_run_is_held(self):
+        # A batch goes on with its other items after the same-call lock, and stops at the
+        # run or day lock: every call after it would be refused too.
+        self.fail(3)
+        with self.assertRaises(CallLimitReached) as same:
+            self.ask(scripted([SPEC]))
+        self.assertEqual((same.exception.lock, same.exception.holds_the_run), ("same_call", False))
+        limits = CallLimits(calls_per_run=1)
+        self.ask(scripted([SPEC]), "one question", ctx=self.context(run="run_2", call_limits=limits))
+        with self.assertRaises(CallLimitReached) as run:
+            self.ask(scripted([SPEC]), "two", ctx=self.context(run="run_2", call_limits=limits))
+        self.assertEqual((run.exception.lock, run.exception.holds_the_run), ("run", True))
+        self.session_row(self.alpha)
+        with self.assertRaises(CallLimitReached) as day:
+            self.ask(scripted([SPEC]), "three", ctx=self.context(
+                run="run_3", call_limits=CallLimits(tokens_per_day=1000)))
+        self.assertEqual((day.exception.lock, day.exception.holds_the_run), ("day", True))
+        # The record keeps the class's name, which is how a repeated refusal is found.
+        self.assertTrue(all(row["error"].startswith("CallLimitReached: ")
+                            for row in self.rows("blocked")))
+
+    def test_a_refusal_kept_as_text_is_read_back_with_its_lock(self):
+        # A session's refusal reaches its caller as a task row, not as an exception: the
+        # row's text gives the refusal back, with the lock it named.
+        self.fail(3)
+        with self.assertRaises(CallLimitReached):
+            self.ask(scripted([SPEC]))
+        limits = CallLimits(calls_per_run=1)
+        self.ask(scripted([SPEC]), "one question", ctx=self.context(run="run_2", call_limits=limits))
+        with self.assertRaises(CallLimitReached):
+            self.ask(scripted([SPEC]), "two", ctx=self.context(run="run_2", call_limits=limits))
+        self.session_row(self.alpha)
+        with self.assertRaises(CallLimitReached):
+            self.ask(scripted([SPEC]), "three", ctx=self.context(
+                run="run_3", call_limits=CallLimits(tokens_per_day=1000)))
+        rows = self.rows("blocked")
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            expected = ("same_call" if "failed 3 time" in row["error"] else
+                        "run" if "already made" in row["error"] else "day")
+            refusal = callguard.recorded_refusal(row["error"])
+            self.assertIsInstance(refusal, CallLimitReached)
+            self.assertEqual(refusal.lock, expected, row["error"])
+            self.assertEqual(f"CallLimitReached: {refusal}", row["error"])
+        # Every other reason a record gives is not a refusal of the lock.
+        for other in (None, "", "the session could not be prepared: no such folder",
+                      "Claude Code '1.0.0' is older than 2.1.0, the first version with every setting",
+                      "over the call limit: 40 tool calls", "BudgetExceeded: no ceiling is set",
+                      "error: CallLimitReached: quoted inside another message"):
+            self.assertIsNone(callguard.recorded_refusal(other), other)
+
     # -- the limits themselves ----------------------------------------------
     def test_a_lock_cannot_be_switched_off(self):
         for body in ({"same_call_failures": 0}, {"calls_per_run": -1}, {"tokens_per_day": 0},

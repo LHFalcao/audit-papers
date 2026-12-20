@@ -8,8 +8,9 @@ import unittest
 from pathlib import Path
 
 from _util import HUMAN, temp_home, world
+from test_manuscript import OUTLINE
 
-from auditpapers import answers, approvals, audit, store
+from auditpapers import answers, approvals, audit, manuscript, store
 from auditpapers.tools import Session
 from auditpapers.tools.experiment import register
 
@@ -170,6 +171,27 @@ class ProposingCode(WithProject):
         self.assertEqual(self.propose()["status"], "refused")
         self.assertEqual(self.propose(plan_approval_id="apr_unknown")["status"], "refused")
         self.assertEqual(self.count("approval"), 1)
+
+    def test_the_approved_outline_of_a_manuscript_is_not_a_plan(self):
+        # Gate 1 has two subjects since the manuscript track: the agents' plan and the outline
+        # of a manuscript. Code is proposed for a plan only, as the refusal says.
+        paper = manuscript.create(self.db, self.alpha, "article", HUMAN)
+        outline = manuscript.record_outline(self.db, self.alpha, paper, OUTLINE, HUMAN)["approval"]
+        approvals.decide(self.db, outline, verdict="approved", prov=HUMAN, review_seconds=30,
+                         rationale="ok")
+        row = approvals.get(self.db, outline)
+        self.assertEqual((row["gate"], row["state"]), (1, "approved"))
+        self.write("analyses/experiment.py", GOOD)
+        for plan_approved in (False, True):
+            if plan_approved:
+                self.approve_plan()
+            answer = self.propose(plan_approval_id=outline)
+            self.assertEqual(answer["status"], "refused", answer)
+            self.assertIn("not a plan approval", answer["summary"])
+            self.assertEqual(self.count("approval"), 2)             # the plan and the outline
+        self.assertEqual(self.propose()["status"], "ok")            # the plan itself still opens gate 2
+        waiting = self.db.query("SELECT source FROM approval WHERE gate = 2")
+        self.assertEqual([row["source"] for row in waiting], [f"plan:{self.plan_id}"])
 
     def test_a_finding_of_the_static_checks_refuses_the_proposal_and_names_the_line(self):
         self.approve_plan()

@@ -88,6 +88,35 @@ class ItProposes(World):
         self.assertEqual(provider.calls, [])
 
 
+    def test_a_request_no_proposal_can_make_pass_is_refused_before_any_call(self):
+        # study-run-P7: the draft copies the request's metric_scale as written, and the checks
+        # of the design refuse any other than the one this code computes. Asked anyway, the
+        # model would spend both rounds on a problem it has no field to fix.
+        self.request["metric_scale"] = "original"
+        provider = answers(self.proposal, self.proposal)
+        with self.assertRaises(study_planner.StudyPlannerError) as raised:
+            study_planner.propose(self.ctx(), [provider], self.request)
+        self.assertIn("metric_scale", str(raised.exception))
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(self.count("task"), 0)
+
+    def test_the_model_is_told_the_metrics_the_scale_and_the_settings_this_code_has(self):
+        # study-run-P6: the checks of the design refuse a metric this code does not compute,
+        # and the grid a setting a model does not take. Told so, a proposal need not find out
+        # by being refused.
+        from auditpapers import design, gridrun, metrics
+
+        told = json.loads(study_planner.can_run())
+        self.assertEqual(told["metrics"], sorted(metrics.METRICS))
+        self.assertEqual(told["metric_scale"], design.SCALE)
+        self.assertEqual(told["settings_a_model_run_here_takes"],
+                         {name: list(takes) for name, takes in gridrun.TAKES.items()})
+        provider = answers(self.proposal)
+        study_planner.propose(self.ctx(), [provider], self.request)
+        for word in ("smape", "moving_average_kernel", design.SCALE):
+            self.assertIn(word, provider.calls[0])
+
+
 class AskedOnceMore(World):
     def test_a_proposal_that_does_not_fit_is_sent_back_with_what_was_wrong(self):
         provider = answers(invented(self.proposal), self.proposal)

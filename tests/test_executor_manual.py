@@ -15,6 +15,7 @@ from _util import temp_home
 from auditpapers import remote, training
 from auditpapers.executors import kaggle, manual
 from auditpapers.executors.base import ExecutorError
+from auditpapers.hashing import sha256_file
 
 
 class ByHand(unittest.TestCase):
@@ -72,6 +73,61 @@ class ByHand(unittest.TestCase):
         with self.assertRaisesRegex(ExecutorError, "another package"):
             manual.accept(self.built["staged_dir"], out)
         self.assertEqual(len(manual.accept(other["staged_dir"], out)[0]), 2)
+
+    def test_a_refused_archive_leaves_the_return_accepted_before_as_it_was(self):
+        out = self.run_there()
+        packed = shutil.make_archive(str(self.root / "returned"), "zip", root_dir=out.parent, base_dir="out")
+        collected, folder = manual.accept(self.built["staged_dir"], packed)
+        self.assertEqual(folder, self.built["staged_dir"] / "returned" / "out")
+        self.assertTrue(all(item.path.parent == folder and sha256_file(item.path) == item.sha256 for item in collected))
+        accepted = {path.name: sha256_file(path) for path in folder.iterdir()}
+        beside = sorted(path.name for path in self.built["staged_dir"].iterdir())
+        other_spec = remote.smoke_package(self.root / "other-package", timeout_s=60)
+        (Path(other_spec.data_dir) / "job.json").write_text(json.dumps({"horizon": 12, "lookback": 96}),
+                                                            encoding="utf-8")
+        other = manual.build_package(other_spec, "other-key", self.root / "work")
+        elsewhere = self.run_there(other, "elsewhere")
+        refused = shutil.make_archive(str(self.root / "refused"), "zip", root_dir=elsewhere.parent, base_dir="out")
+        escaping = self.root / "escaping.zip"
+        with zipfile.ZipFile(escaping, "w") as bad:
+            bad.writestr("../../escaped.txt", "x")
+        (self.root / "not.zip").write_text("not a zip", encoding="utf-8")
+        for archive, said in ((refused, "another package"), (escaping, "outside itself"),
+                              (self.root / "not.zip", "cannot be read")):
+            with self.assertRaisesRegex(ExecutorError, said):
+                manual.accept(self.built["staged_dir"], archive)
+            self.assertEqual({path.name: sha256_file(path) for path in folder.iterdir()}, accepted, said)
+            self.assertEqual(sorted(path.name for path in self.built["staged_dir"].iterdir()), beside, said)
+
+    def test_a_return_the_check_of_its_content_refuses_leaves_the_return_accepted_before_as_it_was(self):
+        out = self.run_there()
+        packed = shutil.make_archive(str(self.root / "returned"), "zip", root_dir=out.parent, base_dir="out")
+        seen = []
+        _, folder = manual.accept(self.built["staged_dir"], packed,
+                                  check=lambda candidate: seen.append(sha256_file(candidate / "predictions.npy")))
+        self.assertEqual(seen, [sha256_file(out / "predictions.npy")])
+        kept = {path.name: sha256_file(path) for path in folder.iterdir()}
+        beside = sorted(path.name for path in self.built["staged_dir"].iterdir())
+        diverged = self.root / "diverged" / "out"           # the same package, run again elsewhere: NaN
+        shutil.copytree(out, diverged)
+        values = np.load(diverged / "predictions.npy")
+        values[0, 0, 0] = np.nan
+        np.save(diverged / "predictions.npy", values)
+        report = json.loads((diverged / kaggle.RETURN_FILE).read_text(encoding="utf-8"))
+        report["outputs"]["predictions.npy"] = sha256_file(diverged / "predictions.npy")
+        (diverged / kaggle.RETURN_FILE).write_text(json.dumps(report), encoding="utf-8")
+        again = shutil.make_archive(str(self.root / "again"), "zip", root_dir=diverged.parent, base_dir="out")
+
+        def finite(candidate: Path) -> None:
+            if not np.isfinite(np.load(candidate / "predictions.npy")).all():
+                raise ExecutorError("the returned predictions hold NaN or infinity")
+        for returned in (again, diverged):
+            with self.subTest(Path(returned).name):
+                with self.assertRaisesRegex(ExecutorError, "NaN"):
+                    manual.accept(self.built["staged_dir"], returned, check=finite)
+                self.assertEqual({path.name: sha256_file(path) for path in folder.iterdir()}, kept)
+                self.assertEqual(sorted(path.name for path in self.built["staged_dir"].iterdir()), beside)
+        self.assertEqual(len(manual.accept(self.built["staged_dir"], again)[0]), 2)   # the hashes alone pass
 
     def test_a_return_that_does_not_name_its_package_is_refused_when_brought_by_hand(self):
         out = self.run_there()

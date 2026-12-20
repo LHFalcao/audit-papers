@@ -16,7 +16,10 @@ Three nodes, and a fourth when a conductor is given:
     START -> look -> work -> look -> ... -> wait -> look -> ... -> END (done)
 
 Without a conductor the edges are fixed: a stall goes straight to `wait`. That is the
-graph the conductor is to be compared with.
+graph the conductor is to be compared with. A step that a limit refused (a call guard
+lock or a budget: `Step.refused_by_limit`) goes straight to `wait` in both graphs: asking
+again, or asking the conductor whether to, would only be refused again. When a limit
+refuses the call to the conductor itself, the flow stops too, and the pause says so.
 
 What the library is used for: the graph, conditional edges, the checkpointer and
 `interrupt`. Its ready-made agents and tool loops are not used: a worker goes through the
@@ -24,9 +27,10 @@ project's provider layer and session runner.
 
 The four rules of the architecture, as they are kept here:
 
-  1. The database is the record. The graph state holds the project id, a step counter
-     and a copy of the last position (phase, whose move, ids): identifiers and nothing
-     else. Every routing decision is made from a position read again from the database.
+  1. The database is the record. The graph state holds the project id, counters, the
+     last step's note and whether a limit refused it, and a copy of the last position
+     (phase, whose move, ids): identifiers and nothing else. Every routing decision is
+     made from a position read again from the database.
   2. A gate is an approval row. `wait` interrupts and, when resumed, does nothing with
      the value it is given: the flow goes back to `look`, which reads the approval's
      state. Resuming without a decision in the database interrupts again at the same
@@ -69,6 +73,7 @@ class FlowState(TypedDict, total=False):
     note: str | None              # why the flow stopped without a gate, when it did
     stalls: int                   # stalls since the last wait
     decision: str | None          # the conductor's last choice, as code took it
+    refused: bool                 # the last step stopped because a limit refused a call
 
 
 def build(db: Database, home: Path, workers: Workers, *, checkpointer,
@@ -76,7 +81,8 @@ def build(db: Database, home: Path, workers: Workers, *, checkpointer,
     """Compile the graph over one database, one evidence home and one set of workers.
 
     `conductor`, when given, is called as conductor(position, note, stalls) and returns an
-    object with `choice` and `reason`.
+    object with `choice` and `reason`, and optionally `asked` and `refused_by_limit`
+    (conductor.Choice), which the audit entry and the pause repeat.
     """
 
     def look(state: FlowState) -> dict:
@@ -100,21 +106,27 @@ def build(db: Database, home: Path, workers: Workers, *, checkpointer,
     def conduct(state: FlowState) -> dict:
         found = flow.position(db, state["project_id"], home)
         stalls = state.get("stalls", 0)
+        refused = False
         if PROCEED not in options(found, stalls):
             decision, reason, asked = "escalate", "no further retry is allowed here", False
         else:
             choice = conductor(found, state.get("note"), stalls)
             # Anything but a plain "proceed" stops the flow: there is no other edge.
             decision = PROCEED if choice.choice == PROCEED else "escalate"
-            reason, asked = str(choice.reason)[:300], True
+            reason = str(choice.reason)[:300]
+            # Whether the conductor was asked is the choice's to say: code may have decided
+            # without asking it, or a limit may have refused the call to it.
+            asked = bool(getattr(choice, "asked", True))
+            refused = bool(getattr(choice, "refused_by_limit", False))
         audit.append(db, actor=ACTOR, action=f"flow:conductor-{decision}",
                      subject_type="project", subject_id=state["project_id"],
                      project_id=state["project_id"],
                      details={"phase": found.phase, "next": found.next, "asked": asked,
-                              "stalls": stalls, "reason": reason})
+                              "refused_by_limit": refused, "stalls": stalls, "reason": reason})
         if decision == PROCEED:
             return {"decision": decision, "note": None}
-        return {"decision": decision, "note": f"the conductor stopped the flow: {reason}"}
+        return {"decision": decision, "note": f"the conductor stopped the flow: {reason}",
+                "refused": refused}
 
     def after_conduct(state: FlowState) -> str:
         return "work" if state.get("decision") == PROCEED else "wait"
@@ -122,20 +134,25 @@ def build(db: Database, home: Path, workers: Workers, *, checkpointer,
     def work(state: FlowState) -> dict:
         step = advance(db, state["project_id"], home, workers)
         stalls = state.get("stalls", 0) + 1 if step.note else 0
-        return {"steps": state.get("steps", 0) + 1, "note": step.note, "stalls": stalls}
+        return {"steps": state.get("steps", 0) + 1, "note": step.note, "stalls": stalls,
+                "refused": step.refused_by_limit}
 
     def after_work(state: FlowState) -> str:
         if state.get("note"):
-            return "look" if conductor is not None else "wait"
+            # A limit's refusal is never retried, and the conductor is not asked about it.
+            if state.get("refused") or conductor is None:
+                return "wait"
+            return "look"
         return "look"
 
     def wait(state: FlowState) -> dict:
         # Nothing before the interrupt: this node runs again from its first line on resume.
         interrupt({"phase": state["phase"], "next": state["next"], "ids": state["ids"],
                    "blocked": state.get("blocked"), "note": state.get("note"),
-                   "steps": state.get("steps", 0)})
+                   "steps": state.get("steps", 0),
+                   "refused_by_limit": bool(state.get("refused"))})
         # The value given on resume is not read: what was decided is in the database.
-        return {"note": None, "steps": 0, "stalls": 0, "decision": None}
+        return {"note": None, "steps": 0, "stalls": 0, "decision": None, "refused": False}
 
     builder = StateGraph(FlowState)
     builder.add_node("look", look)
@@ -169,7 +186,8 @@ def start(graph, project_id: str, thread_id: str) -> dict | None:
     On a thread that already has a state this starts again from `look`: the position is
     read from the database, so nothing is lost and nothing is done twice.
     """
-    fresh = {"project_id": project_id, "steps": 0, "stalls": 0, "note": None, "decision": None}
+    fresh = {"project_id": project_id, "steps": 0, "stalls": 0, "note": None, "decision": None,
+             "refused": False}
     return _paused(graph.invoke(fresh, _config(thread_id)))
 
 

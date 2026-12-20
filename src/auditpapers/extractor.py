@@ -8,9 +8,12 @@ field it answers "not reported", or a value with the number of a passage and the
 copied from it. What code does with each answer:
 
 - the passage must be one of this paper's, the quote must be in it character for
-  character (``literature.locate_quote``: no ellipsis, no paraphrase), a number must be
-  written in the quote, every item of a list must be written in the quote, and the value
-  must have the field's type;
+  character and as whole words and numbers (``literature.locate_quote``: no ellipsis, no
+  paraphrase, no word or number cut short), a number must be written in the quote as a
+  number with its sign (not as digits of a name nor as a zero-padded part of a date or a
+  time; "0.00005", "5e-5" and "1,000" are numbers, "0,375" and "07" are not),
+  every item of a list must be written in the quote as whole words, and the value must have
+  the field's type;
 - an answer that passes is written as the extractor's row, a proposal; ``not reported`` is
   written as such;
 - an answer that fails is **not written**. The extractor is asked once more about the
@@ -24,14 +27,21 @@ copied from it. What code does with each answer:
 
 The check can only be passed by words that are in the paper, so asking again cannot move
 its target: a second attempt can find the right words or give up, not make a quote true.
+
+The owner confirms, corrects or fills a field (``confirm``, ``owner_answer``) under the checks
+of the words (in the passage, whole, a number written, every item of a list written whole; not
+the minimum length nor the refusal of a flagged passage, which he reads himself); his latest answer for a field stands over every extractor's, in the synthesis's
+evidence too (``literature.extraction_status``). Tested through the library and the command
+`auditpapers literature field`.
 """
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 
-from . import literature, roles, store
+from . import callguard, literature, roles, store
 from .data.fetch import store_bronze
 from .db import Database
 from .hashing import canonical_json
@@ -41,9 +51,16 @@ from .security.prompts import scan_injection
 
 ROLE = "agent:extractor"
 MAX_ROUNDS = 2
-CHECKS = 2          # raised when the checks change, so that earlier answers are asked again
+# Raised when the checks change, so that earlier answers are asked again. 3: a quote and every
+# item of a list are whole words and numbers of the passage, and a number is not read from the
+# digits of a name nor without its minus sign; it is compared with the quote's numbers by value,
+# so 0.00005 (5e-05 once parsed), "5e-5" and "3.0" for 3 are found, while a zero-padded part
+# ("07" of a date), a decimal comma ("0,375") and "one of" prove no number; a quote does not
+# start or end inside an exponent ("2.5E+3") or a fraction ("1/2").
+CHECKS = 3
 MIN_QUOTE = 15
 _SOURCE = "extractor:"
+_NOT_IN_QUOTE = "not written in the quote"
 _TYPES = {"string": str, "number": (int, float), "boolean": bool, "list": list}
 
 
@@ -85,6 +102,18 @@ def _document(db: Database, project_id: str, paper_id: str) -> tuple[dict, list[
     return document, passages
 
 
+def told(why: str) -> str:
+    """What the extractor is told of a failed check: the check, never words the model wrote.
+
+    The second attempt reads it as trusted context, outside the UNTRUSTED-DATA block. Every
+    reason ``check`` gives is written by code except the items a list check missed, which the
+    model wrote: the report keeps them, the prompt names the check only.
+    """
+    if why.startswith(f"{_NOT_IN_QUOTE}:"):
+        return f"an item of the list is {_NOT_IN_QUOTE} as whole words"
+    return why
+
+
 def check(answer: dict, kinds: dict, by_ordinal: dict, flagged: set) -> tuple[dict | None, str | None]:
     """One answer against the paper: ``(what to record, None)`` or ``(None, why it fails)``.
 
@@ -116,10 +145,9 @@ def check(answer: dict, kinds: dict, by_ordinal: dict, flagged: set) -> tuple[di
     if kind == "list":
         if not value or not all(isinstance(item, str) and item.strip() for item in value):
             return None, "a list holds at least one item and only text"
-        folded = quote.casefold()
-        missing = [item for item in value if literature.matching_form(item).casefold() not in folded]
+        missing = [item for item in value if not literature.written_whole(item, quote)]
         if missing:
-            return None, f"not written in the quote: {', '.join(missing)[:200]}"
+            return None, f"{_NOT_IN_QUOTE}: {', '.join(missing)[:200]}"
     return {"field": name, "reported": True, "value": value, "passage_id": passage["id"], "quote": quote}, None
 
 
@@ -172,7 +200,7 @@ def extract_paper(
             break
         inputs = dict(inputs, earlier_defects="\n".join(
             ["Answer only these fields again. Your first answer for each failed the check named:"]
-            + [f"  {name}: {failed.get(name, 'no usable answer')}" for name in waiting_fields]
+            + [f"  {name}: {told(failed.get(name, 'no usable answer'))}" for name in waiting_fields]
             + ["Look for words in the passages that pass the check. Copy them exactly."]))
     prov = Provenance(ROLE, source, run_ref=run_ref)
     recorded = []
@@ -225,7 +253,11 @@ def extract_waiting(
     db: Database, project_id: str, protocol_id: str, *, providers: list[StructuredProvider],
     run_ref: str, home: str | Path | None = None, limit: int | None = None,
 ) -> list[dict]:
-    """One extraction for each waiting paper. A usage limit ends the run at once."""
+    """One extraction for each waiting paper. A usage limit ends the run at once.
+
+    So does a call limit that holds the run or the day (``callguard``); the lock on one call
+    that keeps failing holds that paper only.
+    """
     out = []
     for paper_id in waiting(db, project_id, protocol_id, label(providers[0]))[:limit]:
         try:
@@ -235,9 +267,58 @@ def extract_waiting(
             out.append({"paper_id": paper_id, "error": f"usage limit reached, stopped here: {error}"[:300],
                         "stopped": True})
             break
+        except callguard.CallLimitReached as error:
+            if not error.holds_the_run:
+                out.append({"paper_id": paper_id, "error": f"{type(error).__name__}: {error}"[:300]})
+                continue
+            out.append({"paper_id": paper_id, "error": f"a call limit was reached, stopped here: {error}"[:300],
+                        "stopped": True})
+            break
         except (literature.LiteratureError, RuntimeError, ValueError) as error:
             out.append({"paper_id": paper_id, "error": f"{type(error).__name__}: {error}"[:300]})
     return out
+
+
+def owner_answer(
+    db: Database, project_id: str, protocol_id: str, paper_id: str, field: str, *, prov: Provenance,
+    value: object = None, passage: int | None = None, quote: str | None = None,
+) -> str:
+    """The owner's own answer for one field: a value with the words it is read from, or not reported.
+
+    It stands over every extractor's answer for that field (``literature.extraction_status``).
+    ``passage`` is a number of the paper's newest text, as ``answers`` and the extractor give
+    it. The checks of the words are the extractor's (``literature.extract``): the words are in
+    that passage, whole, a number is written in them and every item of a list is written in them
+    as whole words. The minimum quote length and the refusal of a passage with instruction-like
+    text are the extractor's only: the owner reads the passage himself. Leave value, passage and quote out for "not reported". Returns the row id.
+    """
+    if prov.kind != "human":
+        raise literature.LiteratureError("the owner's answer for a field is recorded by the owner")
+    if value is None and passage is None and quote is None:
+        return literature.extract(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id,
+                                  field=field, prov=prov)
+    _, passages = _document(db, project_id, paper_id)
+    found = next((row for row in passages if row["ordinal"] == passage), None)
+    if found is None:
+        raise literature.LiteratureError(f"there is no passage {passage} in the text of this paper")
+    return literature.extract(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id, field=field,
+                              prov=prov, value=value, passage_id=found["id"], quote=quote)
+
+
+def confirm(db: Database, project_id: str, protocol_id: str, extraction_id: str, *, prov: Provenance) -> str:
+    """The owner takes an answer as his own: the same value, passage and words, checked again."""
+    if prov.kind != "human":
+        raise literature.LiteratureError("the owner's answer for a field is recorded by the owner")
+    row = db.one("SELECT * FROM extraction WHERE id = ? AND project_id = ? AND protocol_id = ?",
+                 (extraction_id, project_id, protocol_id))
+    if row is None:
+        raise literature.LiteratureError(f"no answer {extraction_id} in this review")
+    if not row["reported"]:
+        return literature.extract(db, project_id=project_id, protocol_id=protocol_id, paper_id=row["paper_id"],
+                                  field=row["field"], prov=prov)
+    return literature.extract(db, project_id=project_id, protocol_id=protocol_id, paper_id=row["paper_id"],
+                              field=row["field"], prov=prov, value=json.loads(row["value_json"]),
+                              passage_id=row["passage_id"], quote=row["quote"])
 
 
 def answers(db: Database, project_id: str, protocol_id: str, paper_id: str) -> list[dict]:

@@ -130,4 +130,5 @@ class Crossref:
         wanted = title_key(title)
         records = [to_record(item, retrieved_at) for item in (message or {}).get("items") or []]
         exact = [record for record in records if record and title_key(record["title"]) == wanted]
-        return Lookup(registry=NAME, url=url, raw=raw, record=exact[0] if len(exact) == 1 else None)
+        return Lookup(registry=NAME, url=url, raw=raw, record=exact[0] if len(exact) == 1 else None,
+                      matches=len(exact))

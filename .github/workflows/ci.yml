@@ -26,6 +26,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.13.15"       # uv by version; the actions are pinned by tag (SECURITY.md)
       - run: uv python install ${{ matrix.python }}
       - run: uv sync --locked --extra dev --extra figures --extra orchestration --python ${{ matrix.python }}
       # The suite is written with unittest and also runs under pytest. This is the command it was developed with.

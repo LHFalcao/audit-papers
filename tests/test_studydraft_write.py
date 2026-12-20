@@ -117,7 +117,7 @@ class Adopted(Folder):
                                "origin": origin})
         body["stopping_rule"]["max_runs"] += 10
         self.assertEqual(errors_for("study_protocol", body), [])
-        self.assertEqual(design.problems(body) + design.file_problems(body, directory), [])
+        self.assertEqual(design.problems(body) + design.agent_file_problems(body, directory), [])
 
     def test_the_same_file_twice_is_the_same_origin(self):
         first = studydraft.adopt(self.source(), self.root / "study", "Written", written_by="agent:programmer")
@@ -158,7 +158,7 @@ class Adopted(Folder):
         self.assertEqual(problems, [])
         files = self.write(source=self.root / "asked")
         self.assertIn("Written.py", [path.name for path in files])
-        self.assertEqual(design.file_problems(self.draft, self.root / "drafted"), [])
+        self.assertEqual(design.agent_file_problems(self.draft, self.root / "drafted"), [])
 
 
 class TheCommands(Folder):

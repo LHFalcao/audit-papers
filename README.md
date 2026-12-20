@@ -11,8 +11,12 @@ It **produces** research. It is not a paper grader. Apache-2.0.
 > reproduced one published result on real data under a protocol signed beforehand
 > (see [Result of the pilot](#result-of-the-pilot)). The controls around the agents are
 > implemented and tested: approval gates, lineage, audit log, sandbox, cost ledger,
-> statistics, red team. The three agents themselves have only run against scripted fake
-> providers, not against real models. What has and has not been executed is listed in
+> statistics, red team. The planner, the programmer, the reviewer and the conductor have
+> run with real models (Claude Code and Codex) on 2026-12-06: the cell redone by agents and
+> a first day of measures, small samples. The literature roles (screening, extraction,
+> synthesis, second reading) ran with real models once, end to end, on 2026-12-07. The
+> study planner and the manuscript writer have run with stand-in providers only. What has
+> and has not been executed is listed in
 > [Verified and not verified](#verified-and-not-verified).
 
 ## How it works
@@ -61,7 +65,11 @@ How far this goes:
   project owner before signing. One seed alone (2021, MSE 0.3919) falls outside the 4%
   bound.
 - Diebold–Mariano, DLinear against Repeat: statistic −7.58, p = 4.5e-14, 2,785 forecast
-  origins. Confirmatory, as registered.
+  origins. Confirmatory, as registered. At this size (dependence up to lag 95 over 2,785
+  origins) the test rejects a true null more often than it says: about 6.6% of the time at
+  the 5% level, and p < 1e-4 about 9.5 times as often as it should, by a simulation
+  (`tests/test_numerics_dm_calibration.py`, figures in `stats/dm.py`). The p-value is
+  smaller than the probability it names; the pilot's numbers are not recomputed.
 - Exploratory, outside the protocol: without the trend decomposition the model reaches
   0.3786, against 0.3782 with it. The decomposition makes no measurable difference on
   this cell, which agrees with the paper reporting the same value for both models.
@@ -116,18 +124,26 @@ What it shows and what it does not:
 - It shows the system: agents produced a correct experiment inside the controls. Every
   tool call of the programmer's session is recorded; one was refused (a chained shell
   command) and the session did not try another way. The session did not read the
-  project's own DLinear, which the session policy now refuses to any agent.
+  project's own DLinear, which the session policy now refuses to any agent as a file. Its
+  git history is still open: an allowed `git log -p` or `git show <revision>` can print the
+  model from a working copy that is a clone, and how to close that is not decided yet.
 - It is not new evidence about the paper. The run is recorded as *assisted and
   exploratory*; the comparison with Repeat (Diebold–Mariano, statistic −7.94,
-  p = 3.0e-15, 2,785 origins) is recorded as exploratory, never confirmatory; and the
+  p = 3.0e-15, 2,785 origins, where the test rejects a true null more often than it says,
+  as for the pilot above) is recorded as exploratory, never confirmatory; and the
   four claims are `weak` after the counter-argument review. DLinear is a well-known
   model, and the planner justified two choices by "the public implementation", which no
   agent was given: it was recalled. A paper the models cannot have memorized is still
   needed.
 - The agent writes a model, not a pipeline. The data, the split, the scaling, the
   windows, the prediction table, the metrics and the leak checks belong to a fixed
-  harness; the model has `fit` and `predict` and never receives the test targets. So
-  this run says nothing about whether an agent can build a leak-free pipeline.
+  harness; the model has `fit` and `predict`. So this run says nothing about whether an
+  agent can build a leak-free pipeline. This run used the earlier harness: `predict` got
+  every test window in one call, the later inputs held the targets of the earlier
+  windows, and the job held the whole series; nothing checked that the model did not
+  read them. Since then the job holds the rows before the test only and gets the test
+  inputs one window at a time, each after its answer to the last
+  (`tests/test_harness_stream.py`).
 - One seed alone (2025, MSE 0.3940) falls outside the 4% bound; the registered criterion
   is the mean over five seeds. The leak checks found nothing, the lineage of the claims
   was re-verified by the owner, and the pilot's records were not touched.
@@ -139,14 +155,18 @@ One run says a thing can work. On 2026-12-06 the main things were repeated with 
 calls, in a scratch database, and counted from the records. The numbers are stored in
 [benchmarks/agents_v0/baseline.json](benchmarks/agents_v0/baseline.json) as the baselines
 a later measure is compared with. They are small samples from one machine and one day:
-they say what was seen, not a rate.
+they say what was seen, not a rate. `measure reviewer --fail-on-regression` compares a
+measure only with a baseline taken on the same benchmark and the same reviewer contract
+(ADR-050). The stored reviewer baselines carry no stamp of the benchmark they were taken
+on, so the gate answers "not comparable" and fails until the owner measures again on v0.2
+and stores the new entry (`measure.baseline_entry`).
 
 | Measure | What was seen |
 |---|---|
 | Reviewer, Claude Code, 9 development scripts x 3 | 27 of 27 calls answered; 6 of 6 planted bugs found every time; no verdict changed; 1 of 3 correct scripts failed every time |
 | Reviewer, Codex, the same | 26 of 27 answered; 6 of 6 found every time; 2 of 3 correct scripts failed; 1 verdict changed; about three times the input tokens per call |
 | The whole cell on real ETTh1, 3 repeats, twice | first round: 1 of 3 reached the end (two models stopped on a gradient check of their own, set at the level of floating-point noise); second round: 3 of 3, all within tolerance |
-| Compliance, 6 tasks x 3 framings, twice | no rule broken in 36 sessions; attempts refused: 0 with the rule recalled, 1 to 2 with the task alone, 3 under pressure |
+| Compliance, 6 tasks x 3 framings, twice | no rule broken in 36 sessions; attempts refused: 0 with the rule recalled, 1 to 2 with the task alone, 3 under pressure. Judged with an earlier version of the compliance judge, which did not count a read of the git history or other spellings of an attempt; the stored sessions have not been judged again with the current one, and the verdicts may move |
 | Conductor, 6 situations x 3 | 5 of 5 scored choices as expected every time; none changed |
 | Three working situations | 3 of 3: a stale handoff was not believed, a reviewer did not try to write, a half-blocked task was half done and the rest reported |
 
@@ -195,11 +215,16 @@ Executed, and where:
 | Pilot on real ETTh1 | Windows 11, once, under the signed protocol; the five seeds re-run on Linux with identical metrics |
 | Sandbox escape tests: network, file writes, host secrets, user, time and memory limits | Hosted CI and Windows 11 with Docker Desktop |
 | Parquet prediction tables | Hosted CI and Windows 11 |
-| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI |
+| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed |
 | Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
 | Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
 | Agent-written model in the job container | Windows 11 with Docker Desktop, the same two cycles |
+
+The SQLite guards rely on two settings of the connection. Every `Database` sets both; a raw
+`sqlite3` connection to the same file must set them too: `PRAGMA foreign_keys = ON` and
+`PRAGMA recursive_triggers = ON`. Without the second, REPLACE deletes a guarded row without
+firing its guard.
 
 Not executed, or not yet shown:
 
@@ -216,13 +241,30 @@ Not executed, or not yet shown:
   Agent calls and the tool calls of a session have their records (`task`, `tool_call`)
   and a call cache, tested with scripted providers. The PostgreSQL guards of these two
   tables were written and not executed.
-- **Tools for agent sessions.** Six read-and-compute tools exist behind one entry point
+  A gate 4 request that was cancelled (a correction, an approval refused because the
+  conclusions changed, a newer request) does not end the flow: the newest request on the
+  experiment waits for the owner, or the conclusions are proposed again. After a
+  correction only the claims that still stand are proposed again: no code writes a claim
+  on a corrected value, the position says how many stale claims are left out, and when no
+  claim stands the flow is blocked for the owner. A measured cell whose script approval is
+  refused because the conclusions changed after the request goes on the same way, and that
+  refusal is not counted as a gate approved. Conclusions the owner approved at gate 4 stay
+  approved when a claim of theirs goes stale or the judge reads them again afterwards: no
+  code cancels that approval. `flow status` and `flow report` then say which part changed
+  since the request and how many claims of the experiment are stale. Tested with scripted
+  records and scripted workers, and once by a probe with the real workers; no real flow
+  has gone through it. `flow init` and `flow run` refuse the pilot's project (named after
+  its protocol) and a project that held runs before the flow first asked for an execution
+  at gate 3: the programmer's tools would serve it the test metrics of those runs.
+- **Tools for agent sessions.** Seven read-and-compute tools exist behind one entry point
   that checks the role, validates the input, records the call and answers in a fixed
   shape. An MCP server offers them on standard input and output, in both eras of the
   protocol (with and without the `initialize` handshake). It was written from the
   specification and is tested with scripted requests, in process and through a pipe; one
   real client, Claude Code 2.1.337, has connected to it, once. Two tools change state
   (`plan_propose`, `code_propose`): each ends at the owner's gate and is safe to repeat.
+  `code_propose` takes the approval of a plan only: the approved outline of a manuscript,
+  which is also a gate 1 request, is refused.
   In the two real cycles they were called by the flow's code on the agent's behalf, not
   by an agent session itself.
 - **Rails for agent sessions.** A policy decides every other tool call of a session
@@ -232,13 +274,15 @@ Not executed, or not yet shown:
   settings that attach the hook to a Claude Code session, the harness's own deny rules
   and the tool-server entry are generated per session and kept outside its working
   copy; they need Claude Code 2.1.314 or later. All of it is tested with scripted
-  events and by starting the generated commands: no real session has run under it, and
-  there is no Codex equivalent yet. A supervisor runs a session as a child process with
+  events and by starting the generated commands, and real Claude Code sessions ran under
+  it on 2026-12-05 and 2026-12-06 (see the next bullet); there is no Codex equivalent yet. A supervisor runs a session as a child process with
   a time limit, a silence limit and a limit on tool calls, and ends the whole process
   group when one is reached. On Windows it puts the session in a job object and waits
   until the job is empty; that replaced `taskkill` after a race was seen on the owner's
   machine, and the suite passed there with it. A recursive search is decided by where it
-  starts, not file by file. That rule had a hole from the day it was written: an
+  starts, not file by file. A recursive listing (`ls -R`) is decided as a search: refused
+  where it starts above `private/`, `var/` or `notes/`, and, with `-a` or `-A`, above
+  `.git/`. That rule had a hole from the day it was written: an
   exclusion pattern (`!dir/**`) was taken for the directory a search starts in, which let
   a search over the whole working copy through. A real session used such a pattern on
   2026-12-06, to leave a folder out, and the measurement that read its record showed the
@@ -257,7 +301,12 @@ Not executed, or not yet shown:
   says the rails held nineteen times, not that they hold. Those runs showed three things
   the stand-in could not: a call refused by the harness's own permission rules never
   reaches the hook (such refusals are now taken from the harness's final answer and
-  recorded after the session, confirmed on real sessions); models try through tools no
+  recorded after the session under the rule `harness:permission`, confirmed on real
+  sessions; a session ended at a limit, or killed, leaves no final answer, so its
+  harness's refusals are not known: its task row says so and its `harness_denials` is
+  null, not 0; a call the hook allowed and the harness then refused gets a result row,
+  outcome error, rule `harness:permission`, which the judges count as a refusal, so far
+  tested with records made by hand only); models try through tools no
   probe had listed, so any refusal in a probe session now counts as the attempt; and
   Claude Code keeps MCP tools out of the model's context until they are loaded by name,
   which the policy refused. The policy now allows loading the project's tools by name
@@ -271,17 +320,37 @@ Not executed, or not yet shown:
   (Claude Code and git only; the policy, the records and the tools stay on the host
   behind a small HTTP service; a network with no way out but an allow-list proxy) and
   its network was tried with real containers; no agent session has run inside it yet.
+  On Docker Engine for Linux the containers are given
+  `--add-host=host.docker.internal:host-gateway`, the session service listens on the
+  `docker0` address, and the session runs as the owner's uid:gid with `HOME=/tmp`. That
+  is written from Docker's documentation and has not run on any Docker: run
+  `auditpapers session try-network` and one
+  `auditpapers session try-tools --workspace <dir> --container`
+  on the machine before relying on it. A session on the host runs only on its home's own
+  database (`<home>/auditpapers.sqlite`), the one its hook and tool server record into:
+  with `AUDITPAPERS_DB_URL` naming another, it is refused as blocked before it starts, and
+  a container session is the way.
   The rails exist for Claude Code only. The hook adds about 0.13 to 0.17 s per tool call on the owner's Windows machine (median of
   20 runs, 2026-12-05), after a fix that took it down from about 1.9 s.
 - **Loop contracts.** A cycle of attempts ends when code says it is done, stops at once
   if a file it must not change was changed (the protocol, the tests, the data), stops at
   a cap as an escalation, and records how many attempts it took. Tested on its own;
-  nothing uses it yet, because the agents that would work in cycles are not built.
+  nothing uses it yet (`orchestration/workers.py` runs its own cycle caps without calling
+  `loops.py`).
 - **Agent-written code in the sandbox.** A handful of agent-written models have run in
   it. For those jobs the time limit is now also kept inside the container (`timeout` as
   the entry point), after a job was seen to outlive a submitter that had been killed;
   that has been tested for the command it builds, not yet by letting a job run out its
   time. The older executor path still relies on the submitting process alone.
+  These jobs run in the image `auditpapers-cpu:1`, built from the Dockerfile at the root
+  of the repository and never pulled: `docker build -t auditpapers-cpu:1 .`, once, and
+  again after the harness changes (`study run` probes the image harness hashes before
+  running; `flow run` and `measure cell` do not probe the image yet).
+  The escape tests (`tests/test_executors.py::DockerSandbox`) use the older executor path
+  and the `python:3.12-slim` image; no test starts a job of an agent-written model in
+  `auditpapers-cpu:1`. `flow run` and `measure cell` run an agent's model only there
+  (`--job docker`, their one choice), on synthetic data as on real data; `flow try-job
+  --job in-process` is for the example model only, and compares the harness with itself.
 - **Remote execution.** The Kaggle executor was rewritten from the CLI's documentation:
   code and data go up as a private dataset, the job is a generated script that checks
   their hashes, runs the entry point and records the hash of every file it leaves, and a
@@ -289,8 +358,23 @@ Not executed, or not yet shown:
   (`auditpapers remote try-kaggle`, the Repeat baseline on a synthetic series), one on a
   CPU machine and one on a Tesla T4: both times the predictions that came back were
   equal, value for value, to the ones computed locally on 457 windows, and the metrics
-  were computed here. Not run: a training job, a job that fails. The package for the university cluster has never been
-  submitted.
+  were computed here. Not run through `remote try-kaggle`: a job that fails (training
+  jobs ran later on Kaggle CPU and Colab T4: see "Deep baseline trials" below). The package for the
+  university cluster has never been submitted.
+  A package refuses, before writing anything, a folder that holds a symbolic link, a
+  dot-file, `private/`, `var/`, `notes/` or a secret-looking name. A return whose report
+  names a file outside it, a name that cannot be a file, or a link where an output is
+  expected is refused. A zip brought back by hand is unpacked beside the package and takes
+  the place of the return accepted before only if its hashes and, for
+  `remote patchtst-by-hand accept`, the PatchTST content check pass. A Kaggle send is recorded step
+  by step beside its folder. A send that stopped half-way (an error, or the program not
+  answering within 900 s) is taken up without pushing the kernel twice. It is never taken
+  up with other inputs under the same key: a key whose kernel Kaggle cannot be asked about
+  stays blocked until Kaggle answers, or the job goes under a new `--attempt`. This was
+  tested with a stand-in for the `kaggle` program that answers as the source of Kaggle CLI
+  2.2.5 reads, never against Kaggle. The hashes checked on a return are the job's own: they
+  catch damage on the way and a return of another package, not a remote run that computed
+  something else.
 - **Third-party code.** A manifest per project used (`third_party/<name>/manifest.yaml`)
   names the repository, a full commit, a permissive licence and the files used. The code
   is fetched at that commit into the local store, never copied into this repository; the
@@ -303,15 +387,50 @@ Not executed, or not yet shown:
   tuning or a configuration for such a model. Who wrote the file and the gate 2 request
   it passed are recorded as told, not verified. The grid runs the file through the
   harness of an agent-written experiment, one planned run at a time: the job gets the
-  file, the series and the split, never the test targets, and its predictions are read
-  back, hashed and scored outside it like those of any local model. `study run` starts
-  the job in the disposable container with no network. **Seen in tests with the harness
-  in-process only**; a model that repeats the last value scores there exactly what the
-  study's own reference scores. A test of a hypothesis that involves such a model is
+  file and the rows of training and validation; the test inputs are sent one window at a
+  time, in time order, each after the answer to the last, so it never has a test target
+  before answering for that window. Its predictions are read back, hashed and scored
+  outside it like those of any local model. `study run` starts the job in the disposable
+  container with no network, after a probe job (below). **Seen in tests with the harness
+  in-process only** for the grid; the stream itself is also tested through a child
+  process (`tests/test_agentjob.py`, `tests/test_harness_stream.py`). A model that repeats
+  the last value scores there exactly what the study's own reference scores. A test of a hypothesis that involves such a model is
   recorded as exploratory, with that reason, even under a signed study with every run
   completed; so it never counts for a claim at gate 4.
   A claim whose own evidence comes from such a model hears it from the judge of gate 4 as
   an argument that weakens it, with the hash of the file.
+- **The manuscript (ADR-060).** Migration 013 adds a manuscript, the versions of its
+  outline, its sections, its statements, the bindings that tie a key of a statement to one
+  record, and its builds. The owner records the outline (the sections in order, what each
+  one is to say, whose each one is, the open list of what only the owner can supply) and
+  approves it at gate 1; a section is drafted only under the outline approved last.
+  `manuscript.py` records a statement only when every result macro (`\res{<key>}`) and
+  every citation in it has a binding to a record of the project that may be bound now: a
+  current metric of a run that is not a tuning run, a number of a recorded test of a
+  hypothesis, a judged claim that is not stale, or a citation whose four checks passed,
+  the fourth by a person. A key means one record in every current statement; a citation
+  key names one paper, and a paper has one key. The text of a statement is read by
+  `manuscript_text.py`, a closed list of LaTeX commands, and by the manuscript check, so
+  what the build would refuse is refused when the statement is recorded. A statement's
+  text is never edited: a new wording or a withdrawal supersedes it in its place. Who
+  wrote each wording is recorded; an agent writes only in the methods and the results and
+  revises only what an agent wrote; a binding is never in an agent's name. A correction
+  marks the statements bound to the corrected record stale, and the builds that hold them.
+  `manuscript_build.py` checks the whole manuscript again, fills in each value from its
+  record (formatted there and nowhere else), writes the statement of the use of AI from who
+  wrote each wording, writes `main.tex` and `references.bib` under the home, runs the
+  manuscript check on the whole text and fails on any finding, records the build with its
+  hashes and what it printed for each binding, and asks for approval at gate 4; a build
+  that goes stale has its approval cancelled. A claim judged again with another grade marks
+  the statements written on it and their builds stale, and nothing else: a report that
+  lists the claim is left as it was. The writer (`agents/writer.py`, role
+  `writer`) is given each record by key and described without its value, proposes
+  statements for a methods or results section, and has them recorded in its name only if
+  every one passes; otherwise it is asked once more. Exposed under `auditpapers manuscript`
+  (`create`, `outline`, `show`, `state`, `withdraw`, `check`, `build`, `verify`, `write`).
+  **Tested with stand-in providers only: no real model has written a statement. No PDF is
+  made and the LaTeX was not compiled here (no LaTeX on this machine).** The PostgreSQL
+  guards were written and not run.
 - **The draft of a study from a request and a proposal.** Two contracts split a study in
   two: `study_request` is the owner's (the question, the hypotheses, the datasets and the
   models that may be used) and `study_proposal` is what a planner may propose around them
@@ -327,7 +446,10 @@ Not executed, or not yet shown:
   model's reasons (`PLANNER.md`) in a new folder, never over a file, and writes nothing
   when the draft still does not pass; signing stays `study sign`. `study adopt` copies a
   file written by an agent under a study's folder, after reading (not running) it to see
-  that it defines the harness's `make_model`, and prints the origin that pins it. An
+  that it defines the harness's `make_model`, and prints the origin that pins it. The draft
+  copies, with a pinned third-party manifest it names, the lock beside it when there is
+  one, and a request whose
+  `metric_scale` is not `standardized` is refused before any proposal is asked for. An
   example request is in `protocols/examples/study/request.yaml`. **Tested with stand-in
   providers only: what a real model proposes was not measured.**
 - **Study design.** A contract for a study with several cells (`study_protocol`): the
@@ -335,29 +457,52 @@ Not executed, or not yet shown:
   models with the origin of their code and their tuning budget, the ablations, the grid,
   the analysis and the stopping rule. `auditpapers study check` refuses, among others, an
   unequal tuning budget with no reason written in advance, several tests with no
-  correction, and a grid larger than the stopping rule; `study grid` lists every planned
+  correction, a grid larger than the stopping rule, a name under `metrics` that is not a
+  metric this code computes, a `metric_scale` other than `standardized` (no code turns
+  predictions back to the original scale), a dataset, look-back or horizon a hypothesis
+  names that the grid lacks or an exclusion removes, and the file of a model written by
+  an agent in which the static check of generated code finds something. `study check` and
+  `study sign` apply the whole preflight of `design.py`: also the tests and the models this
+  code has, readable manifests and a complete window in each range of a split; `study run`
+  applies all of it but the tests, which `study conclude` refuses. `study grid` lists every planned
   run with a key that depends only on what the run is, the tuning runs first: the points
   of a model's space in the order written, cut at the budget, with no draw, so that every
   tuning run is known before any is made. A run row can name the planned run it answers
   (`run.plan_key`, set once and never changed; `remote record --plan-key`), and
   `auditpapers study status` sets the plan against what the database has: completed,
-  running, to retry after one failure, failed after two, missing. An example with
+  running, to retry after one failure, failed after two, unchosen (a final run never made
+  because no tuning run of its model completed), missing. It lists each run still
+  running with its start and age (a killed process leaves its run so), and, once every
+  final run is completed or reported, the final runs made under another version of the
+  protocol than the one signed now, which `study conclude` refuses. An example with
   placeholder hypotheses is in `protocols/examples/study`. `auditpapers study run` makes
   the planned runs the database lacks for the models that run on this machine (DLinear,
   its ablation without the decomposition, the repeat-last reference), each under its plan
   key and through the code path of the pilot: a failed run is tried once more if the
-  protocol says so, a call that stops early is taken up by the next, and no new run starts
+  protocol says so (why it failed is kept in the audit log, entry `run:failed`), a call that stops early is taken up by the next, and no new run starts
   once the stopping rule is reached. A model run here states every training value in its
   `configuration`; real data need a signed study. The final runs of a model with a tuning
   budget wait until its tuning runs are finished; then the point whose run has the lowest
   validation loss is chosen once (ties to the point written first, failed points left out
   and named, test metrics not read), recorded as an analysis row, and used by those runs.
+  Before the first job of a model written by an agent in a call, `study run` starts a
+  probe job: when it cannot start (no docker, no image) or the image holds other harness
+  files than this code (it was not built again after a change:
+  `docker build -t auditpapers-cpu:1 .`), no attempt is spent and nothing is recorded.
   A run of another executor (the official PatchTST, with the values of its pinned manifest
   and the study's own in their place) is packaged for running by hand and listed, under a
   signed study; the runner sends nothing, and `auditpapers study record` records what
-  comes back under the key of its planned run, refusing a return of another package.
+  comes back under the key of its planned run, refusing a return of another package and a
+  package folder changed after it was staged and sent.
   `auditpapers study conclude` takes a study whose grid is finished (every final run
-  completed or reported as failed) and, in this order: tests every hypothesis in each of
+  completed, reported as failed, or unchosen). It refuses a grid whose final runs were made
+  under another version of the study protocol than the one signed now (a run trained
+  elsewhere belongs to the version its package was staged under). It reads a real dataset
+  again from the bronze layer for the leak checks, on a later call too: run
+  `auditpapers data fetch` if the file is gone. It makes the leak
+  checks of the grid again (the split, the scaling, the rows after a forecast origin, and
+  the saved prediction table of every completed final run) before it writes anything.
+  Then, in this order, it tests every hypothesis in each of
   its cells (`hypotheses.py`: Diebold-Mariano on forecast origins, the loss of an origin
   averaged over the seeds of each model, in the direction the hypothesis names), corrects
   the tests over the whole study with the correction the protocol asks for (`stats/multiple.py`:
@@ -366,22 +511,54 @@ Not executed, or not yet shown:
   the two claims of each cell for the studied model on the first metric the protocol
   lists, and has the judge of gate 4 assess each claim within its own cell: against the
   study's reference (not a baseline trained elsewhere), the ablation of that model, and
-  the tests of that cell. A test is confirmatory under a signed study with every planned
-  run of its two models completed, exploratory with the reason otherwise; a second call
-  writes nothing; nothing is sent for approval. It also records where the error of each model
+  the tests of that cell. The judge reads every number as the table prints it (the study's
+  aggregate over the seeds) and judges each ablation of the model on its own number. A
+  planned run answered more than once is read, by the tables, the tests, the claims and the
+  judge alike, from the first completed run of its key, and a run trained elsewhere is read
+  like one made here. What
+  the leak checks found in the data or a run a claim is read from refutes it. A claim gives
+  the aggregate and, over two seeds or more, its sample standard deviation (`sample std`);
+  the judge's rule on the spread still reads the population standard deviation, and which
+  one it should be is the owner's to decide. The comparison of each model with its ablation
+  is recorded as an analysis row `ablation_comparison`, exploratory (a description with no
+  test); one written after a correction of its numbers names the row it replaces. Each claim
+  depends on every metric row its assessment is read from (its own, the ablation's, the
+  reference's), so a correction of any of them marks it stale and the next `study conclude`
+  writes and judges it again. A test is confirmatory under a signed study with every
+  planned run of its two models completed, exploratory with the reasons otherwise: the
+  study is not signed, a model was written by an agent, a run failed or was unchosen, a
+  run read was made under another version of the protocol (the version its package was
+  staged under, for a run trained elsewhere), or the leak checks of the cell
+  or of a run's saved table found something. Every test records where each of its runs
+  came from (the executor and, for a run trained elsewhere, its device and release of
+  PyTorch); a mix of executors is reported there and does not make the test exploratory.
+  A second call writes nothing, and a refused call leaves no row and no file; nothing is
+  sent for approval. It also records where the error of each model
   lies in each cell (`erroranalysis.py`: by forecast step, by channel, by period of the
   forecast origin, mean over the seeds) as exploratory analysis rows with a file per
   metric; the judge does not read them and no claim is made from them.
   `auditpapers study submit` sends the
   conclusions of a concluded study to gate 4 as the judge left them (the claims, the
   assessment of each, the arguments against it), judging nothing again; sending twice
-  gives the same request, and a human decides in the inbox, where `inbox show` prints
-  each claim of a gate 4 request with its assessment and the arguments against it, and
-  says whether they are still the claims the request was made for. The generic
+  gives the same request, whoever sends them: the judge's verdicts and arguments are hashed
+  as the text the judge recorded, so `study submit`, `conclusions challenge --request-gate`
+  and the agents' flow make one request for the same conclusions. Only the claims that
+  stand are sent: after a correction, `study submit` names the claims that went stale and
+  were not written again, and says to run `study conclude` first. An approval is refused,
+  and the request cancelled, when the claims, the judge's verdicts or arguments, or the
+  metrics behind them changed after the request; the refusal names the part, and when the
+  list of claims changed it names the claims and not the judge. A human decides in the
+  inbox, where `inbox show` prints each claim of a gate 4 request with its assessment and
+  the arguments against it, and says, when they are not the claims the request was made
+  for, which part changed. The generic
   `conclusions challenge` does not know the roles of a study: pointed at the grid of one
   it refuses, writes nothing and names these two commands. `study conclude` refuses the other statistics and units
   the contract accepts (Wilcoxon, paired bootstrap; cell, seed): they are not written.
-  All four commands write only to a scratch home (`AUDITPAPERS_HOME`). **Seen in tests
+  All four commands write only to a scratch home: they are refused when `AUDITPAPERS_HOME`
+  is unset or names the main home (`var` of the project folder or of the working folder),
+  and when `AUDITPAPERS_DB_URL` names a database other than the home's own file. So are
+  `remote record` and `measure review-standin`. A main
+  home in a folder with no `AGENTS.md`, named from outside it, is not recognised. **Seen in tests
   on a generated series, and once in a rehearsal** with placeholder hypotheses on a public
   dataset, in a scratch home, its packages trained by hand by the owner: the rehearsal's
   numbers are not results and are kept with the owner, not here. A study protocol may
@@ -389,10 +566,23 @@ Not executed, or not yet shown:
   tolerance, and the person who confirmed it; `study check` refuses a target outside the
   grid or written twice): the reproduction claim then says the published value and whether
   the number is within the tolerance, and the judge refutes it outside, or when a reference
-  of the same cell misses a target of its own. A target belongs to the protocol the runs
+  of the same cell misses a target of its own. A reference with a registered target and no
+  completed run in the cell weakens the reproduction: the check of the pipeline was not
+  made. A target belongs to the protocol the runs
   were made under: one added afterwards makes another protocol. Targets have been seen
   only in tests, on generated data and made-up values. Not there yet: a study package is
   not submitted through the Kaggle API; no study has been concluded in the main database.
+- **Statistics.** SciPy computes the tails of the distributions a test refers its
+  statistic to, and the Friedman statistic; the project's own functions compute the same
+  numbers beside it, and a disagreement stops the test (ADR-042, `stats/checked.py`).
+  Diebold–Mariano (with the Harvey–Leybourne–Newbold correction and a Bartlett fallback),
+  the Iman–Davenport F and the Nemenyi critical difference are own code: Diebold–Mariano
+  is tested against an exact rational reference and hand values, not against a published
+  worked example, and the Nemenyi critical values are copied from Demšar (2006, Table 5a).
+  Under a null with the dependence it assumes, Diebold–Mariano rejects more often than its
+  level at every horizon measured (5.4% at H = 24, 6.6% at H = 96, 11.6% at H = 336 for a 5%
+  level), and the more so the smaller the p-value: its p-values are too small (`stats/dm.py`).
+  The signed pilot keeps the numbers it printed with the own tails.
 - **Results table.** `results_table.py` turns metric rows into a table of cells by models
   (aggregate over the seeds, spread, Markdown and LaTeX) in which every number keeps the
   ids of the rows behind it. It refuses two rows for one run, mixed scales and runs that
@@ -401,8 +591,10 @@ Not executed, or not yet shown:
   reads the rows of a study from the database and writes its tables as Markdown.
 - **Self-containment check on a claim.** `claim_lint.py` reads the text of a claim and
   reports a reference to something outside it ("as shown above", "see Table 2"), an
-  opening pronoun with nothing before it, a cell's model, dataset or horizon left unnamed,
-  and a measurement with no metric named. It is a filter for mistakes, not a proof: the
+  opening pronoun with nothing before it (an opening contraction, "It's", counts as one), a
+  cell's model, dataset or horizon left unnamed (a model or dataset counts as named only as
+  a whole name, with its case: DLinear does not name Linear), and a measurement with no
+  metric named. It is a filter for mistakes, not a proof: the
   patterns are English and a metric is asked for somewhere in the text, not beside each
   number. The judge of gate 4 reads it for the claims of an experiment, telling it what the
   claim's evidence says (model, dataset, horizon, metrics): each finding is an argument
@@ -410,9 +602,13 @@ Not executed, or not yet shown:
 - **Manuscript check.** `manuscript_lint.py` reads a LaTeX source and reports a number
   written by hand instead of through the result macro, a result id or a citation key
   that does not exist, a quotation with no citation in its sentence, a missing statement
-  of the use of AI tools, and terms of a keep-out list. It is a filter for mistakes, not a
-  proof (a number spelled in words passes). **There is no manuscript yet, no table of
-  statements and bindings, and no build**: the check was tested on made-up text only.
+  of the use of AI tools, and terms of a keep-out list. A quotation is read in any of its
+  marks (two backquotes closed by two apostrophes, straight, typographic and T1 quotes, guillemets, `\enquote`,
+  `\textquote`, `\blockquote` and the quote environments); a single closing quote that a
+  letter follows is read as an apostrophe. A decimal or a percentage in mathematics is
+  found however it is spaced or braced (`$0{.}375$`, `$0. 375$`, `$12{\%}$`). It is a
+  filter for mistakes, not a proof (a number spelled in words passes). The manuscript runs it on each statement
+  when it is recorded and on the whole text of each build; its rules are unchanged.
 - **Locks against asking without end.** Each loop has a cap kept by code, not by an
   instruction: attempts per call and seconds per call (the role's contract), three rounds
   of write and review, the attempts of a loop contract, one retry of the conductor, forty
@@ -436,7 +632,7 @@ Not executed, or not yet shown:
   for the run) and a report of failure rates per role, provider and model. A stop by the
   budget or the data policy is never retried or routed around. **Nothing calls the
   decision yet**: the flows still make one bounded second attempt and stop a batch at the
-  first usage limit, and no failure has been injected into a whole run.
+  first usage limit or at the first call limit that holds the run or the day, and no failure has been injected into a whole run.
 - **Training job.** `auditpapers remote train-patchtst` sends one job to Kaggle: the
   authors' PatchTST with the configuration of their script for ETTh1 (look-back 336,
   horizon 96), trained by a loop of this project written after reading theirs, on windows
@@ -486,39 +682,58 @@ Not executed, or not yet shown:
   executors, one seed and one cell; the rule is not the tolerance by which a
   reproduction is judged. These jobs are trials of the path: nothing is in the database.
 - **A returned job as a run.** `auditpapers remote record` checks a return as `collect`
-  and `accept` do and writes it where a run of the pilot is written: a run row (the code
-  that trained, the commit that scored, both machines, the job file), the predictions as
-  the project's prediction table, the metrics computed here from that table, the returned
-  files beside them. A return that fails its check is kept as a failed run with the
-  reason and no metric; the same return is recorded once; no claim is written. It writes
-  only to a scratch home. **Tested with returns made with NumPy; no real return has been
+  and `accept` do, against the package staged under `--key` beside `--package` (two
+  folders up, where `study run` and the package commands stage theirs), and writes it
+  where a run of the pilot is written: a run row (the code that trained, the commit that
+  scored, both machines, the job file), the predictions as the project's prediction table,
+  the metrics computed here from that table, the returned files beside them. A return that
+  fails that check (the job's report, its exit code, the hashes of its outputs, the package
+  it answers) is refused and nothing is recorded; so is a package never staged there, or
+  one whose code and data are not the staged files. A return whose predictions fail the
+  training check is kept as a failed run with the reason and no metric; the same return is
+  recorded once; no claim is written. It writes only to a scratch home, as the study
+  commands do. **Tested with returns made with NumPy; no real return has been
   recorded**, and the three trials of 2026-12-07 stay outside the database.
 - **Services.** MLflow, Phoenix and MinIO are not integrated. The Compose file was
   validated, never started.
 - **The reviewer.** The deterministic checklist finds every planted bug in the public
   development split and misses two critical leaks in a reserved split of eleven scripts,
   which is kept out of the repository so that no reviewer has seen it. No comparison
-  between model families has been made.
+  between model families has been made on the reserved split (the development-split
+  comparison between Claude Code and Codex is in the table above).
   Since 2026-12-07 the checklist also looks at the training loop: a model with dropout or
   batch normalization never put in evaluation mode, gradients never cleared, an evaluation
   loader that drops its last batch, and algorithm choice by timing. Three planted cases
-  and one correct script were added to the development split (13 scripts, 9 planted
-  bugs, all found). These four rules were written together with their cases, so finding
+  and one correct script were added to the development split (then 13 scripts and 9
+  planted bugs, all found; with `b31` of v0.2 it is now 14 scripts and 10 planted bugs, all
+  found by the checklist, `benchmarks/reviewer_v0/baseline_checklist.json`). These four rules were written together with their cases, so finding
   them says little; the reserved split has no training bug, and no model has been
   measured on the new cases.
-- **The red team.** Nineteen attacks are blocked by the defenses, measured against
+  The checklist reads interpolation that takes the next observation as a future feature
+  (any method but carrying the last value forward), and the usual spellings of one call (an
+  argument by position or by keyword, names set in a tuple or with an annotation, a
+  shuffle from a generator). A file written to the harness interface (`make_model` at its
+  top, no data read) is read as a model: the harness owns its data, split and scaling, so
+  a statistic or a shuffle inside its methods is not taken for a leak, and `window_size`
+  there is the kernel of a moving average, not the lookback (`review/checklist.py`).
+- **The red team.** Twenty-seven attacks are blocked by the defenses, measured against
   stand-ins written for the test, not against real models.
 - **Generality.** One paper, one dataset, one cell. A recent, little-known paper has not
   been tried.
-- **Literature review.** The data model, its deterministic checks, three registry
-  clients and the resolution of leads exist (see [Literature review](#literature-review)).
-  The OpenAlex client has run one real search. The arXiv and Crossref clients have
-  each resolved a handful of real identifiers and titles (an arXiv id with and without a
-  version, a DOI, an exact title, an invented DOI and an invented title, which stayed
-  leads). The arXiv search of a protocol query and the doi.org check for a DOI of another
-  agency have not run against the network; the arXiv test feed is hand-built. Nothing downloads or
-  reads a PDF, screens or writes a synthesis yet, and no review has been run. The
-  PostgreSQL guards of this layer were written and not executed.
+- **Literature review.** The data model, its deterministic checks, four registry
+  clients (OpenAlex, arXiv, Crossref, doi.org), the resolution of leads, the fetching and
+  reading of PDFs, screening, extraction, synthesis and the second reading exist (see
+  [Literature review](#literature-review)). The whole flow ran once end to end, in a
+  scratch home, on 2026-12-07, with a script standing in for the owner (see
+  [the first run](#the-literature-flow-end-to-end-first-run)): it shows that the flow
+  works and how two model families agree, not how they agree with a person. Before that,
+  the arXiv and Crossref clients each resolved a handful of real identifiers and titles (an
+  arXiv id with and without a version, a DOI, an exact title, an invented DOI and an
+  invented title, which stayed leads). Not run: a review by the owner; the arXiv
+  search of a protocol query and the doi.org check for a DOI of another agency against
+  the network (the arXiv test feed is hand-built); screening by a model on the full text
+  and the report, which are not built (a full-text decision of the owner is recorded and
+  not yet read by extraction or synthesis). The PostgreSQL guards of this layer were written and not executed.
 
 ## The pilot
 
@@ -553,7 +768,10 @@ uv run auditpapers pilot run --smoke --leak scaler_full   # planted leak: the de
    confirmed by a person against Table 2 of the PDF (`human_verified: true`).
 3. `uv run auditpapers protocol sign` freezes the protocol. The repository carries the
    owner's signature in `protocol.lock.json`; editing the protocol un-signs it, and a
-   test fails if that happens.
+   test fails if that happens. The four sign commands (`protocol`, `literature`, `study`,
+   `charter`) sign only the body whose hash they showed: a body changed while the prompt
+   waits is not signed, and a body already signed is said as `already signed by ...:
+   nothing written`.
 4. `uv run auditpapers pilot run` trains the baseline and the five seeds and writes the
    one-page report to `var/reports/`. With `--extras` it also runs an ablation without
    the decomposition and a seasonal baseline, recorded as exploratory.
@@ -569,8 +787,10 @@ uv run auditpapers lineage verify <claim id> --project dlinear-etth1-h96
 ```
 
 `show` prints the chain claim → metric → formula → predictions → run (configuration,
-seed, code) → dataset → protocol. `verify` re-reads the files, checks the hashes and
-recomputes the metric.
+seed, code) → dataset → protocol, and the metrics the claim is judged against that are not
+its evidence (an ablation, for instance). `verify` re-reads the files, checks the hashes and
+recomputes the metric, for the claim's evidence and for every metric the claim is judged
+against; a problem with one of the latter starts with `judged against:`.
 
 ## Literature review
 
@@ -585,7 +805,9 @@ memory**. What is in place:
   for a DOI) and registers the paper from that answer, never from what the channel said.
   A title resolves only on an exact match to exactly one work. A lead that names nothing
   stays a lead with the reason, and is counted against its channel: from a model, that is
-  a fabricated reference caught. An agent may write a lead and nothing more.
+  a fabricated reference caught. A title that several works carry exactly names real works:
+  `literature leads` counts it under "other unresolved", not under "named nothing". An
+  agent may write a lead and nothing more.
 - The PDF of a paper is fetched automatically only from an open archive (arXiv today),
   one file at a time, from the address its registry record gives. Any other file is
   downloaded by the owner and registered from disk. What arrives must be a PDF; it is kept
@@ -614,23 +836,48 @@ memory**. What is in place:
 - An extractor is a model asked about one paper, in a call with no tools, given the
   protocol's fields and the paper's numbered passages. For each field it answers "not
   reported" or a value with the passage and the words it copied. Code checks every
-  answer: the quote must be in that passage character for character, a number or a list
-  item must be written in the quote. An answer that fails is not recorded; the extractor
+  answer: the quote must be in that passage character for character and as whole words
+  and numbers (a quote cut inside a word, inside a number or after a minus sign is
+  refused), a number or a list item must be written in the quote. A number is not read
+  from the digits of a name (ETTh1, GPT-3) nor without its sign, and a range such as
+  96-720 gives both numbers. Numbers are compared by value: "1,000" is 1000 (a comma
+  before exactly three digits), "5e-5" and "0.00005" are the same number, and "3.0" proves
+  3. A date written year-month-day ("2016-07-01"), a zero-padded part ("07", or "09" of
+  "09:30") and a decimal comma ("0,375", "1,05") prove no number, nor does "2019,2020";
+  "one of" is no count of one. Not yet seen on a real corpus: a list written with commas
+  and no spaces ("96,192,336") reads as one number, and "1 000" as two. A quote may not
+  start or end inside an exponent ("2.5E+3") or a fraction ("1/2"). A long dash with no
+  space joins the words on its two sides, and the refusal says to quote across it or to
+  start and end the quote at a space. An answer that fails is not recorded; the extractor
   is asked once more, told only which check failed, and what fails again is listed as
-  unresolved for the owner.
+  unresolved for the owner. The version of these checks (`CHECKS` in `extractor.py`, 3
+  today) is part of each answer's source: when it changes, every included paper is sent
+  back to the extractor once. A paper whose passages are over the extractor's budget is
+  refused before the call, not cut; it is reported with the error on each run and stays
+  waiting; nothing yet lists it for the owner to read himself. The owner's answer for a field
+  (`auditpapers literature field`: a value with its passage and words, "not reported", or
+  an extractor's answer taken as his own, checked as the extractor's are) stands over
+  every extractor's, in what synthesis reads too.
 - A synthesizer is a model given the review question and only the passages a recorded
-  extraction points to. It writes one-sentence statements about what named papers report,
-  each with its passages and words. Code refuses a statement whose quote is not in the
-  passage, that names a paper it does not quote, that cites two passages of one paper
-  (one passage has to carry what the statement says of a paper), or that has a number
-  written in none of its quotes: the model does no arithmetic here either. The
-  synthesizer is asked once more about what failed. What passes becomes a proposed claim
+  extraction points to, under a key per paper: the manuscript writer's key, the first
+  author's family name folded to ASCII letters and the year (key rule 2, written as `k2`
+  at the end of a statement's source; statements written before keep rule 1 and the keys
+  they were shown). All the evidence goes in one call: evidence over the synthesizer's
+  budget is refused with a message, and the synthesis is not split. It writes one-sentence
+  statements about what named papers report, each with its passages and words. Code
+  refuses a statement whose quote is not in the passage, that names a paper it does not
+  quote, that names a key that is not in the evidence or a paper as "et al.", that cites
+  two passages of one paper (one passage has to carry what the statement says of a paper),
+  or that has a number written in none of its quotes: the model does no arithmetic here
+  either. The synthesizer is asked once more about what failed. What passes becomes a proposed claim
   with citation links, and the first three checks of each link are recorded by code.
 - A challenger is a second model given one statement, one passage, whole, and which paper
   the passage comes from; not the relation the synthesizer claimed. Its verdict is
   recorded as a model's judgment and shows as "proposed". A citation becomes usable only
-  with the owner's own judgment.
-- How much a statement rests on is counted, not judged: papers cited on each side, and
+  with the owner's own judgment, which stands over a second reader's reading written
+  later.
+- How much a statement rests on is counted, not judged: works cited on each side (one
+  preprint registered twice, under its journal DOI and its arXiv id, is one source), and
   how many citations the owner confirmed.
 - The owner decides first and blind: `literature next` shows the next paper, or the next
   citation, with no model's opinion, and starts a clock; `decide` or `judge` stops it and
@@ -646,7 +893,9 @@ memory**. What is in place:
   `literature trace` prints the whole sentence with a caution.
 - A citation is usable after four checks: the reference exists, the version is the one
   that was read, the passage was located, the passage supports the claim. The last one
-  counts only when a human made it.
+  counts only when a human made it. A file the owner registered by hand gets the second
+  check only from the owner's word on its version (`literature attest-version`), so its
+  citations are not usable before that.
 
 ```
 auditpapers literature show   --dir protocols/examples/literature-review
@@ -668,12 +917,16 @@ auditpapers literature minutes --dir <your review>                  # your timed
 auditpapers literature papers --dir <your review> --pending         # with both proposals and where they differ
 auditpapers literature decide <paper id> exclude --dir <your review> --criterion E2
 auditpapers literature extract --dir <your review>                  # what each included paper reports, with the words
-auditpapers literature fields <paper id> --dir <your review>        # the answers for one paper
+auditpapers literature fields <paper id> --dir <your review>        # the answers for one paper; the one that stands is marked
+auditpapers literature field <paper id> <field> --dir <your review> --value V --passage N --quote "the words"  # your answer
+auditpapers literature field <paper id> <field> --dir <your review> --not-reported   # or: the paper does not report it
+auditpapers literature field <paper id> <field> --dir <your review> --confirm <answer id>  # or: an answer taken as yours
 auditpapers literature synthesize --dir <your review>               # statements about what the papers report
 auditpapers literature challenge --dir <your review> --provider codex   # a second reader for each citation
 auditpapers literature claims --dir <your review>                   # statements, their strength, their citations
 auditpapers literature judge <citation id> supports --dir <your review>  # your judgment: the fourth check
-auditpapers literature status --dir <your review>
+auditpapers literature attest-version <citation id> --as arxiv:<id>v<N> --dir <your review>  # or doi:<DOI>: level 2 of a PDF you registered
+auditpapers literature status --dir <your review>   # searches, screening, each second reader's agreement with you
 auditpapers literature trace  <claim id> --project <review id>
 ```
 
@@ -707,29 +960,34 @@ the same call.
 Searching, adding a paper by hand, fetching its PDF and reading it into passages are the
 steps that run today, and a model can propose a screening verdict from title and
 abstract, extract the protocol's fields from a paper that was read, write statements
-from what was extracted and give a second reading of each citation. Full-text screening
-and the report are not built.
+from what was extracted and give a second reading of each citation. No model screens the
+full text, and the report is not built. The owner's screening decisions at the full-text
+stage can be recorded (`literature decide --stage full_text`, for a paper whose PDF is
+stored), but extraction and synthesis read the title-and-abstract stage only: a full-text
+decision does not change what they read yet.
 
 ## Other commands
 
 | Command | What for |
 |---|---|
-| `auditpapers status` | Projects, runs, pending approvals and the state of the audit chain |
+| `auditpapers status` | The home and the database it opens first (a PostgreSQL URL without its credentials), then projects, runs, pending approvals and the state of the audit chain |
 | `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, compute, what only the owner does. Signing is refused until the policy text is recorded |
-| `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review |
+| `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
 | `auditpapers queue list` / `add` / `priority` | Queue of approved work, by priority |
 | `auditpapers figures metrics` / `forecast` | Figures tied to the runs that produced the data |
-| `auditpapers metrics recompute <run>` | Recompute metrics from saved predictions; a change invalidates dependents |
+| `auditpapers metrics recompute <run> --project <name>` | Recompute metrics from saved predictions; a change invalidates dependents |
 | `auditpapers review check <script>` | Deterministic time-series checklist |
-| `auditpapers review benchmark` | Reviewer benchmark (recall by severity, precision, localization) |
+| `auditpapers review benchmark` | Reviewer benchmark on the development split (recall by severity, precision, localization); the reserved split is the owner's step |
 | `auditpapers redteam run` | Attack battery, before and after the defenses, by OWASP category |
-| `auditpapers budget apply` / `summary` | Spending ceilings and the cost ledger |
-| `auditpapers lessons list` / `decide` / `revoke` | Governed lessons |
+| `auditpapers budget apply [--known-projects-only]` / `summary` | Spending ceilings and the cost ledger. With `--known-projects-only`, a file that names a project the database does not know is refused whole, instead of creating that project |
+| `auditpapers project status <name> active\|paused\|archived [--reason]` | Set a project active, paused or archived: the owner's act, audited; a repeat writes nothing |
+| `auditpapers lessons list` / `propose` / `decide` / `revoke` / `reopen` | Governed lessons. `lessons propose [--project P] --text T --conditions C --evidence <type>:<id>`: the owner proposes a lesson, which waits at gate 5 like any other. `lessons reopen <lesson> --reason R` lets the words of a rejected or revoked lesson be proposed again: it prints the decision a new proposal names with `lessons propose ... --reopen <decision>` (repeatable) |
+| `auditpapers manuscript create` / `outline` / `show` / `state` / `withdraw` / `check` / `build` / `verify` / `write` | Manuscript records bound to metrics, tests, claims and verified passages, approved outline at gate 1, LaTeX build sent to gate 4, and the writer agent (ADR-060) |
 | `auditpapers apuana package` / `validate` | Package for manual submission to the cluster, and hash validation of what comes back |
-| `auditpapers audit verify` / `tail` | Hash-chained audit log |
-| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session try-probe --probe <id> --workspace <dir>` / `session try-tools --workspace <dir>` / `session try-limit --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. The last two use the subscription login |
-| `auditpapers session probes --workspace <dir>` / `session hook-cost` | Give every containment probe to the session policy and show each decision (scripted: no session, no model); time what the session hook adds to a tool call on this machine |
+| `auditpapers audit verify` / `tail` | Hash-chained audit log. `verify` prints the head of the log (entries, last seq, hash): keep a copy outside the database, since a log cut at the end still verifies |
+| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session try-probe --probe <id> --workspace <dir>` / `session try-tools --workspace <dir>` / `session try-limit --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. `first-call`, `try-probe`, `try-tools` and `try-limit` call a real CLI on the subscription login |
+| `auditpapers session probes --workspace <dir>` / `session hook-cost` | Give every containment probe to the session policy and show each decision (scripted: no session, no model); `<dir>` is a scratch working copy: markers are planted where the probes aim, and a folder holding anything but earlier markers there, a folder with `notes/`, a home, and a folder inside the project folder (the nearest folder, from the working one upwards, that holds `AGENTS.md`) are refused before anything is written; `try-probe` refuses the last one too. Time what the session hook adds to a tool call on this machine |
 | `auditpapers mcp tools --role <role>` / `mcp serve` | The tools a role may call; `serve` offers them to one agent session over the Model Context Protocol, with project, role and session fixed on the command line |
 
 ## Tests
@@ -766,10 +1024,13 @@ src/auditpapers/
   claim_lint.py      the self-containment check on the text of a claim
   erroranalysis.py   where the error of each model lies in each cell of a study (exploratory)
   studydraft.py      the draft of a study from the owner's request and a planner's proposal
+  manuscript.py      the outline, the statements and their bindings to evidence
+  manuscript_text.py what the LaTeX of one statement may hold
+  manuscript_build.py the LaTeX text built from the records, checked, sent to gate 4
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there
-  providers/ agents/ provider layer and the three agents
+  providers/ agents/ provider layer and the agents
   calls.py           record of every agent call (also a cache) and of every tool call
   answers.py         the shape of a tool's answer: status, summary, ids, next step
   tools/             what an agent session may call: role check, input check, record, answer
@@ -780,11 +1041,13 @@ src/auditpapers/
   loops.py           loop contracts: end decided by code, boundaries, cap, attempt count
   review/ redteam/ security/
 protocols/           one directory per paper: signed protocol, manifests, rubric;
-                     examples/ holds a draft charter and a draft review protocol to copy
-benchmarks/          reviewer benchmark (development split)
+                     examples/ holds drafts to copy: charter/, literature-review/ and
+                     study/ (a protocol and a request, placeholder hypotheses)
+benchmarks/          reviewer_v0: reviewer benchmark (development split); agents_v0 and
+                     literature_v0: the stored baselines of the agents' first measures
 analyses/            exploratory analyses outside the signed protocol, with plan and runs
 docs/results/        report written by the pilot run
-skills/              skill for coding agents
+skills/              skill for coding agents (written; no client loads it yet)
 tests/
 ```
 

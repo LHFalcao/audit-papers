@@ -7,11 +7,15 @@ reference scores, which shows that the harness and the grid cut the same windows
 """
 import json
 import os
+import unittest
 from unittest import mock
 
 import _study
+import numpy as np
 from click.testing import CliRunner
 from test_gridrun import Runner
+from test_harness_stream import FILE as READS_THE_DATA_FOLDER
+from test_harness_stream import OVERLAP
 
 from auditpapers import agentjob, agentrun, design, gridrun
 from auditpapers.cli import main
@@ -180,9 +184,115 @@ class ItFails(World):
 
     def test_a_runner_that_says_it_ran_and_left_no_predictions_is_a_failed_run(self):
         self.written()
-        found = self.run_grid(runner=lambda code, data, out: True)
+        found = self.run_grid(runner=lambda code, data, out, talk: True)
         self.assertEqual(found["failed"], 4)
         self.assertIn("no predictions", next(m for m in found["made"] if m["model"] == "Written")["error"])
+
+
+class ItCannotReadTheAnswers(World):
+    """study-run-P9: a file of the study reads no test target through the batch or the data folder."""
+
+    def test_a_model_that_copies_later_windows_of_the_batch_scores_what_the_reference_scores(self):
+        self.written(code=OVERLAP)
+        found = self.run_grid()
+        self.assertEqual((found["completed"], found["failed"]), (14, 0))
+        for cell in ("synth-24-12", "synth-24-6"):
+            self.assertEqual(self.values("Written", cell), self.values("Repeat", cell) * 2, cell)
+
+    def test_a_model_that_reads_the_data_folder_finds_no_test_row_and_fails(self):
+        # `study check`, `study sign` and `study run` refuse such a file (the static check, first test below);
+        # here the file is one the check let through, and the harness is what stands.
+        directory = self.written(code=READS_THE_DATA_FOLDER)
+        self.assertIn("a model reads and writes no file", " ".join(design.agent_file_problems(self.body, directory)))
+        with self.assertRaisesRegex(gridrun.GridError, "the static check of code written by an agent"):
+            self.run_grid()
+        self.assertEqual(self.count("run"), 0)
+        with mock.patch("auditpapers.design.check_code", return_value=[]):
+            found = self.run_grid()
+        self.assertEqual((found["completed"], found["failed"]), (10, 4))
+        failed = [made for made in found["made"] if made["model"] == "Written"]
+        self.assertTrue(all("KeyError" in made["error"] for made in failed), failed)
+
+    def test_the_data_folder_holds_the_rows_before_the_test_only(self):
+        self.written()
+        self.run_grid()
+        split = _study.manifest()["split"]
+        for job in (self.home / "jobs" / "study" / self.body["id"]).iterdir():
+            values = np.load(job / "data" / agentjob.VALUES_FILE, allow_pickle=False)
+            self.assertEqual(len(values), split["val"][1])
+            said = json.loads((job / "data" / agentjob.JOB_FILE).read_text(encoding="utf-8"))
+            self.assertNotIn("test", said["split"])
+
+
+@unittest.skipIf(os.name == "nt", "links and POSIX modes")
+class ItTrustsNothingTheJobLeft(World):
+    """security-G2 and M1 in the grid: the folder of a job is the owner's alone, and what a job left
+    in its folder is neither read nor written through."""
+
+    def test_the_folder_of_every_job_is_the_owner_s_alone(self):
+        self.written()
+        self.run_grid()
+        jobs = list((self.home / "jobs" / "study" / self.body["id"]).iterdir())
+        self.assertEqual(len(jobs), 4)
+        for job in jobs:
+            self.assertEqual(job.stat().st_mode & 0o077, 0, oct(job.stat().st_mode))
+
+    def test_a_note_the_job_left_as_a_link_is_not_read(self):
+        crafted = self.root / "crafted.json"
+        crafted.write_text(json.dumps({"error": "Planted", "where": "container",
+                                       "message": "read through a link"}), encoding="utf-8")
+
+        def runner(code, data, out, talk):
+            if not (code / agentjob.MODEL_FILE).exists():      # the probe: this runner can start a job
+                return agentrun.in_process(code, data, out, talk)
+            os.symlink(crafted, out / agentjob.ERROR_FILE)
+            return False
+
+        self.written()
+        found = self.run_grid(runner=runner)
+        # A job that failed without a word and without a note the host can read is not known to be the
+        # model's failure: one attempt, and the other runs of the model wait for another call (study-run-P5).
+        self.assertEqual((found["failed"], found["left"]), (1, 3))
+        failed = [made for made in found["made"] if made["model"] == "Written"]
+        self.assertEqual(len(failed), 1)
+        for made in failed:
+            self.assertEqual(made["status"], "failed")
+            self.assertNotIn("read through a link", made["error"])
+            self.assertNotIn("Planted", made["error"])
+        self.assertNotIn("read through a link", found["runner"])
+        self.assertEqual(json.loads(crafted.read_text(encoding="utf-8"))["error"], "Planted")
+
+    def test_a_runner_that_leaves_such_a_link_for_the_probe_too_spends_no_attempt_and_reads_nothing(self):
+        crafted = self.root / "crafted.json"
+        crafted.write_text(json.dumps({"error": "Planted", "where": "model",
+                                       "message": "read through a link"}), encoding="utf-8")
+
+        def runner(code, data, out, talk):
+            os.symlink(crafted, out / agentjob.ERROR_FILE)
+            return False
+
+        self.written()
+        found = self.run_grid(runner=runner)
+        self.assertEqual((found["failed"], found["left"]), (0, 4))
+        self.assertEqual([made for made in found["made"] if made["model"] == "Written"], [])
+        self.assertNotIn("read through a link", found["runner"])
+
+    def test_a_link_the_job_left_where_the_host_writes_is_not_written_through(self):
+        planted = agentjob.EXAMPLE_MODEL.replace(
+            '        return {"epochs": 0}',
+            "        import os\n"
+            "        os.symlink('../made-by-the-host', 'error.json')\n"
+            "        os._exit(1)")
+        self.written(code=planted)
+        # The static check refuses this file in a study; it is run here as one the check let through.
+        with mock.patch("auditpapers.design.check_code", return_value=[]):
+            found = self.run_grid(runner=agentrun.process_runner(timeout_s=120))
+        self.assertEqual(list((self.home / "jobs").rglob("made-by-the-host")), [])
+        self.assertEqual(found["failed"], 4)
+        failed = [made for made in found["made"] if made["model"] == "Written"]
+        self.assertTrue(all("exit code 1" in made["error"] for made in failed), failed)
+        # The model ended its own process after the harness said it was loading it: the model's failure.
+        self.assertEqual((len(failed), found["runner"]), (8, None))
 
 
 class TheCommand(World):

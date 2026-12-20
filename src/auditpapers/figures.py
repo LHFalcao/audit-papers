@@ -2,7 +2,9 @@
 
 A figure is an artifact. It is drawn only from saved prediction tables and
 stored metrics, and it records a dependency on every metric and prediction
-table it shows, so correcting a metric marks the figure stale.
+table it shows, so correcting a metric marks the figure stale. The metrics of
+a figure are the experiment's results, read by `results.final_metrics`: the
+current values of its completed final runs, never the test metric of a tuning run.
 
 matplotlib is optional (extra "figures"). Importing this module without it works;
 calling a drawing function raises FiguresUnavailable.
@@ -18,6 +20,7 @@ from . import store
 from .db import Database
 from .hashing import sha256_file
 from .provenance import Provenance
+from .results import final_metrics
 from .tables import read_table
 
 ACTOR = "tool:figures"
@@ -54,16 +57,17 @@ def _register(db: Database, project_id: str, home: Path, path: Path, depends_on:
 
 
 def metric_by_run(db: Database, project_id: str, experiment_id: str, home: str | Path, *, metric: str = "mse") -> dict:
-    """One point per run, grouped by model, from the current stored metrics."""
+    """One point per final run, grouped by model, from the current stored metrics.
+
+    The points are the experiment's results (`results.final_metrics`): a study's tuning runs,
+    whose test metrics the choice of the point does not look at, and runs that did not
+    complete are not drawn.
+    """
     plt = _pyplot()
     home = Path(home)
-    rows = db.query(
-        "SELECT m.id, m.value, r.seed, mo.name AS model FROM metric m JOIN run r ON r.id = m.run_id "
-        "JOIN model mo ON mo.id = r.model_id WHERE m.project_id = ? AND r.experiment_id = ? AND m.name = ? "
-        "AND m.status = 'current' ORDER BY mo.name, r.seed", (project_id, experiment_id, metric),
-    )
+    rows = final_metrics(db, project_id, experiment_id=experiment_id, metric=metric)
     if not rows:
-        raise ValueError(f"experiment {experiment_id} has no current '{metric}' metric")
+        raise ValueError(f"experiment {experiment_id} has no current '{metric}' metric of a completed final run")
     models = sorted({r["model"] for r in rows})
     fig, ax = plt.subplots(figsize=(6.4, 3.6), dpi=120)
     for position, name in enumerate(models):
@@ -80,8 +84,8 @@ def metric_by_run(db: Database, project_id: str, experiment_id: str, home: str |
     fig.savefig(path, bbox_inches="tight", metadata={"Software": "auditpapers"})
     plt.close(fig)
     prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=experiment_id)
-    artifact_id = _register(db, project_id, home, path, [("metric", r["id"]) for r in rows], prov)
-    return {"artifact_id": artifact_id, "path": path.as_posix(), "metric_ids": [r["id"] for r in rows]}
+    artifact_id = _register(db, project_id, home, path, [("metric", r["metric_id"]) for r in rows], prov)
+    return {"artifact_id": artifact_id, "path": path.as_posix(), "metric_ids": [r["metric_id"] for r in rows]}
 
 
 def forecast_example(db: Database, project_id: str, run_id: str, home: str | Path, *, channel: str | None = None,

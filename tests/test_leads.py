@@ -80,6 +80,14 @@ class Parsing(unittest.TestCase):
         for given, expected in cases.items():
             self.assertEqual(leads.parse(given), expected, given)
 
+    def test_a_doi_in_a_link_is_read_without_its_percent_escapes(self):
+        sici = "10.1002/(sici)1097-0258(19980430)17:8<857::aid-sim777>3.0.co;2-e"
+        escaped = ("https://doi.org/10.1002/%28SICI%291097-0258%2819980430%2917%3A8%3C857%3A%3AAID-SIM777"
+                   "%3E3.0.CO%3B2-E")
+        plain = "https://dx.doi.org/10.1002/(SICI)1097-0258(19980430)17:8<857::AID-SIM777>3.0.CO;2-E"
+        for link in (escaped, plain):
+            self.assertEqual(leads.parse(link), ("doi", sici), link)
+
     def test_what_is_neither_an_identifier_nor_a_title_is_refused(self):
         for given in ("", "   ", "DLinear", "10.1609/"):
             with self.assertRaises(literature.LiteratureError):
@@ -192,9 +200,11 @@ class Clients(unittest.TestCase):
         self.assertEqual(wires["doi"].calls[0], "https://doi.org/api/handles/10.5281/zenodo.1")
 
     def test_registries_are_asked_over_https_only(self):
-        for module in (arxiv, crossref, doi_registry):
-            with self.assertRaises(RegistryError):
-                module._http_get("http://example.org/", {})
+        with mock.patch("auditpapers.registries.base.urllib.request.urlopen",
+                        side_effect=AssertionError("network call attempted")):
+            for module in (arxiv, crossref, doi_registry):
+                with self.assertRaises(RegistryError):
+                    module._http_get("http://example.org/", {})
 
 
 class Resolution(unittest.TestCase):
@@ -342,6 +352,32 @@ class Resolution(unittest.TestCase):
                                                   "new_papers": 0, "named_nothing": 1, "other_unresolved": 0,
                                                   "not_asked": 1, "only_here": 0})
         self.assertEqual((report["professor"]["new_papers"], report["professor"]["only_here"]), (1, 1))
+
+    def test_a_title_several_works_carry_is_ambiguous_not_named_nothing(self):
+        work = json.loads(WORK)["message"]
+        twice = json.dumps({"message": {"items": [work, dict(work, DOI="10.5555/extended")]}}).encode()
+        made, _ = clients({"api/query": EMPTY_FEED}, crossref_answers={"query.bibliographic": twice})
+        out = self.resolve(self.lead(DLINEAR, channel="memory:model", prov=agent("agent:librarian")), made)
+        self.assertEqual(out["outcome"], "unresolved")
+        self.assertTrue(out["reason"].startswith("several-exact-title-matches"), out["reason"])
+        nothing, _ = clients({"api/query": EMPTY_FEED}, crossref_answers={"query.bibliographic": b'{"message": {}}'})
+        invented = self.resolve(self.lead("An Invented Title About Forecasting", channel="memory:model",
+                                          prov=agent("agent:librarian")), nothing)
+        self.assertTrue(invented["reason"].startswith("no-exact-title-match"), invented["reason"])
+        (row,) = leads.channel_report(self.db, self.a)
+        self.assertEqual((row["named_nothing"], row["other_unresolved"]), (1, 1))
+
+    def test_a_lead_resolved_again_still_counts_the_paper_it_brought(self):
+        lead_id = self.lead("2205.13504")
+        self.assertTrue(self.resolve(lead_id)["is_new"])
+        again = self.resolve(lead_id)
+        self.assertEqual((again["outcome"], again["is_new"]), ("resolved", False))
+        (row,) = leads.channel_report(self.db, self.a)
+        self.assertEqual((row["leads"], row["resolved"], row["new_papers"]), (1, 1, 1))
+        other = self.resolve(self.lead("arXiv:2205.13504v3", channel="professor"))
+        self.assertFalse(other["is_new"])
+        report = {row["channel"]: row for row in leads.channel_report(self.db, self.a)}
+        self.assertEqual((report["owner"]["new_papers"], report["professor"]["new_papers"]), (1, 0))
 
 
 class CommandLine(unittest.TestCase):

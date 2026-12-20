@@ -1,19 +1,34 @@
 """The write path. Every insert goes through here.
 
 ``insert`` validates provenance, enforces least privilege, writes the row and
-appends an audit entry in one transaction. Reads are always scoped to a project.
+appends an audit entry in one transaction. Reads are always scoped to a project, and an
+agent reads only the rows of a table it may see (a lesson once a human approved it). Table
+and column names are checked here before they go into SQL: values travel as parameters.
+
+A row is born in its first state: an approval waiting, a lesson proposed, a claim
+written by an agent not yet judged. The outcome is written by the step that decides
+it (a human decision, the judge), never at birth; migration 014 says the same in the
+database.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from . import audit
 from .db import Database
 from .hashing import sha256_json
 from .ids import new_id
-from .provenance import Provenance, check_read, check_write
+from .provenance import (
+    PermissionDenied,
+    Provenance,
+    agent_rows,
+    check_artifact_kind,
+    check_read,
+    check_write,
+)
 
 _PREFIX = {
     "project": "prj", "dataset": "dst", "protocol": "pro", "experiment": "exp", "model": "mdl",
@@ -26,18 +41,61 @@ _PREFIX = {
     "document": "doc", "passage": "psg", "extraction": "ext", "claim_passage": "cps",
     "citation_check": "chk", "lead": "led", "lead_resolution": "lrs",
     "task": "tsk", "tool_call": "tcl",
+    "manuscript": "man", "manuscript_outline": "otl", "manuscript_section": "sec", "statement": "stm",
+    "binding": "bnd", "manuscript_build": "bld", "manuscript_build_binding": "bbd",
 }
 
 # Tables that are global by design (no project_id column or nullable project).
 _UNSCOPED = {"project"}
 
+# Values travel as parameters; table and column names cannot, so they are checked here before
+# they go into SQL, whoever the caller is: a table the store knows, a column a plain identifier.
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ORDER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?: (?:asc|desc|ASC|DESC))?")
 
-def insert(db: Database, table: str, row: dict, prov: Provenance, *, audit_action: str | None = None) -> str:
-    """Insert one row with provenance. Returns the row id."""
-    prov.validate()
-    check_write(prov.actor, table)
+
+def _known(table: str) -> None:
     if table not in _PREFIX and table != "lesson_tombstone":
         raise ValueError(f"unknown table: {table}")
+
+
+def _columns(names) -> None:
+    for name in names:
+        if not isinstance(name, str) or not _IDENTIFIER.fullmatch(name):
+            raise ValueError(f"invalid column name: {name!r}")
+
+# The state a row is born in, and the columns only the deciding step writes.
+_BORN = {
+    "approval": ("state", "waiting", ("decided_by", "decided_at", "review_seconds"),
+                 "an approval is born waiting; only a human decision moves it"),
+    "lesson": ("status", "proposed", ("decided_by", "decided_at"),
+               "a lesson is born proposed; only a human decides it"),
+}
+
+
+def _check_born(table: str, row: dict, prov: Provenance) -> None:
+    """Refuse a row that arrives with an outcome its own step did not write."""
+    if table in _BORN:
+        column, first, outcome, message = _BORN[table]
+        if row.get(column, first) != first or any(row.get(name) is not None for name in outcome):
+            raise PermissionDenied(f"{message} ({prov.actor})")
+    elif table == "claim" and prov.kind == "agent" and row.get("assessment", "proposed") != "proposed":
+        raise PermissionDenied(f"a claim written by an agent is born proposed; the judge assesses it ({prov.actor})")
+
+
+def insert(db: Database, table: str, row: dict, prov: Provenance, *, audit_action: str | None = None) -> str:
+    """Insert one row with provenance. Returns the row id.
+
+    The actor must be allowed to write the table and, when an agent writes an artifact, its
+    kind (``provenance.check_artifact_kind``).
+    """
+    prov.validate()
+    check_write(prov.actor, table)
+    _known(table)
+    _columns(row)
+    if table == "artifact":
+        check_artifact_kind(prov.actor, row.get("kind"))
+    _check_born(table, row, prov)
     data = dict(row)
     if table != "lesson_tombstone":
         data.setdefault("id", new_id(_PREFIX[table]))
@@ -66,14 +124,21 @@ def insert(db: Database, table: str, row: dict, prov: Provenance, *, audit_actio
 
 
 def get(db: Database, table: str, row_id: str, *, project_id: str | None, actor: str) -> dict | None:
-    """Fetch one row. ``project_id`` is mandatory for project-scoped tables."""
+    """Fetch one row. ``project_id`` is mandatory for project-scoped tables.
+
+    An agent gets only the rows of the table it may see (``provenance.agent_rows``): a lesson
+    no human approved is not there for it.
+    """
     check_read(actor, table)
+    _known(table)
     if table in _UNSCOPED:
         return db.one(f"SELECT * FROM {table} WHERE id = ?", (row_id,))  # nosec B608
     if not project_id:
         raise ValueError("project_id is required: reads never cross projects")
+    rule = agent_rows(actor, table)
     return db.one(
-        f"SELECT * FROM {table} WHERE id = ? AND project_id = ?", (row_id, project_id)  # nosec B608
+        f"SELECT * FROM {table} WHERE id = ? AND project_id = ?"  # nosec B608
+        + (f" AND {rule}" if rule else ""), (row_id, project_id)
     )
 
 
@@ -81,16 +146,22 @@ def select(
     db: Database, table: str, *, project_id: str, actor: str, where: dict[str, Any] | None = None,
     order_by: str = "created_at",
 ) -> list[dict]:
-    """List rows of one project. There is no way to ask for 'all projects' here."""
+    """List rows of one project. There is no way to ask for 'all projects' here.
+
+    An agent lists only the rows of the table it may see, as ``get`` gives them.
+    """
     check_read(actor, table)
+    _known(table)
     if not project_id:
         raise ValueError("project_id is required: reads never cross projects")
-    if not order_by.replace("_", "").replace(" ", "").isalnum():
-        raise ValueError("invalid order_by")
+    if not isinstance(order_by, str) or not _ORDER.fullmatch(order_by):
+        raise ValueError(f"invalid order_by: {order_by!r} (a column, then optionally asc or desc)")
     clauses, params = ["project_id = ?"], [project_id]
+    rule = agent_rows(actor, table)
+    if rule:
+        clauses.append(f"({rule})")
+    _columns(where or {})
     for key, value in (where or {}).items():
-        if not key.replace("_", "").isalnum():
-            raise ValueError("invalid column name")
         clauses.append(f"{key} = ?")
         params.append(value)
     sql = f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY {order_by}"  # nosec B608

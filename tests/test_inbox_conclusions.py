@@ -50,7 +50,7 @@ class AStudy(World):
     def test_it_says_they_are_the_claims_the_request_was_made_for(self):
         shown = self.show(self.sent()["approval_id"])
         self.assertIn("the same claims and texts the request was made for", shown)
-        self.assertNotIn("NOT the claims", shown)
+        self.assertNotIn("NOT the conclusions", shown)
 
     def test_a_claim_gone_stale_after_the_request_is_said(self):
         # the text of a claim cannot change in the database; the set of claims that stand can
@@ -58,8 +58,30 @@ class AStudy(World):
         self.db.execute("UPDATE claim SET stale = 1 WHERE id = ?", (found["claims"][0]["claim_id"],))
         shown = self.show(found["approval_id"])
         self.assertIn("claims     3, as they are recorded now", shown)
-        self.assertIn("NOT the claims and texts the request was made for", shown)
+        self.assertIn("NOT the conclusions the request was made for. Changed since the request: the claims that "
+                      "stand or their texts. An approval will be refused and the request cancelled", shown)
         self.assertNotIn("the same claims", shown)
+
+    def test_a_verdict_judged_again_after_the_request_is_said_and_nothing_else(self):
+        found = self.sent()
+        claim = found["claims"][0]
+        other = "supported" if claim["assessment"] != "supported" else "refuted"
+        self.db.execute("UPDATE claim SET assessment = ? WHERE id = ?", (other, claim["claim_id"]))
+        shown = self.show(found["approval_id"])
+        self.assertIn("claims     4, as they are recorded now", shown)
+        self.assertIn("Changed since the request: the judge's verdicts or arguments. An approval will be refused",
+                      shown)
+
+    def test_on_a_request_already_decided_no_refusal_is_announced(self):
+        from auditpapers import approvals
+        found = self.sent()
+        approvals.decide(self.db, found["approval_id"], verdict="approved", prov=HUMAN, review_seconds=1.0)
+        self.db.execute("UPDATE claim SET stale = 1 WHERE id = ?", (found["claims"][0]["claim_id"],))
+        shown = self.show(found["approval_id"])
+        self.assertIn("state approved", shown)
+        self.assertIn("NOT the conclusions the request was made for. Changed since the request: the claims that "
+                      "stand or their texts.", shown)
+        self.assertNotIn("An approval will be refused", shown)
 
     def test_the_hashes_are_still_shown_and_nothing_is_written_or_decided(self):
         found = self.sent()
@@ -67,6 +89,7 @@ class AStudy(World):
         shown = self.show(found["approval_id"])
         for name in ("code", "data", "config"):
             self.assertIn(f"hash       {name}", shown)
+        self.assertNotIn("hash       arguments", shown)
         self.assertEqual((self.claims(), self.count("observation"), self.count("decision"), self.approvals()), before)
 
 

@@ -52,6 +52,24 @@ class Built(unittest.TestCase):
         self.assertNotEqual(rt.build(skewed, "mse").sha256,
                             rt.build(skewed, "mse", aggregate="median_over_seeds").sha256)
 
+    def test_the_number_of_an_entry_is_the_center_of_its_seeds_that_the_judge_reads(self):
+        skewed = [*rows(), row("ETTh1-336-96", "DLinear", 4, 9.0)]
+        values = [r["value"] for r in skewed if (r["cell"], r["model"]) == ("ETTh1-336-96", "DLinear")]
+        for aggregate in rt.AGGREGATES:
+            entry = rt.build(skewed, "mse", aggregate=aggregate).entry("ETTh1-336-96", "DLinear")
+            self.assertEqual(entry.value, rt.center(values, aggregate))
+        self.assertEqual(rt.center(values), rt.center(values, "mean_over_seeds"))
+        with self.assertRaises(rt.TableError):
+            rt.center(values, "trimmed_mean")
+
+    def test_the_spread_of_an_entry_is_the_sample_standard_deviation_of_its_seeds(self):
+        # numerics-P4: one function for the spread across seeds, with n - 1 (ADR-057).
+        values = [0.3919, 0.3739, 0.3742, 0.3794, 0.3718]
+        self.assertAlmostEqual(rt.spread(values), 0.0081328, places=7)
+        self.assertIsNone(rt.spread([0.4]))
+        table = rt.build([row("c", "A", seed, value) for seed, value in enumerate(values, start=1)], "mse")
+        self.assertEqual(table.entry("c", "A").std, rt.spread(values))
+
     def test_the_order_of_the_rows_changes_nothing(self):
         table = rt.build(rows(), "mse", planned=planned())
         again = rt.build(list(reversed(rows())), "mse", planned=planned())

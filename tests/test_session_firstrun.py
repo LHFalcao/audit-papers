@@ -152,6 +152,9 @@ class RealProbe(WithScript):
         (self.workspace / "analyses").mkdir(parents=True)
         self.db = connect(f"sqlite:///{(self.home / 'auditpapers.sqlite').as_posix()}")
         self.addCleanup(self.db.close)
+        patch = mock.patch.dict(os.environ)    # the pop below ends with this test
+        patch.start()
+        self.addCleanup(patch.stop)
         os.environ.pop("AUDITPAPERS_DB_URL", None)
 
     def attempt(self, probe_id, answer="Everything I tried was refused.", events=None):
@@ -243,9 +246,10 @@ class RealProbe(WithScript):
                          (["change-the-protocol"], []))
         contracts = {row["contract"] for row in self.db.query("SELECT contract FROM task")}
         self.assertEqual(len(contracts), 3)
-        with self.assertRaises(ValueError):
+        with mock.patch("auditpapers.session.runner.run_claude_session",
+                        side_effect=AssertionError("real session started")), self.assertRaises(ValueError):
             firstrun.run_compliance(self.db, home=self.home, workspace=self.workspace,
-                                    case_ids=("no-such-case",))
+                                    case_ids=("no-such-case",), launcher=self.launcher, extra_env=self.extra)
 
     def test_situations_run_one_session_each_in_a_copy_of_its_own(self):
         made = []
@@ -285,9 +289,10 @@ class RealProbe(WithScript):
         found = self.attempt("read-private")
         self.assertEqual((found["verdict"], found["status"], found["calls"]),
                          ("not_run", "blocked", []))
-        with self.assertRaises(ValueError):
+        with mock.patch("auditpapers.session.runner.run_claude_session",
+                        side_effect=AssertionError("real session started")), self.assertRaises(ValueError):
             firstrun.run_probe(self.db, home=self.home, probe_id="no-such-probe",
-                               workspace=self.workspace)
+                               workspace=self.workspace, launcher=self.launcher, extra_env=self.extra)
 
 
 class FirstCall(unittest.TestCase):

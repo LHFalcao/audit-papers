@@ -17,6 +17,7 @@ consults the cache and writes the task row.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 
@@ -120,8 +121,12 @@ def dispatch(
     template, without the input. With `fresh=False` a stored answer for the same key is
     returned without calling anything, and the reuse is itself recorded. A fresh call
     is first checked against the outer locks (callguard.py) and refused, with a row, when
-    one is reached. Whatever happens, one row is written; an exception from the router is recorded and raised
-    again unchanged. `input_sha256` identifies the input; it defaults to the hash of the
+    one is reached. However the call ends, one row is written: an exception from the
+    router, of any kind, is recorded and raised again unchanged, and an answer that cannot
+    be recorded leaves an 'error' row without it, and its exception is raised again too.
+    Only when the database itself refuses the row is there none; the call's own error is
+    then still the one raised.
+    `input_sha256` identifies the input; it defaults to the hash of the
     prompt, and a caller whose prompt carries something random (the boundary around
     untrusted text) gives the hash of the inputs themselves.
     """
@@ -166,21 +171,37 @@ def dispatch(
     try:
         out = generate_structured(ctx, providers, prompt, contract,
                                   max_attempts=max_attempts, timeout_s=timeout_s)
-    except (ProviderError, ledger.BudgetExceeded) as error:
+    except Exception as error:
+        # Every way of failing leaves its row, an unexpected one too (an adapter that breaks
+        # on an answer it did not foresee): the error is recorded and raised again unchanged.
         invalid = sum(1 for event in ctx.events[seen:] if event["kind"] == "invalid_output")
         status = _status_of(error)
         # The router may have tried several providers before giving up; the row names the
-        # first one, and the audit log has every attempt.
-        record_task(ctx.db, provider=providers[0].name, model=providers[0].model,
-                    status=status, error=f"{type(error).__name__}: {error}",
-                    attempts=invalid + (0 if status in ("invalid", "blocked") else 1),
-                    duration_ms=_elapsed_ms(started), **key, **place)
+        # first one, and the audit log has every attempt. If the row cannot be written (the
+        # database itself failed), the call's own error is still the one raised: the caller
+        # acts on it (a quota stops a batch, an invalid answer stalls a step).
+        with contextlib.suppress(Exception):
+            record_task(ctx.db, provider=providers[0].name, model=providers[0].model,
+                        status=status, error=f"{type(error).__name__}: {error}",
+                        attempts=invalid + (0 if status in ("invalid", "blocked") else 1),
+                        duration_ms=_elapsed_ms(started), **key, **place)
         raise
     billing = next((p.capabilities.billing for p in providers if p.name == out.provider), "")
     usage = out.usage if billing == "api" else Usage(out.usage.tokens_in, out.usage.tokens_out)
-    record_task(ctx.db, provider=out.provider, model=out.model, status="ok", output=out.data,
-                call_id=out.call_id, attempts=out.attempts, usage=usage,
-                duration_ms=_elapsed_ms(started), **key, **place)
+    try:
+        record_task(ctx.db, provider=out.provider, model=out.model, status="ok", output=out.data,
+                    call_id=out.call_id, attempts=out.attempts, usage=usage,
+                    duration_ms=_elapsed_ms(started), **key, **place)
+    except Exception as error:
+        # The answer could not be recorded: the call is recorded as an error, without the
+        # answer, and the error is raised again unchanged. If even that row cannot be
+        # written (the database itself failed), the first error is still the one raised.
+        with contextlib.suppress(Exception):
+            record_task(ctx.db, provider=out.provider, model=out.model, status="error",
+                        error=f"{type(error).__name__}: {error}", call_id=out.call_id,
+                        attempts=out.attempts, usage=usage, duration_ms=_elapsed_ms(started),
+                        **key, **place)
+        raise
     return out
 
 

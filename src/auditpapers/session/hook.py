@@ -1,8 +1,8 @@
 """The hook a coding agent's harness runs around every tool call of a session.
 
-    python -m auditpapers.session.hook pre  --project P --role R --session S --workspace W
-    python -m auditpapers.session.hook post --project P --role R --session S --workspace W
-    python -m auditpapers.session.hook post --failed ...
+    python -I -m auditpapers.session.hook pre  --project P --role R --session S --workspace W
+    python -I -m auditpapers.session.hook post --project P --role R --session S --workspace W
+    python -I -m auditpapers.session.hook post --failed ...
 
 The harness sends the event as JSON on standard input (tool name, tool input, tool-use
 id). Who the session is comes from the command line, which is written by the code that
@@ -16,7 +16,10 @@ is read from the event.
 
 Fail closed. If `pre` cannot read its input, cannot reach the database or cannot write
 the record, it exits 2: a call that cannot be recorded does not run. The settings file
-also marks the hook so that a hook which cannot even start blocks the call.
+also marks the hook so that a hook which cannot even start blocks the call. A session's
+environment names no database, so the hook writes to `<home>/auditpapers.sqlite` (the
+runner starts a host session on no other database), and only if it exists: the hook
+never makes one.
 
 STATUS: the input and output shapes follow Claude Code's hooks reference as read on
 2026-12-05 (code.claude.com/docs/en/hooks). Tested with scripted events; not yet run
@@ -44,12 +47,18 @@ _SESSION = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
 @contextmanager
 def _database(home: Path):
-    """The project's database, closed again before the hook answers."""
+    """The project's database, closed again before the hook answers.
+
+    Only one that exists: a hook pointed at another home must not start a database of its
+    own there, where nobody counts its rows (the call then fails, and is blocked).
+    """
     from ..db import DEFAULT_URL, connect, database_url
 
     url = database_url()
     if url == DEFAULT_URL:
         url = f"sqlite:///{(home / 'auditpapers.sqlite').as_posix()}"
+    if url.startswith("sqlite:///") and not Path(url[len("sqlite:///"):]).is_file():
+        raise FileNotFoundError("there is no database where this session's records go")
     db = connect(url)
     try:
         yield db

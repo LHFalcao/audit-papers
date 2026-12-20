@@ -113,7 +113,8 @@ class Words(unittest.TestCase):
         self.assertEqual(words[-4:], [container.IMAGE, "claude", "-p", "x"])
 
     def test_a_variable_is_passed_by_its_name_and_a_setting_by_its_value(self):
-        words = self.words()
+        with mock.patch.object(container, "_owner", return_value=None):     # as on Windows
+            words = self.words()
         given = [words[i + 1] for i, word in enumerate(words) if word == "--env"]
         self.assertEqual(given, [TICKET_VARIABLE, "ENABLE_TOOL_SEARCH=false"])
 
@@ -123,6 +124,38 @@ class Words(unittest.TestCase):
                 self.words(name=name)
         with self.assertRaises(ValueError):
             self.words(workspace=Path("/host/a,dst=/etc"))
+
+    def test_the_host_s_name_is_given_where_docker_does_not_define_it(self):
+        # session-G1: Docker Engine for Linux knows host.docker.internal only when told.
+        self.assertIn("--add-host=host.docker.internal:host-gateway", self.words())
+        self.assertFalse(any(word.startswith("--add-host") for word in container.run_arguments(
+            Container(service_host="172.17.0.1"), name="n", workspace=Path("/w"),
+            control=Path("/c"), pass_env=[], set_env={}, command=["claude"])))
+
+    def test_on_a_posix_host_the_session_runs_as_the_owner_with_a_home_it_can_write(self):
+        # session-G1: the image's user (10001) cannot write a working copy the owner owns.
+        with mock.patch.object(container, "_owner", return_value="1000:1000"):
+            words = self.words()
+        self.assertEqual(words[words.index("--user") + 1], "1000:1000")
+        given = [words[i + 1] for i, word in enumerate(words) if word == "--env"]
+        self.assertEqual(given, [f"HOME={container.SESSION_HOME}", TICKET_VARIABLE,
+                                 "ENABLE_TOOL_SEARCH=false"])
+        with mock.patch.object(container, "_owner", return_value=None):
+            self.assertNotIn("--user", self.words())
+        with mock.patch.object(container.os, "getuid", return_value=1000, create=True), \
+                mock.patch.object(container.os, "getgid", return_value=1001, create=True):
+            self.assertEqual(container._owner(), "1000:1001")
+        with mock.patch.object(container.os, "getuid", return_value=0, create=True), \
+                mock.patch.object(container.os, "getgid", return_value=0, create=True):
+            self.assertIsNone(container._owner())                   # never root inside
+
+    def test_the_service_listens_where_the_host_s_name_leads(self):
+        with mock.patch.object(container, "_bridge_address", return_value="172.17.0.1"):
+            self.assertEqual(container.service_address(Container()), "172.17.0.1")
+            self.assertEqual(container.service_address(Container(service_host="127.0.0.1")),
+                             "127.0.0.1")
+        with mock.patch.object(container, "_bridge_address", return_value=None):
+            self.assertEqual(container.service_address(Container()), "127.0.0.1")
 
 
 class Finished(WithDocker):
@@ -146,6 +179,17 @@ class Finished(WithDocker):
                          ("ok", "claude-code", 120))
         self.assertEqual(json.loads(row["output_json"])["container_image"], container.IMAGE)
         self.assertEqual(audit.verify(self.db), (True, None))
+
+    def test_what_the_harness_denied_is_recorded_with_its_paths_as_the_host_sees_them(self):
+        # session-M1: inside, the harness names files under /work.
+        self.plan(stdout=envelope(permission_denials=[
+            {"tool_name": "Read", "tool_use_id": "toolu_h1",
+             "tool_input": {"file_path": "/work/src/auditpapers/models/dlinear.py"}}]))
+        result = self.run_session()
+        (row,) = self.db.query("SELECT * FROM tool_call WHERE session_id = ?",
+                               (result.session_id,))
+        self.assertEqual((row["decision"], row["rule"]), ("blocked", "harness:permission"))
+        self.assertEqual(json.loads(row["paths_json"]), ["src/auditpapers/models/dlinear.py"])
 
     def test_the_harness_sees_its_files_by_their_names_inside_the_container(self):
         self.plan(stdout=envelope())
@@ -211,6 +255,31 @@ class ClosedNetwork(WithDocker):
         given = [session[i + 1] for i, word in enumerate(session) if word == "--env"]
         self.assertIn(f"HTTPS_PROXY=http://127.0.0.1:{container.PROXY_PORT}", given)
         self.assertEqual(every[-3:], [["logs", proxy], ["kill", proxy], ["network", "rm", net]])
+
+    def test_on_docker_engine_the_service_is_reached_where_host_gateway_leads(self):
+        # session-G1: on Docker Engine for Linux the proxy reaches the host at the bridge's
+        # address, through host.docker.internal mapped to host-gateway; a service on
+        # 127.0.0.1 is out of its reach. A second loopback address stands in for the bridge.
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.2", 0))
+        except OSError:
+            self.skipTest("this system has no second loopback address")
+        self.container = Container(docker=(sys.executable, FAKE), proxy_alias="127.0.0.2")
+        self.plan(stdout=envelope(), events=[
+            {"tool_name": "Read", "tool_input": {"file_path": "/work/analyses/a.md"}}])
+        with mock.patch.object(container, "_bridge_address", return_value="127.0.0.2"):
+            result = self.run_session()
+        self.assertTrue(result.ok, result)
+        self.assertEqual(self.harness()["hook_codes"], [0])
+        proxy = self.docker_calls()[2]["argv"]
+        self.assertIn("--add-host=host.docker.internal:host-gateway", proxy)
+        settings = json.loads(
+            (self.control / f"{result.session_id}.settings.json").read_text(encoding="utf-8"))
+        address = settings["hooks"]["PreToolUse"][0]["hooks"][0]["url"]
+        port = address.split(":")[2].split("/")[0]
+        self.assertTrue(address.startswith("http://127.0.0.2:"), address)
+        self.assertIn(f"FORWARD={port}=host.docker.internal:{port}", proxy)
 
     def test_the_service_is_reached_through_the_proxy_and_its_port_is_the_one_forwarded(self):
         self.plan(stdout=envelope())

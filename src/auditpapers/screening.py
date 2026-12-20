@@ -20,7 +20,7 @@ Full-text screening is not here: it needs passages and goes with extraction.
 
 from __future__ import annotations
 
-from . import literature, roles
+from . import callguard, literature, roles
 from .db import Database
 from .provenance import Provenance
 from .providers.base import QuotaExceeded, RunContext, StructuredProvider
@@ -149,6 +149,8 @@ def screen_waiting(
     """One proposal for each waiting paper. A paper whose call fails is reported and skipped.
 
     A usage limit ends the run at once: asking about the next paper would fail the same way.
+    So does a call limit that holds the run or the day (``callguard``); the lock on one call
+    that keeps failing holds that paper only.
     """
     out = []
     for paper_id in waiting(db, project_id, protocol_id, label(providers[0]))[:limit]:
@@ -158,6 +160,14 @@ def screen_waiting(
         except QuotaExceeded as error:
             out.append({"paper_id": paper_id, "verdict": None, "stopped": True,
                         "error": f"usage limit reached, stopped here: {error}"[:300]})
+            break
+        except callguard.CallLimitReached as error:
+            if not error.holds_the_run:
+                out.append({"paper_id": paper_id, "verdict": None,
+                            "error": f"{type(error).__name__}: {error}"[:300]})
+                continue
+            out.append({"paper_id": paper_id, "verdict": None, "stopped": True,
+                        "error": f"a call limit was reached, stopped here: {error}"[:300]})
             break
         except (literature.LiteratureError, RuntimeError, ValueError) as error:
             out.append({"paper_id": paper_id, "verdict": None, "error": f"{type(error).__name__}: {error}"[:300]})

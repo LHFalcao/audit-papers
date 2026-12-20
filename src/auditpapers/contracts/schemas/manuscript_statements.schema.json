@@ -1,0 +1,34 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "manuscript_statements",
+  "description": "The statements a writer proposes for one methods or results section of a manuscript, each with the keys of the records it rests on, and what the outline asks for that no record supports.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["statements", "missing"],
+  "properties": {
+    "statements": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text", "bindings"],
+        "properties": {
+          "text": {"type": "string", "minLength": 3, "maxLength": 800},
+          "bindings": {
+            "type": "array",
+            "maxItems": 12,
+            "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,62}$"}
+          },
+          "revises": {"type": ["string", "null"], "pattern": "^stm_[A-Za-z0-9]{1,40}$"}
+        }
+      }
+    },
+    "missing": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {"type": "string", "minLength": 3, "maxLength": 300}
+    }
+  }
+}

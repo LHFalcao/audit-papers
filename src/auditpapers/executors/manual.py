@@ -4,7 +4,11 @@ The package is one zip: the job's inputs, the same generated script that runs a 
 Kaggle (it checks every input file's hash, runs the entry point and records the hash of
 every file it leaves) and a note on how to run it. What comes back is the output folder,
 zipped or not. It is accepted only if it names the inputs of this package, reports
-success, and every file still has the hash recorded where it was written.
+success, and every file still has the hash recorded where it was written. Those hashes
+are the job's own: they show that the files came back as it left them and that the
+return is of this package, not that the job computed what the package asks. A refused
+zip leaves the return accepted before in place, and so does one whose content the
+caller's check refuses (`accept`, ``check``).
 
 Nothing here opens a connection: a person carries the package there and the return back.
 """
@@ -12,7 +16,10 @@ Nothing here opens a connection: a person carries the package there and the retu
 from __future__ import annotations
 
 import shutil
+import tempfile
 import zipfile
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from . import kaggle
@@ -106,23 +113,50 @@ def _unpack(archive: Path, target: Path) -> None:
         packed.extractall(target)  # nosec B202 - every member was checked to stay inside target
 
 
-def accept(staged_dir: str | Path, returned: str | Path) -> tuple[list[Collected], Path]:
-    """Check a return brought back by hand. Returns the accepted files and the folder they are in."""
-    staged_dir, returned = Path(staged_dir), Path(returned)
-    if returned.is_file():
-        target = staged_dir / "returned"
-        if target.exists():
-            shutil.rmtree(target)
-        target.mkdir(parents=True)
-        try:
-            _unpack(returned, target)
-        except (zipfile.BadZipFile, OSError) as error:
-            raise ExecutorError(f"the returned archive cannot be read: {error}") from error
-        returned = target
-    elif not returned.is_dir():
-        raise ExecutorError("the return is neither a folder nor a zip")
+def _checked(staged_dir: Path, returned: Path) -> tuple[list[Collected], Path]:
     reports = sorted(returned.rglob(kaggle.RETURN_FILE))
     if len(reports) != 1:
         raise ExecutorError(f"the return holds {len(reports)} files named {kaggle.RETURN_FILE}, expected one")
     folder = reports[0].parent
     return kaggle.validate_return(staged_dir, folder, same_package=True), folder
+
+
+def accept(staged_dir: str | Path, returned: str | Path, *,
+           check: Callable[[Path], object] | None = None) -> tuple[list[Collected], Path]:
+    """Check a return brought back by hand. Returns the accepted files and the folder they are in.
+
+    A zip is unpacked into a new folder beside the package and checked there. Only an
+    accepted one takes the place of ``returned/``, so a refused archive leaves the return
+    accepted before as it was, and leaves nothing of its own behind. ``check``, when given,
+    checks the content (the predictions, say): it is called with the folder that holds the
+    job's report once the hashes passed, before the return takes the place of the one
+    accepted before, and whatever it raises refuses the return. For a zip that folder is
+    renamed afterwards: keep no path to it. A folder is checked where it is; nothing here
+    copies it.
+    """
+    staged_dir, returned = Path(staged_dir), Path(returned)
+    if not returned.is_file():
+        if not returned.is_dir():
+            raise ExecutorError("the return is neither a folder nor a zip")
+        collected, folder = _checked(staged_dir, returned)
+        if check:
+            check(folder)
+        return collected, folder
+    fresh = Path(tempfile.mkdtemp(prefix="returned-", dir=staged_dir))
+    try:
+        try:
+            _unpack(returned, fresh)
+        except (zipfile.BadZipFile, OSError) as error:
+            raise ExecutorError(f"the returned archive cannot be read: {error}") from error
+        collected, folder = _checked(staged_dir, fresh)
+        if check:
+            check(folder)
+    except BaseException:
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise
+    target = staged_dir / "returned"
+    if target.exists():
+        shutil.rmtree(target)
+    fresh.rename(target)
+    return ([replace(item, path=target / item.path.relative_to(fresh)) for item in collected],
+            target / folder.relative_to(fresh))

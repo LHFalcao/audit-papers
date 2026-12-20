@@ -10,14 +10,27 @@ from pathlib import Path
 from unittest import mock
 
 import _study
+from _util import memory_db
 from click.testing import CliRunner
 
-from auditpapers import design
+from auditpapers import agentrun, design, gridrun
 from auditpapers.cli import main
 from auditpapers.contracts import errors_for
 from auditpapers.hashing import sha256_file
 
 CODE = "def make_model(lookback, horizon, channels, seed):\n    raise NotImplementedError\n"
+# A model that opens the network, starts a process and reads the environment: what a model has no reason to do.
+REACHES_OUT = '''import socket
+import subprocess
+import os
+
+
+def make_model(lookback, horizon, channels, seed):
+    os.environ.get("SECRET")
+    socket.create_connection(("example.org", 80))
+    subprocess.run(["true"])
+    raise NotImplementedError
+'''
 
 
 def entry(**more) -> dict:
@@ -126,6 +139,76 @@ class TheFile(unittest.TestCase):
         problems = " ".join(design.file_problems(found, self.directory))
         self.assertIn("models.Written: models/written.py is not the file the protocol pins", problems)
         self.assertIn("b" * 12, problems)
+
+    def test_a_file_that_reaches_outside_what_a_model_may_touch(self):
+        # executors-G2: the static check of generated code (threat model: "static check before the gate and
+        # a sandbox") is applied to the pinned file, as the agents' flow applies it before gate 2.
+        found = self.written(code=REACHES_OUT)
+        problems = design.file_problems(found, self.directory)
+        said = "(the static check of code written by an agent)"
+        # The check is the one of a model file (`static_checks.check_code`, model mode): what a model may
+        # import is a short list, and `os` is not on it.
+        self.assertEqual([item.split(";")[0] for item in problems], [
+            f"models.Written: models/written.py, line 1: import of 'socket' is not allowed {said}",
+            f"models.Written: models/written.py, line 2: import of 'subprocess' is not allowed {said}",
+            ("models.Written: models/written.py, line 3: a model may import __future__, abc, collections, copy, "
+             "dataclasses, enum, functools, itertools, math, numbers, numpy, random, torch, typing, warnings and "
+             "its own helper files"),
+            f"models.Written: models/written.py, line 7: reading os.environ is not allowed {said}"])
+        self.assertIn(f"'os' is not among them {said}", problems[2])
+        self.assertEqual(design.problems(found), [])        # the design itself has nothing wrong
+        self.assertEqual(problems, [item for item in design.preflight(found, self.directory) if "static" in item])
+
+    def test_a_file_that_does_not_parse(self):
+        found = self.written(code="def make_model(lookback, horizon, channels, seed)\n    return None\n")
+        self.assertIn("models.Written: models/written.py, line 1: code does not parse",
+                      " ".join(design.file_problems(found, self.directory)))
+
+    def test_the_grid_does_not_run_such_a_file(self):
+        self.written(code=REACHES_OUT)
+        db, home = memory_db(), Path(self._tmp.name) / "home"
+        with self.assertRaisesRegex(gridrun.GridError, "line 1: import of 'socket' is not allowed"):
+            gridrun.run(db, home, self.directory, runner=agentrun.in_process)
+        self.assertEqual((db.one("SELECT COUNT(*) AS n FROM run")["n"], db.one("SELECT COUNT(*) AS n FROM audit_log")["n"]),
+                         (0, 0))
+
+    def test_study_check_and_sign_refuse_such_a_file_and_sign_writes_nothing(self):
+        self.written(code=REACHES_OUT)
+        out = CliRunner().invoke(main, ["study", "check", str(self.directory)])
+        self.assertNotEqual(out.exit_code, 0)
+        self.assertIn("problem: models.Written: models/written.py, line 1: import of 'socket' is not allowed",
+                      out.output)
+        home = Path(self._tmp.name) / "home"
+        with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(home)}):
+            os.environ.pop("AUDITPAPERS_DB_URL", None)
+            out = CliRunner().invoke(main, ["study", "sign", str(self.directory), "--yes"])
+        self.assertNotEqual(out.exit_code, 0)
+        self.assertIn("line 7: reading os.environ is not allowed", out.output)
+        self.assertFalse((self.directory / "protocol.lock.json").exists())
+
+    def test_a_file_that_reaches_the_project_s_own_code_or_the_process_is_refused_in_a_study_too(self):
+        # docs-truth-P2, executors-P6 and H1 of the harness review: the study path applies the same check of
+        # a model file as gate 2 of the agents' flow: at `study check`, `study sign` and `study run`.
+        from test_harness_stream import UNHOOKED
+
+        ALIASED = "import os as o\n\n\ndef make_model(lookback, horizon, channels, seed):\n    o.system('id')\n"
+        cases = {
+            "the project's models": ("from auditpapers.models.dlinear import DLinear\n" + CODE,
+                                     "line 1: 'auditpapers.models.dlinear' is the project's own code"),
+            "os under another name": (ALIASED, "line 5: call to 'os.system' is not allowed"),
+            "the job's finder taken away": (UNHOOKED, "line 5: 'meta_path' reaches into the process"),
+        }
+        for name, (code, expected) in cases.items():
+            with self.subTest(name):
+                found = self.written(code=code)
+                self.assertIn(expected, " ".join(design.file_problems(found, self.directory)))
+                out = CliRunner().invoke(main, ["study", "check", str(self.directory)])
+                self.assertNotEqual(out.exit_code, 0)
+                self.assertIn(expected, out.output)
+                db, home = memory_db(), Path(self._tmp.name) / "home"
+                with self.assertRaisesRegex(gridrun.GridError, "the static check of code written by an agent"):
+                    gridrun.run(db, home, self.directory, runner=agentrun.in_process)
+                self.assertEqual(db.one("SELECT COUNT(*) AS n FROM run")["n"], 0)
 
     def test_study_check_says_it_and_fails(self):
         self.written(pinned="b" * 64)

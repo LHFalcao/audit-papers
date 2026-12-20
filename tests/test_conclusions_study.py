@@ -182,5 +182,153 @@ class TheTestsOfTheCell(unittest.TestCase):
                                        (A, "Studied", "Ablated", True, -0.1, "confirmatory")]), ("supported", ""))
 
 
+def target(model, published, metric="mse", tolerance=None, where=A):
+    dataset, lookback, horizon = where.rsplit("-", 2)
+    return {"cell": {"dataset": dataset, "lookback": int(lookback), "horizon": int(horizon)}, "model": model,
+            "metric": metric, "published": published, "source": "human:owner",
+            "tolerance": tolerance or {"kind": "relative", "value": 0.04}}
+
+
+SKEWED = (0.720, 0.395, 0.480)     # mean 0.5317, median 0.4800
+
+
+class TheAggregateOfTheStudy(unittest.TestCase):
+    """The claim's text and the table give the study's aggregate over the seeds: the judge reads the same."""
+
+    def verdict(self, aggregate, *, kind="reproduction", published=0.48, ablated=(0.45,) * 3):
+        world = World(cell(A, studied=SKEWED, ablated=ablated), targets=[target("Studied", published)])
+        return world.verdict(world.claim(A, kind=kind), study={**STUDY, "aggregate": aggregate})
+
+    def test_a_median_inside_the_tolerance_is_not_refuted_by_the_mean_outside_it(self):
+        assessment, arguments = self.verdict("median_over_seeds")
+        self.assertNotIn("outside the registered tolerance", arguments)
+        self.assertEqual(assessment, "weak")        # the spread of the seeds, only
+        self.assertIn("spread across seeds", arguments)
+
+    def test_a_median_outside_the_tolerance_is_refuted_with_the_median_named(self):
+        assessment, arguments = self.verdict("median_over_seeds", published=0.532)
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("outside the registered tolerance: 0.4800 against 0.532", arguments)
+
+    def test_a_study_that_aggregates_by_the_mean_is_judged_on_the_mean(self):
+        assessment, arguments = self.verdict("mean_over_seeds")
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("outside the registered tolerance: 0.5317 against 0.48", arguments)
+
+    def test_the_ablation_is_set_against_the_median_of_the_model(self):
+        # 0.50 is more than 1% above the median (0.48) and below the mean (0.5317).
+        assessment, arguments = self.verdict("median_over_seeds", kind="mechanism", ablated=(0.50,) * 3)
+        self.assertNotIn("removed component", arguments)
+        self.assertEqual(assessment, "weak")
+        assessment, arguments = self.verdict("mean_over_seeds", kind="mechanism", ablated=(0.50,) * 3)
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("the ablation Ablated reaches 0.5000 against 0.5317", arguments)
+
+    def test_the_gain_over_the_reference_is_that_of_the_median(self):
+        world = World(cell(A, studied=SKEWED, naive=(0.50,), ablated=(0.90,) * 3))
+        claim = world.claim(A)
+        assessment, arguments = world.verdict(claim, study={**STUDY, "aggregate": "median_over_seeds"})
+        self.assertEqual(assessment, "weak")
+        self.assertIn("gain of only 4.0% over the naive baseline", arguments)
+        assessment, arguments = world.verdict(claim, study={**STUDY, "aggregate": "mean_over_seeds"})
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("does not beat the naive baseline (0.5317 against 0.5000)", arguments)
+
+
+TWO = {"roles": {**STUDY["roles"], "Bare": "ablation"}, "ablation_of": {**STUDY["ablation_of"], "Bare": "Studied"}}
+
+
+class TwoAblations(World):
+    """The studied model has a second ablation, 'Bare'."""
+
+    def _runs(self, name, cell, kind, values):
+        if name == "Bare" and name not in self.models:
+            self.models[name] = self._add("model", name=name, role="ablation", config_json={})
+        return super()._runs(name, cell, kind, values)
+
+    def verdict(self, claim, study=TWO):
+        return super().verdict(claim, study=study)
+
+
+class TwoAblationsOfOneModel(unittest.TestCase):
+    def test_an_ablation_that_does_as_well_is_not_hidden_by_one_that_does_worse(self):
+        world = TwoAblations([*cell(A), ("Bare", A, "final", GOOD)])
+        assessment, arguments = world.verdict(world.claim(A))
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("the ablation Bare reaches 0.3781 against 0.3781", arguments)
+        self.assertNotIn("the ablation Ablated reaches", arguments)
+
+    def test_each_ablation_named_is_given_its_own_number(self):
+        world = TwoAblations([*cell(A, ablated=(0.3785,) * 3), ("Bare", A, "final", (0.30,) * 3)])
+        assessment, arguments = world.verdict(world.claim(A))
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("the ablation Ablated reaches 0.3785 against 0.3781", arguments)
+        self.assertIn("the ablation Bare reaches 0.3000 against 0.3781", arguments)
+
+    def test_two_ablations_that_both_do_worse_leave_the_claim_standing(self):
+        world = TwoAblations([*cell(A), ("Bare", A, "final", (0.50,) * 3)])
+        self.assertEqual(world.verdict(world.claim(A)), ("supported", ""))
+
+    def test_not_told_the_study_the_judge_still_judges_each_ablation_on_its_own(self):
+        world = TwoAblations([*cell(A), ("Bare", A, "final", GOOD)])
+        assessment, arguments = world.verdict(world.claim(A), study=None)
+        self.assertEqual(assessment, "refuted")
+        self.assertIn("the ablation Bare reaches 0.3781 against 0.3781", arguments)
+
+
+class AReferenceThatDidNotRun(unittest.TestCase):
+    """The reference has a target in the claim's cell and no current value there: the check was not made."""
+
+    def verdict(self, targets, **runs):
+        world = World(cell(A, **runs), targets=targets)
+        return world.verdict(world.claim(A, kind="reproduction"))
+
+    def test_the_reproduction_is_weak_and_says_which_target_was_not_checked(self):
+        assessment, arguments = self.verdict([target("Studied", 0.378), target("Naive", 1.2944)], naive=None)
+        self.assertEqual(assessment, "weak")
+        self.assertIn("Naive has a registered target on mse in this cell and no current value here", arguments)
+        self.assertNotIn("outside", arguments)
+
+    def test_a_reference_that_ran_within_its_target_says_nothing(self):
+        self.assertEqual(self.verdict([target("Studied", 0.378), target("Naive", 1.2944)]), ("supported", ""))
+
+    def test_a_reference_with_no_target_that_did_not_run_says_nothing_to_the_reproduction(self):
+        self.assertEqual(self.verdict([target("Studied", 0.378)], naive=None), ("supported", ""))
+
+    def test_a_reference_of_another_cell_says_nothing_here(self):
+        targets = [target("Studied", 0.378), target("Naive", 1.2944, where=B)]
+        self.assertEqual(self.verdict(targets, naive=None), ("supported", ""))
+
+
+class TheSpreadOfTheSeeds(unittest.TestCase):
+    """The judge's rule on the spread of the seeds, as it is today: a population standard deviation above
+    2% of the mean weakens a claim on the studied model. A study's claim and its table give the sample
+    standard deviation; which one the rule reads is the owner's to decide (numerics-P4)."""
+
+    def verdict(self, studied):
+        world = World(cell(A, studied=studied, ablated=(1.5,) * 3, naive=(2.0,)))
+        return world.verdict(world.claim(A))
+
+    def test_above_two_percent_of_the_mean_the_claim_is_weak(self):
+        assessment, arguments = self.verdict((0.975, 1.000, 1.025))     # population 2.04%, sample 2.50%
+        self.assertEqual(assessment, "weak")
+        self.assertIn("spread across seeds is 2.0% of the mean", arguments)
+
+    def test_at_two_percent_of_the_mean_or_less_nothing_is_said(self):
+        self.assertEqual(self.verdict((0.976, 1.000, 1.024)), ("supported", ""))    # population 1.96%, sample 2.40%
+
+
+class Leaks(unittest.TestCase):
+    def test_a_leak_found_in_what_a_claim_is_judged_from_refutes_it_in_the_words_it_was_told(self):
+        world = World(cell(A))
+        claim, other = world.claim(A), world.claim(A, kind="reproduction")
+        said = "the leak check found in this cell: val targets overlap or precede train targets"
+        study = {**STUDY, "leaks": {claim: [said]}}
+        assessment, arguments = world.verdict(claim, study=study)
+        self.assertEqual(assessment, "refuted")
+        self.assertIn(said, arguments)
+        self.assertNotIn(said, world.verdict(other, study=study)[1])
+
+
 if __name__ == "__main__":
     unittest.main()

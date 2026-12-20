@@ -1,3 +1,4 @@
+import json
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,6 +16,7 @@ from _util import (
     tool,
     world,
 )
+from test_views_results import STUDY_BODY, Records
 
 from auditpapers import approvals, figures, invalidation, ledger, pilot, queue
 
@@ -33,7 +35,7 @@ def approved(db, project, *, config, cost=0.0, gate=3):
 class Queue(unittest.TestCase):
     def setUp(self):
         self.db, self.alpha, self.beta = world()
-        self.db.execute("UPDATE project SET status = 'paused' WHERE id = ?", (self.beta,))
+        ledger.set_project_status(self.db, self.beta, "paused", HUMAN, reason="one project at a time")
 
     def test_only_approved_work_enters_and_agents_cannot_queue(self):
         waiting = approvals.request(self.db, project_id=self.alpha, gate=3, action="run", subject_type="experiment",
@@ -94,10 +96,27 @@ class Queue(unittest.TestCase):
     def test_paused_project_waits_and_too_many_active_projects_block(self):
         item = queue.enqueue(self.db, approved(self.db, self.beta, config="1"), HUMAN)
         self.assertIsNone(queue.next_item(self.db, RUNNER))
-        self.db.execute("UPDATE project SET status = 'active' WHERE id = ?", (self.beta,))
+        ledger.set_project_status(self.db, self.beta, "active", HUMAN)
         with self.assertRaises(ledger.BudgetExceeded):
             queue.next_item(self.db, RUNNER, active_projects_limit=1)
         self.assertEqual(queue.next_item(self.db, RUNNER, active_projects_limit=2)["id"], item)
+
+    def test_pausing_a_project_unblocks_the_queue_and_is_audited(self):
+        # core-G5: the refusal says "pause one", and pausing used to need a raw UPDATE with no audit entry.
+        ledger.set_project_status(self.db, self.beta, "active", HUMAN)
+        item = queue.enqueue(self.db, approved(self.db, self.alpha, config="1"), HUMAN)
+        with self.assertRaisesRegex(ledger.BudgetExceeded, "pause one"):
+            queue.next_item(self.db, RUNNER, active_projects_limit=1)
+        self.assertTrue(ledger.set_project_status(self.db, self.beta, "paused", HUMAN, reason="alpha first"))
+        self.assertEqual(queue.next_item(self.db, RUNNER, active_projects_limit=1)["id"], item)
+        entries = self.db.query("SELECT actor, action, subject_type, subject_id, project_id, details_json FROM audit_log "
+                                "WHERE subject_type = 'project' AND subject_id = ? AND action LIKE 'project:%' "
+                                "ORDER BY seq", (self.beta,))
+        self.assertEqual([(e["actor"], e["action"], e["project_id"]) for e in entries],
+                         [("human:owner", "project:paused", self.beta), ("human:owner", "project:active", self.beta),
+                          ("human:owner", "project:paused", self.beta)])
+        self.assertEqual(json.loads(entries[-1]["details_json"])["from"], "active")
+        self.assertEqual(json.loads(entries[-1]["details_json"])["reason"], "alpha first")
 
     def test_finish(self):
         item = queue.enqueue(self.db, approved(self.db, self.alpha, config="1"), HUMAN)
@@ -105,6 +124,42 @@ class Queue(unittest.TestCase):
         queue.finish(self.db, item, RUNNER)
         with self.assertRaises(queue.QueueError):
             queue.finish(self.db, item, RUNNER)
+
+
+class ProjectStatus(unittest.TestCase):
+    """ledger.set_project_status: how a human pauses, resumes or archives a project (core-G5)."""
+
+    def setUp(self):
+        self.db, self.alpha, self.beta = world()
+
+    def entries(self):
+        return self.db.one("SELECT COUNT(*) AS n FROM audit_log WHERE action LIKE 'project:%'")["n"]
+
+    def status(self, project):
+        return self.db.one("SELECT status FROM project WHERE id = ?", (project,))["status"]
+
+    def test_archived_projects_are_not_active(self):
+        ledger.set_project_status(self.db, self.alpha, "archived", HUMAN)
+        self.assertEqual(ledger.active_projects(self.db), ["beta"])
+
+    def test_the_same_status_again_writes_nothing(self):
+        self.assertFalse(ledger.set_project_status(self.db, self.alpha, "active", HUMAN))
+        self.assertEqual(self.entries(), 0)
+
+    def test_refusals_change_nothing(self):
+        for prov, project, status, error in ((agent("agent:planner"), self.alpha, "paused", PermissionError),
+                                             (RUNNER, self.alpha, "paused", PermissionError),
+                                             (HUMAN, self.alpha, "closed", ValueError),
+                                             (HUMAN, "prj_unknown", "paused", ValueError)):
+            with self.subTest(actor=prov.actor, status=status), self.assertRaises(error):
+                ledger.set_project_status(self.db, project, status, prov)
+        self.assertEqual((self.status(self.alpha), self.status(self.beta), self.entries()), ("active", "active", 0))
+
+    def test_a_failed_audit_entry_leaves_the_status_unchanged(self):
+        with mock.patch.object(ledger.audit, "append", side_effect=RuntimeError("audit down")), \
+                self.assertRaises(RuntimeError):
+            ledger.set_project_status(self.db, self.alpha, "paused", HUMAN)
+        self.assertEqual(self.status(self.alpha), "active")
 
 
 class ReviewMinutesBySubject(unittest.TestCase):
@@ -172,6 +227,32 @@ class Figures(unittest.TestCase):
             figures.metric_by_run(self.db, self.outcome.project_id, "exp_none", self.home)
         with self.assertRaises(ValueError):
             figures.forecast_example(self.db, self.outcome.project_id, "run_none", self.home)
+
+
+@unittest.skipUnless(_has_matplotlib(), "matplotlib not installed")
+class FiguresOfAStudy(unittest.TestCase):
+    """walkthrough-P2: a study's tuning runs record test metrics, and they are not results."""
+
+    def test_only_the_current_metrics_of_completed_final_runs_are_drawn(self):
+        db, alpha, _ = world()
+        records = Records(db, alpha, body=STUDY_BODY)
+        grid = records.grid()
+        records.run("DLinear", 2024, {"mse": 0.2}, key="run-2024", status="failed")
+        corrected, _ = invalidation.correct_metric(db, alpha, grid["final"][0], 0.39, "recomputed", tool())
+        expected = {corrected, *grid["final"][1:]}
+        with temp_home() as home:
+            out = figures.metric_by_run(db, alpha, records.experiment, home)
+        self.assertEqual(set(out["metric_ids"]), expected)
+        drawn = db.query("SELECT depends_on_id FROM dependency WHERE dependent_type = 'artifact' "
+                         "AND dependent_id = ?", (out["artifact_id"],))
+        self.assertEqual({row["depends_on_id"] for row in drawn}, expected)
+
+    def test_an_experiment_with_tuning_runs_only_has_nothing_to_draw(self):
+        db, alpha, _ = world()
+        records = Records(db, alpha, body=STUDY_BODY)
+        records.run("DLinear", 2021, {"mse": 0.37}, key="tune-only")
+        with temp_home() as home, self.assertRaisesRegex(ValueError, "final run"):
+            figures.metric_by_run(db, alpha, records.experiment, home)
 
 
 if __name__ == "__main__":

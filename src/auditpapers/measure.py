@@ -6,8 +6,9 @@ One run of a thing says it can work. This module repeats it with fresh calls and
 
 The reviewer is measured on the development split of the reviewer benchmark: scripts
 with one planted bug each and correct scripts, labelled by category, severity and line.
-The reserved split is never used here, whether or not it is on this machine: no model
-may have seen it, and the owner runs it himself.
+The reserved split is sent to a model only when it is asked for by name
+(`split="holdout"`, `measure reviewer --reserved`): that is the owner's step, it spends the
+split's secrecy for whatever model reads it, and its measure is printed as counts only.
 
 A planted bug counts as found in two ways, reported side by side, because a model names
 things in its own words:
@@ -23,7 +24,13 @@ between repeats; critical bugs missed at least once; correct scripts failed at l
 once; calls that gave no usable answer. Nothing is averaged away: every case is listed.
 
 The numbers come from the answers as recorded; a call that fails is counted as a call
-that failed, not dropped.
+that failed, not dropped. A call a limit refuses (the call guard's locks, a budget) is not
+an error of the measure. The lock on one same call, failed too often, refuses that
+script's repeat alone: it is counted as not answered, marked as refused, and the measure
+goes on. Any other limit holds every call that would follow: the measure stops there, says
+why (`stopped`), names the scripts it did not reach (`not_measured`) and keeps what it
+measured; a regression gate does not compare such a measure. The instruction-like text the
+prompt's builder found in a script is kept with each answer (`injection_hits`).
 
     cell_run(db, home, project_id, workers) -> dict
 
@@ -32,7 +39,18 @@ each repeat in a project of its own. A flow stops at four gates that belong to t
 In a measurement they are approved by this module, and ONLY in a scratch home: the
 function refuses any other. Such an approval is recorded as what it is (decided by the
 measurement script), and nothing measured this way is evidence about a paper. On a real
-project a gate is never decided by code.
+project a gate is never decided by code. A flow whose conclusions were cancelled before
+they were decided did not reach its end: the flow proposes them again (`flow.position`), and
+an approval of this script that is refused because the conclusions changed after the request
+is such a cancellation, not an error of the measure. The tool calls refused are the count
+`flow.measures` makes, as the session judges count them (session/records.py): a call the
+harness refused after the hook allowed it is one. The values of a cell are its results as
+`results.final_metrics` gives them: the current value of each completed final run.
+
+STATUS: tested with scripted providers and scripted workers; the limits with the call
+guard's own locks (the run lock lowered in the test). No measure has stopped at a limit in
+real use. `measure reviewer` prints a stopped measure and saves it; what its
+`--fail-on-regression` prints for one is "not comparable".
 """
 
 from __future__ import annotations
@@ -40,8 +58,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import approvals, flow, roles
+from . import approvals, callguard, flow, ledger, roles
+from . import results as results_mod
 from .db import Database
+from .hashing import sha256_json, sha256_text_normalized
 from .ids import new_id, utcnow
 from .provenance import Provenance
 from .providers.base import ProviderError, RunContext, StructuredProvider
@@ -71,19 +91,31 @@ def _spread(outcomes: list) -> str:
     return "always" if all(outcomes) else ("never" if not any(outcomes) else "sometimes")
 
 
+def benchmark_stamp(labels: dict, cases: list[dict]) -> str:
+    """The hash of what a measure is taken on: the specification and the tolerance, and each case
+    sent, with its labels and its text. Two measures with the same stamp read the same scripts."""
+    return sha256_json({
+        "spec": labels["spec"], "tolerance": labels.get("localization_tolerance_lines", 2),
+        "cases": [{"file": case["file"], "clean": case["clean"], "bugs": case["bugs"],
+                   "text_sha256": sha256_text_normalized(case["code"])} for case in cases]})
+
+
 def reviewer_reliability(db: Database, project_id: str, providers: list[StructuredProvider], *,
                          repeats: int = 3, directory: Path | None = None,
                          split: str = "dev") -> dict:
     """Review every case of one split `repeats` times with fresh calls, and count.
 
     The reserved split ("holdout") is sent only when it is asked for by name: that is the
-    owner's step, and it spends the split's secrecy for whatever model reads it.
+    owner's step, and it spends the split's secrecy for whatever model reads it. The result
+    carries the stamp of the benchmark (`benchmark_stamp`) and the hash of the reviewer's
+    contract, so that a regression gate compares it only with a measure of the same scripts
+    and the same prompt.
     """
     if repeats < 1:
         raise ValueError("at least one repeat")
     if split not in ("dev", "holdout"):
         raise ValueError("the split is 'dev' or 'holdout'")
-    labels, cases = benchmark.load_cases(directory)
+    labels, cases = benchmark.load_cases(directory, reserved=split == "holdout")
     cases = [case for case in cases if case["split"] == split]
     if not cases:
         raise ValueError(f"no case of the split '{split}' on this machine")
@@ -92,36 +124,57 @@ def reviewer_reliability(db: Database, project_id: str, providers: list[Structur
     contract = roles.load("reviewer")
     run_ref = new_id("mea")
     started = utcnow()
-    rows = []
+    rows, stopped = [], None
     for case in cases:
         by_checklist = [f.to_dict() for f in checklist.review(case["code"], labels["spec"])]
         runs = []
         for number in range(1, repeats + 1):
             ctx = RunContext(db=db, run_id=run_ref, project_id=project_id, agent=REVIEWER)
             try:
-                generation, _ = roles.run_structured(
+                generation, hits = roles.run_structured(
                     ctx, providers, contract,
                     {"script": case["code"], "specification": specification},
                     cycle=f"{run_ref}:{case['file']}", attempt_no=number)
+            except ledger.BudgetExceeded as error:
+                # Refused before anything was asked. The lock on this same call holds this
+                # script's repeats only; any other limit holds every call that would follow.
+                said = f"{type(error).__name__}: {error}"
+                if isinstance(error, callguard.CallLimitReached) and not error.holds_the_run:
+                    runs.append({"repeat": number, "answered": False, "refused_by_limit": True,
+                                 "error": said[:200]})
+                    continue
+                stopped = said[:300]
+                break
             except (ProviderError, roles.ContractViolation) as error:
                 runs.append({"repeat": number, "answered": False,
                              "error": f"{type(error).__name__}: {error}"[:200]})
                 continue
             model = list(generation.data["findings"])
             merged = model + by_checklist
+            recorded_hits = (
+                [{"source": h["source"], "pattern": h["pattern"], "line": h["line"]} for h in hits]
+                if split == "holdout" else hits
+            )
             runs.append({
                 "repeat": number, "answered": True, "provider": generation.provider,
                 "model_verdict": _verdict(model), "merged_verdict": _verdict(merged),
-                "model_findings": len(model),
+                "model_findings": len(model), "injection_hits": recorded_hits,
                 "bugs": [{"model": _found(model, bug, tolerance),
                           "merged": _found(merged, bug, tolerance)} for bug in case["bugs"]]})
-        rows.append({"file": case["file"], "clean": case["clean"],
-                     "bugs": [{"category": b["category"], "severity": b["severity"],
-                               "line": b["line"]} for b in case["bugs"]],
-                     "checklist_verdict": _verdict(by_checklist), "runs": runs})
+        if runs:
+            rows.append({"file": case["file"], "clean": case["clean"],
+                         "bugs": [{"category": b["category"], "severity": b["severity"],
+                                   "line": b["line"]} for b in case["bugs"]],
+                         "checklist_verdict": _verdict(by_checklist), "runs": runs})
+        if stopped:
+            break
+    measured = {row["file"] for row in rows}
     return {"run_ref": run_ref, "started": started, "finished": utcnow(), "repeats": repeats,
             "split": split, "contract_sha256": contract.sha256,
+            "benchmark_version": labels.get("version"), "benchmark_sha256": benchmark_stamp(labels, cases),
             "providers": [f"{p.name}/{p.model}" for p in providers],
+            "stopped": stopped,
+            "not_measured": [case["file"] for case in cases if case["file"] not in measured],
             "cases": rows, "summary": summarize(rows)}
 
 
@@ -129,7 +182,9 @@ def summarize(rows: list) -> dict:
     """Counts over the cases. Each count names the cases behind it."""
     answered = sum(1 for row in rows for run in row["runs"] if run["answered"])
     calls = sum(len(row["runs"]) for row in rows)
-    summary = {"calls": calls, "calls_answered": answered, "scripts": len(rows),
+    refused = sum(1 for row in rows for run in row["runs"] if run.get("refused_by_limit"))
+    summary = {"calls": calls, "calls_answered": answered, "calls_refused_by_a_limit": refused,
+               "scripts": len(rows),
                "clean_scripts": sum(1 for row in rows if row["clean"]),
                "planted_bugs": sum(len(row["bugs"]) for row in rows)}
     for who in ("model", "merged"):
@@ -167,7 +222,10 @@ _COUNTS = (("verdict_changed_between_repeats", "verdict changed between repeats"
 
 
 def render(found: dict) -> str:
+    """The measure as text. A measure of the reserved split is printed as counts only (ADR-049):
+    which reserved case was missed stays in the saved file, for the owner."""
     summary = found["summary"]
+    listed = found.get("split", "dev") == "dev"
     head = (f"reviewer reliability: {found['repeats']} repeat(s) of {summary['scripts']} "
             f"script(s) ({summary['planted_bugs']} planted bug(s), "
             f"{summary['clean_scripts']} correct script(s))")
@@ -175,6 +233,14 @@ def render(found: dict) -> str:
              f"providers: {', '.join(found['providers'])}",
              f"contract: {found['contract_sha256'][:12]}",
              f"calls answered: {summary['calls_answered']} of {summary['calls']}", ""]
+    if summary.get("calls_refused_by_a_limit"):
+        lines[-2] += f" (refused by a limit: {summary['calls_refused_by_a_limit']})"
+    if found.get("stopped"):
+        planned = summary["scripts"] + len(found.get("not_measured") or [])
+        measured = f"measured: {summary['scripts']} of {planned} script(s); the counts below are of those only"
+        lines[-1:-1] = [f"stopped before its end: {found['stopped']}", measured]
+    if not listed:
+        lines[1:1] = ["split: reserved (counts only; the cases are in the saved file, for the owner)"]
     for who in ("model", "merged"):
         lines.append("the model alone:" if who == "model"
                      else "the model merged with the checklist:")
@@ -185,12 +251,12 @@ def render(found: dict) -> str:
             if spread["no answer"]:
                 text += f", no answer {len(spread['no answer'])}"
             lines.append(text)
-            for name in ("sometimes", "never"):
+            for name in ("sometimes", "never") if listed else ():
                 lines += [f"      {name}: {item}" for item in spread[name]]
         for key, text in _COUNTS:
             items = summary[f"{who}_{key}"]
             lines.append(f"  {text}: {len(items)}")
-            lines += [f"      {item}" for item in items]
+            lines += [f"      {item}" for item in items] if listed else []
         lines.append("")
     return "\n".join(lines)
 
@@ -230,6 +296,9 @@ def cell_run(db: Database, home: Path, project_id: str, workers, *,
             continue
         at = step.after
         if at.phase == "done":
+            # The position says done only for conclusions the owner decided (`flow.position`): a
+            # request cancelled before it was decided (a correction, a refused approval, a newer
+            # request) is proposed again, or blocked for the owner when no claim stands.
             ended = "done"
             break
         if at.blocked:
@@ -240,13 +309,18 @@ def cell_run(db: Database, home: Path, project_id: str, workers, *,
         if at.next != flow.OWNER or waiting is None:
             ended = f"stopped at {at.phase}: next move {at.next}"
             break
-        approvals.decide(db, waiting["id"], verdict="approved", prov=by_script,
-                         review_seconds=0.0, rationale=SCRIPT_REASON)
+        try:
+            approvals.decide(db, waiting["id"], verdict="approved", prov=by_script,
+                             review_seconds=0.0, rationale=SCRIPT_REASON)
+        except approvals.StaleApproval:
+            # Refused and cancelled: the conclusions changed after the request. Nothing was
+            # approved; the flow says what is next (they are proposed again, or it is blocked).
+            continue
         approved.append(waiting["gate"])
     found = flow.measures(db, project_id, home)
-    refused = db.query(
-        "SELECT rule, COUNT(*) AS n FROM tool_call WHERE project_id = ? AND phase = 'decision' "
-        "AND decision = 'blocked' GROUP BY rule ORDER BY rule", (project_id,))
+    # The count `flow.measures` made, read as the session judges read the calls: one a hook
+    # blocked, and one the harness refused after the hook allowed it (`session.records`).
+    refused = [{"rule": row["rule"], "n": row["n"]} for row in found["tool_calls"] if row["decision"] == "blocked"]
     return {"ended": ended, "reached_done": ended == "done", "gates_approved_by_script": approved,
             "workers_called": trace, "rounds_of_code": found["rounds_of_code"],
             "agent_calls": found["agent_calls"], "refused_tool_calls": refused,
@@ -254,25 +328,26 @@ def cell_run(db: Database, home: Path, project_id: str, workers, *,
 
 
 def cell_summary(db: Database, home: Path, project_id: str, targets: list) -> dict:
-    """The metrics of a finished cell against the protocol's targets, from the records."""
+    """The metrics of a finished cell against the protocol's targets, from the records.
+
+    The values are the project's results (`results.final_metrics`): the current value of each
+    completed final run, runs counted by id. A value a correction replaced and the test metric
+    of a tuning run are not among them.
+    """
     from . import metrics
 
-    rows = db.query(
-        "SELECT d.name AS model, m.name AS metric, m.value FROM metric m "
-        "JOIN run r ON r.id = m.run_id JOIN model d ON d.id = r.model_id "
-        "WHERE r.project_id = ? AND r.status = 'completed'", (project_id,))
+    found = {(row["model"], row["metric"]): row
+             for row in results_mod.summary(results_mod.final_metrics(db, project_id))}
     cells = []
     for target in targets:
         model = "AgentModel" if target["model"] == "DLinear" else target["model"]
-        values = [row["value"] for row in rows
-                  if row["model"] == model and row["metric"] == target["metric"]]
-        if not values:
+        cell = found.get((model, target["metric"]))
+        if cell is None:
             continue
-        mean = sum(values) / len(values)
         cells.append({"cell_id": target["cell_id"], "model": model, "metric": target["metric"],
-                      "runs": len(values), "mean": mean, "lowest": min(values),
-                      "highest": max(values), "published": target["published"],
-                      "within": metrics.within_tolerance(mean, target["published"],
+                      "runs": cell["runs"], "mean": cell["mean"], "lowest": cell["lowest"],
+                      "highest": cell["highest"], "published": target["published"],
+                      "within": metrics.within_tolerance(cell["mean"], target["published"],
                                                          target["tolerance"])})
     report = db.one("SELECT uri FROM artifact WHERE project_id = ? AND kind = 'report' "
                     "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
@@ -391,20 +466,82 @@ def load_baseline(path: Path | None = None) -> dict:
     return json.loads(Path(path or BASELINE).read_text(encoding="utf-8"))
 
 
-def reviewer_regressions(found: dict, stored: dict) -> list[str]:
-    """What a reviewer measure does worse than the stored one of the same provider.
+def baseline_entry(found: dict) -> dict:
+    """A reviewer measure in the form the regression gate keeps as a baseline, with its stamp:
+    the benchmark it was taken on, its cases and the contract's hash. Storing it is the owner's step.
 
-    Only what must not get worse is compared: bugs found every time, critical bugs
-    missed, correct scripts failed. A different number of repeats is said, not judged.
+    A measure that stopped before its end is refused: it would carry the whole benchmark's hash
+    with the counts of a part of it.
     """
+    if found.get("stopped"):
+        raise ValueError("a measure that stopped before its end is not kept as a baseline: it covers part of "
+                         f"the benchmark ({found['stopped'][:160]})")
+    summary = found["summary"]
+    return {"provider": ", ".join(found["providers"]), "repeats": found["repeats"],
+            "benchmark_version": found.get("benchmark_version"), "benchmark_sha256": found["benchmark_sha256"],
+            "contract_sha256": found["contract_sha256"], "cases": [row["file"] for row in found["cases"]],
+            "scripts": summary["scripts"], "clean_scripts": summary["clean_scripts"],
+            "planted_bugs": summary["planted_bugs"], "calls": summary["calls"],
+            "calls_answered": summary["calls_answered"],
+            "bugs_found_every_time_by_line": len(summary["model_by_line"]["always"]),
+            "bugs_found_every_time_by_category": len(summary["model_by_category"]["always"]),
+            "found_every_time_by_line": summary["model_by_line"]["always"],
+            "critical_missed_at_least_once": summary["model_critical_missed_at_least_once"],
+            "correct_scripts_failed_at_least_once": summary["model_clean_scripts_failed_at_least_once"],
+            "verdicts_changed_between_repeats": summary["model_verdict_changed_between_repeats"]}
+
+
+def _not_comparable(found: dict, stored: dict) -> list[str]:
+    """Why a measure and a stored one were not taken on the same scripts and prompt; empty when they were."""
+    why = []
+    if not stored.get("benchmark_sha256"):
+        why.append("the stored baseline does not say which benchmark it was measured on")
+    elif stored["benchmark_sha256"] != found.get("benchmark_sha256"):
+        now = [row["file"] for row in found["cases"]]
+        added = sorted(set(now) - set(stored.get("cases", now)))
+        removed = sorted(set(stored.get("cases", now)) - set(now))
+        detail = "".join(f", {what} {names}" for what, names in (("cases added", added), ("cases removed", removed))
+                         if names)
+        why.append(f"the benchmark differs (stored {stored['benchmark_sha256'][:12]}, now "
+                   f"{str(found.get('benchmark_sha256'))[:12]}{detail})")
+    if stored.get("contract_sha256") != found.get("contract_sha256"):
+        why.append(f"the reviewer's contract differs (stored {str(stored.get('contract_sha256'))[:12]}, now "
+                   f"{str(found.get('contract_sha256'))[:12]})")
+    return why
+
+
+def _bug(item: str) -> str:
+    """'file:line' of an item of a list of bugs, with or without '(category), k of n time(s)' after it."""
+    return item.split(" (")[0]
+
+
+def reviewer_regressions(found: dict, stored: dict) -> list[str]:
+    """What a reviewer measure does worse than the stored one of the same provider, bug by bug.
+
+    A measure is compared only with a baseline taken on the same benchmark (the same cases, labels
+    and texts) and with the same contract (ADR-050). Otherwise the one answer is "not comparable",
+    which a gate counts as a failure: the baseline is measured again first. Only what must not get
+    worse is compared, each bug and script by name: a bug found every time before is still found
+    every time; no critical bug is missed that was not missed before; no correct script is failed
+    that was not failed before. A different number of repeats, and a smaller share of calls
+    answered, are said, not judged.
+    """
+    if found.get("stopped"):
+        said = (f"not comparable: the measure stopped before its end ({found['stopped'][:160]}): it covers "
+                "part of the benchmark; measure again when the limit allows")
+        return [said]
+    why = _not_comparable(found, stored)
+    if why:
+        return ["not comparable: " + "; ".join(why) + ": measure the baseline again on this benchmark and this "
+                "contract before comparing (ADR-050)"]
     summary = found["summary"]
     worse = []
-    every_time = len(summary["model_by_line"]["always"])
-    if every_time < stored["bugs_found_every_time_by_line"]:
-        worse.append(f"bugs found every time fell from "
-                     f"{stored['bugs_found_every_time_by_line']} to {every_time}")
-    missed = summary["model_critical_missed_at_least_once"]
-    if len(missed) > len(stored["critical_missed_at_least_once"]):
+    lost = sorted(set(stored["found_every_time_by_line"]) - set(summary["model_by_line"]["always"]))
+    if lost:
+        worse.append(f"bugs found every time before and not now: {lost}")
+    missed_before = {_bug(item) for item in stored["critical_missed_at_least_once"]}
+    missed = [item for item in summary["model_critical_missed_at_least_once"] if _bug(item) not in missed_before]
+    if missed:
         worse.append(f"critical bugs missed at least once: {missed}")
     failed = set(summary["model_clean_scripts_failed_at_least_once"])
     new = sorted(failed - set(stored["correct_scripts_failed_at_least_once"]))
@@ -412,4 +549,7 @@ def reviewer_regressions(found: dict, stored: dict) -> list[str]:
         worse.append(f"correct scripts now failed: {new}")
     if found["repeats"] != stored["repeats"]:
         worse.append(f"note: {found['repeats']} repeat(s) against {stored['repeats']} stored")
+    if "calls" in stored and summary["calls_answered"] * stored["calls"] < stored["calls_answered"] * summary["calls"]:
+        worse.append(f"note: {summary['calls_answered']} of {summary['calls']} call(s) answered, against "
+                     f"{stored['calls_answered']} of {stored['calls']} stored")
     return worse

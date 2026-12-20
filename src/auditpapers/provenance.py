@@ -70,6 +70,10 @@ _EVIDENCE_TABLES = frozenset(
         "extraction", "claim_passage", "citation_check",
         # A lead is a suggestion that a paper exists; its resolution is the registry's answer.
         "lead", "lead_resolution",
+        # The manuscript (ADR-060). A statement may be an agent's proposal; a binding never is,
+        # nor the outline, a build or what a build was made from.
+        "manuscript", "manuscript_outline", "manuscript_section", "statement", "binding", "manuscript_build",
+        "manuscript_build_binding",
         # Evidence about the system itself: agent calls and what their sessions did with tools.
         # Written by the runner and the session hooks; the database refuses an agent here too.
         "task", "tool_call",
@@ -100,6 +104,9 @@ _AGENT_WRITES = {
     # tool as a model's judgment. Neither writes a citation link or a check itself.
     "agent:synthesizer": frozenset({"claim", "cost_entry"}),
     "agent:challenger": frozenset({"cost_entry"}),
+    # The writer proposes statements of a manuscript. The bindings that tie them to evidence
+    # are written by code, after it checked each record; the build and its approval are not its.
+    "agent:writer": frozenset({"statement", "cost_entry"}),
     # The study planner proposes the design of a study around the owner's hypotheses. The
     # draft goes back to whoever called it: no file, approval or protocol is in its name.
     "agent:study-planner": frozenset({"cost_entry"}),
@@ -127,6 +134,38 @@ _AGENT_READS = {
         {"project", "protocol", "paper", "search_run", "search_hit", "document", "passage"}
     ),
 }
+
+
+# The artifact table holds both proposals and evidence (001: original evidence -> artifact,
+# metric). An agent writes only the kind of artifact it proposes: a plan, or a review. Tables
+# of predictions, figures, reports, logs, models, datasets, papers and packages are evidence,
+# and tools write them (README: "Agents propose. They never write evidence").
+_AGENT_ARTIFACT_KINDS = {
+    "agent:planner": frozenset({"spec"}),
+    "agent:programmer": frozenset({"spec"}),
+    "agent:reviewer": frozenset({"review"}),
+}
+
+
+def check_artifact_kind(actor: str, kind: object) -> None:
+    """Refuse an agent's artifact of a kind that is not its proposal. Tools and humans write any kind."""
+    if actor.split(":", 1)[0] != "agent":
+        return
+    if kind not in _AGENT_ARTIFACT_KINDS.get(actor, frozenset()):
+        raise PermissionDenied(f"agent '{actor}' may not write an artifact of kind '{kind}': agents propose, "
+                               "and evidence is written by tools")
+
+
+# Rows of a readable table that an agent still does not see. A lesson reaches an agent only
+# once a human approved it and while no contradiction holds it back (lessons.applicable): a
+# proposed lesson waits for the owner, and a rejected or revoked one is what the owner turned
+# away. The store adds the condition to every read an agent makes of the table.
+_AGENT_ROWS = {"lesson": "status = 'approved' AND in_conflict = 0"}
+
+
+def agent_rows(actor: str, table: str) -> str | None:
+    """The SQL condition an agent's read of ``table`` must also meet, or None."""
+    return _AGENT_ROWS.get(table) if actor.split(":", 1)[0] == "agent" else None
 
 
 def check_write(actor: str, table: str) -> None:

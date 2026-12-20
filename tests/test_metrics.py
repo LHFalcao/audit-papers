@@ -101,5 +101,39 @@ class FromPredictions(unittest.TestCase):
         self.assertAlmostEqual(metrics.origin_losses(self.frame, "absolute_error").loc[11], 2.0)
 
 
+class BreakdownRecombination(unittest.TestCase):
+    """Parts of an error breakdown weigh back to the metric with their sizes (numerics-P5).
+
+    Seven origins cut in three periods give parts of 3, 2 and 2 origins (the earlier parts take
+    the origins left over), so the plain mean of the period values is not the MSE. The test of
+    the breakdown that says every breakdown recombines holds only because its table has six.
+    """
+
+    def setUp(self):
+        rng = np.random.default_rng(8)
+        origins = np.arange(100, 107)
+        rows = [(origin, step, channel) for origin in origins for step in range(3) for channel in ("a", "b")]
+        self.frame = pd.DataFrame(rows, columns=["t0", "step", "channel"])
+        self.frame["y_true"] = rng.normal(size=len(rows))
+        spread = 1.0 + (self.frame["t0"] - 100)                 # later origins err more
+        self.frame["y_pred"] = self.frame["y_true"] + rng.normal(size=len(rows)) * spread
+        self.whole = metrics.mse(self.frame["y_true"], self.frame["y_pred"])
+
+    def test_periods_recombine_weighted_by_their_number_of_origins(self):
+        period = metrics.error_breakdown(self.frame, "period")
+        self.assertEqual(list(period.index), [1, 2, 3])
+        sizes = [3, 2, 2]                                       # from the rule, not from the code
+        self.assertAlmostEqual(float(np.average(period.to_numpy(), weights=sizes)), self.whole, places=12)
+        self.assertGreater(abs(float(period.mean()) - self.whole), 1.0)
+
+    def test_steps_and_channels_recombine_with_a_plain_mean(self):
+        for by in ("step", "channel"):                          # parts of equal size
+            with self.subTest(by=by):
+                self.assertAlmostEqual(float(metrics.error_breakdown(self.frame, by).mean()), self.whole, places=12)
+
+    def test_origin_losses_average_to_the_metric(self):
+        self.assertAlmostEqual(float(metrics.origin_losses(self.frame).mean()), self.whole, places=12)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,10 +9,11 @@ from unittest import mock
 import _study
 from _util import HUMAN
 from click.testing import CliRunner
+from test_conclude import CELLS, CORRECTOR
 from test_conclude import World as Concluding
 from test_hypotheses import _code, study_body
 
-from auditpapers import approvals, conclude, conclusions, gridrun
+from auditpapers import approvals, conclude, conclusions, gridrun, invalidation
 from auditpapers.cli import main
 from auditpapers.db import connect
 from auditpapers.hashing import sha256_json
@@ -78,6 +79,38 @@ class Sent(World):
         self.assertEqual(len(self.approvals()), 1)
 
 
+class AfterACorrection(World):
+    """A correction after the conclusion cancels the request that waits; sending again says what is left out."""
+
+    def corrected(self, cell):
+        project = self.db.one("SELECT id FROM project WHERE name = ?", (self.body["id"],))["id"]
+        _, stale = invalidation.correct_metric(self.db, project, self.metric_ids("DLinear", cell)[0], 0.40,
+                                               "a correction made by the tests", CORRECTOR)
+        return {row_id for kind, row_id in stale if kind == "claim"}
+
+    def test_a_study_sent_as_it_was_concluded_leaves_nothing_out(self):
+        self.made().concluded()
+        self.assertEqual(self.submitted()["stale"], [])
+
+    def test_the_claims_that_went_stale_and_were_not_written_again_are_named_as_not_sent(self):
+        self.made().concluded()
+        first = self.submitted()
+        stale = self.corrected(CELLS[0])
+        self.assertEqual(len(stale), 2)                              # the two claims of the cell
+        self.assertEqual(approvals.get(self.db, first["approval_id"])["state"], "cancelled")
+        again = self.submitted()                                     # before `study conclude` wrote them again
+        self.assertNotEqual(again["approval_id"], first["approval_id"])
+        self.assertEqual({claim["cell"] for claim in again["claims"]}, {CELLS[1]})
+        self.assertEqual([(left["cell"], left["kind"], left["model"]) for left in again["stale"]],
+                         [(CELLS[0], kind, "DLinear") for kind in conclude.KINDS])
+        self.assertEqual({left["claim_id"] for left in again["stale"]}, stale)
+        self.assertEqual(self.submitted()["stale"], again["stale"])  # said again with the same request
+        self.concluded()                                             # writes and judges them again
+        whole = self.submitted()
+        self.assertEqual((len(whole["claims"]), whole["stale"]), (4, []))
+        self.assertEqual(approvals.get(self.db, again["approval_id"])["state"], "cancelled")
+
+
 class Refused(World):
     def refused(self):
         with self.assertRaises(conclude.ConcludeError) as caught:
@@ -114,10 +147,20 @@ class TheCommand(World):
     def call(self, command, *, home=True):
         env = {"AUDITPAPERS_HOME": str(self.home)} if home else {}
         with mock.patch.dict(os.environ, env):
-            if not home:
-                os.environ.pop("AUDITPAPERS_HOME", None)
             os.environ.pop("AUDITPAPERS_DB_URL", None)
-            return CliRunner().invoke(main, ["study", command, str(self.directory)])
+            if home:
+                return CliRunner().invoke(main, ["study", command, str(self.directory)])
+            os.environ.pop("AUDITPAPERS_HOME", None)
+            # A guard that regressed would fall back to ./var: run in an empty folder of this test.
+            here, cwd = os.getcwd(), self.root / "cwd"
+            cwd.mkdir(exist_ok=True)
+            os.chdir(cwd)
+            try:
+                out = CliRunner().invoke(main, ["study", command, str(self.directory)])
+            finally:
+                os.chdir(here)
+            self.assertFalse((cwd / "var").exists())
+            return out
 
     def test_it_runs_only_in_a_scratch_home(self):
         _study.write(self.directory, study_body())
@@ -142,3 +185,25 @@ class TheCommand(World):
         self.assertIn("nothing was approved", out.output)
         again = self.call("submit")
         self.assertIn(f"request {approval}  waiting  sent before", again.output)
+        self.assertNotIn("went stale", out.output + again.output)
+
+    def test_it_says_which_claims_went_stale_and_are_not_sent(self):
+        self.db = connect(f"sqlite:///{(self.home / 'auditpapers.sqlite').as_posix()}")
+        self.addCleanup(self.db.close)
+        self.made()
+        self.assertEqual(self.call("conclude").exit_code, 0)
+        self.assertEqual(self.call("submit").exit_code, 0)
+        project = self.db.one("SELECT id FROM project WHERE name = ?", (self.body["id"],))["id"]
+        invalidation.correct_metric(self.db, project, self.metric_ids("DLinear", CELLS[0])[0], 0.40,
+                                    "a correction made by the tests", CORRECTOR)
+        out = self.call("submit")
+        self.assertEqual(out.exit_code, 0, out.output)
+        self.assertIn("2 claim(s) sent to gate 4", out.output)
+        self.assertIn("2 claim(s) of this study went stale after it was concluded and are NOT sent:", out.output)
+        for kind in conclude.KINDS:
+            self.assertIn(f"  {kind}  {CELLS[0]}  DLinear  stale  ", out.output)
+        self.assertIn("run `auditpapers study conclude` to write them again", out.output)
+        self.assertEqual(self.call("conclude").exit_code, 0)
+        whole = self.call("submit")
+        self.assertIn("4 claim(s) sent to gate 4", whole.output)
+        self.assertNotIn("went stale", whole.output)

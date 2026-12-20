@@ -17,9 +17,10 @@ runner here does the same four things for every role:
 Text marked `untrusted` in a contract is delimited as data (security/prompts.py), and
 the instruction-like patterns found in it are returned to the caller.
 
-STATUS: the contracts of planner, programmer and reviewer hold the prompts that were
-inside their wrappers. Tested with scripted providers and a stand-in harness; no real
-model has been called through a contract.
+STATUS: tested with scripted providers and a stand-in harness. Outside the tests, real
+models have answered through these contracts: the literature roles from 2026-12-07 (the
+screeners first), and the planner, programmer and reviewer in the measures. No test
+calls a real model.
 """
 
 from __future__ import annotations

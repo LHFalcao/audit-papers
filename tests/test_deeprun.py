@@ -11,11 +11,13 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
-from _training_world import HORIZON, TrainingWorld
+from _training_world import HORIZON, LOOKBACK, TrainingWorld, github
 from _util import DRAFT_PROTOCOL_DIR, ROOT, memory_db, tool
 
-from auditpapers import audit, deeprun, lineage, store
+from auditpapers import audit, deeprun, lineage, store, training
 from auditpapers.data.ett import ETT_COLUMNS
+from auditpapers.executors import kaggle
+from auditpapers.executors import manual as manual_executor
 from auditpapers.hashing import sha256_file, sha256_json, sha256_tree
 from auditpapers.models.naive import repeat_last
 from auditpapers.tables import read_table
@@ -154,6 +156,19 @@ class Recording(TrainingWorld, unittest.TestCase):
         self.assertEqual(self.count("metric"), 0)
         self.assertEqual(audit.verify(self.db), (True, None))
 
+    def test_a_return_that_breaks_while_it_is_scored_keeps_why_in_the_audit_log(self):
+        # executors-G6, for a return: the check passed, and the table then failed its contract here.
+        with mock.patch.object(deeprun.contracts, "prediction_errors", return_value=["a planted error"]), \
+                self.assertRaisesRegex(deeprun.ExecutorError, "a planted error"):
+            self.record(self.returned())
+        run = self.db.one("SELECT id, status FROM run")
+        self.assertEqual(run["status"], "failed")
+        details = json.loads(self.db.one("SELECT details_json FROM audit_log WHERE action = 'run:failed' "
+                                         "AND subject_id = ?", (run["id"],))["details_json"])
+        self.assertIn("ExecutorError: ", details["reason"])
+        self.assertIn("a planted error", details["reason"])
+        self.assertEqual(audit.verify(self.db), (True, None))
+
     def test_a_return_with_no_files_is_a_failed_run_too(self):
         empty = self.root / "nothing"
         empty.mkdir()
@@ -163,18 +178,49 @@ class Recording(TrainingWorld, unittest.TestCase):
 
 
 class Command(TrainingWorld, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # `remote record` checks a return against the package staged beside --package.
+        self.package = self.root / "remote" / "patchtst-package" / "job-1"
+        spec = training.patchtst_package(
+            self.package, self.home, code_manifest=self.code_manifest, dataset_manifest=self.dataset_manifest,
+            lookback=LOOKBACK, horizon=HORIZON, gpu=False, download=github)
+        self.staged = manual_executor.build_package(spec, "job-1", self.root / "remote")["staged_dir"]
+
+    def reported(self):
+        """A return as the job leaves it: its outputs and the report of its bootstrap."""
+        out = self.returned()
+        manifest = json.loads((self.staged / kaggle.MANIFEST).read_text(encoding="utf-8"))
+        outputs = {path.name: sha256_file(path) for path in sorted(out.iterdir()) if path.name != kaggle.RETURN_FILE}
+        (out / kaggle.RETURN_FILE).write_text(json.dumps({
+            "staged_sha256": kaggle.staged_sha256(manifest["files"]), "exit_code": 0, "outputs": outputs}),
+            encoding="utf-8")
+        return out
+
     def invoke(self, home=None):
         from click.testing import CliRunner
 
         from auditpapers.cli import main
         env = {"AUDITPAPERS_HOME": str(home)} if home else {}
+        words = ["remote", "record", str(self.reported()), "--package", str(self.package), "--protocol",
+                 str(DRAFT_PROTOCOL_DIR), "--executor", "manual", "--key", "job-1", "--dataset-manifest",
+                 str(self.dataset_manifest)]
+        runner = CliRunner()
         with mock.patch.dict(os.environ, env):
-            if not home:
-                os.environ.pop("AUDITPAPERS_HOME", None)
-            return CliRunner().invoke(main, [
-                "remote", "record", str(self.returned()), "--package", str(self.package), "--protocol",
-                str(DRAFT_PROTOCOL_DIR), "--executor", "manual", "--key", "job-1", "--dataset-manifest",
-                str(self.dataset_manifest)])
+            os.environ.pop("AUDITPAPERS_DB_URL", None)
+            if home:
+                return runner.invoke(main, words)
+            os.environ.pop("AUDITPAPERS_HOME", None)
+            # A guard that regressed would fall back to ./var: run in an empty folder of this test.
+            here, cwd = os.getcwd(), self.root / "cwd"
+            cwd.mkdir(exist_ok=True)
+            os.chdir(cwd)
+            try:
+                result = runner.invoke(main, words)
+            finally:
+                os.chdir(here)
+            self.assertFalse((cwd / "var").exists())
+            return result
 
     def test_the_command_records_in_a_scratch_home_and_says_nothing_is_concluded(self):
         result = self.invoke(self.home)

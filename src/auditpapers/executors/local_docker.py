@@ -4,11 +4,19 @@ Isolation comes from the container flags, not from trust in the code:
 no network, read-only root, all capabilities dropped, no privilege
 escalation, unprivileged user, CPU / memory / pid / time limits, code and
 data mounted read-only, one writable output directory and no environment
-variables from the host (so no credentials).
+variables from the host (so no credentials). The output directory is a
+folder of the host, or, for a job whose results travel on its standard
+output (the job of an agent-written model, `agentrun.docker_runner`), a
+folder in memory of a fixed size: then nothing the job writes reaches the
+host's disk.
 
-STATUS: the command builder is unit-tested. The container itself was not run
-in the session that created this file (no Docker there); the escape tests in
-tests/test_sandbox_docker.py run only where Docker is available.
+STATUS: the command builder is unit-tested. The escape tests in
+tests/test_executors.py (DockerSandbox) run only where Docker and the
+python:3.12-slim image are present; they ran on 2026-12-15. The folder in
+memory was tried that day by hand with throwaway containers, not by a test:
+its owner and mode, its size limit, and a job of an agent-written model.
+Not handled: the host output folder of `LocalDockerExecutor` has no disk limit, and the job's
+standard error is held whole in memory until the job ends.
 """
 
 from __future__ import annotations
@@ -27,12 +35,20 @@ from .base import Capabilities, Collected, ExecutorError, JobSpec, JobStatus
 NAME = "local-docker"
 DEFAULT_IMAGE = "python:3.12-slim"
 _LABEL = "auditpapers.key"
+_USER = _GROUP = 65534                # nobody: the user every container runs as
 
 
 def _bounded_stderr(text: str) -> str:
     if len(text) <= 20000:
         return text
     return text[:10000] + "\n[stderr truncated]\n" + text[-10000:]
+
+
+def _text(said: bytes | str | None) -> str:
+    """What a job wrote, as text: bytes that are not UTF-8 are replaced, never a reason to fail."""
+    if isinstance(said, bytes):
+        return said.decode("utf-8", "replace")
+    return said or ""
 
 
 def _name(key: str) -> str:
@@ -46,7 +62,8 @@ def _record_state(directory: Path, state: str) -> None:
 
 
 def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *, image: str = DEFAULT_IMAGE,
-                  python_entrypoint: bool = False, deadline_s: int | None = None) -> list[str]:
+                  python_entrypoint: bool = False, deadline_s: int | None = None,
+                  interactive: bool = False, out_tmpfs_mb: int | None = None) -> list[str]:
     """The exact `docker run` argv. Pure function, so the isolation flags can be tested.
 
     ``python_entrypoint`` replaces the image's own entry point with `python`: needed for an
@@ -55,16 +72,30 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     the entry point becomes `timeout`, which ends the job by itself, so that a job does
     not outlive its limit when the process that started it is gone (seen on 2026-12-06:
     a submitter was killed and its container kept a processor busy).
+    ``interactive`` keeps the container's standard input open (no terminal): the job of an
+    agent-written model is sent its test inputs through it (`agentjob`). ``out_tmpfs_mb``
+    puts /work/out in memory, at most that many megabytes, instead of mounting
+    ``output_dir``: what the job writes there cannot fill the host's disk, and nothing the
+    job leaves (a link, a FIFO, a file of its choice) is ever in a folder the host reads.
+    This is the one place where the command of every container is built.
     """
+    if out_tmpfs_mb:
+        # Owned by the container's user: a folder that is not in the image is made root's, 0755.
+        memory = (f"/work/out:rw,noexec,nosuid,size={int(out_tmpfs_mb)}m,"
+                  f"uid={_USER},gid={_GROUP},mode=0700")
+        out = ["--tmpfs", memory]
+    else:
+        out = ["--volume", f"{Path(output_dir).resolve().as_posix()}:/work/out:rw"]
     command = [
         "docker", "run",
+        *(["--interactive"] if interactive else []),
         "--name", _name(idempotency_key),
         "--label", f"{_LABEL}={idempotency_key}",
         "--network", "none",
         "--read-only",
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
-        "--user", "65534:65534",
+        "--user", f"{_USER}:{_GROUP}",
         "--pids-limit", "256",
         "--memory", f"{spec.memory_mb}m",
         "--memory-swap", f"{spec.memory_mb}m",
@@ -73,7 +104,7 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
         "--env", "PYTHONDONTWRITEBYTECODE=1",
         "--env", "HOME=/tmp",
         "--volume", f"{Path(spec.code_dir).resolve().as_posix()}:/work/code:ro",
-        "--volume", f"{Path(output_dir).resolve().as_posix()}:/work/out:rw",
+        *out,
         "--workdir", "/work/out",
     ]
     if spec.data_dir:
@@ -126,20 +157,23 @@ class LocalDockerExecutor:
             out.chmod(0o777)  # nosec B103
         state = "completed"
         try:
+            # Standard output is the job's to fill and nobody reads it: it is not held here.
+            # Standard error is read whole into memory, then its head and its end are kept,
+            # decoded whatever its bytes: a job that prints without end grows this process
+            # (not drained as agentrun._converse drains it; a proposal).
             done = subprocess.run(  # nosec B603
                 build_command(spec, out, idempotency_key, image=self.image),
-                capture_output=True, text=True, timeout=spec.timeout_s, check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=spec.timeout_s, check=False,
             )
             if done.returncode != 0:
                 state = "failed"
-            (self._dir(idempotency_key) / "stderr.txt").write_text(_bounded_stderr(done.stderr), encoding="utf-8")
+            (self._dir(idempotency_key) / "stderr.txt").write_text(_bounded_stderr(_text(done.stderr)),
+                                                                   encoding="utf-8")
         except subprocess.TimeoutExpired as expired:
             subprocess.run(["docker", "kill", _name(idempotency_key)], capture_output=True, check=False)  # nosec B603 B607
-            captured = expired.stderr or ""
-            if isinstance(captured, bytes):
-                captured = captured.decode("utf-8", "replace")
             (self._dir(idempotency_key) / "stderr.txt").write_text(
-                _bounded_stderr(captured) + f"\n[stopped after the {spec.timeout_s} s limit]\n", encoding="utf-8")
+                _bounded_stderr(_text(expired.stderr)) + f"\n[stopped after the {spec.timeout_s} s limit]\n",
+                encoding="utf-8")
             state = "failed"
         _record_state(directory, state)
         self._remove_container(idempotency_key)

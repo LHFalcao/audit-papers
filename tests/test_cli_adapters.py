@@ -16,7 +16,7 @@ from unittest import mock
 
 from _util import ROOT, world
 
-from auditpapers.providers import cli_adapters
+from auditpapers.providers import cli_adapters, environment
 from auditpapers.providers.base import (
     ProviderError,
     ProviderTimeout,
@@ -38,18 +38,25 @@ FAKE = str(ROOT / "tests" / "fixtures" / "fake_cli.py")
 SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}},
           "required": ["answer"], "additionalProperties": False}
 PROMPT = 'Say "yes" & nothing else | 100% sure <now>'   # every character a shell would misread
+# Names of variables that must not reach a vendor CLI. Spelled in parts: the repository's
+# secret scan reads this file and would take a name next to a value for a secret.
+PLANTED = ("ANTHROPIC_API_" + "KEY", "ANTHROPIC_AUTH_" + "TOKEN", "ANTHROPIC_BASE_" + "URL",
+           "OPENAI_API_" + "KEY", "CODEX_API_" + "KEY", "LITELLM_API_" + "KEY",
+           "AUDITPAPERS_DB_" + "URL", "AUDITPAPERS_" + "HOME", "CLAUDE_CODE_USE_" + "BEDROCK")
 
 
 class Scripted(unittest.TestCase):
-    """A directory the stand-in reads its script from and writes its record to."""
+    """A directory the stand-in reads its script from and writes its record to.
+
+    The CLI starts with an allow-listed environment, so the stand-in is told where that
+    directory is through the one variable the adapter adds by name.
+    """
 
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory(prefix="auditpapers-fake-cli-")
         self.addCleanup(self._dir.cleanup)
         self.home = Path(self._dir.name)
-        patch = mock.patch.dict(os.environ, {"FAKE_CLI_DIR": str(self.home)})
-        patch.start()
-        self.addCleanup(patch.stop)
+        self.extra = {"FAKE_CLI_DIR": str(self.home)}
         self.launcher = Launcher((sys.executable, FAKE))
 
     def script(self, **files):
@@ -68,7 +75,8 @@ def envelope(**fields):
 
 class ClaudeCode(Scripted):
     def provider(self, **kwargs):
-        return ClaudeCodeProvider(launcher=kwargs.pop("launcher", self.launcher), **kwargs)
+        return ClaudeCodeProvider(launcher=kwargs.pop("launcher", self.launcher),
+                                  extra_env=self.extra, **kwargs)
 
     def test_structured_output_is_returned_with_the_usage(self):
         self.script(stdout=envelope(structured_output={"answer": "yes"}))
@@ -179,6 +187,40 @@ class ClaudeCode(Scripted):
         with self.assertRaises(ProviderError):
             self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
 
+    def test_a_key_the_cli_prints_is_redacted_before_its_words_are_cut(self):
+        # The error travels on (the step's note, the console, the recorded review). Cut
+        # first, a key would keep its first characters, too few for any later redaction
+        # to recognize. Each text puts the key across the cut of the path it takes.
+        key = "s" + "k-" + "a1B2c3D4e5" * 4                   # made up, spelled in parts
+
+        def across(cut):
+            return "x" * (cut - 10) + " key " + key
+
+        for stdout, stderr, code in (("", across(300), 1),                         # stderr
+                                     (envelope(is_error=True, result=across(400)), "", 1),
+                                     (envelope(is_error=True, result=across(300)), "", 0)):
+            self.script(stdout=stdout, stderr=stderr, exit=code)
+            with self.assertRaises(ProviderError) as caught:
+                self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+            self.assertNotIn(key[:5], str(caught.exception), (stdout[:30], code))
+            self.assertIn("xxxx", str(caught.exception))
+
+    def test_a_long_output_is_redacted_from_its_start_only(self):
+        # Some patterns take time that grows faster than the length of a long text without
+        # spaces: 64,000 characters of 'a.a.a' took half a minute to redact whole.
+        from auditpapers.security import redact as redact_module
+
+        seen = []
+        real = redact_module.redact
+        self.script(stdout="", stderr="a." * 6_000, exit=1)            # longer than what is read
+        with mock.patch.object(redact_module, "redact",
+                               side_effect=lambda text: seen.append(len(text)) or real(text)), \
+                self.assertRaises(ProviderError) as caught:
+            self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertIn("a.a.", str(caught.exception))
+        self.assertTrue(seen)
+        self.assertLessEqual(max(seen), 400 + redact_module.READ_PAST_CUT)
+
     def test_a_failure_printed_as_the_result_of_the_envelope_is_the_error_message(self):
         # Seen at the first real call: exit code 1, and the reason at the far end of a long
         # envelope on standard output.
@@ -228,7 +270,8 @@ def message(text):
 
 class Codex(Scripted):
     def provider(self, **kwargs):
-        return CodexProvider(launcher=kwargs.pop("launcher", self.launcher), **kwargs)
+        return CodexProvider(launcher=kwargs.pop("launcher", self.launcher),
+                             extra_env=self.extra, **kwargs)
 
     def test_the_final_message_is_read_from_the_file_and_the_usage_from_the_events(self):
         self.script(stdout=events({"type": "thread.started", "thread_id": "t"},
@@ -292,10 +335,56 @@ class Codex(Scripted):
         with self.assertRaises(QuotaExceeded):
             self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
 
+    def test_a_key_in_a_failed_turn_is_redacted_before_its_words_are_cut(self):
+        key = "s" + "k-" + "a1B2c3D4e5" * 4                   # made up, spelled in parts
+        said = "x" * 290 + " key " + key                       # across the cut at 300
+        self.script(stdout=events({"type": "turn.failed", "error": {"message": said}}))
+        with self.assertRaises(ProviderError) as caught:
+            self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertNotIn(key[:5], str(caught.exception))
+        self.assertIn("xxxx", str(caught.exception))
+
     def test_a_run_that_says_nothing_is_an_error(self):
         self.script(stdout=events({"type": "turn.started"}, DONE) + "stray text\n")
         with self.assertRaises(ProviderError):
             self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+
+
+class Environment(Scripted):
+    """What a structured call's process starts with: an allow-list, as a session's does."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, dict.fromkeys(PLANTED, "planted"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_keys_and_project_variables_of_the_owner_reach_neither_cli(self):
+        claude = ClaudeCodeProvider(launcher=self.launcher, extra_env=self.extra)
+        codex = CodexProvider(launcher=self.launcher, extra_env=self.extra)
+        for provider, stdout in ((claude, envelope(structured_output={"answer": "yes"})),
+                                 (codex, events(message('{"answer": "yes"}'), DONE))):
+            with self.subTest(provider=provider.name):
+                self.script(stdout=stdout)
+                provider.generate(PROMPT, SCHEMA, timeout_s=30)
+                names = set(self.record()["env_names"])
+                for planted in PLANTED:
+                    self.assertNotIn(planted, names)
+                self.assertIn("PATH", {name.upper() for name in names})
+                self.assertIn("FAKE_CLI_DIR", names)              # added by name, and only so
+                self.assertLessEqual({name.upper() for name in names} - {"FAKE_CLI_DIR"},
+                                     environment.KEEP)
+
+    def test_the_allow_list_keeps_what_a_cli_needs_to_start_and_find_its_login(self):
+        base = dict.fromkeys(("GITHUB_" + "TOKEN", "OPENALEX_API_" + "KEY", "KAGGLE_" + "KEY",
+                              "AWS_SECRET_ACCESS_" + "KEY", "HTTPS_" + "PROXY", *PLANTED), "x")
+        base.update({"PATH": "/bin", "Path": "/usr/bin", "HOME": "/h", "CLAUDE_CONFIG_DIR": "/c",
+                     "CODEX_HOME": "/x"})
+        kept = environment.agent_environment(base, {"EXTRA": "1"})
+        self.assertEqual(set(kept), {"PATH", "Path", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+                                     "EXTRA"})
+        with mock.patch.dict(os.environ, {"CODEX_HOME": "/codex-login"}):
+            self.assertEqual(environment.agent_environment()["CODEX_HOME"], "/codex-login")
 
 
 class Launchers(unittest.TestCase):
@@ -402,9 +491,16 @@ class StrictSchema(unittest.TestCase):
         self.assertIn("minimum", json.dumps(report))                         # the contract is whole
 
     def test_every_contract_of_a_role_can_be_made_strict(self):
-        from auditpapers import contracts
+        from auditpapers import contracts, roles
 
-        for name in ("experiment_spec", "review_report", "conductor_choice"):
+        # Every structured role's output contract, read from the role files: a role added
+        # later is covered without a change here.
+        names = sorted({contract.output for contract in map(roles.load, roles.names())
+                        if contract.kind == "structured"})
+        self.assertGreaterEqual(len(names), 8, names)
+        self.assertTrue({"experiment_spec", "review_report", "conductor_choice",
+                         "study_proposal"} <= set(names), names)
+        for name in names:
             strict = strict_schema(contracts.schema(name))
 
             def walk(node):

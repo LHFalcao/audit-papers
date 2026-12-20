@@ -5,6 +5,7 @@ six origins, two steps, two channels, with the error set by the row's place.
 """
 import unittest
 
+import numpy as np
 import pandas as pd
 
 from auditpapers import metrics
@@ -61,9 +62,18 @@ class Together(unittest.TestCase):
     def test_every_breakdown_weighs_back_to_the_metric_of_the_table(self):
         frame = table(error=lambda o, s, c: o + s + (2 if c == "b" else 0))
         whole = metrics.mse(frame["y_true"], frame["y_pred"])
-        for by in ("step", "channel", "period"):
+        for by in ("step", "channel"):                # every step and every channel has as many rows
             found = metrics.error_breakdown(frame, by)
             self.assertAlmostEqual(float(found.mean()), whole, places=12, msg=by)
+
+    def test_the_periods_weigh_back_by_the_origins_each_one_has(self):
+        # Seven origins are cut in three, two and two: the plain mean of the three periods is not the
+        # metric of the table (it was, by chance, with six origins cut evenly), their weighted mean is.
+        frame = table(origins=7, error=lambda o, s, c: o + s + (2 if c == "b" else 0))
+        whole = metrics.mse(frame["y_true"], frame["y_pred"])
+        found = metrics.error_breakdown(frame, "period")
+        self.assertAlmostEqual(float(np.average(found, weights=[3, 2, 2])), whole, places=12)
+        self.assertNotAlmostEqual(float(found.mean()), whole, places=3)
 
     def test_an_unknown_breakdown_or_loss_is_refused(self):
         with self.assertRaises(ValueError):

@@ -4,7 +4,7 @@ Seven tools, none of which changes evidence:
 
   flow_status       the phase of the experiment, whose move it is and what is blocked
   project_status    where the project stands and what waits for the owner
-  store_get         one row, by id, of a table the role may read
+  store_get         one row, by id, of a table the role may read (never a lesson)
   store_list        rows of such a table, filtered by equality, at most 50
   approval_status   the approval requests of the project and their state
   metrics_compute   metrics of a run, recomputed from its prediction table
@@ -36,10 +36,18 @@ _TABLE = {"type": "string", "pattern": "^[a-z_]{1,40}$"}
 _SCALAR = {"type": ["string", "number", "integer", "boolean"]}
 
 
+# Tables a role may read through its own path and never through the generic read tools.
+# A lesson reaches an agent only through lessons.applicable, once a human approved it: a
+# proposed lesson waits for the owner, and a rejected one may be what the owner turned away.
+_NOT_THROUGH_READ_TOOLS = frozenset({"lesson"})
+
+
 def _read_rule(session: Session, arguments: dict) -> str | None:
     table = arguments.get("table")
     if not isinstance(table, str) or not table.replace("_", "").isalpha():
         return None                      # not a table name: the schema check refuses it
+    if table in _NOT_THROUGH_READ_TOOLS:
+        return f"read:{table}"
     try:
         check_read(session.role, table)
     except PermissionDenied:

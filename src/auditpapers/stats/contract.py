@@ -103,9 +103,10 @@ def run(design: Design, data, *, alpha: float = 0.05, loss_higher_is_better: boo
     test = choose_test(design)
     if test == "diebold_mariano":
         a, b = design.models
-        result = diebold_mariano(data[a], data[b], h=design.horizon)
+        # The design first: losses that are not one per declared origin are not this design's test.
         if len(data[a]) != len(design.units):
             raise DesignError("one loss per declared forecast origin is required")
+        result = diebold_mariano(data[a], data[b], h=design.horizon)
         return {"test": test, "alpha": alpha, "design": design.to_dict(), "warnings": design.warnings,
                 "result": result.to_dict(), "reject_h0": bool(result.p_value < alpha)}
     scores = np.asarray(data, dtype=np.float64)

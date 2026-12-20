@@ -6,7 +6,11 @@ fixed: denying every tool also denied `StructuredOutput`, the tool through which
 `--json-schema` returns its answer. The Codex adapter answered the same question the
 same day (Codex CLI 0.174.0), with no change needed. One call each is all that was run.
 Both follow the vendors' documentation as read on 2026-12-05, and their translation is
-tested with scripted stand-in executables. The gateway adapter was never executed.
+tested with scripted stand-in executables. The gateway adapter was never executed. The
+allow-listed environment of rule 4 came after those two calls: it is tested with the
+stand-in only, and one real call per CLI under it is still to be made. Neither CLI adapter
+reads from the CLI's output which model answered: a call is recorded with the model it
+asked for, "default" unless one is named.
 
   Claude Code, non-interactive mode and CLI reference:
     https://code.claude.com/docs/en/headless
@@ -16,7 +20,7 @@ tested with scripted stand-in executables. The gateway adapter was never execute
     https://learn.chatgpt.com/codex/developer-commands?surface=cli
   Gateway: an OpenAI-compatible /v1/chat/completions endpoint (for example LiteLLM)
 
-Three rules hold for both CLI adapters:
+Five rules hold for both CLI adapters:
 
 1. The prompt never travels on the command line: it goes in on standard input. A
    prompt can be longer than a command line may be, and on Windows a CLI installed
@@ -29,7 +33,20 @@ Three rules hold for both CLI adapters:
    it runs in an empty directory so that no project configuration is loaded into it.
    The one exception is Claude Code's `StructuredOutput`, which is how the answer to a
    schema comes back: no built-in tool is loaded and that single tool is allowed.
+   User-level configuration is another matter. Codex is told to ignore it
+   (`--ignore-user-config`). Claude Code is given no such switch, so the owner's user
+   settings, and the plugins and hooks they enable, may still load into every call and
+   add to what the model reads, unseen by the recorded prompt version. Whether
+   `--setting-sources` can keep them out and still keep the subscription login has not
+   been checked with a real call.
 3. The answer comes back as text and is validated by the router, not here.
+4. The CLI starts with an allow-listed environment (environment.py), as an agent session
+   does, plus what the adapter adds by name (`extra_env`). No key, token or project
+   variable of the shell reaches it: an exported API key would turn a call billed to the
+   subscription into a paid one that no budget authorized and the ledger records as free.
+5. What a CLI says when it fails becomes the message of the error only after secrets are
+   redacted from it, and before it is cut (security/redact.py): the message travels on to
+   the step's note, the console and the records, and a key cut first keeps its start.
 
 The shared rules (budget, data policy, fallback, validation, audit) live in router.py
 and are tested there with scripted providers.
@@ -48,7 +65,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..security.redact import redact_and_cut
 from .base import Capabilities, ProviderError, ProviderTimeout, QuotaExceeded, Usage
+from .environment import agent_environment
 
 _QUOTA_HINTS = ("usage limit", "rate limit", "quota", "too many requests", "limit reached")
 _BATCH_SUFFIXES = (".cmd", ".bat")
@@ -124,11 +143,13 @@ def _check_batch_safe(argv: list[str]) -> None:
 
 
 def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
-         stdin: str | None = None) -> str:
+         stdin: str | None = None, extra_env: dict | None = None) -> str:
+    # The process gets the allow-listed environment and what the adapter adds by name,
+    # never the whole environment of this one (rule 4 above).
     try:
         done = subprocess.run(argv, capture_output=True, timeout=timeout_s, cwd=cwd,  # nosec B603
                               input=stdin, check=False, text=True, encoding="utf-8",
-                              errors="replace")
+                              errors="replace", env=agent_environment(extra=extra_env))
     except subprocess.TimeoutExpired as error:
         raise ProviderTimeout(f"{argv[0]} did not answer in {timeout_s}s") from error
     except OSError as error:
@@ -137,7 +158,7 @@ def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
     if done.returncode != 0:
         if any(hint in text.lower() for hint in _QUOTA_HINTS):
             raise QuotaExceeded(f"{argv[0]}: quota reached")
-        said = envelope_message(done.stdout or "") or text.strip()[:300]
+        said = envelope_message(done.stdout or "") or _said(text.strip(), 300)
         raise ProviderError(f"{argv[0]} exited with {done.returncode}: {said}")
     return done.stdout
 
@@ -229,8 +250,13 @@ def envelope_message(stdout: str) -> str:
     # `subtype` can read "success" on a failed run, so it is the last resort only.
     for key in ("result", "error", "subtype"):
         if envelope.get(key):
-            return str(envelope[key])[:400]
+            return _said(str(envelope[key]), 400)
     return ""
+
+
+def _said(text: str, limit: int) -> str:
+    """What a CLI said, for an error message: redacted first, then cut (rule 5)."""
+    return redact_and_cut(text, limit)
 
 
 def _with_schema(prompt: str, schema: dict) -> str:
@@ -241,7 +267,7 @@ def _with_schema(prompt: str, schema: dict) -> str:
 def _fail(name: str, message: str) -> ProviderError:
     if any(hint in message.lower() for hint in _QUOTA_HINTS):
         return QuotaExceeded(f"{name}: quota reached")
-    return ProviderError(f"{name}: {message.strip()[:300]}")
+    return ProviderError(f"{name}: {_said(message.strip(), 300)}")
 
 
 @dataclass
@@ -257,6 +283,7 @@ class ClaudeCodeProvider:
     package: str = "@anthropic-ai/claude-code"
     launcher: Launcher | None = None    # set in tests; resolved from the PATH otherwise
     native_schema: bool = True          # pass the schema with --json-schema
+    extra_env: dict | None = None       # added by name to the allow-listed environment
     capabilities: Capabilities = field(default_factory=lambda: Capabilities(
         structured_output=True, code_agent=True, billing="subscription", family="anthropic",
         accepts_private_data=False, auth_context="claude subscription login"))
@@ -287,7 +314,8 @@ class ClaudeCodeProvider:
             _check_batch_safe(argv)
         with tempfile.TemporaryDirectory(prefix="auditpapers-claude-") as empty:
             out = _run(argv, timeout_s=timeout_s, cwd=empty,
-                       stdin=prompt if native else _with_schema(prompt, schema))
+                       stdin=prompt if native else _with_schema(prompt, schema),
+                       extra_env=self.extra_env)
         try:
             envelope = json.loads(out)
         except json.JSONDecodeError as error:
@@ -315,6 +343,7 @@ class CodexProvider:
     package: str = "@openai/codex"
     launcher: Launcher | None = None
     native_schema: bool = True          # pass the schema with --output-schema
+    extra_env: dict | None = None       # added by name to the allow-listed environment
     capabilities: Capabilities = field(default_factory=lambda: Capabilities(
         structured_output=True, code_agent=True, billing="subscription", family="openai",
         # Set to True only after both training options are switched off in the account,
@@ -348,7 +377,8 @@ class CodexProvider:
             if launcher.batch:
                 _check_batch_safe(argv)
             out = _run(argv, timeout_s=timeout_s, cwd=str(empty),
-                       stdin=prompt if self.native_schema else _with_schema(prompt, schema))
+                       stdin=prompt if self.native_schema else _with_schema(prompt, schema),
+                       extra_env=self.extra_env)
             last, spent = _read_codex_events(out)
             if answer_path.is_file():
                 last = answer_path.read_text(encoding="utf-8")

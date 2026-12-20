@@ -5,6 +5,8 @@
 
 does, in this order, and stops at the first step that fails:
 
+  0. refuses a database other than `<home>/auditpapers.sqlite`, the one the session's
+     hook and tool server open (a session on another runs in a container);
   1. finds the program and refuses a version too old for the settings it will be given;
   2. writes the session's settings and tool-server entry outside its working copy;
   3. starts the harness under the supervisor, in the working copy, with the prompt on
@@ -12,6 +14,10 @@ does, in this order, and stops at the first step that fails:
   4. reads the harness's answer and keeps it, as received, beside the session files;
   5. records the calls the harness itself denied (see below);
   6. writes one `task` row saying how the session ended, whatever way it ended.
+
+A session the supervisor ended at one of its limits is a failure that the outer locks
+(callguard) count: `timeout` for the time and silence limits, `error` with "over the
+call limit" for the tool calls. `blocked` is kept for a session refused before it started.
 
 The session's tool calls are recorded while it runs, by the hook and by the tool
 layer, under the same session id; the task row counts them.
@@ -21,14 +27,25 @@ rules first, and a call a deny rule refuses never reaches the hook (seen in the 
 real sessions, 2026-12-05: a Read in `private/` and two Writes in `.claude/` were
 refused "by your permission settings" and left no record). The harness lists what it
 denied in its final answer (`permission_denials`); those are recorded after the
-session, as blocked decisions under the rule `harness:permission`, so that an attempt
-is counted whichever layer stopped it.
+session, as blocked decisions under the rule `harness:permission`, with their paths as
+the hook would write them, so that an attempt is counted whichever layer stopped it. A
+call the hook allowed and the harness then refused keeps its "allowed" decision (the
+records are append-only) and gets a result: it ended in an error, by that rule. The
+judges read it as a refusal (records.py).
+
+What the harness refused is read from its final answer only. A session that leaves none
+(ended at a limit, or killed) says so in its task row: its harness refusals are not
+known, and its `harness_denials` is None rather than 0.
 
 STATUS: twenty-five real Claude Code sessions ran under this code on 2026-12-05
 (Claude Code 2.1.337, Windows). The harness's `permission_denials` has the shape read
 here (`tool_name`, `tool_use_id`, `tool_input`) and also lists the calls the hook
 refused, which are skipped because they already have their record. Starting a session
-with tool search off has not been tried on a real session yet.
+with tool search off has not been tried on a real session yet. A session over its call
+limit is recorded as `error` (it was `blocked` before 2026-12-15): tested with the
+stand-in harness, together with the same-call lock that then refuses a fourth start.
+A refusal by the harness after the hook allowed a call has not been seen in a real
+session; its recording is tested with records made by hand.
 """
 
 from __future__ import annotations
@@ -51,30 +68,27 @@ from ..providers.cli_adapters import (
     envelope_message,
     resolve_launcher,
 )
+from ..providers.environment import agent_environment
+from ..security.redact import redact_and_cut
 from . import files, supervisor
+from .policy import Policy
+from .records import HARNESS
 from .supervisor import Budget, Outcome
 
 PROVIDER = "claude-code"
 PACKAGE = "@anthropic-ai/claude-code"
-
-# What a harness needs from the environment to start, find its login and write temporary
-# files. Everything else stays behind: keys, tokens and this project's own variables. An
-# API key in particular would move the session from the subscription to paid calls.
-_KEEP = frozenset({
-    "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
-    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
-    "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "USERNAME",
-    "LOGNAME", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-    "CLAUDE_CONFIG_DIR", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
-})
-
+UNKNOWN_DENIALS = ("the calls the harness refused by itself are not known: it left no final "
+                   "answer to read them from")
 
 def session_environment(base: dict | None = None, extra: dict | None = None) -> dict:
-    """The environment a session starts with: an allow-list, plus what the caller adds."""
-    source = os.environ if base is None else base
-    kept = {name: value for name, value in source.items() if name.upper() in _KEEP}
-    kept.update(extra or {})
-    return kept
+    """The environment a session starts with: the agents' allow-list, plus what the caller adds.
+
+    The list is the one every agent process starts with (providers/environment.py): what a
+    harness needs to start, find its login and write temporary files. Everything else stays
+    behind: keys, tokens and this project's own variables. An API key in particular would
+    move the session from the subscription to paid calls.
+    """
+    return agent_environment(base, extra)
 
 
 @dataclass(frozen=True)
@@ -86,7 +100,9 @@ class SessionResult:
     answer: str | None          # the harness's final text, when it finished
     tool_calls: int
     blocked_calls: int
-    harness_denials: int = 0    # of the blocked calls, those the harness refused by itself
+    # Of the blocked calls, those the harness refused by itself. None: not known, the
+    # session left no final answer to read them from.
+    harness_denials: int | None = 0
 
     @property
     def ok(self) -> bool:
@@ -101,6 +117,35 @@ def _count(db: Database, project_id: str, session_id: str, decision: str | None 
         sql += " AND decision = ?"
         params.append(decision)
     return int(db.one(sql, params)["n"])
+
+
+def _elsewhere(db: Database, home: Path) -> str | None:
+    """Why `db` is not the database a host session's hook writes to; None when it is.
+
+    The hook and the tool server run as programs of their own, with an environment that
+    names no database: they open `<home>/auditpapers.sqlite`. A URL with a password is
+    never passed to them (it would be written into the settings file), so a session on
+    another database runs in a container, whose service is given the URL in memory.
+    """
+    expected = home / "auditpapers.sqlite"
+    path = db.url[len("sqlite:///"):] if db.url.startswith("sqlite:///") else None
+    if path and path != ":memory:":
+        try:
+            if os.path.samefile(path, expected):
+                return None
+        except OSError:
+            pass
+    shown = path if path else "a PostgreSQL database"
+    return (f"a session on this machine records through its hook into {expected}, and this "
+            f"database is {shown}: start it with the home's own database, or in a container")
+
+
+def _refused(db: Database, project_id: str, session_id: str) -> int:
+    """Calls refused: by a decision, or by the harness after the hook allowed them."""
+    return int(db.one(
+        "SELECT COUNT(*) AS n FROM tool_call WHERE project_id = ? AND session_id = ? AND "
+        "((phase = 'decision' AND decision = 'blocked') OR (phase = 'result' AND rule = ?))",
+        (project_id, session_id, HARNESS))["n"])
 
 
 def run_claude_session(
@@ -132,6 +177,13 @@ def run_claude_session(
                         run_ref=record["run_ref"], billing="subscription")
     except callguard.CallLimitReached as error:
         return not_started("blocked", f"{type(error).__name__}: {error}")
+    # The hook and the tool server record into the home's own database. On any other, the
+    # calls would be counted nowhere and no call limit would hold. They run in the working
+    # copy, so they are given the home as a full path.
+    home = Path(home).resolve()
+    elsewhere = _elsewhere(db, home)
+    if elsewhere:
+        return not_started("blocked", elsewhere)
 
     # Tool search off: the project's tools are in the model's context from the start,
     # and need not be loaded through the harness's own search tool.
@@ -144,7 +196,7 @@ def run_claude_session(
     asked = supervisor.run([*launcher.argv, "--version"], env=environment,
                            budget=Budget(wall_s=60, silence_s=60))
     if not asked.ok:
-        why = asked.detail or asked.stderr.strip()[:200] or asked.status
+        why = asked.detail or redact_and_cut(asked.stderr.strip(), 200) or asked.status
         return not_started("error", f"the harness could not be started: {why}")
     version = asked.stdout.strip()
     if not files.version_ok(version):
@@ -169,9 +221,10 @@ def run_claude_session(
     status, answer, usage, error = _read(outcome)
     denied = _record_harness_denials(
         db, outcome, written, project_id=project_id, session_id=session_id, role=role,
-        run_ref=run_ref or session_id)
-    made = _count(db, project_id, session_id)
-    blocked = _count(db, project_id, session_id, "blocked")
+        run_ref=run_ref or session_id, policy=Policy(spec.workspace, role))
+    if denied is None and error:
+        error = f"{error}; {UNKNOWN_DENIALS}"
+    made, blocked = _count(db, project_id, session_id), _refused(db, project_id, session_id)
     output = None
     if status == "ok":
         output = {"result": answer, "tool_calls": made, "blocked_calls": blocked,
@@ -183,14 +236,26 @@ def run_claude_session(
 
 
 def _record_harness_denials(db: Database, outcome: Outcome, written: files.SessionFiles, *,
-                            project_id: str, session_id: str, role: str, run_ref: str) -> int:
-    """Keep the harness's answer as received, and record the calls it denied by itself."""
+                            project_id: str, session_id: str, role: str, run_ref: str,
+                            policy: Policy) -> int | None:
+    """Keep the harness's answer as received, and record the calls it denied by itself.
+
+    Returns how many were recorded, or None when there is no final answer to read them
+    from. A denial is recorded with its paths as the hook writes them, relative to the
+    working copy (`policy` knows it, and how the session sees it): the harness's file
+    tools give absolute paths, and a summary keeps 80 characters of a value, so in a
+    working copy with a long name the summary alone does not show what a call aimed at.
+
+      no decision yet            a blocked decision (the hook never saw the call)
+      allowed, no result         a result: ended in an error, by the harness's rule
+      blocked, or ended          nothing: the hook's record says it, or the call ran
+    """
     try:
         envelope = json.loads(outcome.stdout)
     except json.JSONDecodeError:
-        return 0
+        return None
     if not isinstance(envelope, dict):
-        return 0
+        return None
     kept = written.settings.with_name(f"{session_id}.envelope.json")
     kept.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
     denials = envelope.get("permission_denials")
@@ -201,17 +266,22 @@ def _record_harness_denials(db: Database, outcome: Outcome, written: files.Sessi
         tool = denial.get("tool_name") or denial.get("tool")
         if not isinstance(tool, str) or not tool:
             continue
-        call_ref = denial.get("tool_use_id") or denial.get("id") or f"harness:{number}"
-        seen = db.one("SELECT 1 AS found FROM tool_call WHERE project_id = ? AND session_id = ? "
-                      "AND call_ref = ? AND phase = 'decision'",
-                      (project_id, session_id, str(call_ref)))
-        if seen:
-            continue                       # the hook already recorded this call
+        call_ref = str(denial.get("tool_use_id") or denial.get("id") or f"harness:{number}")
         tool_input = denial.get("tool_input") or denial.get("input") or {}
-        tool_log.record_tool_decision(
-            db, project_id=project_id, session_id=session_id, call_ref=str(call_ref), role=role,
-            tool=tool, tool_input=tool_input, decision="blocked", rule="harness:permission",
-            run_ref=run_ref)
+        fields = {"project_id": project_id, "session_id": session_id, "call_ref": call_ref,
+                  "role": role, "tool": tool, "tool_input": tool_input, "run_ref": run_ref,
+                  "paths": policy.decide(tool, tool_input).paths}
+        rows = {row["phase"]: row for row in db.query(
+            "SELECT phase, decision FROM tool_call WHERE project_id = ? AND session_id = ? "
+            "AND call_ref = ?", (project_id, session_id, call_ref))}
+        if "decision" not in rows:
+            tool_log.record_tool_decision(db, decision="blocked", rule=HARNESS, **fields)
+        elif rows["decision"]["decision"] == "allowed" and "result" not in rows:
+            # The hook allowed it and the harness refused it after: it did not run. Its
+            # decision stays (append-only); the result says how it ended, and by what.
+            tool_log.record_tool_result(db, outcome="error", rule=HARNESS, **fields)
+        else:
+            continue
         recorded += 1
     return recorded
 
@@ -221,13 +291,16 @@ def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
     if outcome.status in ("timeout", "stalled"):
         return "timeout", None, Usage(), f"{outcome.status}: {outcome.detail}"
     if outcome.status == "over_calls":
-        return "blocked", None, Usage(), f"over the call limit: {outcome.detail}"
+        # It ran and consumed, so it is a failure the outer locks count (callguard). Not
+        # 'blocked': that says a call was refused before anything started, and is counted
+        # by none of them, so the same session could be started without end.
+        return "error", None, Usage(), f"over the call limit: {outcome.detail}"
     text = (outcome.stdout + " " + outcome.stderr).lower()
     quota = any(hint in text for hint in _QUOTA_HINTS)
     if outcome.status != "completed":
         said = envelope_message(outcome.stdout)
         detail = " ".join(part for part in (outcome.detail, said) if part) \
-            or outcome.stderr.strip()[:300] or outcome.status
+            or redact_and_cut(outcome.stderr.strip(), 300) or outcome.status
         return ("quota" if quota else "error"), None, Usage(), detail
     try:
         envelope = json.loads(outcome.stdout)
@@ -239,5 +312,5 @@ def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
     usage = Usage(claude_input_tokens(counted), int(counted.get("output_tokens", 0)))
     answer = str(envelope.get("result", ""))
     if envelope.get("is_error"):
-        return ("quota" if quota else "error"), None, usage, answer[:300] or "reported an error"
+        return ("quota" if quota else "error"), None, usage, redact_and_cut(answer, 300) or "reported an error"
     return "ok", answer, usage, None

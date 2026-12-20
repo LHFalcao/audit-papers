@@ -15,7 +15,7 @@ from _training_world import github
 from _util import ROOT, memory_db
 from click.testing import CliRunner
 
-from auditpapers import design, grid, gridrun, pilot, protocol
+from auditpapers import design, grid, gridrun, hypotheses, pilot, protocol
 from auditpapers.cli import main
 from auditpapers.data.ett import load_ett
 from auditpapers.data.fetch import locate
@@ -103,7 +103,8 @@ class Packaged(RemoteStudy):
             self.assertEqual((job["seed"], job["lookback"], job["horizon"], job["cell"]["dataset"]),
                              (seed, 24, 8, "Series"))
             self.assertEqual(job["plan"], {"study": "remote-study", "key": item["key"], "kind": "final",
-                                           "tuning_point": None, "selection": None})
+                                           "tuning_point": None, "selection": None,
+                                           "protocol_sha256": protocol.load(self.directory, "study_protocol").sha256})
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM run")["n"], 1)
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM model WHERE name = 'PatchTST'")["n"], 0)
         self.assertEqual(self.state().counts, {"final": {"completed": 1, "missing": 2}})
@@ -122,6 +123,43 @@ class Packaged(RemoteStudy):
         job = self.job(self.run_grid()["packaged"][0]["key"])
         self.assertEqual((job["model"]["d_model"], job["model"]["n_heads"], job["model"]["pred_len"]), (4, 2, 8))
         self.assertEqual(job["training"], {"epochs": 2, "batch_size": 16, "learning_rate": 0.01, "patience": 3})
+
+
+class StagedUnderAnotherVersion(RemoteStudy):
+    """A return is dated by the version of the protocol its package was staged under, not by the one
+    signed when it is recorded (study-run-P2): a package is staged once and reused by key."""
+
+    def amended(self):
+        body = yaml.safe_load((self.directory / "protocol.yaml").read_text(encoding="utf-8"))
+        body["hypotheses"][0]["test"]["direction"] = "second_better"
+        (self.directory / "protocol.yaml").write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
+        protocol.sign(self.directory, "human:owner", "study_protocol")
+        self.body = protocol.load(self.directory, "study_protocol").body
+
+    def test_a_return_staged_under_v1_and_recorded_under_v2_is_read_as_a_run_of_v1(self):
+        self.study()
+        first = protocol.load(self.directory, "study_protocol").sha256
+        self.run_grid(limit=0)                                     # the packages are staged under v1
+        returned = {key: self.returned(key) for key in self.keys()}
+        self.amended()                                             # H1 turned round after the returns were read
+        again = self.run_grid()
+        self.assertEqual([item["new"] for item in again["packaged"]], [False, False])
+        for key, out in returned.items():
+            self.assertEqual(self.record(key, out)["status"], "completed")
+        hypotheses.run(self.db, self.home, self.directory)
+        row = self.db.one("SELECT kind, deviation FROM analysis WHERE test = ?", (hypotheses.TEST,))
+        self.assertEqual(row["kind"], "exploratory")
+        self.assertIn(f"2 of the runs read were made under another version of the protocol (sha256 {first[:12]}...)",
+                      row["deviation"])
+
+    def test_a_return_staged_and_recorded_under_the_version_signed_now_is_not(self):
+        self.study()
+        self.run_grid()
+        for key in self.keys():
+            self.assertEqual(self.record(key, self.returned(key))["status"], "completed")
+        hypotheses.run(self.db, self.home, self.directory)
+        row = self.db.one("SELECT kind, deviation FROM analysis WHERE test = ?", (hypotheses.TEST,))
+        self.assertEqual((row["kind"], row["deviation"]), ("confirmatory", None))
 
 
 class NotPackaged(RemoteStudy):
@@ -187,6 +225,43 @@ class AReturn(RemoteStudy):
                 self.record(plan_key, out)
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM run WHERE plan_key IS NOT NULL")["n"], 1)
 
+    def package(self, key):
+        return self.home / "remote" / "study" / "remote-study" / "packages" / key
+
+    def test_a_package_changed_after_it_was_staged_is_not_recorded(self):
+        # executors-G5: the run would record the job file and the code hash of this folder, not what was sent.
+        self.study()
+        self.run_grid()
+        key = self.keys()[0]
+        out = self.returned(key)
+        job = self.job(key)
+        job["seed"] = 1234
+        (self.package(key) / "data" / "job.json").write_text(json.dumps(job), encoding="utf-8")
+        (self.package(key) / "code" / "extra.py").write_text("x = 1\n", encoding="utf-8")
+        with self.assertRaisesRegex(gridrun.GridError, "the package of .* is not what was staged and sent: "
+                                                       "code/extra.py, data/job.json"):
+            self.record(key, out)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM run WHERE plan_key = ?", (key,))["n"], 0)
+
+    def test_a_package_whose_folder_is_gone_is_not_recorded(self):
+        self.study()
+        self.run_grid()
+        key = self.keys()[0]
+        out = self.returned(key)
+        (self.package(key) / "data" / "job.json").unlink()
+        with self.assertRaisesRegex(gridrun.GridError, "is not what was staged and sent: data/job.json"):
+            self.record(key, out)
+
+    def test_an_untouched_package_is_recorded_with_the_hash_that_was_staged(self):
+        self.study()
+        self.run_grid()
+        key = self.keys()[0]
+        found = self.record(key, self.returned(key))
+        staged = json.loads((self.home / "remote" / "study" / "remote-study" / kaggle.slug(key) / kaggle.MANIFEST)
+                            .read_text(encoding="utf-8"))
+        self.assertEqual(self.db.one("SELECT code_tree_sha256 FROM run WHERE id = ?",
+                                     (found["run_id"],))["code_tree_sha256"], staged["code_sha256"])
+
     def test_a_return_for_a_run_that_was_never_packaged(self):
         self.study()
         with self.assertRaisesRegex(gridrun.GridError, "no package was written here"):
@@ -243,8 +318,17 @@ class Commands(RemoteStudy):
         self.study()
         with mock.patch.dict(os.environ):
             os.environ.pop("AUDITPAPERS_HOME", None)
-            out = CliRunner().invoke(main, ["study", "record", str(self.directory), "--plan-key", "run-x",
-                                            "--returned", str(self.root)])
+            os.environ.pop("AUDITPAPERS_DB_URL", None)
+            # A guard that regressed would fall back to ./var: run in an empty folder of this test.
+            here, cwd = os.getcwd(), self.root / "cwd"
+            cwd.mkdir(exist_ok=True)
+            os.chdir(cwd)
+            try:
+                out = CliRunner().invoke(main, ["study", "record", str(self.directory), "--plan-key", "run-x",
+                                                "--returned", str(self.root)])
+            finally:
+                os.chdir(here)
+        self.assertFalse((cwd / "var").exists())
         self.assertNotEqual(out.exit_code, 0)
         self.assertIn("set AUDITPAPERS_HOME to a scratch home", out.output)
 

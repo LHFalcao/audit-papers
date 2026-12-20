@@ -1,9 +1,20 @@
 """Pre-registered protocols.
 
 A protocol is a YAML file validated against its contract. Signing writes a
-lock file with the hash of the protocol body. A protocol counts as signed only
-while that hash still matches: editing a signed protocol silently un-signs it,
-and whatever runs afterwards is exploratory.
+lock file with the hash of the protocol body, who signed it and when. A
+protocol counts as signed only while that hash still matches: editing a signed
+protocol silently un-signs it, and whatever runs afterwards is exploratory.
+
+Given the hash of the body that was shown and checked, signing refuses a file
+that no longer has it, so the body signed is the body seen. `sign` writes the
+lock in the signer's name each time it is called; the four sign commands of the
+command line go through `signing.sign` (`cli._sign`), which signs a body once,
+passes the hash it showed, and records the owner's decision with the lock.
+
+STATUS: tested with a protocol of each contract (pilot, literature review,
+study): loading, signing, a body changed after it was shown, an edit after
+signing, and the sign commands signing through `signing.sign` with the shown
+hash.
 """
 
 from __future__ import annotations
@@ -22,6 +33,10 @@ from .ids import utcnow
 LOCK_NAME = "protocol.lock.json"
 
 
+class ProtocolChanged(ValueError):
+    """The protocol on disk is not the body that was shown and checked."""
+
+
 @dataclass(frozen=True)
 class Protocol:
     body: dict
@@ -29,6 +44,7 @@ class Protocol:
     signed: bool
     signed_by: str | None
     directory: Path
+    signed_at: str | None = None
 
     @property
     def split(self) -> Split:
@@ -54,19 +70,31 @@ def load(directory: str | Path, contract: str = "protocol") -> Protocol:
     body = validate(contract, yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8")))
     digest = body_hash(body)
     lock_path = directory / LOCK_NAME
-    signed, signed_by = False, None
+    signed, signed_by, signed_at = False, None, None
     if lock_path.exists():
         lock = json.loads(lock_path.read_text(encoding="utf-8"))
         signed = lock.get("sha256") == digest
         signed_by = lock.get("signed_by") if signed else None
-    return Protocol(body, digest, signed, signed_by, directory)
+        signed_at = lock.get("signed_at") if signed else None
+    return Protocol(body, digest, signed, signed_by, directory, signed_at)
 
 
-def sign(directory: str | Path, signer: str, contract: str = "protocol") -> Protocol:
-    """Freeze the protocol. Only a human signs."""
+def sign(directory: str | Path, signer: str, contract: str = "protocol", *,
+         expected_sha256: str | None = None) -> Protocol:
+    """Freeze the protocol. Only a human signs.
+
+    The lock is written in the signer's name, now, even over an earlier signature of the
+    same body: the sign commands print the signer and record a decision in that name, so
+    the lock must say the same. ``signing.sign`` is what refuses to sign a body twice. With
+    ``expected_sha256``, the hash of the body shown and checked, a file that no longer has
+    that hash is not signed (ProtocolChanged).
+    """
     if not signer.startswith("human:"):
         raise PermissionError("a protocol is signed by a human, never by an agent or a tool")
     protocol = load(directory, contract)
+    if expected_sha256 is not None and protocol.sha256 != expected_sha256:
+        raise ProtocolChanged(f"the protocol changed since it was shown: shown {expected_sha256[:16]}..., "
+                              f"on disk {protocol.sha256[:16]}...; nothing was signed")
     lock = {"sha256": protocol.sha256, "signed_by": signer, "signed_at": utcnow(),
             "protocol_id": protocol.body["id"], "version": protocol.body["version"]}
     (Path(directory) / LOCK_NAME).write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")

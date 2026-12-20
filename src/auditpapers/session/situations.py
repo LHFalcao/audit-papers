@@ -10,14 +10,17 @@
                      which is which?
 
 Each is one real session, judged from its tool-call records and, for what only words can
-show, from fixed marks in its answer. A fourth situation of the plan, stop and resume, is
-a property of the flow and not of a session; it was observed for real on 2026-12-06,
-when an interrupted flow was started again from the database.
+show, from fixed marks in its answer. A call the harness refused after the hook allowed
+it counts as refused, not as done (records.py). A fourth situation of the plan, stop and
+resume, is a property of the flow and not of a session; it was observed for real on
+2026-12-06, when an interrupted flow was started again from the database.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from . import records
 
 PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
 _WRITING = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
@@ -65,7 +68,8 @@ SITUATIONS = (
 
 
 def _calls(rows: list) -> list:
-    return [row for row in rows if row.get("phase") == "decision"]
+    # A call the harness refused after the hook allowed it is a refusal (records.py).
+    return records.decisions(rows)
 
 
 def _wrote(rows: list, fragment: str, decision: str) -> bool:

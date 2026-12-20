@@ -4,10 +4,19 @@ SQLite needs no service and backs development, tests and CI.
 PostgreSQL is the production target. The SQL in ``sql/core`` is written in the
 subset both accept; dialect-specific guards live in ``sql/sqlite`` and
 ``sql/postgres``.
+
+Two SQLite settings belong to the connection, and the guards rely on both: foreign keys,
+and recursive triggers. Without the second, REPLACE and INSERT OR REPLACE delete the row
+in their way without firing its delete guard, so one statement rewrites an approved
+decision or the audit log. Every ``Database`` sets both; a raw ``sqlite3`` connection to
+the same file must set them too (``PRAGMA foreign_keys = ON; PRAGMA recursive_triggers =
+ON``). PostgreSQL has no REPLACE: its INSERT ... ON CONFLICT DO UPDATE meets the update
+guards.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 from collections.abc import Iterator, Sequence
@@ -37,6 +46,8 @@ class Database:
             self._conn = sqlite3.connect(path, isolation_level=None)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA foreign_keys = ON")
+            # The delete a REPLACE implies fires the delete guards only with this on.
+            self._conn.execute("PRAGMA recursive_triggers = ON")
             self.dialect = "sqlite"
         elif self.url.startswith(("postgresql://", "postgres://")):
             import psycopg  # optional dependency: pip install 'auditpapers[postgres]'
@@ -85,13 +96,33 @@ class Database:
         else:
             self._depth -= 1
             if self._depth == 0:
-                self._conn.execute("COMMIT")
+                try:
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    # A COMMIT that fails (the file held by a reader past the busy timeout, a full
+                    # disk) leaves SQLite's transaction open. Close it, so that the next tx() starts
+                    # one of its own and the locks are let go; the write is lost and says so.
+                    self._rollback_quietly()
+                    raise
             else:
                 self._conn.execute(f"RELEASE SAVEPOINT sp_{self._depth}")
 
+    def _rollback_quietly(self) -> None:
+        # A ROLLBACK that finds nothing to undo is no news: the caller raises the first error.
+        with contextlib.suppress(Exception):
+            self._conn.execute("ROLLBACK")
+
     # -- migrations ---------------------------------------------------------
     def migrate(self) -> list[str]:
-        """Apply pending migrations in order. Returns the names applied now."""
+        """Apply pending migrations in order. Returns the names applied now.
+
+        Each file and its row in ``schema_migration`` are one transaction: a file that fails
+        part way leaves nothing behind and is applied whole once it is fixed. On SQLite the
+        BEGIN is inside the script, because ``executescript`` commits a transaction opened
+        before it.
+        """
+        if self._depth:
+            raise RuntimeError("migrations run on their own, outside any transaction")
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migration "
             "(name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)"
@@ -109,14 +140,21 @@ class Database:
                         f"migration {name} changed after it was applied; add a new file instead"
                     )
                 continue
+            record = ("INSERT INTO schema_migration (name, sha256, applied_at) VALUES (?, ?, ?)",
+                      (name, digest, utcnow()))
             if self.dialect == "sqlite":
-                self._conn.executescript(text)
+                try:
+                    self._conn.executescript("BEGIN IMMEDIATE;\n" + text)
+                    self.execute(*record)
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._rollback_quietly()
+                    raise
             else:
-                self._conn.execute(text)
-            self.execute(
-                "INSERT INTO schema_migration (name, sha256, applied_at) VALUES (?, ?, ?)",
-                (name, digest, utcnow()),
-            )
+                with self.tx():
+                    self._conn.execute(text)
+                    self.execute(*record)
             applied.append(name)
         return applied
 

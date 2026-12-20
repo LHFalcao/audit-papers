@@ -9,9 +9,11 @@ Rules
   C000  the text is empty
   C001  a reference to something outside the text ("as shown above", "see Table 2",
         "the former", "the aforementioned")
-  C002  the text opens with a pronoun or demonstrative that has nothing before it
+  C002  the text opens with a pronoun or demonstrative that has nothing before it, also in a
+        contraction ("It's", "That's")
   C003  the model, the dataset or the horizon of the claim's cell is not named in the text
-        (asked only for what is known of the claim)
+        (asked only for what is known of the claim). A name counts only whole and with its
+        case: "DLinear" does not name Linear, "ETTh12" does not name ETTh1
   C004  a measurement (a decimal or a percentage) and no metric named anywhere in the text;
         when the metrics of the claim's evidence are known, one of those is the name looked for
 
@@ -38,7 +40,7 @@ _OUTSIDE = re.compile(
     r"|\bthe (?:former|latter)\b"
     r"|\b(?:aforementioned|above-mentioned)\b",
     re.IGNORECASE)
-_OPENING = re.compile(r"\s*(It|Its|This|These|They|Their|Them|That|Those|Such|He|She)\b(?!')")
+_OPENING = re.compile(r"\s*(It|Its|This|These|They|Their|Them|That|Those|Such|He|She)\b")
 _MEASUREMENT = re.compile(r"\d+\.\d+|\d+(?:\.\d+)?\s?%")
 
 
@@ -49,8 +51,10 @@ class Finding:
     excerpt: str
 
 
-def _named(word: str, text: str) -> bool:
-    return re.search(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", text, re.IGNORECASE) is not None
+def _named(word: str, text: str, *, any_case: bool = True) -> bool:
+    """Is ``word`` in the text whole, not inside a longer name or word?"""
+    flags = re.IGNORECASE if any_case else 0
+    return re.search(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", text, flags) is not None
 
 
 def check(text: str, *, model: str | None = None, dataset: str | None = None, horizon: int | None = None,
@@ -66,7 +70,7 @@ def check(text: str, *, model: str | None = None, dataset: str | None = None, ho
                              opening.group(1)))
     known = (("model", model), ("dataset", dataset))
     for what, name in known:
-        if name and name not in text:
+        if name and not _named(name, text, any_case=False):
             found.append(Finding("C003", f"does not name the {what} '{name}' of its cell", ""))
     if horizon is not None and not re.search(rf"(?<![\d.]){int(horizon)}(?![\d.]\d|\d)", text):
         found.append(Finding("C003", f"does not name the horizon {int(horizon)} of its cell", ""))

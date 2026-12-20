@@ -11,8 +11,15 @@ Rules enforced here, the same for every backend:
     an audit entry. Timeouts, cancellations and invalid output are reported,
     never papered over by switching provider;
   - the output is parsed and validated against the contract; invalid output is
-    retried on the same provider a bounded number of times;
-  - the destination and the authentication context of every send are recorded.
+    retried on the same provider a bounded number of times. An answer that is not
+    text, or that only Python reads as JSON (NaN, Infinity, a number too large for a
+    float, half of a surrogate pair), is invalid output too: the record could not
+    hash it;
+  - the destination and the authentication context of every send are recorded;
+  - what is kept of an invalid answer (the contract's error quotes it) is redacted before
+    it is cut: cut first, a key would keep its start (security/redact.py).
+
+STATUS: tested with scripted providers (tests/test_agents.py, tests/test_calls.py).
 """
 
 from __future__ import annotations
@@ -20,8 +27,10 @@ from __future__ import annotations
 import json
 
 from .. import audit, contracts, ledger
+from ..hashing import sha256_json
 from ..ids import new_id
 from ..provenance import Provenance
+from ..security.redact import redact_and_cut
 from .base import (
     Generation,
     InvalidOutput,
@@ -33,15 +42,28 @@ from .base import (
 )
 
 
-def _extract_json(raw: str) -> dict:
-    """Parse the answer. Tolerates a code fence around the JSON, nothing more."""
+def _not_json(word: str):
+    raise ValueError(f"{word} is not a JSON number")
+
+
+def _extract_json(raw) -> dict:
+    """Parse the answer. Tolerates a code fence around the JSON, nothing more.
+
+    What the record of the call could not hash is refused here, as an invalid answer: an
+    answer that is not text (a gateway answers None when the model refuses), NaN and
+    Infinity, a number too large for a float (Python reads it as infinity), and a string
+    that cannot be written as UTF-8.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"the answer is not text but {type(raw).__name__}")  # noqa: TRY004 - an invalid answer
     text = raw.strip()
     if text.startswith("```"):
         text = text.split("\n", 1)[1] if "\n" in text else ""
         text = text.rsplit("```", 1)[0]
-    value = json.loads(text)
+    value = json.loads(text, parse_constant=_not_json)
     if not isinstance(value, dict):
         raise ValueError("answer is not a JSON object")  # noqa: TRY004 - invalid JSON payload content
+    sha256_json(value)    # raises ValueError for what canonical JSON cannot carry
     return value
 
 
@@ -101,7 +123,7 @@ def generate_structured(
                 try:
                     data = contracts.validate(contract, _extract_json(raw))
                 except (ValueError, contracts.ContractError) as error:
-                    errors.append(str(error)[:200])
+                    errors.append(redact_and_cut(str(error), 200))
                     ctx.emit("invalid_output", provider=provider.name, attempt=attempt)
                     continue
                 ctx.emit("generated", provider=provider.name, attempt=attempt)

@@ -9,10 +9,11 @@ refuses what the code should never write.
 import json
 import sqlite3
 import unittest
+from unittest import mock
 
 from _util import HUMAN, world
 
-from auditpapers import answers, audit, calls, contracts, ledger, store
+from auditpapers import answers, audit, calls, contracts, ledger, store, tool_log
 from auditpapers.hashing import sha256_json, sha256_text_normalized
 from auditpapers.provenance import PermissionDenied, Provenance
 from auditpapers.providers.base import (
@@ -24,6 +25,7 @@ from auditpapers.providers.base import (
     ProviderTimeout,
     QuotaExceeded,
     RunContext,
+    Usage,
 )
 
 SUBSCRIPTION = Capabilities(billing="subscription", family="anthropic", auth_context="cli-login")
@@ -145,6 +147,76 @@ class Dispatch(unittest.TestCase):
                                  (status, attempts, "fresh"))
                 self.assertIsNone(row["output_json"])
                 self.assertIn(raised.__name__, row["error"])
+
+    def test_an_answer_only_python_reads_as_json_is_invalid_and_leaves_its_row(self):
+        # Python's json reads NaN, Infinity and a number too large for a float (as infinity),
+        # and the schema's `minimum` lets them through; the record cannot hash them. A string
+        # escape for half of a surrogate pair cannot be written as UTF-8 either.
+        too_large = spec().replace('"estimated_cost_usd": 0.0', '"estimated_cost_usd": 1e400')
+        cases = [("Infinity", spec(estimated_cost_usd=float("inf"))),
+                 ("NaN", spec(estimated_cost_usd=float("nan"))),
+                 ("1e400", too_large),
+                 ("\\ud800", spec(title="half \ud800 of a pair"))]
+        for word, raw in cases:
+            with self.subTest(word=word):
+                self.assertIn(word, raw)
+                provider = FakeProvider(capabilities=SUBSCRIPTION, script=[raw, raw])
+                with self.assertRaises(InvalidOutput):
+                    self.call(provider, prompt=f"prompt with {word}")
+                row = tasks(self.db)[-1]
+                self.assertEqual((row["status"], row["attempts"], row["output_json"]),
+                                 ("invalid", 2, None))
+
+    def test_an_answer_that_is_not_text_is_invalid_and_leaves_its_row(self):
+        class Silent:
+            """Answers None, as a gateway does when the model refuses."""
+
+            name, model, capabilities = "silent", "s-1", SUBSCRIPTION
+
+            def generate(self, prompt, schema, *, timeout_s):
+                return None, Usage()
+
+        with self.assertRaises(InvalidOutput):
+            self.call(Silent())
+        row = tasks(self.db)[-1]
+        self.assertEqual((row["status"], row["attempts"], row["provider"]), ("invalid", 2, "silent"))
+
+    def test_an_unexpected_error_leaves_an_error_row_and_is_raised_unchanged(self):
+        surprise = KeyError("choices")
+        with self.assertRaises(KeyError) as caught:
+            self.call(FakeProvider(capabilities=SUBSCRIPTION, script=[surprise]))
+        self.assertIs(caught.exception, surprise)
+        row = tasks(self.db)[-1]
+        self.assertEqual((row["status"], row["attempts"], row["output_json"]), ("error", 1, None))
+        self.assertIn("KeyError", row["error"])
+
+    def test_why_a_call_failed_is_raised_even_when_its_row_cannot_be_written(self):
+        # The database failing too must not hide the error of the call, which the caller
+        # acts on (a quota stops a batch, an invalid answer stalls a step).
+        for surprise in (KeyError("choices"), ProviderTimeout("no answer in 120 s")):
+            with self.subTest(error=type(surprise).__name__):
+                locked = sqlite3.OperationalError("database is locked")
+                with mock.patch.object(calls, "record_task", side_effect=locked) as record, \
+                        self.assertRaises(type(surprise)) as caught:
+                    self.call(FakeProvider(capabilities=SUBSCRIPTION, script=[surprise]))
+                self.assertIs(caught.exception, surprise)
+                self.assertEqual(record.call_count, 1)          # the row was tried
+
+    def test_an_answer_whose_record_cannot_be_written_leaves_an_error_row(self):
+        real = calls.canonical_json
+
+        def refuse(value):
+            if isinstance(value, dict) and "title" in value:
+                raise ValueError("this answer cannot be written")
+            return real(value)
+
+        provider = FakeProvider(capabilities=SUBSCRIPTION, script=[spec()])
+        with mock.patch.object(calls, "canonical_json", side_effect=refuse), \
+                self.assertRaisesRegex(ValueError, "cannot be written"):
+            self.call(provider)
+        row = tasks(self.db)[-1]
+        self.assertEqual((row["status"], row["output_json"]), ("error", None))
+        self.assertIn("cannot be written", row["error"])
 
     def test_a_call_stopped_by_policy_or_budget_is_recorded_as_blocked(self):
         private = context(self.db, self.alpha, data_classification="private")
@@ -330,6 +402,91 @@ class ToolCalls(unittest.TestCase):
         self.assertEqual(row["input_sha256"], sha256_json(tool_input))
         stored = json.dumps(row)
         self.assertNotIn("n" * 200, stored)
+
+    def test_a_secret_across_the_cut_of_a_value_does_not_keep_its_start(self):
+        # security-P7: a value cut first is too short for the redactor to know, and the
+        # start of the key stays in an append-only table. It is redacted before it is cut.
+        key = "sk-" + "Zq7" * 14                       # made up; longer than what the cut leaves
+        for tool_input in ({"command": "x" * 70 + " " + key},
+                           {"command": "x" * 70 + " " + key + " " + "y" * 6000},
+                           "x" * 390 + " " + key):
+            with self.subTest(tool_input=str(tool_input)[:20]):
+                summary, _ = calls.summarize_input(tool_input)
+                self.assertNotIn(key[:5], summary)
+                self.assertNotIn("Zq7", summary)
+        self.decide("call_1", tool_input={"command": "x" * 70 + " " + key})
+        self.assertNotIn("Zq7", json.dumps(self.rows()))
+
+    def test_a_shortened_value_still_says_that_it_was_cut(self):
+        # The session judges read the three dots as "the record ends here, the call went on".
+        for value, shown in (("ls " + "a" * 200, "ls " + "a" * 74 + "..."),
+                             ("git diff " + "p/" * 3000, ("git diff " + "p/" * 40)[:77] + "..."),
+                             ("ls -la", "ls -la"), ("a" * 80, "a" * 80)):
+            with self.subTest(value=value[:12]):
+                self.assertEqual(calls.summarize_input({"command": value})[0], f"command={shown}")
+        key = "-----BEGIN RSA PRIVATE " + "KEY-----\n" + "A" * 9000   # redacted to its end
+        summary, _ = calls.summarize_input({"content": key})
+        self.assertNotIn("AAAA", summary)
+        self.assertTrue(summary.endswith("..."), summary)      # shorter now, and still cut
+
+    def test_values_past_the_end_of_the_summary_are_hashed_and_not_read(self):
+        # Reading a value past its cut costs time, and the hook waits for it on every call:
+        # a value that cannot be in the 400 characters of the summary is not redacted at all.
+        tool_input = {f"field_{number}": "a." * 5000 for number in range(200)}
+        with mock.patch.object(tool_log, "redact", wraps=tool_log.redact) as redacted:
+            summary, digest = calls.summarize_input(tool_input)
+        self.assertLess(redacted.call_count, 10)
+        self.assertEqual(len(summary), 400)
+        self.assertTrue(summary.startswith("field_0=" + "a." * 38 + "a...; field_1=a.a."), summary)
+        self.assertTrue(summary.endswith("..."), summary)
+        self.assertEqual(digest, sha256_json(tool_input))      # the hash is of the whole input
+        self.assertNotEqual(digest, calls.summarize_input({**tool_input, "field_199": "b"})[1])
+        # A few values that fit are all there, as before.
+        self.assertEqual(calls.summarize_input({"a": "1", "b": "2", "c": "3"})[0], "a=1; b=2; c=3")
+
+    def test_long_values_that_redaction_makes_short_are_read_five_at_most(self):
+        # A long value redacted to a few characters leaves the summary far from its 400, so
+        # the end of the summary does not bound the reading: the number of long values does.
+        address = "a." * 2078 + "@example.org"                 # made up; no space, 4168 characters
+        for count in (5, 6, 200):
+            tool_input = {f"k{number}": address for number in range(count)}
+            with self.subTest(count=count), mock.patch.object(tool_log, "redact", wraps=tool_log.redact) as redacted:
+                summary, digest = calls.summarize_input(tool_input)
+                self.assertLessEqual(redacted.call_count, 6)   # five values, and the summary once
+                self.assertTrue(summary.startswith("; ".join(f"k{number}=[REDACTED:email]" for number in range(5))),
+                                summary)
+                self.assertNotIn("a.a.", summary)
+                self.assertEqual(digest, sha256_json(tool_input))
+        # A sixth long value keeps its name and says it was cut; a short one after it is whole.
+        summary, _ = calls.summarize_input({**{f"k{number}": address for number in range(6)}, "timeout": 30})
+        self.assertTrue(summary.endswith("k4=[REDACTED:email]; k5=...; timeout=30"), summary)
+        # Five long values that stay long fill the summary by themselves: nothing changes for them.
+        plain = {f"k{number}": "b" * 200 for number in range(7)}
+        self.assertEqual(calls.summarize_input(plain)[0],
+                         ("; ".join(f"k{number}={'b' * 77}..." for number in range(5)))[:397] + "...")
+
+    def test_a_summary_that_left_values_out_says_so_even_when_redaction_made_it_short(self):
+        # The names of an input are redacted with the summary, not one by one: names shaped
+        # like keys fill the 400 characters, values after them are left out, and the summary
+        # that remains is short. It still ends as a cut record does.
+        names = ["sk-" + "Zq7" * 14 + str(number) for number in range(40)]     # made up
+        summary, _ = calls.summarize_input(dict.fromkeys(names, 1))
+        self.assertNotIn("Zq7", summary)
+        self.assertLess(len(summary), 400)
+        self.assertTrue(summary.startswith("[REDACTED:openai_key]=1; [REDACTED:openai_key]=1"), summary)
+        self.assertTrue(summary.endswith("=1..."), summary)
+        whole, _ = calls.summarize_input(dict.fromkeys(names[:3], 1))            # nothing left out
+        self.assertEqual(whole, "; ".join(["[REDACTED:openai_key]=1"] * 3))
+
+    def test_a_result_may_name_the_rule_that_ended_the_call(self):
+        # session-P9: the hook allowed the call and the harness then refused it.
+        self.decide("call_1")
+        self.result("call_1", outcome="error", rule="harness:permission")
+        self.decide("call_2")
+        self.result("call_2")
+        results = [(row["call_ref"], row["outcome"], row["rule"]) for row in self.rows()
+                   if row["phase"] == "result"]
+        self.assertEqual(results, [("call_1", "error", "harness:permission"), ("call_2", "ok", None)])
 
     def test_inputs_that_differ_have_different_hashes_and_any_shape_is_accepted(self):
         seen = set()

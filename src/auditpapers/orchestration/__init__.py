@@ -13,11 +13,15 @@ A worker changes the database through the project's own functions (a proposal, a
 record, an approval request); it returns nothing, because what happened is what the
 database now says.
 
-Two things end a step without progress, and both are reported, never retried here:
-a worker that raises `WorkerFailed`, and a worker that returns with the position
-unchanged. A flow that does not move is the owner's to look at.
+Three things end a step without progress, and all are reported, never retried here:
+a worker that raises `WorkerFailed`, a worker whose agent call a limit refused (a call
+guard lock or a budget, `ledger.BudgetExceeded`), and a worker that returns with the
+position unchanged. A flow that does not move is the owner's to look at. A refusal by a
+limit is a stop someone decided, not a failure: the step says so (`refused_by_limit`),
+and the graph never has it retried, by itself or by the conductor.
 
-STATUS: tested with scripted workers. The real workers are not written yet.
+STATUS: tested with scripted workers, and with the real workers (workers.py) and stand-in
+providers.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .. import audit, flow
+from .. import audit, flow, ledger
 from ..db import Database
 from ..flow import CODE, OWNER, PLANNER, PROGRAMMER, REVIEWER, RUN, Position
 
@@ -54,6 +58,7 @@ class Step:
     after: Position
     did: str | None               # the worker that was called, or None
     note: str | None = None       # why nothing moved, when nothing moved
+    refused_by_limit: bool = False  # nothing moved because a limit refused an agent call
 
     @property
     def moved(self) -> bool:
@@ -84,16 +89,19 @@ def advance(db: Database, project_id: str, home: Path, workers: Workers) -> Step
     name = worker_for(before)
     if name is None:
         return Step(before, before, None)
-    note = None
+    note, refused = None, False
     try:
         getattr(workers, name)(before)
     except WorkerFailed as failure:
         note = f"{name} failed: {failure}"[:300]
+    except ledger.BudgetExceeded as refusal:      # a call guard lock is one too
+        note, refused = f"{name} was refused by a limit: {refusal}"[:300], True
     after = flow.position(db, project_id, home)
     if note is None and after.to_dict() == before.to_dict():
         note = f"{name} returned and nothing changed"
     audit.append(db, actor=ACTOR, action="flow:step" if note is None else "flow:stalled",
                  subject_type="project", subject_id=project_id, project_id=project_id,
                  details={"worker": name, "from": [before.phase, before.next],
-                          "to": [after.phase, after.next], "note": note})
-    return Step(before, after, name, note)
+                          "to": [after.phase, after.next], "note": note,
+                          "refused_by_limit": refused})
+    return Step(before, after, name, note, refused)

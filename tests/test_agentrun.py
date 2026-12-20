@@ -1,18 +1,60 @@
 """An agent-written model run and recorded, in-process on synthetic data."""
 
 import json
+import os
+import sys
+import threading
 import unittest
 from pathlib import Path
 
+import numpy as np
 from _util import DRAFT_PROTOCOL_DIR, HUMAN, memory_db, temp_home
 from test_agentjob import REPEAT
 
-from auditpapers import agentrun, approvals, audit, metrics
+from auditpapers import agentjob, agentrun, approvals, audit, metrics
 from auditpapers.hashing import sha256_file, sha256_tree
 from auditpapers.provenance import Provenance
 from auditpapers.tables import read_table
 
 OVERRIDES = {"lookback": 24, "horizon": 12, "seeds": [1, 2]}
+
+
+def answering(answer):
+    """A stand-in for a job whose harness checks nothing: it answers each window with
+    ``answer(seed, window, horizon)``, says its last word on the stream and says it ended
+    well."""
+
+    def runner(code_dir, data_dir, out_dir, talk):
+        job = json.loads((data_dir / agentjob.JOB_FILE).read_text(encoding="utf-8"))
+        shape = (job["lookback"], np.load(data_dir / agentjob.VALUES_FILE).shape[1])
+        job_reads, host_writes = os.pipe()
+        host_reads, job_writes = os.pipe()
+
+        def job_side():
+            count = 0
+            with os.fdopen(job_reads, "rb") as reader, os.fdopen(job_writes, "wb") as writer:
+                while True:
+                    tag, window = agentjob.read_frame(reader, (agentjob.WINDOW, agentjob.END), shape)
+                    if tag == agentjob.END:
+                        break
+                    agentjob.write_frame(writer, agentjob.PREDICTION,
+                                         answer(job["seed"], window, job["horizon"]))
+                    count += 1
+                agentjob.write_words(writer, agentjob.INFO, {
+                    "windows": {"test": count}, "seed": job["seed"], "training": None})
+
+        thread = threading.Thread(target=job_side)
+        thread.start()
+        with os.fdopen(host_writes, "wb") as to_job, os.fdopen(host_reads, "rb") as from_job:
+            talk(to_job, from_job)
+        thread.join()
+        return True
+
+    return runner
+
+
+def repeat_last(seed, window, horizon):
+    return np.repeat(window[-1:], horizon, axis=0)
 
 
 class WithExecution(unittest.TestCase):
@@ -73,6 +115,7 @@ class Recording(WithExecution):
             self.assertEqual(recorded["run_id"], row["id"])
         self.assertTrue(summary["leak"]["passed"], summary["leak"])
         self.assertIn("predictions", summary["leak"]["checks_run"])
+        self.assertIn("the model's code is not examined", summary["leak"]["scope"])
         self.assertEqual(audit.verify(self.db), (True, None))
 
     def test_the_baseline_is_run_by_code_and_the_comparison_is_recorded_as_exploratory(self):
@@ -147,16 +190,29 @@ class Recording(WithExecution):
         (self.workspace / "private" / "notes.py").write_text("X = 1\n", encoding="utf-8")
         (self.workspace / agentrun.MODEL_DIR / "helper.py").write_text("Y = 1\n",
                                                                        encoding="utf-8")
-        seen = {}
+        seen = []
 
-        def runner(code_dir, data_dir, out_dir):
-            seen["code"] = sorted(path.name for path in code_dir.iterdir())
-            seen["data"] = sorted(path.name for path in data_dir.iterdir())
-            return agentrun.in_process(code_dir, data_dir, out_dir)
+        def runner(code_dir, data_dir, out_dir, talk):
+            seen.append({"code": sorted(path.name for path in code_dir.iterdir()),
+                         "data": sorted(path.name for path in data_dir.iterdir())})
+            return agentrun.in_process(code_dir, data_dir, out_dir, talk)
 
         self.execute(self.approved(), runner)
-        self.assertEqual(seen, {"code": ["helper.py", "model.py", "run_job.py"],
-                                "data": ["job.json", "values.npy"]})
+        self.assertEqual(seen, [{"code": ["helper.py", "model.py", "run_job.py"],
+                                 "data": ["job.json", "values.npy"]}] * 2)
+
+    def test_every_seed_is_a_job_of_its_own_that_holds_the_rows_before_the_test_only(self):
+        approval_id = self.approved()
+        self.execute(approval_id)
+        jobs = self.home / "agent-jobs" / approval_id
+        self.assertEqual(sorted(path.name for path in jobs.iterdir() if path.is_dir()),
+                         ["seed-1", "seed-2"])
+        for seed in (1, 2):
+            data = jobs / f"seed-{seed}" / "data"
+            values = np.load(data / agentjob.VALUES_FILE)
+            np.testing.assert_array_equal(values, self.inputs.values[:self.inputs.split.val[1]])
+            said = json.loads((data / agentjob.JOB_FILE).read_text(encoding="utf-8"))
+            self.assertEqual((said["seed"], sorted(said["split"])), (seed, ["train", "val"]))
 
 
 class Refusing(WithExecution):
@@ -197,7 +253,7 @@ class Refusing(WithExecution):
         self.assertEqual(self.db.query("SELECT id FROM run"), [])
 
     def test_an_interrupted_execution_is_closed_as_failed_and_not_left_running(self):
-        def interrupted(code_dir, data_dir, out_dir):
+        def interrupted(code_dir, data_dir, out_dir, talk):
             raise KeyboardInterrupt
 
         approval_id = self.approved()
@@ -210,7 +266,7 @@ class Refusing(WithExecution):
     def test_the_owner_can_ask_again_for_an_execution_that_did_not_complete(self):
         first = self.approved()
         with self.assertRaises(agentrun.AgentRunError) as caught:
-            self.execute(first, lambda code, data, out: False)
+            self.execute(first, lambda code, data, out, talk: False)
         self.assertNotIsInstance(caught.exception, agentrun.ModelFailed)  # the job never ran
         again = agentrun.retry_execution(self.db, self.project, by=HUMAN, reason="try again")
         self.assertNotEqual(again, first)
@@ -239,21 +295,24 @@ class Refusing(WithExecution):
         self.assertIn("closed by the owner", old["state_reason"])
 
     def test_predictions_the_job_did_not_check_are_checked_again_outside(self):
-        import numpy as np
-
-        def forged(code_dir, data_dir, out_dir):
-            agentrun.in_process(code_dir, data_dir, out_dir)
-            path = out_dir / "pred-seed2.npy"
-            np.save(path, np.load(path)[:-1], allow_pickle=False)
-            return True
+        def forged(seed, window, horizon):
+            found = repeat_last(seed, window, horizon)
+            return found * np.nan if seed == 2 else found
 
         approval_id = self.approved()
         with self.assertRaises(agentrun.AgentRunError):
-            self.execute(approval_id, forged)
+            self.execute(approval_id, answering(forged))
         rows = self.db.query("SELECT status FROM run ORDER BY seed")
         statuses = [row["status"] for row in rows]
         self.assertEqual((statuses, self.state(approval_id)), (["completed", "failed"], "failed"))
         self.assertEqual(self.db.query("SELECT id FROM analysis"), [])
+
+    def test_a_job_that_says_it_ended_well_without_answering_every_window_records_nothing(self):
+        approval_id = self.approved()
+        with self.assertRaises(agentrun.AgentRunError) as caught:
+            self.execute(approval_id, lambda code, data, out, talk: True)
+        self.assertIn("did not answer every test window", str(caught.exception))
+        self.assertEqual((self.state(approval_id), self.db.query("SELECT id FROM run")), ("failed", []))
 
     def test_real_data_needs_a_signed_protocol_and_refuses_overrides(self):
         with self.assertRaises(agentrun.AgentRunError):
@@ -281,19 +340,14 @@ class Trial(unittest.TestCase):
         self.assertEqual(found["largest_difference"], 0.0)
 
     def test_a_runner_that_fails_or_gives_other_numbers_does_not(self):
-        found = agentrun.job_trial(self.inputs, lambda code, data, out: False, self.scratch)
+        found = agentrun.job_trial(self.inputs, lambda code, data, out, talk: False, self.scratch)
         self.assertEqual((found["ran"], found["same"]), (False, False))
         self.assertIn("without saying why", found["error"])
 
-        def shifted(code, data, out):
-            import numpy as np
+        def shifted(seed, window, horizon):
+            return repeat_last(seed, window, horizon) + 0.5
 
-            agentrun.in_process(code, data, out)
-            path = out / "pred-seed1.npy"
-            np.save(path, np.load(path) + 0.5, allow_pickle=False)
-            return True
-
-        found = agentrun.job_trial(self.inputs, shifted, self.scratch)
+        found = agentrun.job_trial(self.inputs, answering(shifted), self.scratch)
         self.assertEqual((found["ran"], found["same"]), (True, False))
         self.assertAlmostEqual(found["largest_difference"], 0.5)
 
@@ -341,22 +395,37 @@ class Container(unittest.TestCase):
                                       "/work/code/run_job.py"])
         seen = {}
 
-        def started(argv, **options):
-            seen.setdefault("argv", argv)
-            seen.setdefault("timeout", options.get("timeout"))
-            return mock.Mock(returncode=124, stderr="")
+        def conversed(argv, talk, **options):
+            seen.update(argv=argv, limit=options.get("limit_s"))
+            return 124, "", None, False
 
         with temp_home() as folder:
             out = Path(folder) / "out"
             out.mkdir()
-            with mock.patch("auditpapers.agentrun.subprocess.run", side_effect=started):
-                done = agentrun.docker_runner(timeout_s=900)(Path(folder), Path(folder), out)
+            with mock.patch("auditpapers.agentrun._converse", side_effect=conversed), \
+                    mock.patch("auditpapers.agentrun.subprocess.run") as docker:
+                done = agentrun.docker_runner(timeout_s=900)(Path(folder), Path(folder), out,
+                                                             lambda to_job, from_job: None)
             said = json.loads((out / "error.json").read_text(encoding="utf-8"))
         self.assertFalse(done)
         self.assertIn("timeout", seen["argv"])
-        self.assertEqual(seen["timeout"], 960)                       # a minute after the job's own
+        self.assertEqual(seen["argv"][:3], ["docker", "run", "--interactive"])
+        self.assertEqual(seen["limit"], 960)                         # a minute after the job's own
         self.assertIn("stopped inside the container after the 900 s limit", said["message"])
         self.assertEqual(said["where"], "container")                  # not the model's fault
+        self.assertEqual(docker.call_args.args[0][:3], ["docker", "rm", "--force"])
+
+    def test_the_stream_only_adds_an_open_standard_input_to_the_command(self):
+        from auditpapers.executors.base import JobSpec
+        from auditpapers.executors.local_docker import build_command
+
+        spec = JobSpec(run_id="job_1", code_dir="/jobs/code", entrypoint="run_job.py",
+                       code_sha256="c" * 64, data_dir="/jobs/data")
+        options = {"image": agentrun.JOB_IMAGE, "python_entrypoint": True, "deadline_s": 900}
+        plain = build_command(spec, "/jobs/out", "job_1", **options)
+        talking = build_command(spec, "/jobs/out", "job_1", interactive=True, **options)
+        self.assertEqual(talking, plain[:2] + ["--interactive"] + plain[2:])
+        self.assertNotIn("--tty", talking)
 
     def test_a_docker_that_is_not_there_fails_the_job_and_says_why(self):
         import tempfile
@@ -366,11 +435,97 @@ class Container(unittest.TestCase):
             out = Path(folder) / "out"
             out.mkdir()
             with mock.patch("auditpapers.agentrun.subprocess.run",
-                            side_effect=OSError("no docker")):
-                done = agentrun.docker_runner()(Path(folder), Path(folder), out)
+                            side_effect=OSError("no docker")), \
+                    mock.patch("auditpapers.agentrun.subprocess.Popen",
+                               side_effect=OSError("no docker")):
+                done = agentrun.docker_runner()(Path(folder), Path(folder), out,
+                                                lambda to_job, from_job: None)
             self.assertFalse(done)
             said = json.loads((out / "error.json").read_text(encoding="utf-8"))
             self.assertIn("docker could not be started", said["message"])
+
+
+class StandInDocker(WithExecution):
+    """`docker_runner` end to end, with a stand-in for `docker run` that starts the same entry
+    file as a local process on the folders the command mounts. The isolation is not tried; the
+    folder in memory the command asks for at /work/out is a throwaway folder here."""
+
+    def setUp(self):
+        super().setUp()
+        import tempfile
+        from unittest import mock
+
+        real, real_run = agentrun.subprocess.Popen, agentrun.subprocess.run
+        self.started, self.removed, self.in_memory = [], [], []
+
+        def docker_run(argv, **options):
+            if argv[0] != "docker":                     # `subprocess.run` starts its own
+                return real(argv, **options)
+            self.started.append(argv)
+            mounted = dict(reversed(argv[i + 1].rsplit(":", 2)[:2])
+                           for i, word in enumerate(argv) if word == "--volume")
+            if any(argv[i + 1].startswith("/work/out:") for i, word in enumerate(argv)
+                   if word == "--tmpfs"):
+                mounted["/work/out"] = tempfile.mkdtemp(dir=self.home.parent)
+                self.in_memory.append(Path(mounted["/work/out"]))
+            local = [sys.executable, str(Path(mounted["/work/code"]) / "run_job.py"),
+                     mounted["/work/code"], mounted["/work/data"], mounted["/work/out"]]
+            env = {"PYTHONPATH": str(Path(agentrun.__file__).resolve().parents[1]),
+                   "PYTHONDONTWRITEBYTECODE": "1", "PATH": os.environ.get("PATH", "")}
+            return real(local, **{**options, "env": env, "cwd": mounted["/work/out"]})
+
+        def docker_other(argv, **options):
+            if argv[0] != "docker":
+                return real_run(argv, **options)
+            self.removed.append(argv)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        for target, effect in (("Popen", docker_run), ("run", docker_other)):
+            patcher = mock.patch(f"auditpapers.agentrun.subprocess.{target}", side_effect=effect)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_the_container_s_runner_records_what_the_harness_records_here(self):
+        summary = self.execute(self.approved(), agentrun.docker_runner(timeout_s=120))
+        rows = self.db.query("SELECT r.seed, r.status FROM run r JOIN model m ON m.id = r.model_id "
+                             "WHERE m.name = ? ORDER BY r.seed", (agentrun.MODEL_NAME,))
+        self.assertEqual([(row["seed"], row["status"]) for row in rows], [(1, "completed"), (2, "completed")])
+        self.assertEqual(summary["baseline"]["metrics"], summary["runs"][0]["metrics"])
+        self.assertEqual(len(self.started), 2)                      # one container per seed
+        self.assertTrue(all(argv[:3] == ["docker", "run", "--interactive"] for argv in self.started))
+        self.assertEqual([argv[:3] for argv in self.removed], [["docker", "rm", "--force"]] * 2)
+
+    def test_a_model_that_fails_inside_says_why_through_the_container_s_runner(self):
+        self.write_model(REPEAT.replace("self.horizon, axis=1)", "self.horizon + 1, axis=1)"))
+        with self.assertRaises(agentrun.ModelFailed) as caught:
+            self.execute(self.approved(), agentrun.docker_runner(timeout_s=120))
+        self.assertIn("shape", str(caught.exception))
+
+    def test_what_the_job_writes_stays_in_its_folder_in_memory(self):
+        self.write_model(REPEAT.replace(
+            '        return {"epochs": 0,',
+            '        import os\n        open("left.txt", "w").write("x")\n'
+            '        os.symlink("/nowhere", "error.json")\n        return {"epochs": 0,'))
+        approval_id = self.approved()
+        self.execute(approval_id, agentrun.docker_runner(timeout_s=120))
+        for seed in (1, 2):
+            out = self.home / "agent-jobs" / approval_id / f"seed-{seed}" / "out"
+            self.assertEqual(list(out.iterdir()), [])
+        self.assertEqual(len(self.in_memory), 2)
+        self.assertTrue(all((folder / "left.txt").is_file() for folder in self.in_memory))
+
+    def test_a_cheating_model_gets_no_test_row_through_the_container_s_runner(self):
+        from test_harness_stream import FILE, FRAME, OVERLAP
+
+        self.write_model(OVERLAP)
+        summary = self.execute(self.approved(), agentrun.docker_runner(timeout_s=120))
+        self.assertEqual([run["metrics"]["mse"] for run in summary["runs"]],
+                         [summary["baseline"]["metrics"]["mse"]] * 2)
+        for text in (FILE, FRAME):
+            self.write_model(text)
+            with self.assertRaises(agentrun.ModelFailed) as caught:
+                self.execute(self.approved(), agentrun.docker_runner(timeout_s=120))
+            self.assertIn("KeyError", str(caught.exception))
 
 
 if __name__ == "__main__":

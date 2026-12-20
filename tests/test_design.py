@@ -105,6 +105,63 @@ class Checks(unittest.TestCase):
         self.assertIn("with itself",
                       self.found(lambda b: b["hypotheses"][0]["test"].update(comparison=["DLinear", "DLinear"])))
 
+    def test_a_metric_this_code_does_not_compute(self):
+        # The name was first used after training: every run trained, then failed, and the keys stayed failed.
+        self.assertIn("metrics: 'mase' is not a metric this code computes (mae, mse, rmse, smape)",
+                      self.found(lambda b: b.update(metrics=["mse", "mase"])))
+        self.assertEqual(self.found(lambda b: b.update(metrics=["mse", "mae", "rmse", "smape"])), "")
+
+    def test_the_original_scale_is_refused_while_no_code_computes_it(self):
+        found = self.found(lambda b: b.update(metric_scale="original"))
+        self.assertIn("metric_scale: 'original'", found)
+        self.assertIn("standardized", found)
+
+    def test_what_a_hypothesis_names_and_the_grid_lacks_is_named(self):
+        # Before, only a hypothesis left with no cell at all was refused: 7200 would have narrowed H1 to 336.
+        found = self.found(lambda b: b["hypotheses"][0].update(cells={"horizons": [336, 7200]}))
+        self.assertIn("hypotheses.H1: names the horizon 7200, which the grid does not have", found)
+        found = self.found(lambda b: b["hypotheses"][0].update(
+            cells={"datasets": ["ETTh1", "ETTh2"], "lookbacks": [96, 336], "horizons": [336]}))
+        self.assertIn("hypotheses.H1: names the dataset 'ETTh2', which the grid does not have", found)
+        self.assertIn("hypotheses.H1: names the look-back 96, which the grid does not have", found)
+        self.assertNotIn("336", found)
+
+    def test_a_cell_a_hypothesis_names_that_an_exclusion_removes_is_named(self):
+        found = self.found(lambda b: b["task"].update(
+            exclude=[{"horizon": 96, "reason": "the test range is too short for it"},
+                     {"horizon": 720, "reason": "the test range is too short for it"}]))
+        self.assertEqual(found, "hypotheses.H1: names the horizon 720, and task.exclude[1] removes every cell "
+                                "of the grid with it")
+        self.assertEqual(self.found(lambda b: b["task"].update(
+            exclude=[{"horizon": 96, "reason": "the test range is too short for it"}])), "")
+
+    def test_what_a_hypothesis_does_not_name_is_whatever_the_grid_is(self):
+        # A hypothesis naming only the dataset speaks of the grid's horizons, as one naming no cell does:
+        # an exclusion of one horizon narrows neither of them.
+        exclude = [{"horizon": 720, "reason": "the test range is too short for it"}]
+
+        def named(cells):
+            return lambda b: (b["task"].update(exclude=exclude), b["hypotheses"][0].update(cells=cells)
+                              if cells else b["hypotheses"][0].pop("cells", None))
+        self.assertEqual(self.found(named(None)), "")
+        self.assertEqual(self.found(named({"datasets": ["ETTh1"]})), "")
+
+    def test_a_pair_of_named_values_an_exclusion_removes_everywhere(self):
+        def two(exclude, lookbacks=(336,)):
+            def change(body):
+                body["datasets"].append({"name": "ETTh2", "manifest": body["datasets"][0]["manifest"]})
+                body["task"].update(lookbacks=list(lookbacks), exclude=exclude)
+                body["hypotheses"][0]["cells"] = {"datasets": ["ETTh1", "ETTh2"], "horizons": [336, 720]}
+                body["stopping_rule"]["max_runs"] = 10000
+            return self.found(change)
+        reason = "the test range is too short for it"
+        self.assertIn("hypotheses.H1: names the dataset 'ETTh2' with the horizon 720, and task.exclude[0] "
+                      "removes every cell of the grid with them",
+                      two([{"dataset": "ETTh2", "horizon": 720, "reason": reason}]))
+        # The look-back it does not name keeps a cell of ETTh2 at 720: nothing it names is gone.
+        self.assertNotIn("removes", two([{"dataset": "ETTh2", "lookback": 512, "horizon": 720, "reason": reason}],
+                                        lookbacks=(336, 512)))
+
     def test_two_hypotheses_with_one_id(self):
         self.assertIn("id 'H1' is used twice",
                       self.found(lambda b: b["hypotheses"].append(copy.deepcopy(b["hypotheses"][0]))))
