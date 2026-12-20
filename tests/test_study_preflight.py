@@ -195,21 +195,73 @@ class TheDraft(unittest.TestCase):
         self.assertIn(self.root / "drafted" / "dataset_manifest.yaml", files)
         self.assertEqual(design.preflight(draft, self.root / "drafted"), [])
 
-    def test_a_manifest_outside_the_folder_of_the_request_is_not_copied(self):
+    def outside(self):
+        """The request names its dataset manifest outside its own folder, as the project's example does."""
         (self.root / "data").mkdir()
         (self.source / "dataset_manifest.yaml").rename(self.root / "data" / "dataset_manifest.yaml")
         self.request["datasets"][0]["manifest"] = "../data/dataset_manifest.yaml"
         draft, problems = studydraft.assemble(self.request, self.proposal)
         self.assertEqual(problems, [])
-        files = studydraft.write(self.root / "deeper" / "drafted", draft, request=self.request,
-                                 reasons=self.proposal["reasons"], source=self.source)
+        return draft
+
+    def test_a_manifest_outside_the_folder_of_the_request_is_reached_from_the_new_folder(self):
+        """Seen with a real planner (2026-12-20): the words of the request, read from a folder at another depth,
+        pointed nowhere, and the draft of the project's own example failed `study check`."""
+        draft = self.outside()
+        target = self.root / "deeper" / "drafted"
+        files = studydraft.write(target, draft, request=self.request, reasons=self.proposal["reasons"],
+                                 source=self.source)
         self.assertEqual(sorted(path.name for path in files), ["PLANNER.md", "protocol.yaml", "request.yaml"])
-        self.assertIn("datasets.synth: its manifest cannot be read",
-                      " | ".join(design.preflight(draft, self.root / "deeper" / "drafted")))
-        # What is not copied, `study check` says is missing.
-        checked = CliRunner().invoke(main, ["study", "check", str(self.root / "deeper" / "drafted")])
+        written = yaml.safe_load((target / "protocol.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(written["datasets"][0]["manifest"], "../../data/dataset_manifest.yaml")
+        self.assertEqual({**written, "datasets": draft["datasets"]}, draft)        # nothing else differs
+        self.assertEqual(design.preflight(written, target), [])
+        # The owner's words stay as he wrote them, beside the draft.
+        kept = yaml.safe_load((target / "request.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(kept["datasets"][0]["manifest"], "../data/dataset_manifest.yaml")
+        checked = CliRunner().invoke(main, ["study", "check", str(target)])
+        self.assertEqual(checked.exit_code, 0, checked.output)
+
+    def test_what_changed_is_said_and_the_draft_given_is_left_as_it_was(self):
+        draft = self.outside()
+        before = copy.deepcopy(draft)
+        body, changed = studydraft.relocated(draft, self.source, self.root / "deeper" / "drafted")
+        self.assertEqual(changed, [("datasets.synth.manifest", "../data/dataset_manifest.yaml",
+                                    "../../data/dataset_manifest.yaml")])
+        self.assertEqual(body["datasets"][0]["manifest"], "../../data/dataset_manifest.yaml")
+        self.assertEqual(draft, before)
+        # At the depth of the request the same words reach the same file: nothing changes.
+        self.assertEqual(studydraft.relocated(draft, self.source, self.root / "beside"), (draft, []))
+        self.assertEqual(studydraft.relocated(draft, None, self.root / "deeper" / "drafted"), (draft, []))
+
+    def test_a_manifest_that_is_not_found_from_the_request_stays_as_written_and_is_said_missing(self):
+        draft = self.outside()
+        (self.root / "data" / "dataset_manifest.yaml").unlink()
+        target = self.root / "deeper" / "drafted"
+        studydraft.write(target, draft, request=self.request, reasons=self.proposal["reasons"], source=self.source)
+        written = yaml.safe_load((target / "protocol.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(written, draft)
+        checked = CliRunner().invoke(main, ["study", "check", str(target)])
         self.assertNotEqual(checked.exit_code, 0, checked.output)
         self.assertIn("problem: datasets.synth: its manifest cannot be read", checked.output)
+
+    def test_the_manifest_of_a_third_party_model_outside_the_folder_is_reached_with_its_lock(self):
+        body = _study.body()
+        body["task"].update(lookbacks=[336], horizons=[96])
+        body["hypotheses"][0]["cells"] = {"horizons": [96]}
+        named = os.path.relpath(ROOT / "third_party" / "patchtst" / "manifest.yaml", self.source).replace(os.sep, "/")
+        body["models"].append({**copy.deepcopy(PATCHTST), "origin": {"kind": "third_party", "manifest": named}})
+        request, proposal = split(body)
+        draft, problems = studydraft.assemble(request, proposal)
+        self.assertEqual(problems, [])
+        target = self.root / "deeper" / "drafted"
+        files = studydraft.write(target, draft, request=request, reasons=proposal["reasons"], source=self.source)
+        self.assertNotIn(third_party.LOCK, [path.name for path in files])       # outside: reached, not copied
+        written = yaml.safe_load((target / "protocol.yaml").read_text(encoding="utf-8"))
+        reached = (target / written["models"][-1]["origin"]["manifest"]).resolve()
+        self.assertEqual(reached, (ROOT / "third_party" / "patchtst" / "manifest.yaml").resolve())
+        self.assertTrue(reached.with_name(third_party.LOCK).is_file())
+        self.assertNotIn("manifest", " | ".join(design.preflight(written, target)))
 
     def test_the_lock_beside_a_third_party_manifest_is_copied_with_it(self):
         # Without its lock, the draft's first packaging would fetch the archive again and pin it anew.

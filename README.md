@@ -448,10 +448,14 @@ Not executed, or not yet shown:
   file written by an agent under a study's folder, after reading (not running) it to see
   that it defines the harness's `make_model`, and prints the origin that pins it. The draft
   copies, with a pinned third-party manifest it names, the lock beside it when there is
-  one, and a request whose
+  one. A manifest the request names outside its own folder (a path with `..`) is not
+  copied: the draft names it by the path that reaches the same file from the new folder,
+  the command says which paths it wrote differently, and the request beside the draft
+  keeps the words as they were. A request whose
   `metric_scale` is not `standardized` is refused before any proposal is asked for. An
   example request is in `protocols/examples/study/request.yaml`. **Tested with stand-in
-  providers only: what a real model proposes was not measured.**
+  providers. A real planner was asked once (2026-12-20, the example request: two calls, a
+  draft that passed the checks); how good a real model's proposals are was not measured.**
 - **Study design.** A contract for a study with several cells (`study_protocol`): the
   hypotheses and who had them (a person, never an agent), what would refute each, the
   models with the origin of their code and their tuning budget, the ablations, the grid,
@@ -972,7 +976,7 @@ decision does not change what they read yet.
 |---|---|
 | `auditpapers status` | The home and the database it opens first (a PostgreSQL URL without its credentials), then projects, runs, pending approvals and the state of the audit chain |
 | `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, compute, what only the owner does. Signing is refused until the policy text is recorded |
-| `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
+| `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
 | `auditpapers queue list` / `add` / `priority` | Queue of approved work, by priority |
 | `auditpapers figures metrics` / `forecast` | Figures tied to the runs that produced the data |

@@ -143,6 +143,36 @@ def latest_review(db: Database, project_id: str, home: Path, code_sha256: str) -
             "findings": len(report.get("findings") or []), "report": report}
 
 
+def plan_at_gate(db: Database, row: dict, home: Path) -> dict | None:
+    """The plan a request of gate 1 was made for, read from its file in the home.
+
+    None: the request is not for a plan a planner stored (`plan_propose` stores one as an artifact
+    of kind `spec`). Otherwise the artifact, where its file is, and either the plan (``spec``) or why
+    it cannot be shown (``problem``): a file that is gone, that is not the one recorded, or that is
+    not the plan the request was hashed for is not shown as if it were the plan.
+    """
+    if row["gate"] != 1 or row["subject_type"] != "artifact":
+        return None
+    artifact = db.one("SELECT id, uri, sha256 FROM artifact WHERE id = ? AND project_id = ? AND kind = 'spec'",
+                      (row["subject_id"], row["project_id"]))
+    if artifact is None:
+        return None
+    found = {"artifact_id": artifact["id"], "uri": artifact["uri"]}
+    home = Path(home).resolve()
+    path = (home / artifact["uri"]).resolve()
+    if not path.is_relative_to(home) or not path.is_file():
+        return {**found, "problem": "its file is not in this home"}
+    if sha256_file(path) != artifact["sha256"]:
+        return {**found, "problem": "its file does not match the hash recorded for it"}
+    try:
+        spec = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as error:
+        return {**found, "problem": f"its file cannot be read ({type(error).__name__})"}
+    if not isinstance(spec, dict) or sha256_json(spec) != row["bundle"].get("code"):
+        return {**found, "problem": "its file is not the plan this request was made for"}
+    return {**found, "spec": spec}
+
+
 def is_study(db: Database, project_id: str) -> bool:
     """Whether the project is a study's: the owner's signature of a study protocol is recorded
     in it (`study sign`), a protocol it recorded states hypotheses (the study_protocol

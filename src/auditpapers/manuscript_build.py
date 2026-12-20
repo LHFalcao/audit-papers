@@ -157,6 +157,7 @@ def _preamble(values: dict[str, str]) -> str:
     lines = [
         r"\documentclass{article}",
         r"\usepackage[T1]{fontenc}",
+        r"\usepackage{lmodern}",      # outline fonts for T1: without it the PDF holds bitmaps and copied text loses ligatures
         r"\usepackage[utf8]{inputenc}",
         r"\usepackage{amsmath}",
         r"\usepackage[round]{natbib}",

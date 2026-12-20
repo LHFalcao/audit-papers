@@ -103,6 +103,15 @@ class Built(World):
         self.assertIn("doi = {10.1609/aaai.v37i9.26317}", bib)
         self.assertIn(r"\bibliography{references}", body)
 
+    def test_the_text_asks_for_fonts_a_reader_can_copy_and_search(self):
+        """Seen when a build was first compiled (2026-12-20): with the T1 encoding alone the fonts of the PDF were
+        bitmaps, and text copied from it lost its ligatures ("first" came out as "rst")."""
+        self.draft()
+        tex = self.build()["tex"].read_text(encoding="utf-8")
+        preamble = tex[:tex.index(r"\begin{document}")].splitlines()
+        self.assertIn(r"\usepackage{lmodern}", preamble)
+        self.assertLess(preamble.index(r"\usepackage[T1]{fontenc}"), preamble.index(r"\usepackage{lmodern}"))
+
     def test_the_build_is_recorded_with_what_it_printed_and_what_it_rests_on(self):
         self.draft()
         found = self.build()

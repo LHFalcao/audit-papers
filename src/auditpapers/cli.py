@@ -80,6 +80,7 @@ from .redteam import battery
 from .registries import arxiv, crossref, openalex
 from .registries import doi as doi_registry
 from .review import benchmark, checklist
+from .security.prompts import scan_injection
 from .session import container as session_container
 from .session import cost as cost_mod
 from .session import firstrun
@@ -530,12 +531,17 @@ def inbox_show(approval_id: str) -> None:
     click.echo(f"approval   {row['id']}  state {row['state']}")
     click.echo(f"gate       {row['gate']} ({approvals.GATES[row['gate']]})  action {row['action']}")
     click.echo(f"subject    {row['subject_type']}:{row['subject_id']}")
+    if row["subject_type"] == "branch":     # `code_propose` and the flow name the code so; a session makes no branch
+        click.echo("           a name for this code, not a git branch: the code is the Python files of the working "
+                   "copy, pinned by `hash code`")
     click.echo(f"requested  by {row['requested_by']} at {row['created_at']}")
     click.echo(f"cost       estimated US$ {row['estimated_cost_usd']:.2f}, ceiling US$ {row['max_budget_usd']:.2f}")
     click.echo(f"protocol   {row['protocol_sha256']}")
     for key, value in sorted(row["bundle"].items()):
         if key != "arguments":      # not a hash: a gate 4 request says there that it hashed the judge's arguments as text
             click.echo(f"hash       {key:8s} {value}")
+    if row["gate"] == 1:
+        _echo_plan(flow.plan_at_gate(db, row, _home().resolve()))
     if row["gate"] == 2:
         _echo_review(flow.latest_review(db, row["project_id"], _home().resolve(), row["bundle"].get("code", "")))
     if row["gate"] == 4 and row["subject_type"] == "experiment":
@@ -561,6 +567,35 @@ def _reviewed_by_an_agent(review: dict | None) -> bool:
     report = review["report"]
     return (report.get("verdict") == "pass" and not report.get("not_reviewed_by_agent")
             and any(str(source).startswith("model:") for source in report.get("sources") or []))
+
+
+def _echo_plan(plan: dict | None) -> None:
+    """The plan at gate 1, as the planner stored it: the owner approves a text, not its hash."""
+    if plan is None:
+        return
+    if "problem" in plan:
+        click.echo(f"plan       cannot be shown: {plan['problem']}  ({plan['artifact_id']}, {plan['uri']})")
+        return
+    spec = plan["spec"]
+    click.echo(f"plan       {spec.get('title', '')}  ({plan['artifact_id']}, {plan['uri']})")
+    click.echo(f"hypothesis {spec.get('hypothesis', '')}")
+    steps = [str(item) for item in spec.get("steps") or []]
+    click.echo(f"steps      {len(steps)}")
+    for number, step in enumerate(steps, 1):
+        click.echo(f"  {number}. {step}")
+    outputs = [str(item) for item in spec.get("expected_outputs") or []]
+    click.echo(f"outputs    {len(outputs)}")
+    for item in outputs:
+        click.echo(f"  - {item}")
+    deviations = [str(item) for item in spec.get("deviations") or []]
+    click.echo(f"deviations {len(deviations) if deviations else 'none stated'}")
+    for item in deviations:
+        click.echo(f"  - {item}")
+    said = "\n".join([str(spec.get("title", "")), str(spec.get("hypothesis", "")), *steps, *outputs, *deviations])
+    hits = scan_injection(said)
+    click.echo(f"instruction-like text  {len(hits) if hits else 'none found'}")
+    for hit in hits:
+        click.echo(f"  {hit['pattern']}  {hit['excerpt']}")
 
 
 def _echo_review(review: dict | None) -> None:
@@ -2287,6 +2322,9 @@ def study_draft(request: str, out: str, provider: str) -> None:
         raise click.ClickException(str(error)) from error
     for path in files:
         click.echo(f"wrote {path}")
+    for where, asked_as, written_as in studydraft.relocated(found["draft"], Path(request).parent, out)[1]:
+        click.echo(f"{where}: {asked_as} in the request, {written_as} in the draft (the same file, "
+                   "reached from the new folder)")
     committed = design.budget(found["draft"])
     click.echo(f"cells {committed['cells']}  hypotheses {len(found['draft']['hypotheses'])}  "
                f"runs {committed['runs']} of at most {committed['max_runs']}")
@@ -3952,7 +3990,9 @@ def flow_try_job(protocol_dir: str, job_runner: str) -> None:
               help="The working copy the programmer writes in (made with 'session workspace').")
 @click.option("--request", "request_text", required=True,
               help="What the experiment is asked to do, in one or two sentences.")
-@click.option("--branch", default="exp/agents", show_default=True)
+@click.option("--branch", default="exp/agents", show_default=True,
+              help="The name the gates show for the code of this flow. A name only: no git branch is made, and "
+                   "the code is pinned by the hash of the working copy's Python files.")
 @click.option("--reviewer", "reviewer_cli", default="claude", show_default=True,
               type=click.Choice(["claude", "codex"]), help="The CLI the reviewer runs on.")
 @click.option("--conductor", "with_conductor", is_flag=True,

@@ -185,6 +185,18 @@ class TheCommands(Folder):
         self.assertIn("study check", out.output)
         self.assertFalse(protocol.load(self.root / "drafted", "study_protocol").signed)
 
+    def test_study_draft_says_which_path_it_wrote_differently_for_the_new_folder(self):
+        (self.root / "data").mkdir()
+        (self.root / "data" / "dataset_manifest.yaml").write_text("name: synth\n", encoding="utf-8")
+        self.request["datasets"][0]["manifest"] = "../data/dataset_manifest.yaml"
+        out, _ = self.run_cli("draft", self.asked(), "--out", str(self.root / "deeper" / "drafted"),
+                              script=[self.proposal])
+        self.assertEqual(out.exit_code, 0, out.output)
+        self.assertIn("datasets.synth.manifest: ../data/dataset_manifest.yaml in the request, "
+                      "../../data/dataset_manifest.yaml in the draft", out.output)
+        written = yaml.safe_load((self.root / "deeper" / "drafted" / "protocol.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(written["datasets"][0]["manifest"], "../../data/dataset_manifest.yaml")
+
     def test_study_draft_writes_nothing_when_the_draft_does_not_pass(self):
         wrong = copy.deepcopy(self.proposal)
         wrong["stopping_rule"]["max_runs"] = 3

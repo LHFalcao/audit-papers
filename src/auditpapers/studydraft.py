@@ -19,7 +19,9 @@ code between them, and calls no model:
 `write` puts a draft with no problem in a new folder: the protocol, marked at its top as a draft
 a model proposed, the request as it was and the model's reasons beside them, and the manifests
 the draft names that sit in the request's folder, with the lock beside a pinned manifest (the
-files are checked by `study check`, since the request's folder is not always given). `adopt` copies a
+files are checked by `study check`, since the request's folder is not always given). A manifest
+the request names outside its folder is not copied: the draft names it by the path that reaches
+the same file from the new folder (`relocated`). `adopt` copies a
 file written by an agent under a study's folder and returns the origin that pins it (ADR-058);
 the file is read as text and never run here.
 
@@ -32,6 +34,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import os
 import re
 import shutil
 from pathlib import Path, PurePosixPath
@@ -172,8 +175,10 @@ def write(directory: str | Path, draft: dict, *, request: dict, reasons: dict,
     there when it is the one the request pins, and so are the dataset manifests and the pinned
     manifests of third-party models that sit inside it (a path with no `..`), since the draft names
     them relative to its own folder; a pinned manifest comes with the lock beside it, if it has one
-    (`third_party.LOCK`: the hashes of the files the owner pinned). Whatever is not copied, `study
-    check` says is missing (`design.file_problems`).
+    (`third_party.LOCK`: the hashes of the files the owner pinned). A manifest outside the request's
+    folder is not copied: the protocol written names it by the path that reaches it from the new
+    folder (`relocated`); the request beside it keeps the owner's words. Whatever is neither copied
+    nor reached, `study check` says is missing (`design.file_problems`).
     """
     directory = Path(directory)
     if in_use(directory):
@@ -185,7 +190,8 @@ def write(directory: str | Path, draft: dict, *, request: dict, reasons: dict,
         raise StudyDraftError("the draft does not pass and is not written: " + "; ".join(wrong))
     directory.mkdir(parents=True, exist_ok=True)
     files = [directory / PROTOCOL_FILE, directory / REQUEST_FILE, directory / REASONS_FILE]
-    files[0].write_text(_HEAD + yaml.safe_dump(draft, sort_keys=False, allow_unicode=True, width=100),
+    placed, _ = relocated(draft, source, directory)
+    files[0].write_text(_HEAD + yaml.safe_dump(placed, sort_keys=False, allow_unicode=True, width=100),
                         encoding="utf-8")
     files[1].write_text(yaml.safe_dump(request, sort_keys=False, allow_unicode=True, width=100), encoding="utf-8")
     lines = [f"# What the study planner proposed for {draft['id']}, and why", "",
@@ -215,6 +221,43 @@ def write(directory: str | Path, draft: dict, *, request: dict, reasons: dict,
             shutil.copyfile(found, target)
             files.append(target)
     return files
+
+
+def relocated(draft: dict, source: str | Path | None, directory: str | Path) -> tuple[dict, list[tuple[str, str, str]]]:
+    """The draft as it is written in ``directory``, and the paths written differently there.
+
+    A draft names its manifests relative to its own folder, in the words of the request, which names
+    them relative to the request's folder (``source``). A manifest inside that folder is copied with
+    the draft, so the words stay true. One outside it (a relative path with `..`) is not copied, and
+    in a folder at another depth the same words point somewhere else: it is written as the relative
+    path that reaches the same file from ``directory``. Nothing else of the draft changes, and the
+    draft given is not changed.
+
+    Left as written: a path inside the folder, an absolute one, one whose file is not found from the
+    request's folder, one no relative path reaches (another drive), and every path when ``source``
+    is not given. Each change is (where, as the request names it, as the draft names it).
+    """
+    placed, changed = copy.deepcopy(draft), []
+    if source is None:
+        return placed, changed
+    named = [(f"datasets.{entry['name']}.manifest", entry) for entry in placed["datasets"]]
+    named += [(f"models.{model['name']}.origin.manifest", model["origin"]) for model in placed["models"]
+              if model["origin"]["kind"] == "third_party" and model["origin"].get("manifest")]
+    for where, holder in named:
+        written = holder["manifest"]
+        if _beside(written) or PurePosixPath(written).is_absolute() or Path(written).is_absolute():
+            continue
+        found = Path(source) / written
+        if not found.is_file():
+            continue
+        try:
+            reached = Path(os.path.relpath(found.resolve(), Path(directory).resolve())).as_posix()
+        except ValueError:
+            continue
+        if reached != written:
+            holder["manifest"] = reached
+            changed.append((where, written, reached))
+    return placed, changed
 
 
 def _beside(path: str) -> bool:

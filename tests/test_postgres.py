@@ -1,10 +1,12 @@
 """Exercise the production guards in a disposable schema of an explicit test database.
 
-STATUS: the PostgreSQL test runs only with AUDITPAPERS_TEST_DB_URL and has not been run here
-(no server). It checks that every trigger the PostgreSQL migration files create exists after
-``migrate`` (tests-suite-G2), then tries a list of statements; the guards of the newer tables
-are checked as present, not yet as firing. The reading of the trigger names from the files
-runs everywhere.
+STATUS: the PostgreSQL test runs only with AUDITPAPERS_TEST_DB_URL; without it, it is skipped,
+as it is in the continuous integration, which starts no server. It was run once against a real
+server, PostgreSQL 17 in a disposable container on 2026-12-20, and passed; it is not run again
+on its own when a migration changes. It checks that every trigger the PostgreSQL migration files
+create exists after ``migrate`` (tests-suite-G2), then tries a list of statements; the guards of
+the newer tables are checked as present, not yet as firing. The reading of the trigger names
+from the files runs everywhere.
 """
 
 import math
