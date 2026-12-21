@@ -74,14 +74,18 @@ _EVIDENCE_TABLES = frozenset(
         # nor the outline, a build or what a build was made from.
         "manuscript", "manuscript_outline", "manuscript_section", "statement", "binding", "manuscript_build",
         "manuscript_build_binding",
+        # The internal review (phase 9). Code records that a profile read a build; the comments are
+        # the reviewer's proposals and the answers are the owner's, so neither is listed here.
+        "manuscript_review",
         # Evidence about the system itself: agent calls and what their sessions did with tools.
         # Written by the runner and the session hooks; the database refuses an agent here too.
         "task", "tool_call",
     }
 )
 
-# A charter is recorded by the person who signs it, beside the decision (ADR-061).
-_HUMAN_ONLY = frozenset({"decision", "budget", "lesson_tombstone", "charter"})
+# A charter is recorded by the person who signs it, beside the decision (ADR-061). A comment of
+# the internal review is resolved by the owner and by no one else.
+_HUMAN_ONLY = frozenset({"decision", "budget", "lesson_tombstone", "charter", "comment_resolution"})
 
 _AGENT_WRITES = {
     # Agents propose. They never write evidence, decisions, budgets or approvals' outcomes.
@@ -108,6 +112,9 @@ _AGENT_WRITES = {
     # The writer proposes statements of a manuscript. The bindings that tie them to evidence
     # are written by code, after it checked each record; the build and its approval are not its.
     "agent:writer": frozenset({"statement", "cost_entry"}),
+    # The reviewer of a manuscript proposes comments on a build it was given. That it read the
+    # build is recorded by code; what becomes of a comment is the owner's answer.
+    "agent:manuscript-reviewer": frozenset({"review_comment", "cost_entry"}),
     # The study planner proposes the design of a study around the owner's hypotheses. The
     # draft goes back to whoever called it: no file, approval or protocol is in its name.
     "agent:study-planner": frozenset({"cost_entry"}),

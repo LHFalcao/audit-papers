@@ -1,7 +1,7 @@
 """The commands that write only to a scratch home refuse the main home and any other database.
 
-study run, conclude, submit and record, remote record and measure review-standin promise
-(README, ADR-049, ADR-053) that they write only to a scratch home. Each test runs in a
+study run, conclude, submit and record, remote record, measure review-standin and a stand-in
+judge of `manuscript review` promise (README, ADR-049, ADR-053) that they write only to a scratch home. Each test runs in a
 temporary folder used as the working directory, so a guard that let a command through
 would write there and never into the project's own var/.
 """
@@ -42,6 +42,9 @@ class Base(unittest.TestCase):
             "study record": ["study", "record", "study", "--plan-key", "k", "--returned", "returned"],
             "remote record": ["remote", "record", "returned", "--package", "package", "--protocol", "protocol",
                               "--executor", "manual", "--key", "k", "--dataset-manifest", __file__],
+            # A stand-in judge of the internal review: scripted answers recorded as a reading.
+            "manuscript review": ["manuscript", "review", "--project", "p", "--manuscript", "m", "--profile", "board",
+                                  "--provider", "answers", "--answers", __file__, "--judge", "a"],
         }
 
     def refused(self, words, says):

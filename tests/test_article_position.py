@@ -21,10 +21,12 @@ from auditpapers import (
     flow,
     lessons,
     manuscript,
+    manuscript_build,
     protocol,
     signing,
     store,
 )
+from auditpapers import manuscript_review as review
 from auditpapers.cli import main
 from auditpapers.db import connect
 from auditpapers.provenance import Provenance
@@ -78,7 +80,7 @@ class AFreshArticle(Article):
         states = {phase.number: phase.state for phase in found.phases}
         self.assertEqual(states, {0: "closed", 1: "not started", 3: "not started", 4: "not started",
                                   5: "not started", 6: "not started", 7: "not started", 8: "not started",
-                                  9: "not built", 10: "not built", 11: "not built", 12: "not started"})
+                                  9: "not started", 10: "not built", 11: "not built", 12: "not started"})
         self.assertIn(signed["decision_id"], self.phase(0).ids)
         self.assertEqual((found.first_open, found.at, found.next), (1, 1, "human:owner"))
         self.assertIn("phase 1 literature", found.what)
@@ -266,6 +268,67 @@ class ManuscriptAndArchive(Article):
             self.assertEqual(self.phase(12).state, "closed")
 
 
+class TheInternalReview(Article):
+    """Phase 9 is read from the readings of the builds, the comments and the owner's answers."""
+
+    def a_build(self):
+        self.charter()
+        man = manuscript.create(self.db, self.project_id, "main", OWNER)
+        outline = {"sections": [{"key": "results", "title": "Results", "role": "results", "says": "What came out."}],
+                   "open": []}
+        asked = manuscript.record_outline(self.db, self.project_id, man, outline, OWNER)
+        approvals.decide(self.db, asked["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
+        self.statement = manuscript.add_statement(self.db, self.project_id, man, "results", "A sentence of the owner.",
+                                                  [], OWNER)["statement"]
+        built = manuscript_build.build(self.db, self.project_id, man, self.home, OWNER)
+        approvals.decide(self.db, built["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
+        return built["build"]
+
+    def read(self, build, profile, family="openai", comments=()):
+        return review.record_round(self.db, self.project_id, build, profile, provider=f"judge-{family}",
+                                   model="default", family=family, run_ref="run_review",
+                                   answer={"summary": "Read.", "comments": list(comments)})
+
+    def test_with_no_build_it_is_not_started_and_the_move_is_not_here(self):
+        self.charter()
+        self.assertEqual((self.phase(9).state, self.phase(9).next, self.phase(9).closes), ("not started", None, True))
+        manuscript.create(self.db, self.project_id, "main", OWNER)
+        self.assertEqual((self.phase(9).state, self.phase(9).next), ("not started", None))
+
+    def test_a_build_no_one_read_waits_for_the_owner_to_ask_for_the_readings(self):
+        build = self.a_build()
+        found = self.phase(9)
+        self.assertEqual((found.state, found.next, found.ids), ("not started", "human:owner", (build,)))
+        self.assertIn("manuscript 'main'", found.what)
+        self.assertIn("the statistician is to read", found.what)
+
+    def test_readings_open_it_and_every_required_one_closes_it(self):
+        build = self.a_build()
+        self.read(build, "statistician")
+        self.assertEqual(self.phase(9).state, "open")
+        for profile in review.REQUIRED:
+            if profile != "statistician":
+                self.read(build, profile)
+        self.assertEqual(self.phase(9).state, "open")                  # the board has one family
+        self.read(build, "board", "google")
+        found = self.phase(9)
+        self.assertEqual((found.state, found.next), ("closed", None))
+        self.assertIn("google, openai", found.what)
+        self.assertEqual(self.phase(8).state, "closed")
+
+    def test_a_comment_without_an_answer_keeps_it_open_and_is_the_owner_s_move(self):
+        build = self.a_build()
+        self.read(build, "language_editor", comments=[{
+            "severity": "minor", "target_kind": "statement", "target": self.statement, "comment": "Unclear.",
+            "resolve_by": "Say it plainly.", "failure_scenario": "A reader takes it two ways."}])
+        for profile in review.REQUIRED:
+            self.read(build, profile)
+        self.read(build, "board", "google")
+        found = self.phase(9)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn("1 comment(s) wait for the owner's answer", found.what)
+
+
 class TheCommand(Article):
     def cli(self, *words):
         with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(self.home)}):
@@ -288,7 +351,8 @@ class TheCommand(Article):
         self.assertIn("reproduction", done.output)
         self.assertEqual(sum(1 for line in lines if line.startswith("phase ")), len(charter.TRACKS["reproduction"]))
         self.assertRegex(done.output, r"phase  0 charter +closed")
-        self.assertRegex(done.output, r"phase  9 internal review +not built")
+        self.assertRegex(done.output, r"phase  9 internal review +not started")
+        self.assertRegex(done.output, r"phase 10 submission +not built")
         self.assertIn("next      human:owner", done.output)
         as_json = self.cli("article", "status", "--project", NAME, "--json")
         import json

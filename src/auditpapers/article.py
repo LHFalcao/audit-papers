@@ -12,7 +12,7 @@ A phase is in one of four states:
   closed       a record closes it, and the record is named
   open         records of it exist and none closes it
   not started  no record of it exists
-  not built    no code of this system runs it (ideation, internal review, submission, response)
+  not built    no code of this system runs it (ideation, submission, response)
 
 A phase is never shown as closed because a later one started. Two things are said as they are:
 
@@ -22,6 +22,8 @@ A phase is never shown as closed because a later one started. Two things are sai
     them. An open earlier phase is reported, never refused (ADR-061).
   - the conclusions of a survey come from its review, and no code sends them to a gate yet: its
     phase 7 counts the claims of the literature and nothing closes it.
+  - the internal review (phase 9) is read with `manuscript_review.state`, for each manuscript: it
+    is closed when it is closed for each of them, and not started while no build was read.
   - phases 3 to 7 are not computed again here. An agents' experiment is read with
     `flow.position`; a study with its signature, the state of its planned runs (`grid.state`) and
     the request on its conclusions. With several studies a phase is closed when it is closed for
@@ -32,7 +34,7 @@ track that have records are listed in ``outside``.
 
 STATUS: tested on scratch databases: a fresh article of each type, a signed review, one and two
 studies signed and run, a request at gate 4 and its decision, a charter signed again with
-another type, a manuscript, lessons. The reading of an agents' flow is tested on positions made
+another type, a manuscript, the readings and comments of its internal review, lessons. The reading of an agents' flow is tested on positions made
 by the tests, not on a flow that ran; the closing of the manuscript's phase on build rows made by
 the tests. Never run on a real article.
 """
@@ -43,14 +45,14 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import approvals, charter, design, flow, grid, hypotheses
+from . import approvals, charter, design, flow, grid, hypotheses, manuscript_review
 from .db import Database
 from .signing import RATIONALE
 
 CLOSED, OPEN, NOT_STARTED, NOT_BUILT = "closed", "open", "not started", "not built"
 OWNER = flow.OWNER
 # Phases no code of this system runs. They are in a track and nothing records them.
-UNBUILT = (2, 9, 10, 11)
+UNBUILT = (2, 10, 11)
 # The stage of the agents' flow that is each phase, in the order the flow goes through them.
 _FLOW = (("plan", 3, ("plan",)), ("code", 4, ("code", "review")), ("execution", 5, ("execution",)),
          ("conclusions", 7, ("conclusions",)))
@@ -282,6 +284,18 @@ def _manuscript(db: Database, project_id: str) -> Phase:
     return _phase(8, CLOSED if all(closed) else OPEN, "; ".join(said), ids, mover=None if all(closed) else OWNER)
 
 
+def _internal_review(db: Database, project_id: str) -> Phase:
+    rows = db.query("SELECT id, name FROM manuscript WHERE project_id = ? ORDER BY created_at, id", (project_id,))
+    found = [(row["name"], manuscript_review.state(db, project_id, row["id"])) for row in rows]
+    if not any(state["build"] for _, state in found):
+        return _phase(9, NOT_STARTED, "no build of a manuscript of this article exists to be read")
+    said = "; ".join(f"manuscript '{name}': {manuscript_review.sentence(state)}" for name, state in found)
+    ids = [state["build"] for _, state in found if state["build"]]
+    if all(state["closed"] for _, state in found):
+        return _phase(9, CLOSED, said, ids)
+    return _phase(9, OPEN if any(state["rounds"] for _, state in found) else NOT_STARTED, said, ids, mover=OWNER)
+
+
 def _archive(db: Database, project_id: str) -> Phase:
     counts = {row["status"]: row["n"] for row in db.query(
         "SELECT status, COUNT(*) AS n FROM lesson WHERE project_id = ? GROUP BY status", (project_id,))}
@@ -310,7 +324,7 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
         lines.append(agents)
     lines += [_study_line(db, project_id, name, study) for name, study in sorted(_studies(db, project_id).items())]
     every = {0: _charter_phase(found), 1: _literature(db, project_id), 6: _analysis(db, project_id),
-             8: _manuscript(db, project_id), 12: _archive(db, project_id)}
+             8: _manuscript(db, project_id), 9: _internal_review(db, project_id), 12: _archive(db, project_id)}
     every.update({number: _together(number, lines) for number in (3, 4, 5, 7)})
     every.update({number: _phase(number, NOT_BUILT, "no code of this system runs this phase; nothing records it",
                                  closes=False) for number in UNBUILT})

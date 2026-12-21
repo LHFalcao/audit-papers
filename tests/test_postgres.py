@@ -7,7 +7,9 @@ on its own when a migration changes. It checks that every trigger the PostgreSQL
 create exists after ``migrate`` (tests-suite-G2), then tries a list of statements; the guards of
 the newer tables are checked as present, not yet as firing. The reading of the trigger names
 from the files runs everywhere. The charter record of migration 015 has a test of its own here:
-a charter is signed in a schema, then its guards are tried.
+a charter is signed in a schema, then its guards are tried. So has the internal review of
+migration 016: a manuscript is built, read and its comment answered in a schema, then the guards
+of the three tables are tried.
 """
 
 import math
@@ -42,7 +44,8 @@ class PostgresTriggerNames(unittest.TestCase):
     def test_the_names_are_read_from_every_file_of_guards(self):
         files = set(postgres_triggers().values())
         for name in ("002_guards", "004_claim_evidence", "005_literature_guards", "007_agent_call_guards",
-                     "008_lead_guards", "013_manuscript_guards", "014_state_guards", "015_charter_guards"):
+                     "008_lead_guards", "013_manuscript_guards", "014_state_guards", "015_charter_guards",
+                     "016_internal_review_guards"):
             with self.subTest(file=name):
                 self.assertIn(f"postgres/{name}.sql", files)
         self.assertIn("audit_log_append_only", postgres_triggers())
@@ -185,3 +188,77 @@ class PostgresStorage(unittest.TestCase):
             with self.subTest(statement=statement), self.assertRaises(RaiseException):
                 db.execute(statement)
         self.assertEqual(len(db.query("SELECT id FROM charter")), 1)
+
+    def test_a_reading_its_comment_and_its_answer_stay_as_they_were_recorded(self):
+        """Migration 016 on PostgreSQL: the same acts as tests/test_manuscript_review.py tries on SQLite."""
+        from psycopg.errors import Error, RaiseException
+        from psycopg.sql import SQL, Identifier
+        from test_manuscript import OUTLINE
+
+        from auditpapers import approvals, manuscript, manuscript_build, store
+        from auditpapers import manuscript_review as review
+        from auditpapers.provenance import Provenance
+
+        db = Database(os.environ["AUDITPAPERS_TEST_DB_URL"])
+        self.addCleanup(db.close)
+        schema = Identifier("audit_test_" + uuid4().hex)
+        db._conn.execute(SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(db._conn.execute, SQL("DROP SCHEMA {} CASCADE").format(schema))
+        db._conn.execute(SQL("SET search_path TO {}").format(schema))
+        db.migrate()
+        owner = Provenance("human:owner", "tests")
+        project = store.ensure_project(db, "alpha", owner)
+        paper = manuscript.create(db, project, "article", owner)
+        asked = manuscript.record_outline(db, project, paper, OUTLINE, owner)
+        approvals.decide(db, asked["approval"], verdict="approved", prov=owner, review_seconds=1.0)
+        statement = manuscript.add_statement(db, project, paper, "results", "A sentence of the owner.", [],
+                                             owner)["statement"]
+        with temp_home() as tmp:
+            build = manuscript_build.build(db, project, paper, tmp, owner)["build"]
+        found = review.record_round(
+            db, project, build, "statistician", provider="codex", model="default", family="openai", run_ref="run_pg",
+            answer={"summary": "One remark.", "comments": [
+                {"severity": "minor", "target_kind": "statement", "target": statement, "comment": "Unclear.",
+                 "resolve_by": "Say it plainly.", "failure_scenario": "A reader takes it two ways."},
+                {"severity": "minor", "target_kind": "section", "target": "appendix", "comment": "Missing.",
+                 "resolve_by": "Add it.", "failure_scenario": "A reader looks for it."}]})
+        self.assertEqual((len(found["comments"]), len(found["refused"])), (1, 1))
+        review.resolve(db, project, found["comments"][0], "limitation", "Said as a limit.", owner, statement=statement)
+        state = review.state(db, project, paper)
+        self.assertEqual((state["rounds"], state["comments"], state["open"], state["closed"]), (1, 1, [], False))
+        with self.assertRaises(review.ReviewError):
+            review.record_round(db, project, build, "statistician", provider="codex", model="default",
+                                family="openai", run_ref="run_pg", answer={"summary": "Again.", "comments": []})
+        reading = ("INSERT INTO manuscript_review (id, project_id, manuscript_id, build_id, profile, provider, model, "
+                   "family, summary, refused_json, actor, source, run_ref, created_at) SELECT {id}, project_id, "
+                   "manuscript_id, build_id, {profile}, provider, model, {family}, summary, refused_json, {actor}, "
+                   "source, run_ref, created_at FROM manuscript_review LIMIT 1")
+        comment = ("INSERT INTO review_comment (id, project_id, manuscript_id, build_id, review_id, severity, "
+                   "target_kind, target_id, text, resolve_by, failure_scenario, actor, source, run_ref, created_at) "
+                   "SELECT {id}, project_id, manuscript_id, build_id, review_id, {severity}, {kind}, target_id, text, "
+                   "resolve_by, failure_scenario, actor, source, run_ref, created_at FROM review_comment LIMIT 1")
+        answer = ("INSERT INTO comment_resolution (id, project_id, comment_id, resolution, reason, statement_id, actor, "
+                  "source, created_at) SELECT {id}, project_id, comment_id, {resolution}, reason, {statement}, {actor}, "
+                  "source, created_at FROM comment_resolution LIMIT 1")
+        for statement_sql in (
+            "UPDATE manuscript_review SET summary = summary", "DELETE FROM manuscript_review",
+            "UPDATE review_comment SET text = text", "DELETE FROM review_comment",
+            "UPDATE comment_resolution SET reason = reason", "DELETE FROM comment_resolution",
+            "TRUNCATE comment_resolution", "TRUNCATE review_comment CASCADE", "TRUNCATE manuscript_review CASCADE",
+            reading.format(id="'mrv_a'", profile="'friend'", family="'google'", actor="actor"),
+            comment.format(id="'cmt_a'", severity="'fatal'", kind="target_kind"),
+            comment.format(id="'cmt_b'", severity="severity", kind="'figure'"),
+            answer.format(id="'res_a'", resolution="'later'", statement="NULL", actor="actor"),
+            answer.format(id="'res_b'", resolution="'rejected'", statement="statement_id", actor="actor"),
+        ):
+            with self.subTest(statement=statement_sql), self.assertRaises(RaiseException):
+                db.execute(statement_sql)
+        for statement_sql in (
+            reading.format(id="'mrv_b'", profile="profile", family="family", actor="actor"),       # the judge read it
+            reading.format(id="'mrv_c'", profile="'board'", family="'google'", actor="'agent:manuscript-reviewer'"),
+            answer.format(id="'res_c'", resolution="'rejected'", statement="NULL", actor="'tool:manuscript'"),
+        ):
+            with self.subTest(statement=statement_sql), self.assertRaises(Error):
+                db.execute(statement_sql)
+        self.assertEqual([len(db.query(f"SELECT id FROM {table}")) for table in  # nosec B608
+                          ("manuscript_review", "review_comment", "comment_resolution")], [1, 1, 1])

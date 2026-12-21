@@ -15,7 +15,8 @@ It **produces** research. It is not a paper grader. Apache-2.0.
 > run with real models (Claude Code and Codex) on 2026-12-06: the cell redone by agents and
 > a first day of measures, small samples. The literature roles (screening, extraction,
 > synthesis, second reading) ran with real models once, end to end, on 2026-12-07. The
-> study planner and the manuscript writer have run with stand-in providers only. What has
+> study planner, the manuscript writer and the manuscript reviewer have run with stand-in
+> providers only. What has
 > and has not been executed is listed in
 > [Verified and not verified](#verified-and-not-verified).
 
@@ -215,7 +216,7 @@ Executed, and where:
 | Pilot on real ETTh1 | Windows 11, once, under the signed protocol; the five seeds re-run on Linux with identical metrics |
 | Sandbox escape tests: network, file writes, host secrets, user, time and memory limits | Hosted CI and Windows 11 with Docker Desktop |
 | Parquet prediction tables | Hosted CI and Windows 11 |
-| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20 |
+| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21 |
 | Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
 | Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
@@ -431,6 +432,43 @@ Not executed, or not yet shown:
   **Tested with stand-in providers only: no real model has written a statement. No PDF is
   made and the LaTeX was not compiled here (no LaTeX on this machine).** The PostgreSQL
   guards were written and not run.
+- **The internal review of a manuscript.** A build of the manuscript is read by judges, each
+  through one profile: statistician, results auditor, reproducibility assessor, devil's
+  advocate, board, and (optional) language editor (`manuscript_review.py`,
+  `agents/manuscript_reviewer.py`, role `manuscript-reviewer`). A judge is shown the
+  statements of the build with the values the build printed, the records they are bound to,
+  the lens of its profile and, for the board, the appraisal questions of the review protocol
+  when the article has one; it is not shown who wrote each statement, nor what another
+  reading said. Its answer is a list of comments, each on a statement, a claim, a run, a
+  section or a citation of that build, with what would resolve it and how the text would
+  mislead a reader; a comment on anything else is left out and kept with the reading as
+  refused. A comment is a proposal: the owner answers each one (`fix`, `limitation` with the
+  statement that states it, or `rejected`, always with a reason), and only the owner can.
+  **Who may read.** A provider that wrote a wording of a statement in the build is refused,
+  and so is any provider of the same family (Claude Code is `anthropic`, Codex is `openai`);
+  every earlier wording of a statement counts, so a sentence an agent drafted and the owner
+  reworded still counts. When a statement is in an agent's name and no call of that agent
+  is on record, no judge may read. A judge (a profile and a family) reads a build once and
+  at most three builds; a stale build is not read. **What closes the review.** The newest
+  build is approved at gate 4 and not stale; every required profile has a reading of a build
+  that is not stale, the board by two judges of two families; no comment of the manuscript
+  is without an answer; and a judge whose comment was answered `fix` has read a build made
+  after that answer, unless it already read three (then it is the owner's). The three
+  tables of migration 016 (`manuscript_review`, `review_comment`, `comment_resolution`) are
+  append-only on both engines. Exposed as `auditpapers manuscript review`, `comments` and
+  `resolve`. `manuscript review --provider answers` reads scripted answers from a file in
+  place of a model, as a named stand-in judge, and writes only to a scratch home.
+  **Limits.** There is no adapter for a third family, so with a text written by Claude Code
+  the board cannot reach two families with real models, and the review of such a text cannot
+  close; with a text the owner wrote alone it can (Claude Code and Codex). Nothing checks
+  that a fix was made: the judge reads the new build and the owner answers what it says.
+  The decision record of this part is written when the submission, the response and the
+  archive are built. **Tested on scratch databases with stand-in judges only: no real model
+  has read a manuscript. Rehearsed once through the command line in a scratch home with
+  placeholder content, a stand-in writer, stand-in judges and a stand-in owner (six readings
+  of a build, a comment fixed, one accepted as a limitation, one rejected, a second build
+  read again, the review closed). Migration 016 ran on SQLite and on a disposable
+  PostgreSQL 17, where its guards were tried.**
 - **An article is a project with a signed charter (ADR-061).** Three things, and no runner.
   *Identity*: a protocol (`protocol`, `review_protocol`, `study_protocol`) and a
   `study_request` may carry `article`, the `id` of the article's charter; its records then go
@@ -448,8 +486,9 @@ Not executed, or not yet shown:
   `auditpapers status`) reads from the database the phases of the article's track and says
   of each `closed` (a record closes it, and the record is named), `open` (it has records and
   none closes it), `not started`, or `not built` (no code of this system runs it: ideation,
-  internal review, submission, response). A phase is never shown as closed because a later
-  one started. No record can close the literature (gate 6 is asked for by no code), the
+  submission, response). A phase is never shown as closed because a later one started. The
+  internal review is read for each manuscript of the article and is closed when it is closed
+  for each of them. No record can close the literature (gate 6 is asked for by no code), the
   analysis (no gate by design), the code of a study (no gate looks at it) or the conclusions
   of a survey (its product is not built): they are shown open with that sentence, and the
   next move is looked for after them. Phases 3 to 7 are read from `flow.position` for an
@@ -1015,6 +1054,7 @@ decision does not change what they read yet.
 | Command | What for |
 |---|---|
 | `auditpapers status` | The home and the database it opens first (a PostgreSQL URL without its credentials), then projects, runs, one line per article (where its next move is), pending approvals and the state of the audit chain |
+| `auditpapers manuscript review` / `comments` / `resolve` | The internal review: one judge reads a build through one profile and its comments are recorded; the comments with the owner's answers and whether the review is closed; the owner's answer to one comment (fix, limitation, rejected). A judge of the family that wrote the text is refused |
 | `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, compute, what only the owner does. Signing is refused until the policy text is recorded; it records the signed body in the database, which makes the project an article (ADR-061) |
 | `auditpapers article status --project <name>` (`--json`) | Where an article stands: each phase of its track as closed, open, not started or not built, with the records that say so, the requests that wait, and whose move it is. Reads the database; writes nothing and calls no model |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
@@ -1073,6 +1113,7 @@ src/auditpapers/
   manuscript.py      the outline, the statements and their bindings to evidence
   manuscript_text.py what the LaTeX of one statement may hold
   manuscript_build.py the LaTeX text built from the records, checked, sent to gate 4
+  manuscript_review.py the internal review: readings of a build, comments, the owner's answers
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there

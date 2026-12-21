@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "review_comments",
+  "description": "What one reading of a built manuscript says: a word on the text as a whole, and the comments, each on one thing of the build, with what would resolve it and the case in which the text as it stands misleads.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "comments"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1, "maxLength": 600},
+    "comments": {
+      "type": "array",
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "target_kind", "target", "comment", "resolve_by", "failure_scenario"],
+        "properties": {
+          "severity": {"enum": ["critical", "major", "minor"]},
+          "target_kind": {"enum": ["statement", "claim", "run", "section", "citation"]},
+          "target": {"type": "string", "minLength": 1, "maxLength": 80},
+          "comment": {"type": "string", "minLength": 3, "maxLength": 800},
+          "resolve_by": {"type": "string", "minLength": 3, "maxLength": 400},
+          "failure_scenario": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 400,
+            "description": "The case in which the text as it stands misleads: which reader, reading what, concludes what the records do not support."
+          }
+        }
+      }
+    }
+  }
+}

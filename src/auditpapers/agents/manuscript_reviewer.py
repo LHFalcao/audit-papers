@@ -1,0 +1,106 @@
+"""Reviewer of a manuscript: reads one build through one lens and proposes comments (phase 9).
+
+What the model is told is the role's contract (roles/manuscript-reviewer.yaml), run by the one
+runner of roles. This wrapper is the deterministic part around it:
+
+- before any call it checks that every provider that may answer may read this build
+  (`manuscript_review.judge_problem`): none of the family that wrote the text, none that read
+  this build already;
+- it shows the model the statements of the build with their ids, the records they are bound to
+  with the value the build printed, the sections of the outline and the lens of the profile; the
+  board is also given the appraisal questions of the article's review protocol, so the article
+  is judged by the standard it applied to others;
+- it does not show who wrote each statement, nor what any other reading said: each judge works
+  without seeing the others (ADR-047);
+- it gives the answer to `manuscript_review.record_round`, which records the reading in the name
+  of code, with the provider and the family that answered, and the comments in the reviewer's
+  name, as proposals.
+
+The call is always a new one: a reading is not answered from a stored answer.
+Nothing is approved here. The owner answers each comment.
+
+STATUS: tested with stand-in providers. No real model has read a build through this contract.
+"""
+
+from __future__ import annotations
+
+import json
+
+from .. import manuscript_review, roles
+from ..db import Database
+from ..providers.base import RunContext, StructuredProvider
+from . import writer
+
+ROLE = manuscript_review.ROLE
+
+
+def _record(db: Database, project_id: str, key: str, kind: str, record: str, field: str | None,
+            value: str | None) -> dict:
+    if kind == "metric":
+        run = db.one("SELECT run_id FROM metric WHERE project_id = ? AND id = ?", (project_id, record))
+        return {"key": key, "kind": "metric", "record": record, "value": value, "run": run and run["run_id"],
+                "what": writer.about_metric(db, project_id, record)}
+    if kind == "analysis":
+        return {"key": key, "kind": "test", "record": record, "value": value,
+                "what": writer.about_test(db, project_id, record, field)}
+    if kind == "claim":
+        row = db.one("SELECT text, assessment FROM claim WHERE project_id = ? AND id = ?", (project_id, record))
+        return {"key": key, "kind": "claim", "record": record, "judged": row["assessment"], "words": row["text"]}
+    row = db.one("SELECT p.title, p.year, c.text AS claim, cp.quote FROM claim_passage cp "
+                 "JOIN claim c ON c.id = cp.claim_id JOIN passage g ON g.id = cp.passage_id "
+                 "JOIN document d ON d.id = g.document_id JOIN paper p ON p.id = d.paper_id "
+                 "WHERE cp.project_id = ? AND cp.id = ?", (project_id, record))
+    return {"key": key, "kind": "citation", "paper": row["title"], "year": row["year"], "claim": row["claim"],
+            "words": row["quote"]}
+
+
+def shown(db: Database, project_id: str, build_id: str, profile: str) -> dict:
+    """The inputs of one reading: the lens, the sections, the statements and their records, as texts."""
+    build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, build_id))
+    record = json.loads(build["made_from_json"])
+    outline = json.loads(db.one("SELECT body_json FROM manuscript_outline WHERE project_id = ? AND id = ?",
+                                (project_id, build["outline_id"]))["body_json"])
+    statements, records = [], {}
+    for item in record["statements"]:
+        text = db.one("SELECT text FROM statement WHERE project_id = ? AND id = ?",
+                      (project_id, item["statement"]))["text"]
+        statements.append({"statement": item["statement"], "section": item["section"], "text": text})
+        for key, (kind, bound, field, value) in item["bindings"].items():
+            records.setdefault(key, _record(db, project_id, key, kind, bound, field, value))
+    inputs = {
+        "lens": manuscript_review.PROFILES[profile],
+        "sections": json.dumps([{"key": section["key"], "title": section["title"], "says": section["says"]}
+                                for section in outline["sections"]], indent=2, ensure_ascii=False),
+        "text": json.dumps(statements, indent=2, ensure_ascii=False),
+        "records": json.dumps(list(records.values()), indent=2, ensure_ascii=False),
+    }
+    questions = manuscript_review.rubric(db, project_id) if profile == manuscript_review.BOARD else []
+    if questions:
+        inputs["rubric"] = json.dumps(questions, indent=2, ensure_ascii=False)
+    return inputs
+
+
+def read(ctx: RunContext, providers: list[StructuredProvider], build_id: str, profile: str) -> dict:
+    """Ask one judge to read a build as ``profile``, and record the reading and its comments.
+
+    Every provider given is checked before any call, since any of them may be the one that
+    answers. Returns what `manuscript_review.record_round` returns, with the provider and the
+    family that answered, the summary, whether the board was given appraisal questions, and the
+    instruction-like sentences found in what the model was shown.
+    """
+    if ctx.agent != ROLE:
+        raise PermissionError(f"the reviewer of a manuscript runs as {ROLE}")
+    db, project_id = ctx.db, ctx.project_id
+    for provider in providers:
+        refused = manuscript_review.judge_problem(db, project_id, build_id, profile, provider=provider.name,
+                                                  family=provider.capabilities.family)
+        if refused:
+            raise manuscript_review.ReviewError(refused)
+    inputs = shown(db, project_id, build_id, profile)
+    generation, hits = roles.run_structured(ctx, providers, roles.load("manuscript-reviewer"), inputs, fresh=True)
+    answered = next(provider for provider in providers if provider.name == generation.provider)
+    found = manuscript_review.record_round(
+        db, project_id, build_id, profile, provider=generation.provider, model=generation.model,
+        family=answered.capabilities.family, answer=generation.data, run_ref=ctx.run_id)
+    return {**found, "provider": generation.provider, "family": answered.capabilities.family,
+            "summary": generation.data["summary"], "rubric": "rubric" in inputs, "injection_hits": hits}

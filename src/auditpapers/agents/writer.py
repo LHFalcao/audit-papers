@@ -84,7 +84,7 @@ def _free(prefix: str, used: set[str], suffix: str = "") -> str:
     return f"{prefix}{number}{suffix}"
 
 
-def _about_metric(db: Database, project_id: str, metric_id: str) -> str:
+def about_metric(db: Database, project_id: str, metric_id: str) -> str:
     row = db.one("SELECT m.name, m.scale, r.seed, r.plan_key, r.config_json, mo.name AS model, d.name AS dataset "
                  "FROM metric m JOIN run r ON r.id = m.run_id JOIN model mo ON mo.id = r.model_id "
                  "JOIN dataset d ON d.id = r.dataset_id WHERE m.project_id = ? AND m.id = ?", (project_id, metric_id))
@@ -94,7 +94,7 @@ def _about_metric(db: Database, project_id: str, metric_id: str) -> str:
             + (f", {cell}" if cell else "") + f", seed {row['seed']}")
 
 
-def _about_test(db: Database, project_id: str, analysis_id: str, field: str) -> str:
+def about_test(db: Database, project_id: str, analysis_id: str, field: str) -> str:
     row = db.one("SELECT test, design_json FROM analysis WHERE project_id = ? AND id = ?", (project_id, analysis_id))
     said = json.loads(row["design_json"] or "{}")
     models = said.get("models") or []
@@ -136,7 +136,7 @@ def records(db: Database, project_id: str, manuscript_id: str, *, metrics: tuple
         if db.one("SELECT id FROM metric WHERE project_id = ? AND id = ?", (project_id, metric)) is None:
             wrong.append(f"{metric} is not a metric of this project")
             continue
-        take("metric", metric, None, _about_metric(db, project_id, metric), key)
+        take("metric", metric, None, about_metric(db, project_id, metric), key)
     for test in dict.fromkeys(tests):
         row = db.one("SELECT result_json FROM analysis WHERE project_id = ? AND id = ?", (project_id, test))
         if row is None:
@@ -152,7 +152,7 @@ def records(db: Database, project_id: str, manuscript_id: str, *, metrics: tuple
                          f"the test {test} has no number that can be printed")
         for field in printable:
             key = by_record.get(("analysis", test, field)) or f"{prefix}-{FIELD_KEYS[field]}"
-            take("analysis", test, field, _about_test(db, project_id, test, field), key)
+            take("analysis", test, field, about_test(db, project_id, test, field), key)
     for claim in dict.fromkeys(claims):
         row = db.one("SELECT text, assessment FROM claim WHERE project_id = ? AND id = ?", (project_id, claim))
         if row is None:

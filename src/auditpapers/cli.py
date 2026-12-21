@@ -39,6 +39,7 @@ from . import (
     literature,
     manuscript,
     manuscript_build,
+    manuscript_review,
     measure,
     remote,
     roles,
@@ -62,7 +63,7 @@ from . import (
 from . import (
     queue as queue_mod,
 )
-from .agents import study_planner, writer
+from .agents import manuscript_reviewer, study_planner, writer
 from .contracts import ContractError
 from .data import fetch as fetch_mod
 from .db import DEFAULT_URL, connect, database_url
@@ -945,7 +946,7 @@ def conclusions_challenge(project: str, experiment: str, request_gate: bool) -> 
 
 @main.group("manuscript")
 def manuscript_group() -> None:
-    """The manuscript (ADR-060): outline at gate 1, statements bound to records, a build at gate 4."""
+    """The manuscript (ADR-060): outline at gate 1, statements bound to records, a build at gate 4, then its review."""
 
 
 def _manuscript_id(db, project_id: str, name: str) -> str:
@@ -1187,6 +1188,129 @@ def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, 
         raise click.ClickException("no statement was recorded")
     click.echo(f"recorded {len(found['recorded'])} statement(s) in the name of {writer.ROLE}: "
                f"{', '.join(found['recorded'])}")
+
+
+@manuscript_group.command("review")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.option("--profile", required=True, type=click.Choice(list(manuscript_review.PROFILES)))
+@click.option("--build", default=None, help="the build to read; the newest one when not given")
+@click.option("--provider", required=True, type=click.Choice(["claude", "codex", "answers"]),
+              help="the judge; none may be of the family that wrote the text")
+@click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
+              help="with --provider answers: a JSON list of scripted answers, a stand-in for a model")
+@click.option("--judge", default=None, help="with --provider answers: the name of the stand-in judge")
+def manuscript_review_command(project: str, name: str, profile: str, build: str | None, provider: str,
+                              answers_path: str | None, judge: str | None) -> None:
+    """Ask one judge to read a build through one profile, and record its comments (internal review).
+
+    The judge is shown the statements of the build, the records they are bound to and the lens
+    of the profile; not who wrote each statement, nor what another reading said. Its comments
+    are proposals: you answer each with `manuscript resolve`. A judge of the family that wrote
+    the text is refused, and a judge reads a build once.
+    `--provider answers` reads scripted answers from a file instead of asking a model, as the
+    judge `--judge` names: for a rehearsal that spends nothing. It writes only to a scratch
+    home: set AUDITPAPERS_HOME (ADR-049).
+    """
+    from .providers.base import Capabilities, FakeProvider
+
+    if provider == "answers":
+        if not answers_path or not judge:
+            raise click.ClickException("--provider answers needs --answers FILE and --judge NAME")
+        if not re.fullmatch(r"[a-z0-9]{1,16}", judge):
+            raise click.ClickException("--judge is a short name of lower-case letters and digits")
+        _scratch_only("a reading by a stand-in judge is not "
+                      "recorded in the main database")
+        try:
+            scripted = json.loads(Path(answers_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise click.ClickException(f"the answers file cannot be read: {error}") from error
+        if not isinstance(scripted, list) or not scripted:
+            raise click.ClickException("the answers file is a JSON list of answers")
+        adapter = FakeProvider(name=f"answers-{judge}", model="scripted", script=[json.dumps(item) for item in scripted],
+                               capabilities=Capabilities(billing="subscription", family=f"standin-{judge}",
+                                                         auth_context="file"))
+    elif answers_path or judge:
+        raise click.ClickException("--judge names a stand-in and --answers its file: both go with --provider answers")
+    else:
+        adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    db = _db()
+    project_id = _project(db, project)
+    manuscript_id = _manuscript_id(db, project_id, name)
+    if build is None:
+        newest = manuscript_review.newest_build(db, project_id, manuscript_id)
+        if newest is None:
+            raise click.ClickException("the manuscript has no build to read: `auditpapers manuscript build`")
+        build = newest["id"]
+    elif db.one("SELECT id FROM manuscript_build WHERE project_id = ? AND manuscript_id = ? AND id = ?",
+                (project_id, manuscript_id, build)) is None:
+        raise click.ClickException(f"{build} is not a build of this manuscript")
+    try:
+        ctx = RunContext(db=db, run_id=new_id("rvw"), project_id=project_id, agent=manuscript_reviewer.ROLE)
+        found = manuscript_reviewer.read(ctx, [adapter], build, profile)
+    except (manuscript_review.ReviewError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"the {profile} read the build {build}: {found['provider']} (family {found['family']}), "
+               f"{len(found['comments'])} comment(s)")
+    click.echo(f"it said: {found['summary']}")
+    for item in found["refused"]:
+        click.echo(f"refused: {item['why']}")
+    if profile == manuscript_review.BOARD and not found["rubric"]:
+        click.echo("the board was given no appraisal questions: the article has no review protocol that holds them")
+    if found["injection_hits"]:
+        click.echo(f"{len(found['injection_hits'])} passage(s) of what it was shown read like an instruction to a "
+                   "model: read its comments with that in mind")
+    click.echo(f"next: `auditpapers manuscript comments --project {project} --manuscript {name}`")
+
+
+@manuscript_group.command("comments")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.option("--open", "only_open", is_flag=True, help="only the comments without an answer")
+@click.option("--json", "as_json", is_flag=True)
+def manuscript_comments(project: str, name: str, only_open: bool, as_json: bool) -> None:
+    """The comments of the internal review, each with your answer, and whether the review is closed. Writes nothing."""
+    db = _db()
+    project_id = _project(db, project)
+    manuscript_id = _manuscript_id(db, project_id, name)
+    rows = [row for row in manuscript_review.comments(db, project_id, manuscript_id)
+            if not only_open or row["resolution"] is None]
+    found = manuscript_review.state(db, project_id, manuscript_id)
+    if as_json:
+        click.echo(json.dumps({"comments": rows, "state": found}, indent=2, ensure_ascii=False))
+        return
+    for row in rows:
+        click.echo(f"{row['id']}  {row['severity']}  {row['profile']} ({row['family']})  "
+                   f"{row['target_kind']} {row['target']}  build {row['build']}")
+        click.echo(f"    {row['text']}")
+        click.echo(f"    to resolve: {row['resolve_by']}")
+        click.echo(f"    misleads when: {row['failure_scenario']}")
+        click.echo("    no answer yet" if row["resolution"] is None else
+                   f"    {row['resolution']} by {row['resolved_by']}: {row['reason']}"
+                   + (f" (stated in {row['statement']})" if row["statement"] else ""))
+    click.echo(f"{found['rounds']} reading(s), {found['comments']} comment(s)")
+    said = manuscript_review.sentence(found)        # when closed, the sentence starts with "closed: "
+    click.echo(f"the internal review is {said}" if found["closed"] else f"the internal review is not closed: {said}")
+
+
+@manuscript_group.command("resolve")
+@click.option("--project", required=True)
+@click.option("--as", "resolution", required=True, type=click.Choice(list(manuscript_review.RESOLUTIONS)))
+@click.option("--reason", required=True, help="what is to change, the limitation, or why the comment is rejected")
+@click.option("--statement", default=None, help="for a limitation: the statement of the text that states it")
+@click.argument("comment")
+def manuscript_resolve(project: str, resolution: str, reason: str, statement: str | None, comment: str) -> None:
+    """Answer one comment of the internal review: fix, accept as a stated limitation, or reject. Yours alone."""
+    db = _db()
+    prov = _human()
+    try:
+        manuscript_review.resolve(db, _project(db, project), comment, resolution, reason, prov, statement=statement)
+    except (manuscript_review.ReviewError, PermissionError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{comment}: {resolution} by {prov.actor}")
+    if resolution == "fix":
+        click.echo("next: reword or withdraw what the comment is on, build again, and have the same judge read the "
+                   "new build (`auditpapers manuscript review`)")
 
 
 @main.group("lessons")
