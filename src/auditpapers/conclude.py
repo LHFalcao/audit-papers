@@ -93,7 +93,7 @@ class ConcludeError(RuntimeError):
 
 def _experiment(db: Database, body: dict, sha256: str) -> tuple[str | None, str | None]:
     """The project of the study and the experiment of this version of its protocol, if recorded."""
-    project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
+    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
     experiment = project and db.one(
         "SELECT e.id FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.project_id = ? "
         "AND e.name = ? AND p.project_id = ? AND p.sha256 = ?",
@@ -480,7 +480,7 @@ def submit(db: Database, home: str | Path, directory: str | Path, *, run_ref: st
     """
     found = protocol_mod.load(directory, hypotheses.CONTRACT)
     body = found.body
-    project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
+    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
     experiment = project and db.one(
         "SELECT e.id FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.project_id = ? "
         "AND e.name = ? AND p.project_id = ? AND p.sha256 = ?",

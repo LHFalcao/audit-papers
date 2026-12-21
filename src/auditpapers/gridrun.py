@@ -71,6 +71,7 @@ import numpy as np
 
 from . import (
     agentjob,
+    charter,
     contracts,
     deeprun,
     design,
@@ -324,7 +325,7 @@ def _selection(db: Database, home: Path, found: protocol_mod.Protocol, model: di
     (`grid.selections`): one made under another space or entry of the model is not used.
     """
     body = found.body
-    project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
+    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
     if project is None:
         return None
     made = grid.selections(db, body).get((model["name"], unit))
@@ -657,6 +658,9 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
     home, directory = Path(home), Path(directory)
     found, data = _checked(home, directory)
     body = found.body
+    refused = charter.outside_track(db, store.project_name(body), 5)
+    if refused:
+        raise GridError(f"this study is not run: {refused}")
     if design.agent_models(body) and runner is None:
         raise GridError("this study has a model written by an agent (" + ", ".join(design.agent_models(body))
                         + "): its file runs in a job, and no runner was given for the job")
@@ -674,7 +678,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
         if not ids:
             prov = Provenance(ACTOR, source, run_ref=new_id("pip"))
             with db.tx():
-                project_id = store.ensure_project(db, body["id"], prov)
+                project_id = store.ensure_project(db, store.project_name(body), prov)
                 protocol_id = _get_or_create(
                     db, "protocol", {"project_id": project_id, "sha256": found.sha256},
                     {"name": body["id"], "version": body["version"], "signed": found.signed, "body_json": body},
@@ -692,7 +696,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
         unit = (model["name"], _unit(body, model, cell))
         if chosen.get(unit) is None:
             # Something is written only if a tuning run exists, and then the project does too.
-            ready = db.one("SELECT 1 AS yes FROM project WHERE name = ?", (body["id"],)) is not None
+            ready = db.one("SELECT 1 AS yes FROM project WHERE name = ?", (store.project_name(body),)) is not None
             chosen[unit] = _selection(db, home, found, model, unit[1], registered()["prov"] if ready else None)
         return chosen[unit]
 

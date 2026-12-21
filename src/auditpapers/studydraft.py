@@ -48,7 +48,7 @@ from .hashing import sha256_file
 REQUEST, PROPOSAL, PROTOCOL = "study_request", "study_proposal", "study_protocol"
 # The choices of a proposal that come with a reason.
 REASONS = ("grid", "models", "seeds", "metrics", "tests", "analysis", "stopping_rule")
-_COPIED = ("paper", "normalization", "evaluation_mode", "deviations_from_paper", "notes")
+_COPIED = ("article", "paper", "normalization", "evaluation_mode", "deviations_from_paper", "notes")
 _OF_THE_HYPOTHESIS = ("id", "statement", "source", "prediction", "refuted_if")
 PLANNER = "agent:study-planner"
 PROTOCOL_FILE, REQUEST_FILE, REASONS_FILE = "protocol.yaml", "request.yaml", "PLANNER.md"

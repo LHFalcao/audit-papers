@@ -32,7 +32,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from . import design
+from . import conclusions, design, store
 from .db import Database
 
 STATUSES = ("completed", "running", "retry", "failed", "unchosen", "missing")
@@ -59,10 +59,10 @@ class State:
     runs: list[Planned]
     counts: dict[str, dict[str, int]]     # kind -> status -> how many, statuses with none left out
     planned: int
-    attempted: int        # keys with at least one run row, planned or not: what `max_runs` is set against
+    attempted: int        # this study's keys with at least one run row, planned or not: what `max_runs` is set against
     max_runs: int
     repeated: list[str]   # planned keys with more than one completed run
-    unplanned: list[str]  # keys of the project's runs that the plan does not have
+    unplanned: list[str]  # keys of the project's runs that the plan does not have and no other study claims
 
 
 def _status(rows: list[dict], retry: bool = True) -> str:
@@ -98,19 +98,25 @@ def selections(db: Database, body: dict) -> dict[tuple[str, str], dict]:
     and failed, are the tuning runs the plan lists now for that model and unit; the first such row
     is the choice, and it is never made again.
     """
-    project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
+    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
     return _selections(db, project["id"], body) if project else {}
 
 
 def state(db: Database, body: dict) -> State:
     """Every planned run of the study with what the database has for its key, tuning runs first."""
-    project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
-    rows = db.query("SELECT id, plan_key, status FROM run WHERE project_id = ? AND plan_key IS NOT NULL "
-                    "ORDER BY created_at, id", (project["id"],)) if project else []
+    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
+    rows = db.query("SELECT id, plan_key, status, config_json FROM run WHERE project_id = ? "
+                    "AND plan_key IS NOT NULL ORDER BY created_at, id", (project["id"],)) if project else []
+    plan = [("tuning", run) for run in design.tuning(body)] + [("final", run) for run in design.runs(body)]
+    planned = {run.key for _, run in plan}
     by_key: dict[str, list[dict]] = {}
     for row in rows:
+        # An article's project holds the runs of each of its studies (ADR-061). A run whose key this plan
+        # does not have and that names another study is that study's: it is not counted against this
+        # one's stopping rule nor listed as unplanned. One that names this study, or none, still is.
+        if row["plan_key"] not in planned and conclusions.study_named(row["config_json"]) not in (None, body["id"]):
+            continue
         by_key.setdefault(row["plan_key"], []).append(row)
-    plan = [("tuning", run) for run in design.tuning(body)] + [("final", run) for run in design.runs(body)]
     found, counts = [], {"tuning": {}, "final": {}}
     retry = body["stopping_rule"]["on_failed_run"] == "retry_once_then_report"
     models = {model["name"]: model for model in body["models"]}
@@ -125,7 +131,6 @@ def state(db: Database, body: dict) -> State:
         counts[kind][status] = counts[kind].get(status, 0) + 1
         found.append(Planned(run.key, kind, run.cell.id, run.model, run.seed, run.executor, status,
                              len(answers), tuple(row["id"] for row in answers)))
-    keys = {run.key for _, run in plan}
     counts = {kind: {status: count[status] for status in STATUSES if status in count}
               for kind, count in counts.items() if count}
     return State(
@@ -133,4 +138,4 @@ def state(db: Database, body: dict) -> State:
         max_runs=body["stopping_rule"]["max_runs"],
         repeated=[row.key for row in found
                   if sum(1 for answer in by_key.get(row.key, []) if answer["status"] == "completed") > 1],
-        unplanned=sorted(key for key in by_key if key not in keys))
+        unplanned=sorted(key for key in by_key if key not in planned))

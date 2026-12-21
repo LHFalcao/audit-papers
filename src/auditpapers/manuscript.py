@@ -44,7 +44,7 @@ import json
 import math
 from typing import Any
 
-from . import approvals, literature, manuscript_lint, manuscript_text, store
+from . import approvals, charter, literature, manuscript_lint, manuscript_text, store
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
@@ -88,6 +88,9 @@ def create(db: Database, project_id: str, name: str, prov: Provenance) -> str:
     _not_an_agent(prov, "opening a manuscript")
     if not isinstance(name, str) or not name.strip():
         raise ManuscriptError("a manuscript needs a name")
+    refused = charter.claimed_without_charter(db, project_id)
+    if refused:
+        raise ManuscriptError(f"no manuscript is opened here: {refused}")
     if db.one("SELECT id FROM manuscript WHERE project_id = ? AND name = ?", (project_id, name)):
         raise ManuscriptError(f"the project already has a manuscript named '{name}'")
     return store.insert(db, "manuscript", {"project_id": project_id, "name": name}, prov)

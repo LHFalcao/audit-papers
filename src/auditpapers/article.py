@@ -1,0 +1,348 @@
+"""Where an article stands, read from the database (ADR-061).
+
+    position(db, project_id, home) -> Position | None
+
+An article is a project with a charter in force (`charter.in_force`). Its position is the phases
+of its track, in order, each with what the records say of it, then where the next move is and
+whose it is. Nothing is written and no worker is called: this says where the article is, it does
+not move it.
+
+A phase is in one of four states:
+
+  closed       a record closes it, and the record is named
+  open         records of it exist and none closes it
+  not started  no record of it exists
+  not built    no code of this system runs it (ideation, internal review, submission, response)
+
+A phase is never shown as closed because a later one started. Two things are said as they are:
+
+  - no record can close some phases today (``closes`` is False): the literature (gate 6 is named
+    and no code asks for it), the analysis (no gate by design) and the code of a study (no gate
+    looks at it). They are shown open, with that sentence, and the next move is looked for after
+    them. An open earlier phase is reported, never refused (ADR-061).
+  - the conclusions of a survey come from its review, and no code sends them to a gate yet: its
+    phase 7 counts the claims of the literature and nothing closes it.
+  - phases 3 to 7 are not computed again here. An agents' experiment is read with
+    `flow.position`; a study with its signature, the state of its planned runs (`grid.state`) and
+    the request on its conclusions. With several studies a phase is closed when it is closed for
+    each of them.
+
+A project whose charter changed type keeps what it recorded before: the phases outside the new
+track that have records are listed in ``outside``.
+
+STATUS: tested on scratch databases: a fresh article of each type, a signed review, one and two
+studies signed and run, a request at gate 4 and its decision, a charter signed again with
+another type, a manuscript, lessons. The reading of an agents' flow is tested on positions made
+by the tests, not on a flow that ran; the closing of the manuscript's phase on build rows made by
+the tests. Never run on a real article.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import approvals, charter, design, flow, grid, hypotheses
+from .db import Database
+from .signing import RATIONALE
+
+CLOSED, OPEN, NOT_STARTED, NOT_BUILT = "closed", "open", "not started", "not built"
+OWNER = flow.OWNER
+# Phases no code of this system runs. They are in a track and nothing records them.
+UNBUILT = (2, 9, 10, 11)
+# The stage of the agents' flow that is each phase, in the order the flow goes through them.
+_FLOW = (("plan", 3, ("plan",)), ("code", 4, ("code", "review")), ("execution", 5, ("execution",)),
+         ("conclusions", 7, ("conclusions",)))
+_STAGE = {"plan": 3, "code": 4, "review": 4, "execution": 5, "conclusions": 7}
+_DECIDED = ("approved", "rejected", "executing", "completed")
+_NO_CLOSING = "no record closes this phase yet"
+
+
+@dataclass(frozen=True)
+class Phase:
+    number: int
+    name: str
+    state: str                 # closed | open | not started | not built
+    what: str                  # one sentence
+    ids: tuple[str, ...] = ()  # the records that say so
+    closes: bool = True        # whether a record can close this phase today
+    next: str | None = None    # whose move it is in this phase, when the records name one
+
+    def to_dict(self) -> dict:
+        return {"number": self.number, "name": self.name, "state": self.state, "what": self.what,
+                "ids": list(self.ids), "closes": self.closes, "next": self.next}
+
+
+@dataclass(frozen=True)
+class Position:
+    project: str
+    project_id: str
+    article_type: str
+    charter: dict                  # id, version, sha256, signed_by, signed_at of the charter in force
+    phases: tuple[Phase, ...]      # the phases of the track, in order
+    outside: tuple[Phase, ...]     # phases outside the track that have records
+    first_open: int | None         # the first phase of the track that is not closed
+    at: int | None                 # the phase the next move is in
+    next: str | None               # whose move it is
+    waiting: tuple[dict, ...]      # the requests that wait for the owner in this project
+    what: str                      # one sentence, for a person or a cold session
+
+    def to_dict(self) -> dict:
+        return {"project": self.project, "project_id": self.project_id, "article_type": self.article_type,
+                "charter": self.charter, "phases": [phase.to_dict() for phase in self.phases],
+                "outside": [phase.to_dict() for phase in self.outside], "first_open": self.first_open,
+                "at": self.at, "next": self.next, "waiting": list(self.waiting), "what": self.what}
+
+
+def _project(db: Database, project_id: str) -> dict:
+    return db.one("SELECT name, status FROM project WHERE id = ?", (project_id,))
+
+
+def _phase(number: int, state: str, what: str, ids=(), *, closes: bool = True, mover: str | None = None) -> Phase:
+    return Phase(number, charter.PHASES[number], state, what, tuple(ids), closes, mover)
+
+
+# ------------------------------------------------------------------ phases 0, 1
+def _charter_phase(found: dict) -> Phase:
+    return _phase(0, CLOSED, f"charter {found['version']} ({found['article_type']}) signed by "
+                             f"{found['signed_by']} at {found['signed_at']}", (found["id"], found["decision_id"]))
+
+
+def _literature(db: Database, project_id: str) -> Phase:
+    signed = db.query("SELECT id, subject_id FROM decision WHERE project_id = ? AND subject_type = 'protocol' "
+                      "AND rationale = ? AND verdict = 'approved' ORDER BY created_at, id",
+                      (project_id, RATIONALE["review_protocol"]))
+    searches = db.one("SELECT COUNT(*) AS n FROM search_run WHERE project_id = ?", (project_id,))["n"]
+    if not signed and not searches:
+        return _phase(1, NOT_STARTED, "no review protocol of this article is signed and no search is recorded",
+                      closes=False, mover=OWNER)
+    names = ", ".join(sorted({row["subject_id"] for row in signed})) or "none"
+    return _phase(1, OPEN, f"review protocol signed: {names}; searches recorded: {searches}; {_NO_CLOSING} "
+                           "(gate 6, citations, is asked for by no code): `literature status` says where it stands",
+                  [row["id"] for row in signed], closes=False)
+
+
+# ------------------------------------------------------------------ phases 3 to 7
+def _flow_line(found: flow.Position) -> dict[int, Phase] | None:
+    """The phases of an agents' experiment, from the position of its flow; None when it has none."""
+    if found.phase == flow.STUDY or (found.phase == "plan" and not found.ids):
+        return None
+    at = None if found.phase == "done" else _STAGE[found.phase]
+    line = {}
+    for _, number, keys in _FLOW:
+        ids = [found.ids[key] for key in keys if key in found.ids]
+        if at is None or number < at:
+            said = found.what if at is None and number == 7 else "closed by its request"
+            line[number] = _phase(number, CLOSED, f"agents' experiment: {said}", ids)
+        elif number == at:
+            blocked = f" Blocked: {found.blocked}." if found.blocked else ""
+            line[number] = _phase(number, OPEN, f"agents' experiment: {found.what}{blocked}", ids, mover=found.next)
+        else:
+            line[number] = _phase(number, NOT_STARTED, "agents' experiment: not reached")
+    return line
+
+
+def _studies(db: Database, project_id: str) -> dict[str, dict]:
+    """The studies the project has records of, by name: the decisions that signed each and the newest
+    version of its protocol the database holds (a study's protocol is recorded when it first runs)."""
+    found: dict[str, dict] = {}
+    for row in db.query("SELECT id, subject_id FROM decision WHERE project_id = ? AND subject_type = 'protocol' "
+                        "AND rationale = ? AND verdict = 'approved' ORDER BY created_at, id",
+                        (project_id, RATIONALE["study_protocol"])):
+        found.setdefault(row["subject_id"], {"signed": [], "protocol": None})["signed"].append(row["id"])
+    for row in db.query("SELECT id, name, sha256, signed, body_json FROM protocol WHERE project_id = ? "
+                        "ORDER BY created_at, id", (project_id,)):
+        try:
+            body = json.loads(row["body_json"] or "{}")
+        except ValueError:
+            continue
+        if isinstance(body, dict) and "hypotheses" in body:
+            found.setdefault(row["name"], {"signed": [], "protocol": None})["protocol"] = {**row, "body": body}
+    return found
+
+
+def _study_line(db: Database, project_id: str, name: str, study: dict) -> dict[int, Phase]:
+    recorded = study["protocol"]
+    if study["signed"]:
+        design_phase = _phase(3, CLOSED, f"study {name}: its protocol is signed", study["signed"])
+    else:
+        design_phase = _phase(3, OPEN, f"study {name}: its protocol was run and is not signed", [recorded["id"]],
+                              mover=OWNER)
+    code = _phase(4, OPEN, f"study {name}: no gate looks at the code of a study; {_NO_CLOSING}", closes=False)
+    if recorded is None:
+        return {3: design_phase, 4: code,
+                5: _phase(5, NOT_STARTED, f"study {name}: no run is recorded", mover=OWNER),
+                7: _phase(7, NOT_STARTED, f"study {name}: no conclusions")}
+    ids = [recorded["id"]]
+    if design.problems(recorded["body"]):
+        execution = _phase(5, OPEN, f"study {name}: the protocol recorded has problems, so its runs have no state",
+                           ids, mover=OWNER)
+    else:
+        final = [run for run in grid.state(db, recorded["body"]).runs if run.kind == "final"]
+        reported = sum(1 for run in final if run.status in grid.REPORTED)
+        attempted = sum(1 for run in final if run.attempts)
+        said = f"study {name}: {reported} of {len(final)} final runs completed or reported"
+        if final and reported == len(final):
+            execution = _phase(5, CLOSED, said, ids)
+        elif attempted:
+            execution = _phase(5, OPEN, said, ids, mover=OWNER)
+        else:
+            execution = _phase(5, NOT_STARTED, said, ids, mover=OWNER)
+    experiment = db.one("SELECT id FROM experiment WHERE project_id = ? AND name = ? AND protocol_id = ?",
+                        (project_id, hypotheses.EXPERIMENT, recorded["id"]))
+    asked = experiment and approvals.latest_conclusions(db, project_id, experiment["id"])
+    claims = experiment and db.one("SELECT COUNT(*) AS n FROM claim WHERE project_id = ? AND experiment_id = ? "
+                                   "AND stale = 0", (project_id, experiment["id"]))["n"]
+    if not asked and claims:
+        conclusions = _phase(7, OPEN, f"study {name}: {claims} claim(s) written and not sent to gate 4 "
+                                      "(`study submit`)", mover=OWNER)
+    elif not asked:
+        conclusions = _phase(7, NOT_STARTED, f"study {name}: no conclusions were written (`study conclude`)",
+                             mover=OWNER if execution.state == CLOSED else None)
+    elif asked["state"] in _DECIDED:
+        conclusions = _phase(7, CLOSED, f"study {name}: its conclusions were {asked['state']} at gate 4", [asked["id"]])
+    else:
+        conclusions = _phase(7, OPEN, f"study {name}: the request on its conclusions is {asked['state']}",
+                             [asked["id"]], mover=OWNER)
+    return {3: design_phase, 4: code, 5: execution, 7: conclusions}
+
+
+def _together(number: int, lines: list[dict[int, Phase]]) -> Phase:
+    """One phase over every experiment of the article: closed when it is closed for each of them."""
+    if not lines:
+        what = {3: "no study protocol of this article is signed and no plan was proposed"}.get(
+            number, "no experiment of this article is recorded")
+        return _phase(number, NOT_STARTED, what, mover=OWNER if number == 3 else None)
+    parts = [line[number] for line in lines]
+    states = {part.state for part in parts}
+    state = CLOSED if states == {CLOSED} else NOT_STARTED if states == {NOT_STARTED} else OPEN
+    movers = [part.next for part in parts if part.next and part.state != CLOSED]
+    return _phase(number, state, "; ".join(part.what for part in parts),
+                  [found for part in parts for found in part.ids],
+                  closes=all(part.closes for part in parts), mover=movers[0] if movers else None)
+
+
+def _survey_conclusions(db: Database, project_id: str) -> Phase:
+    """The conclusions of an article with no experiment: what its review says. No code sends them to a
+    gate yet (the product of a survey is not built), so the claims are counted and nothing closes it."""
+    count = db.one("SELECT COUNT(*) AS n FROM claim WHERE project_id = ? AND experiment_id IS NULL AND stale = 0",
+                   (project_id,))["n"]
+    return _phase(7, OPEN if count else NOT_STARTED,
+                  f"claims from the literature: {count}; no gate decides the conclusions of a survey yet: "
+                  f"{_NO_CLOSING}", closes=False)
+
+
+def _analysis(db: Database, project_id: str) -> Phase:
+    count = db.one("SELECT COUNT(*) AS n FROM analysis WHERE project_id = ?", (project_id,))["n"]
+    return _phase(6, OPEN if count else NOT_STARTED,
+                  f"analyses recorded: {count}; the analysis has no gate by design: {_NO_CLOSING}", closes=False)
+
+
+# ------------------------------------------------------------------ phases 8, 12
+def _builds(db: Database, project_id: str) -> list[dict]:
+    """The newest build of each manuscript of the project, with the newest request on it, if any."""
+    found = []
+    for row in db.query("SELECT id FROM manuscript WHERE project_id = ? ORDER BY created_at, id", (project_id,)):
+        build = db.one("SELECT id, stale FROM manuscript_build WHERE project_id = ? AND manuscript_id = ? "
+                       "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id, row["id"]))
+        if build is None:
+            continue
+        asked = db.one("SELECT id, state FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
+                       "'manuscript_build' AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                       (project_id, build["id"]))
+        found.append({"manuscript_id": row["id"], "id": build["id"], "stale": build["stale"],
+                      "approval_id": asked and asked["id"], "state": asked and asked["state"]})
+    return found
+
+
+def _manuscript(db: Database, project_id: str) -> Phase:
+    rows = db.query("SELECT id, name FROM manuscript WHERE project_id = ? ORDER BY created_at, id", (project_id,))
+    if not rows:
+        return _phase(8, NOT_STARTED, "no manuscript of this article is open", mover=OWNER)
+    builds = {build["manuscript_id"]: build for build in _builds(db, project_id)}
+    said, ids, closed = [], [], []
+    for row in rows:
+        build = builds.get(row["id"])
+        if build is None:
+            said.append(f"manuscript '{row['name']}': no build yet")
+            ids.append(row["id"])
+            closed.append(False)
+            continue
+        ids += [found for found in (build["id"], build["approval_id"]) if found]
+        approved = build["state"] == "approved"
+        if approved and not build["stale"]:
+            said.append(f"manuscript '{row['name']}': its newest build was approved at gate 4")
+        elif approved:
+            said.append(f"manuscript '{row['name']}': the build approved at gate 4 is stale")
+        else:
+            said.append(f"manuscript '{row['name']}': its newest build is "
+                        f"{'at gate 4, ' + build['state'] if build['state'] else 'not sent to gate 4'}")
+        closed.append(approved and not build["stale"])
+    return _phase(8, CLOSED if all(closed) else OPEN, "; ".join(said), ids, mover=None if all(closed) else OWNER)
+
+
+def _archive(db: Database, project_id: str) -> Phase:
+    counts = {row["status"]: row["n"] for row in db.query(
+        "SELECT status, COUNT(*) AS n FROM lesson WHERE project_id = ? GROUP BY status", (project_id,))}
+    lessons = ", ".join(f"{counts[status]} {status}" for status in ("proposed", "approved", "rejected", "revoked")
+                        if status in counts) or "none"
+    if _project(db, project_id)["status"] == "archived":
+        return _phase(12, CLOSED, f"the project is archived; lessons of the article: {lessons}")
+    return _phase(12, OPEN if counts else NOT_STARTED,
+                  f"lessons of the article: {lessons}; the project is not archived, and no release bundle is built",
+                  mover=OWNER)
+
+
+# ------------------------------------------------------------------ the position
+def _named(phases) -> str:
+    return ", ".join(f"phase {phase.number} {phase.name} ({phase.state})" for phase in phases)
+
+
+def position(db: Database, project_id: str, home: str | Path) -> Position | None:
+    """Where the article stands and whose move it is; None when the project is not an article."""
+    found = charter.in_force(db, project_id)
+    if found is None:
+        return None
+    lines = []
+    agents = _flow_line(flow.position(db, project_id, Path(home)))
+    if agents:
+        lines.append(agents)
+    lines += [_study_line(db, project_id, name, study) for name, study in sorted(_studies(db, project_id).items())]
+    every = {0: _charter_phase(found), 1: _literature(db, project_id), 6: _analysis(db, project_id),
+             8: _manuscript(db, project_id), 12: _archive(db, project_id)}
+    every.update({number: _together(number, lines) for number in (3, 4, 5, 7)})
+    every.update({number: _phase(number, NOT_BUILT, "no code of this system runs this phase; nothing records it",
+                                 closes=False) for number in UNBUILT})
+    track = found["phases"]
+    if 3 not in track and not lines:
+        every[7] = _survey_conclusions(db, project_id)
+    phases = tuple(every[number] for number in track)
+    outside = tuple(every[number] for number in sorted(every) if number not in track
+                    and every[number].state in (CLOSED, OPEN))
+    not_closed = [phase for phase in phases if phase.state != CLOSED]
+    # The next move is in the first phase that is not closed and where the records name someone to move.
+    movable = [phase for phase in not_closed if phase.state in (OPEN, NOT_STARTED) and phase.next]
+    at = movable[0] if movable else None
+    waiting = tuple({"id": row["id"], "gate": row["gate"], "subject_type": row["subject_type"],
+                     "subject_id": row["subject_id"]} for row in db.query(
+        "SELECT id, gate, subject_type, subject_id FROM approval WHERE project_id = ? AND state = 'waiting' "
+        "ORDER BY created_at, id", (project_id,)))
+    name = _project(db, project_id)["name"]
+    what = f"Article {name} ({found['article_type']}, charter {found['version']}): "
+    if at is None:
+        what += "no phase waits for a move the records can name."
+    else:
+        what += f"the next move is in phase {at.number} {at.name} ({at.state}), by {at.next}: {at.what}."
+    before = [phase for phase in not_closed if at is None or phase.number < at.number]
+    if before:
+        what += f" Not closed before it: {_named(before)}."
+    if waiting:
+        what += f" {len(waiting)} request(s) wait for the owner: {', '.join(row['id'] for row in waiting)}."
+    if outside:
+        what += f" Records outside the track of a {found['article_type']} article: {_named(outside)}."
+    return Position(
+        project=name, project_id=project_id, article_type=found["article_type"],
+        charter={key: found[key] for key in ("id", "version", "sha256", "signed_by", "signed_at")},
+        phases=phases, outside=outside, first_open=not_closed[0].number if not_closed else None,
+        at=at.number if at else None, next=at.next if at else None, waiting=waiting, what=what)

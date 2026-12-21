@@ -102,7 +102,7 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
     trained_by = sha256_tree(package_root / "code", patterns=("**/*.py",))
     env = {"trained_on": checked["machine"] if checked else None, "scored_on": environment()}
     with db.tx():
-        project_id = store.ensure_project(db, proto.body["id"], prov)
+        project_id = store.ensure_project(db, store.project_name(proto.body), prov)
         before = db.one("SELECT id, status, experiment_id, plan_key FROM run WHERE project_id = ? AND source = ?",
                         (project_id, source))
         if before:

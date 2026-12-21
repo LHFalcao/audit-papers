@@ -1,0 +1,315 @@
+"""Where an article stands, read from the database (ADR-061).
+
+An article is a project with a charter in force. Its position is the phases of its track, each
+with what the records say of it, and where the next move is. It never shows a phase as closed
+because a later one started, and it says so when no record can close a phase or no code runs it.
+"""
+import os
+from pathlib import Path
+from unittest import mock
+
+import _study
+import yaml
+from click.testing import CliRunner
+from test_charter import complete
+from test_gridrun import Runner
+
+from auditpapers import (
+    approvals,
+    article,
+    charter,
+    flow,
+    lessons,
+    manuscript,
+    protocol,
+    signing,
+    store,
+)
+from auditpapers.cli import main
+from auditpapers.db import connect
+from auditpapers.provenance import Provenance
+
+OWNER = Provenance("human:owner", "tests")
+NAME = complete()["id"]
+
+
+class Article(Runner):
+    """A scratch database with a signed charter; a study of the article can be signed and run in it."""
+
+    def charter(self, **changes):
+        folder = self.root / "charter"
+        folder.mkdir(exist_ok=True)
+        (folder / charter.FILE_NAME).write_text(yaml.safe_dump(complete(**changes)), encoding="utf-8")
+        out = signing.sign(self.db, folder, OWNER, shown_sha256=charter.load(folder).sha256, contract="charter")
+        self.project_id = out["project_id"]
+        return out
+
+    def a_study(self, name="the-study", *, sign=True):
+        body = _study.body()
+        body |= {"id": name, "article": NAME}
+        folder = _study.write(self.root / name, body)
+        if sign:
+            shown = protocol.load(folder, "study_protocol")
+            signing.sign(self.db, folder, OWNER, shown_sha256=shown.sha256, contract="study_protocol")
+        return folder
+
+    def position(self):
+        return article.position(self.db, self.project_id, self.home)
+
+    def phase(self, number):
+        (found,) = [phase for phase in self.position().phases if phase.number == number]
+        return found
+
+
+class NotAnArticle(Article):
+    def test_a_project_with_no_charter_in_force_has_no_position(self):
+        project_id = store.ensure_project(self.db, "a-pilot", OWNER)
+        self.assertIsNone(article.position(self.db, project_id, self.home))
+
+
+class AFreshArticle(Article):
+    def test_its_phases_are_those_of_its_track_and_only_the_charter_is_closed(self):
+        signed = self.charter()
+        found = self.position()
+        self.assertEqual((found.project, found.article_type, found.charter["version"]),
+                         (NAME, "reproduction", complete()["version"]))
+        self.assertEqual(tuple(phase.number for phase in found.phases), charter.TRACKS["reproduction"])
+        self.assertEqual([phase.name for phase in found.phases][:2], ["charter", "literature"])
+        states = {phase.number: phase.state for phase in found.phases}
+        self.assertEqual(states, {0: "closed", 1: "not started", 3: "not started", 4: "not started",
+                                  5: "not started", 6: "not started", 7: "not started", 8: "not started",
+                                  9: "not built", 10: "not built", 11: "not built", 12: "not started"})
+        self.assertIn(signed["decision_id"], self.phase(0).ids)
+        self.assertEqual((found.first_open, found.at, found.next), (1, 1, "human:owner"))
+        self.assertIn("phase 1 literature", found.what)
+        self.assertEqual(found.outside, ())
+
+    def test_a_new_method_has_the_ideation_phase_and_says_it_is_not_built(self):
+        self.charter(article_type="new_method")
+        self.assertEqual((self.phase(2).state, self.phase(2).next), ("not built", None))
+
+    def test_a_survey_has_no_phase_of_experiments(self):
+        self.charter(article_type="survey")
+        self.assertEqual(tuple(phase.number for phase in self.position().phases), charter.TRACKS["survey"])
+
+    def test_the_conclusions_of_a_survey_are_its_review_s_and_no_gate_closes_them_yet(self):
+        self.charter(article_type="survey")
+        self.assertEqual((self.phase(7).state, self.phase(7).closes), ("not started", False))
+        store.insert(self.db, "claim", {"project_id": self.project_id, "text": "A placeholder claim of a review."},
+                     Provenance("tool:synthesis", "tests", run_ref="r"))
+        found = self.phase(7)
+        self.assertEqual((found.state, found.closes, found.next), ("open", False, None))
+        self.assertIn("claims from the literature: 1", found.what)
+
+    def test_it_is_said_as_a_dict_that_json_can_carry(self):
+        import json
+        self.charter()
+        said = json.loads(json.dumps(self.position().to_dict()))
+        self.assertEqual((said["project"], said["at"], said["phases"][0]["state"]), (NAME, 1, "closed"))
+
+
+class Literature(Article):
+    def test_a_signed_review_opens_the_phase_and_no_record_closes_it(self):
+        self.charter()
+        decision = store.insert(self.db, "decision", {
+            "project_id": self.project_id, "subject_type": "protocol", "subject_id": "the-review",
+            "subject_sha256": "c" * 64, "verdict": "approved",
+            "rationale": signing.RATIONALE["review_protocol"]}, OWNER)
+        found = self.phase(1)
+        self.assertEqual((found.state, found.closes, found.next), ("open", False, None))
+        self.assertIn(decision, found.ids)
+        self.assertIn("no record closes this phase", found.what)
+        # It stays the first phase that is not closed; the next move is looked for after it.
+        position = self.position()
+        self.assertEqual((position.first_open, position.at), (1, 3))
+        self.assertIn("phase 1 literature", position.what)
+
+
+class AStudy(Article):
+    def test_a_signed_study_closes_the_design_and_its_runs_close_the_execution(self):
+        self.charter()
+        folder = self.a_study()
+        self.assertEqual((self.phase(3).state, self.phase(5).state), ("closed", "not started"))
+        self.assertEqual((self.position().at, self.position().next), (1, "human:owner"))
+        self.run_grid(folder, limit=3)
+        self.assertEqual(self.phase(5).state, "open")
+        self.assertIn("3 of 10", self.phase(5).what)
+        self.run_grid(folder)
+        found = {phase.number: phase for phase in self.position().phases}
+        self.assertEqual([found[n].state for n in (3, 5, 7)], ["closed", "closed", "not started"])
+        # No gate looks at a study's code and none closes the analysis: said, never shown as closed.
+        self.assertEqual([(found[n].state, found[n].closes, found[n].next) for n in (4, 6)],
+                         [("open", False, None), ("not started", False, None)])
+        self.assertEqual(found[7].next, "human:owner")
+
+    def test_a_study_run_unsigned_leaves_the_design_open(self):
+        self.charter()
+        self.run_grid(self.a_study(sign=False))
+        self.assertEqual((self.phase(3).state, self.phase(5).state), ("open", "closed"))
+        self.assertIn("not signed", self.phase(3).what)
+
+    def test_two_studies_close_a_phase_only_when_both_did(self):
+        self.charter()
+        one, _ = self.a_study("first-study"), self.a_study("second-study")
+        self.run_grid(one)
+        found = self.phase(5)
+        self.assertEqual(found.state, "open")
+        self.assertIn("first-study", found.what)
+        self.assertIn("second-study", found.what)
+
+    def test_the_decision_at_gate_4_closes_the_conclusions(self):
+        self.charter()
+        self.run_grid(self.a_study())
+        experiment = self.db.one("SELECT id FROM experiment WHERE project_id = ?", (self.project_id,))["id"]
+        self.assertEqual(self.phase(7).state, "not started")
+        store.insert(self.db, "claim", {"project_id": self.project_id, "experiment_id": experiment,
+                                        "text": "A placeholder claim."}, Provenance("tool:conclude", "tests", run_ref="r"))
+        self.assertEqual((self.phase(7).state, self.phase(7).next), ("open", "human:owner"))
+        self.assertIn("1 claim(s) written and not sent to gate 4", self.phase(7).what)
+        asked = approvals.request(
+            self.db, project_id=self.project_id, gate=4, action="approve_conclusions", subject_type="experiment",
+            subject_id=experiment, bundle={"code": "d" * 64, "data": "d" * 64, "config": "d" * 64}, estimated_cost_usd=0.0, max_budget_usd=0.0,
+            protocol_sha256="e" * 64, prov=Provenance("tool:conclude", "tests", run_ref="r"))
+        waiting = self.position()
+        self.assertEqual((self.phase(7).state, self.phase(7).next), ("open", "human:owner"))
+        self.assertEqual([row["id"] for row in waiting.waiting], [asked])
+        # A decision either way closes the phase, as it ends the agents' flow. (An approval is checked against
+        # what the request showed: tests/test_conclude.py does that with real conclusions.)
+        approvals.decide(self.db, asked, verdict="rejected", prov=OWNER, review_seconds=None,
+                         rationale="a stand-in owner decides in a test")
+        self.assertEqual(self.phase(7).state, "closed")
+        self.assertEqual(self.position().waiting, ())
+
+    def test_records_of_a_phase_outside_the_track_are_listed(self):
+        # The owner may sign a charter of another type (ADR-061): what was recorded before stays and is said.
+        self.charter()
+        self.run_grid(self.a_study())
+        self.charter(article_type="survey", version="0.2.0")
+        found = self.position()
+        self.assertEqual(found.article_type, "survey")
+        self.assertEqual([(phase.number, phase.state) for phase in found.outside], [(3, "closed"), (4, "open"), (5, "closed")])
+        self.assertIn("outside the track", found.what)
+
+
+class TheAgentsFlow(Article):
+    def at(self, phase, mover, ids, what="said by the flow", blocked=None):
+        if not hasattr(self, "project_id"):
+            self.charter()
+        there = flow.Position(phase, mover, what, ids, blocked)
+        with mock.patch.object(flow, "position", return_value=there):
+            return {phase.number: phase for phase in self.position().phases}, self.position()
+
+    def test_no_plan_is_no_experiment(self):
+        found, _ = self.at("plan", flow.PLANNER, {}, "No plan has been proposed yet.")
+        self.assertEqual([found[n].state for n in (3, 4, 5, 7)], ["not started"] * 4)
+
+    def test_a_plan_that_waits_is_the_design_open_and_the_owner_s_move(self):
+        found, _ = self.at("plan", flow.OWNER, {"plan": "apr_plan"}, "A plan waits for the owner at gate 1.")
+        self.assertEqual((found[3].state, found[3].ids, found[3].next), ("open", ("apr_plan",), "human:owner"))
+        self.assertIn("A plan waits", found[3].what)
+        self.assertEqual(found[4].state, "not started")
+
+    def test_each_stage_closes_the_phases_before_it_with_their_requests(self):
+        ids = {"plan": "apr_plan", "code": "apr_code", "review": "art_review", "execution": "apr_run"}
+        found, _ = self.at("execution", flow.RUN, ids, "The execution is running.")
+        self.assertEqual([(found[n].state, found[n].ids) for n in (3, 4, 5)],
+                         [("closed", ("apr_plan",)), ("closed", ("apr_code", "art_review")), ("open", ("apr_run",))])
+        self.assertEqual((found[7].state, found[5].next), ("not started", "run"))
+        for stage, phase in (("code", 4), ("review", 4), ("conclusions", 7)):
+            found, _ = self.at(stage, flow.OWNER, {**ids, "conclusions": "apr_end"})
+            self.assertEqual(found[phase].state, "open", stage)
+
+    def test_a_flow_that_is_done_closed_its_conclusions(self):
+        ids = {"plan": "apr_plan", "code": "apr_code", "execution": "apr_run", "conclusions": "apr_end"}
+        found, _ = self.at("done", flow.OWNER, ids, "The conclusions were approved.")
+        self.assertEqual([found[n].state for n in (3, 4, 5, 7)], ["closed"] * 4)
+        self.assertEqual(found[7].ids, ("apr_end",))
+
+    def test_what_blocks_the_flow_is_said(self):
+        found, _ = self.at("code", flow.OWNER, {"plan": "apr_plan", "code": "apr_code"}, blocked="the cap was reached")
+        self.assertIn("the cap was reached", found[4].what)
+
+
+class ManuscriptAndArchive(Article):
+    def test_a_manuscript_opens_its_phase(self):
+        self.charter()
+        manuscript.create(self.db, self.project_id, "main", OWNER)
+        found = self.phase(8)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn("main", found.what)
+
+    def test_an_approved_build_that_is_not_stale_closes_it(self):
+        self.charter()
+        man = manuscript.create(self.db, self.project_id, "main", OWNER)
+        with mock.patch.object(article, "_builds", return_value=[
+                {"manuscript_id": man, "id": "bld_1", "stale": 0, "approval_id": "apr_b", "state": "approved"}]):
+            self.assertEqual((self.phase(8).state, self.phase(8).ids), ("closed", ("bld_1", "apr_b")))
+        with mock.patch.object(article, "_builds", return_value=[
+                {"manuscript_id": man, "id": "bld_1", "stale": 1, "approval_id": "apr_b", "state": "approved"}]):
+            self.assertEqual(self.phase(8).state, "open")
+            self.assertIn("stale", self.phase(8).what)
+        with mock.patch.object(article, "_builds", return_value=[
+                {"manuscript_id": man, "id": "bld_1", "stale": 0, "approval_id": "apr_b", "state": "waiting"}]):
+            self.assertEqual(self.phase(8).state, "open")
+
+    def test_lessons_open_the_archive_and_an_archived_project_closes_it(self):
+        self.charter()
+        self.assertEqual(self.phase(12).state, "not started")
+        self.run_grid(self.a_study(), limit=1)
+        metric = self.db.one("SELECT id FROM metric WHERE project_id = ? LIMIT 1", (self.project_id,))["id"]
+        lessons.propose(self.db, project_id=self.project_id, scope="project", text="Check the split before a run.",
+                        conditions="any study", evidence=[{"type": "metric", "id": metric}],
+                        prov=Provenance("tool:lessons", "tests", run_ref="r"))
+        self.assertEqual(self.phase(12).state, "open")
+        self.assertIn("1 proposed", self.phase(12).what)
+        with mock.patch.object(article, "_project", return_value={"name": NAME, "status": "archived"}):
+            self.assertEqual(self.phase(12).state, "closed")
+
+
+class TheCommand(Article):
+    def cli(self, *words):
+        with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(self.home)}):
+            os.environ.pop("AUDITPAPERS_DB_URL", None)
+            return CliRunner().invoke(main, list(words))
+
+    def sign_on_disk(self):
+        folder = self.root / "charter"
+        folder.mkdir()
+        (folder / charter.FILE_NAME).write_text(yaml.safe_dump(complete()), encoding="utf-8")
+        done = self.cli("charter", "sign", "--dir", str(folder), "--yes")
+        self.assertEqual(done.exit_code, 0, done.output)
+
+    def test_article_status_prints_the_charter_each_phase_and_the_next_move(self):
+        self.sign_on_disk()
+        done = self.cli("article", "status", "--project", NAME)
+        self.assertEqual(done.exit_code, 0, done.output)
+        lines = done.output.splitlines()
+        self.assertIn(f"article   {NAME}", lines[0])
+        self.assertIn("reproduction", done.output)
+        self.assertEqual(sum(1 for line in lines if line.startswith("phase ")), len(charter.TRACKS["reproduction"]))
+        self.assertRegex(done.output, r"phase  0 charter +closed")
+        self.assertRegex(done.output, r"phase  9 internal review +not built")
+        self.assertIn("next      human:owner", done.output)
+        as_json = self.cli("article", "status", "--project", NAME, "--json")
+        import json
+        self.assertEqual(json.loads(as_json.output)["at"], 1)
+
+    def test_a_project_that_is_not_an_article_is_said_so(self):
+        self.sign_on_disk()
+        db = connect(f"sqlite:///{(Path(self.home) / 'auditpapers.sqlite').as_posix()}")
+        try:
+            store.ensure_project(db, "a-pilot", OWNER)
+        finally:
+            db.close()
+        done = self.cli("article", "status", "--project", "a-pilot")
+        self.assertEqual(done.exit_code, 0, done.output)
+        self.assertIn("not an article", done.output)
+        self.assertNotEqual(self.cli("article", "status", "--project", "nobody").exit_code, 0)
+
+    def test_status_has_a_line_for_each_article(self):
+        self.sign_on_disk()
+        done = self.cli("status")
+        self.assertEqual(done.exit_code, 0, done.output)
+        (line,) = [line for line in done.output.splitlines() if line.startswith("article ")]
+        self.assertIn(NAME, line)
+        self.assertIn("phase 1 literature", line)

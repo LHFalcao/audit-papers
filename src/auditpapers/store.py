@@ -43,6 +43,7 @@ _PREFIX = {
     "task": "tsk", "tool_call": "tcl",
     "manuscript": "man", "manuscript_outline": "otl", "manuscript_section": "sec", "statement": "stm",
     "binding": "bnd", "manuscript_build": "bld", "manuscript_build_binding": "bbd",
+    "charter": "chr",
 }
 
 # Tables that are global by design (no project_id column or nullable project).
@@ -166,6 +167,17 @@ def select(
         params.append(value)
     sql = f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY {order_by}"  # nosec B608
     return db.query(sql, params)
+
+
+def project_name(body: dict) -> str:
+    """The name of the project a protocol's records go to (ADR-061).
+
+    One article is one project, named by the id of its charter. A protocol that names its article
+    (`article`) belongs to that project; one that names none is its own project, named by its `id`.
+    The `id` stays the protocol's own name either way: the keys of a study's runs and the subject
+    of a signature are made from it, so two protocols of one article do not meet.
+    """
+    return body.get("article") or body["id"]
 
 
 def ensure_project(db: Database, name: str, prov: Provenance) -> str:

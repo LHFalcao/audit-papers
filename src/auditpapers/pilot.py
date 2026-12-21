@@ -175,7 +175,7 @@ def run_pilot(
     code = code_state(repo_root)
     env = environment()
     with db.tx():
-        project_id = store.ensure_project(db, body["id"], prov)
+        project_id = store.ensure_project(db, store.project_name(body), prov)
         dataset_id = _get_or_create(db, "dataset", {"project_id": project_id, "sha256": dataset_sha}, dataset_row, prov)
         protocol_id = _get_or_create(
             db, "protocol", {"project_id": project_id, "sha256": proto.sha256},

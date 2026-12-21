@@ -143,7 +143,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     if unfinished:
         raise ErrorAnalysisError(f"the grid is not finished: {len(unfinished)} of {len(final)} final runs are "
                                  "neither completed nor reported as failed")
-    project = db.one("SELECT id FROM project WHERE name = ?", (body["id"],))
+    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
     experiment = project and db.one(
         "SELECT e.id FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.project_id = ? "
         "AND e.name = ? AND p.project_id = ? AND p.sha256 = ?",

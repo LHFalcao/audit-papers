@@ -215,7 +215,7 @@ Executed, and where:
 | Pilot on real ETTh1 | Windows 11, once, under the signed protocol; the five seeds re-run on Linux with identical metrics |
 | Sandbox escape tests: network, file writes, host secrets, user, time and memory limits | Hosted CI and Windows 11 with Docker Desktop |
 | Parquet prediction tables | Hosted CI and Windows 11 |
-| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed |
+| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20 |
 | Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
 | Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
@@ -254,7 +254,7 @@ Not executed, or not yet shown:
   since the request and how many claims of the experiment are stale. Tested with scripted
   records and scripted workers, and once by a probe with the real workers; no real flow
   has gone through it. `flow init` and `flow run` refuse the pilot's project (named after
-  its protocol) and a project that held runs before the flow first asked for an execution
+  its protocol, or after the article the protocol names) and a project that held runs before the flow first asked for an execution
   at gate 3: the programmer's tools would serve it the test metrics of those runs.
 - **Tools for agent sessions.** Seven read-and-compute tools exist behind one entry point
   that checks the role, validates the input, records the call and answers in a fixed
@@ -431,6 +431,46 @@ Not executed, or not yet shown:
   **Tested with stand-in providers only: no real model has written a statement. No PDF is
   made and the LaTeX was not compiled here (no LaTeX on this machine).** The PostgreSQL
   guards were written and not run.
+- **An article is a project with a signed charter (ADR-061).** Three things, and no runner.
+  *Identity*: a protocol (`protocol`, `review_protocol`, `study_protocol`) and a
+  `study_request` may carry `article`, the `id` of the article's charter; its records then go
+  to the project of that name (`store.project_name`), and its own `id` stays its name: the
+  keys of a study's runs, the subject of its signature. A body with no `article` lands in the
+  project its `id` names, as before. Two studies of one article share a project and each
+  counts its own runs: `grid.state` leaves out a run that names another study, so one study
+  does not use up the stopping rule of the other. *The charter recorded*: migration 015 adds
+  the table `charter`; `charter sign` writes the body it signed in the transaction of its
+  decision, or neither. The rows are append-only, and each names the approving decision of
+  that hash in the project the charter names (both engines). The charter in force is the one
+  signed last (`charter.in_force`). A charter signed before the table existed has a lock and
+  a decision and no row: `charter sign` again writes the row and signs nothing. *The
+  position*: `auditpapers article status --project <name>` (and one line per article in
+  `auditpapers status`) reads from the database the phases of the article's track and says
+  of each `closed` (a record closes it, and the record is named), `open` (it has records and
+  none closes it), `not started`, or `not built` (no code of this system runs it: ideation,
+  internal review, submission, response). A phase is never shown as closed because a later
+  one started. No record can close the literature (gate 6 is asked for by no code), the
+  analysis (no gate by design), the code of a study (no gate looks at it) or the conclusions
+  of a survey (its product is not built): they are shown open with that sentence, and the
+  next move is looked for after them. Phases 3 to 7 are read from `flow.position` for an
+  agents' experiment and from the signature, the planned runs and the gate-4 request of each
+  study. *Two refusals*, in an article only: a phase outside the track of its type (signing a
+  study or a pilot protocol, `study run`, `flow init` and `flow run` in a survey), and
+  signing a protocol that names an article with no charter in force (`manuscript create` is
+  refused in a project that recorded protocols name as their article and that has none). An
+  earlier phase still open is reported, never refused, and a project with no charter is not
+  an article: nothing is refused in it. **Limits.** Nothing moves the article: there is no
+  `article run`, and the graph of the agents' flow still covers one experiment. `pilot run`,
+  the remote steps of a study and `study conclude` are not gated by the track. The manuscript's
+  request to the owner carries the hash of the newest signed protocol of the project, whichever
+  it is. The agents' flow still refuses a project that holds runs it did not make (ADR-027),
+  so an article holds studies or one agents' experiment started before any run, not both.
+  **Tested on scratch databases, and rehearsed once through the command line in a scratch
+  home with placeholder content and a stand-in owner (two studies run and one concluded, a
+  manuscript opened, a survey refusing a study and the flow, a charter signed again with
+  another type); the reading of an agents' flow is tested on positions made by the tests.
+  Migration 015 ran on SQLite and on a disposable PostgreSQL 17, where its guards were tried.
+  No real article has a recorded charter.**
 - **The draft of a study from a request and a proposal.** Two contracts split a study in
   two: `study_request` is the owner's (the question, the hypotheses, the datasets and the
   models that may be used) and `study_proposal` is what a planner may propose around them
@@ -974,8 +1014,9 @@ decision does not change what they read yet.
 
 | Command | What for |
 |---|---|
-| `auditpapers status` | The home and the database it opens first (a PostgreSQL URL without its credentials), then projects, runs, pending approvals and the state of the audit chain |
-| `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, compute, what only the owner does. Signing is refused until the policy text is recorded |
+| `auditpapers status` | The home and the database it opens first (a PostgreSQL URL without its credentials), then projects, runs, one line per article (where its next move is), pending approvals and the state of the audit chain |
+| `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, compute, what only the owner does. Signing is refused until the policy text is recorded; it records the signed body in the database, which makes the project an article (ADR-061) |
+| `auditpapers article status --project <name>` (`--json`) | Where an article stands: each phase of its track as closed, open, not started or not built, with the records that say so, the requests that wait, and whose move it is. Reads the database; writes nothing and calls no model |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
 | `auditpapers queue list` / `add` / `priority` | Queue of approved work, by priority |
@@ -1012,7 +1053,8 @@ src/auditpapers/
   contracts/         data contracts as JSON Schema
   data/ models/      windows, ETT, DLinear and naive baselines
   stats/             Diebold–Mariano, Friedman + Nemenyi, design contract
-  charter.py         one article: its type, venue, constraints; signed by the owner
+  charter.py         one article: its type, venue, constraints; signed by the owner and recorded
+  article.py         where an article stands: the phases of its track, read from the records
   literature.py      sources, screening, extraction and the four citation checks
   leads.py           a suggestion that a paper exists, and the issuer's answer
   documents.py       the PDF of a paper: fetched when open, registered by hand when not

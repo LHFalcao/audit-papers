@@ -249,14 +249,21 @@ def _others(db: Database, project_id: str, experiment_id: str, metric: str, stor
     return kept
 
 
+def study_named(config_json: str | None) -> str | None:
+    """The study the configuration of a run names, or None: read alike for a run made here and for one
+    trained elsewhere (`_said`)."""
+    study = _said(config_json).get("study")
+    return str(study) if study else None
+
+
 def study_of(db: Database, experiment_id: str) -> str | None:
     """The study whose grid this experiment is, or None: the one its runs carry in their configuration,
     a run made here or one trained elsewhere."""
     for row in db.query("SELECT config_json FROM run WHERE experiment_id = ? ORDER BY created_at, id",
                         (experiment_id,)):
-        study = _said(row["config_json"]).get("study")
+        study = study_named(row["config_json"])
         if study:
-            return str(study)
+            return study
     return None
 
 

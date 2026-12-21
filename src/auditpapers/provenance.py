@@ -80,7 +80,8 @@ _EVIDENCE_TABLES = frozenset(
     }
 )
 
-_HUMAN_ONLY = frozenset({"decision", "budget", "lesson_tombstone"})
+# A charter is recorded by the person who signs it, beside the decision (ADR-061).
+_HUMAN_ONLY = frozenset({"decision", "budget", "lesson_tombstone", "charter"})
 
 _AGENT_WRITES = {
     # Agents propose. They never write evidence, decisions, budgets or approvals' outcomes.

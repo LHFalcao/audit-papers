@@ -6,7 +6,8 @@ server, PostgreSQL 17 in a disposable container on 2026-12-20, and passed; it is
 on its own when a migration changes. It checks that every trigger the PostgreSQL migration files
 create exists after ``migrate`` (tests-suite-G2), then tries a list of statements; the guards of
 the newer tables are checked as present, not yet as firing. The reading of the trigger names
-from the files runs everywhere.
+from the files runs everywhere. The charter record of migration 015 has a test of its own here:
+a charter is signed in a schema, then its guards are tried.
 """
 
 import math
@@ -41,7 +42,7 @@ class PostgresTriggerNames(unittest.TestCase):
     def test_the_names_are_read_from_every_file_of_guards(self):
         files = set(postgres_triggers().values())
         for name in ("002_guards", "004_claim_evidence", "005_literature_guards", "007_agent_call_guards",
-                     "008_lead_guards", "013_manuscript_guards", "014_state_guards"):
+                     "008_lead_guards", "013_manuscript_guards", "014_state_guards", "015_charter_guards"):
             with self.subTest(file=name):
                 self.assertIn(f"postgres/{name}.sql", files)
         self.assertIn("audit_log_append_only", postgres_triggers())
@@ -134,3 +135,53 @@ class PostgresStorage(unittest.TestCase):
         ):
             with self.subTest(statement=statement), self.assertRaises(RaiseException):
                 db.execute(statement)
+
+    def test_a_signed_charter_is_a_row_that_stays_as_it_was_signed(self):
+        """Migration 015 on PostgreSQL: the same acts as tests/test_article_charter.py tries on SQLite."""
+        from pathlib import Path
+
+        import yaml
+        from psycopg.errors import RaiseException
+        from psycopg.sql import SQL, Identifier
+        from test_charter import complete
+
+        from auditpapers import charter, signing
+        from auditpapers.provenance import Provenance
+
+        db = Database(os.environ["AUDITPAPERS_TEST_DB_URL"])
+        self.addCleanup(db.close)
+        schema = Identifier("audit_test_" + uuid4().hex)
+        db._conn.execute(SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(db._conn.execute, SQL("DROP SCHEMA {} CASCADE").format(schema))
+        db._conn.execute(SQL("SET search_path TO {}").format(schema))
+        db.migrate()
+        owner = Provenance("human:owner", "tests")
+        with temp_home() as tmp:
+            folder = Path(tmp) / "charter"
+            folder.mkdir()
+            (folder / charter.FILE_NAME).write_text(yaml.safe_dump(complete()), encoding="utf-8")
+            shown = charter.load(folder)
+            out = signing.sign(db, folder, owner, shown_sha256=shown.sha256, contract="charter")
+            self.assertEqual((out["already"], out["charter_recorded"]), (False, True))
+            again = signing.sign(db, folder, owner, shown_sha256=shown.sha256, contract="charter")
+            self.assertEqual((again["already"], again["decision_recorded"], again["charter_recorded"]),
+                             (True, True, False))
+        (row,) = db.query("SELECT * FROM charter")
+        self.assertEqual((row["sha256"], row["decision_id"]), (shown.sha256, out["decision_id"]))
+        found = charter.in_force(db, out["project_id"])
+        self.assertEqual((found["article_type"], found["body"], found["signed_by"]),
+                         ("reproduction", shown.body, "human:owner"))
+        copy = ("INSERT INTO charter (id, project_id, name, version, sha256, article_type, body_json, decision_id, "
+                "actor, source, created_at) SELECT 'chr_copy', {project}, {name}, version, repeat('b', 64), "
+                "article_type, body_json, decision_id, actor, source, created_at FROM charter LIMIT 1")
+        for statement in (
+            "UPDATE charter SET article_type = article_type",
+            "UPDATE charter SET body_json = body_json",
+            "DELETE FROM charter",
+            "TRUNCATE charter",
+            copy.format(project="project_id", name="name"),          # not the hash its decision signed
+            copy.format(project="project_id", name="'another'"),     # not the name its decision signed
+        ):
+            with self.subTest(statement=statement), self.assertRaises(RaiseException):
+                db.execute(statement)
+        self.assertEqual(len(db.query("SELECT id FROM charter")), 1)

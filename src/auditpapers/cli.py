@@ -18,6 +18,7 @@ import yaml
 from . import (
     agentrun,
     approvals,
+    article,
     audit,
     charter,
     conclude,
@@ -176,7 +177,7 @@ def _record_signed_review(db, directory: str, loaded) -> bool:
     Only when the review's project exists and no protocol row holds this signed version;
     returns whether a row was written.
     """
-    project = db.one("SELECT id FROM project WHERE name = ?", (loaded.body["id"],))
+    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(loaded.body),))
     if project is None or db.one("SELECT id FROM protocol WHERE project_id = ? AND sha256 = ?",
                                  (project["id"], loaded.sha256)) is not None:
         return False
@@ -201,6 +202,9 @@ def _sign(directory: str, loaded, contract: str, question: str | None, check=Non
             if contract == REVIEW_CONTRACT and _record_signed_review(db, directory, loaded):
                 click.echo(f"already signed by {out['signed_by']} at {out['signed_at']}: the signature is "
                            "unchanged; its version was missing from the database and is recorded now")
+            elif out.get("charter_recorded"):
+                click.echo(f"already signed by {out['signed_by']} at {out['signed_at']}: the signature is "
+                           "unchanged; the charter was missing from the database and is recorded now")
             else:
                 click.echo(f"already signed by {out['signed_by']} at {out['signed_at']}: nothing written")
             if not out["decision_recorded"]:
@@ -248,6 +252,12 @@ def status() -> None:
     for row in db.query("SELECT p.name, p.status, (SELECT COUNT(*) FROM run r WHERE r.project_id = p.id) AS runs, "
                         "(SELECT COUNT(*) FROM claim c WHERE c.project_id = p.id) AS claims FROM project p ORDER BY p.created_at, p.id"):
         click.echo(f"project {row['name']:28s} {row['status']:8s} runs={row['runs']} claims={row['claims']}")
+    for row in db.query("SELECT DISTINCT p.id, p.created_at FROM project p JOIN charter c ON c.project_id = p.id "
+                        "ORDER BY p.created_at, p.id"):
+        found = article.position(db, row["id"], _home())
+        there = (f"phase {found.at} {charter.PHASES[found.at]}, next {found.next}" if found.at is not None
+                 else "no phase waits for a move the records can name")
+        click.echo(f"article {found.project:28s} {found.article_type:12s} {there}")
     click.echo(f"pending approvals: {len(approvals.pending(db))}")
     ok, broken = audit.verify(db)
     click.echo("audit log: intact" if ok else f"audit log: BROKEN at entry {broken}")
@@ -1268,6 +1278,50 @@ def lessons_reopen(lesson_id: str, reason: str) -> None:
                f"`auditpapers lessons propose ... --reopen {decision_id}`")
 
 
+# ---------------------------------------------------------------- article
+@main.group("article")
+def article_group() -> None:
+    """An article: a project with a signed charter, and the phases its type goes through (ADR-061)."""
+
+
+@article_group.command("status")
+@click.option("--project", required=True, help="The article's name: the id of its charter.")
+@click.option("--json", "as_json", is_flag=True, help="print the position as JSON")
+def article_status(project: str, as_json: bool) -> None:
+    """Where the article stands: each phase of its track, what the records say of it, and the next move.
+
+    Read from the database alone; nothing is written and no model is called. A phase is `closed`
+    when a record closes it, `open` when it has records and none closes it, `not started` when it
+    has none, and `not built` when no code of this system runs it. It is never shown as closed
+    because a later phase started.
+    """
+    db = _db()
+    try:
+        found = article.position(db, _project(db, project), _home())
+    finally:
+        db.close()
+    if found is None:
+        click.echo(f"'{project}' is not an article: no signed charter is recorded in it. "
+                   "`auditpapers charter sign` records one (ADR-061).")
+        return
+    if as_json:
+        click.echo(json.dumps(found.to_dict(), indent=2, sort_keys=True))
+        return
+    signed = found.charter
+    click.echo(f"article   {found.project}  {found.article_type}  charter {signed['version']}  "
+               f"sha256 {signed['sha256'][:16]}...  signed by {signed['signed_by']} at {signed['signed_at']}")
+    for phase in found.phases:
+        ids = f"  [{', '.join(phase.ids)}]" if phase.ids else ""
+        click.echo(f"phase {phase.number:2d} {phase.name:20s} {phase.state:11s}  {phase.what}{ids}")
+    for phase in found.outside:
+        click.echo(f"outside   phase {phase.number} {phase.name}: {phase.state}; {phase.what}")
+    for row in found.waiting:
+        click.echo(f"waiting   {row['id']}  gate {row['gate']}  {row['subject_type']} {row['subject_id']}")
+    if found.at is not None:
+        click.echo(f"next      {found.next}  (phase {found.at} {charter.PHASES[found.at]})")
+    click.echo(found.what)
+
+
 # ---------------------------------------------------------------- charter
 def _charter(directory: str):
     try:
@@ -1346,7 +1400,7 @@ def _review_ids(db, proto, *, record: bool = True) -> tuple[str, str]:
     search yet is recorded then, in the person's name. A view passes record=False and
     writes nothing (`literature sign` records the version it signs).
     """
-    project_id = _project(db, proto.body["id"])
+    project_id = _project(db, store.project_name(proto.body))
     row = db.one("SELECT id FROM protocol WHERE project_id = ? AND sha256 = ?", (project_id, proto.sha256))
     if row is not None:
         return project_id, row["id"]
@@ -1428,7 +1482,7 @@ def literature_search(directory: str) -> None:
             click.echo(f"skipped  {search['registry']}: no client for this registry yet")
             continue
         prov = Provenance(f"tool:{client.name}", f"protocol:{proto.sha256}", run_ref=run_ref)
-        project_id = project_id or store.ensure_project(db, proto.body["id"], prov)
+        project_id = project_id or store.ensure_project(db, store.project_name(proto.body), prov)
         try:
             out = literature.run_search(db, project_id=project_id, protocol=proto, registry=client.name,
                                         query=search["query"], client=client, home=_home(), prov=prov)
@@ -1476,7 +1530,7 @@ def literature_add(identifier: str, directory: str) -> None:
     proto = _review(directory)
     db = _db()
     owner = _human()
-    project_id = store.ensure_project(db, proto.body["id"], owner)
+    project_id = store.ensure_project(db, store.project_name(proto.body), owner)
     try:
         lead_id = leads.add(db, project_id, channel=leads.OWNER_CHANNEL, given=identifier, prov=owner)
         out = leads.resolve(db, project_id, lead_id, clients=_resolvers(), home=_home(),
@@ -1493,7 +1547,7 @@ def literature_resolve(directory: str) -> None:
     """Ask the registries about every lead not asked about yet, or not reachable last time."""
     proto = _review(directory)
     db = _db()
-    project_id = _project(db, proto.body["id"])
+    project_id = _project(db, store.project_name(proto.body))
     waiting = leads.pending(db, project_id)
     if not waiting:
         click.echo("no lead is waiting")
@@ -1514,7 +1568,7 @@ def literature_leads(directory: str) -> None:
     """Per channel: how many suggestions were real, new, or named nothing; then the open ones."""
     proto = _review(directory)
     db = _db()
-    project_id = _project(db, proto.body["id"])
+    project_id = _project(db, store.project_name(proto.body))
     report = leads.channel_report(db, project_id)
     if not report:
         click.echo("no lead recorded")
@@ -1554,7 +1608,7 @@ def literature_fetch_pdf(paper_id: str | None, directory: str, every: bool) -> N
         raise click.ClickException("name one paper, or use --all")
     proto = _review(directory)
     db = _db()
-    project_id = _project(db, proto.body["id"])
+    project_id = _project(db, store.project_name(proto.body))
     wanted = documents.waiting(db, project_id) if every else [paper_id]
     if not wanted:
         click.echo("no paper is waiting for its file")
@@ -1588,7 +1642,7 @@ def literature_read(paper_id: str | None, directory: str, every: bool) -> None:
         raise click.ClickException("name one paper, or use --all")
     proto = _review(directory)
     db = _db()
-    project_id = _project(db, proto.body["id"])
+    project_id = _project(db, store.project_name(proto.body))
     wanted = extraction.waiting(db, project_id) if every else [paper_id]
     if not wanted:
         click.echo("no stored PDF is waiting to be read")
@@ -1624,7 +1678,7 @@ def literature_add_pdf(paper_id: str, pdf: str, directory: str) -> None:
     """Tie a PDF you downloaded by hand to a paper. The file is copied into the local store."""
     proto = _review(directory)
     db = _db()
-    project_id = _project(db, proto.body["id"])
+    project_id = _project(db, store.project_name(proto.body))
     try:
         out = documents.register_pdf(db, project_id, paper_id, pdf, home=_home(), prov=_human())
     except (literature.LiteratureError, OSError) as error:
@@ -1892,7 +1946,7 @@ def literature_judge(citation_id: str, verdict: str, directory: str, note: str |
     """
     proto = _review(directory)
     db = _db()
-    project_id = _project(db, proto.body["id"])
+    project_id = _project(db, store.project_name(proto.body))
     seconds = _review_clock_read(citation_id)
     earlier = synthesis.fourth_check(db, citation_id)
     try:
@@ -1919,7 +1973,7 @@ def literature_attest_version(citation_id: str, cite_as: str, note: str | None, 
     """
     proto = _review(directory)
     db = _db()
-    project_id = _project(db, proto.body["id"])
+    project_id = _project(db, store.project_name(proto.body))
     try:
         row_id = literature.attest_version(db, project_id=project_id, claim_passage_id=citation_id,
                                            cite_as=cite_as, prov=_human(), note=note)
@@ -2300,7 +2354,7 @@ def study_draft(request: str, out: str, provider: str) -> None:
     if studydraft.in_use(out):
         raise click.ClickException(f"{out} holds something already: a draft is written in a new folder")
     db = _db()
-    project_id = store.ensure_project(db, asked["id"], _human())
+    project_id = store.ensure_project(db, store.project_name(asked), _human())
     ctx = RunContext(db=db, run_id=new_id("study"), project_id=project_id, agent=study_planner.ROLE)
     adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
     try:
@@ -3824,16 +3878,17 @@ def flow_status(project: str) -> None:
     _show_position(found.to_dict())
 
 
-def _flow_project_problem(db, project: str, protocol_id: str, home: Path) -> str | None:
+def _flow_project_problem(db, project: str, pilot_project: str, home: Path) -> str | None:
     """Why the agents' flow may not work in this project, or None (security-P4, ADR-027).
 
     The programmer's tools read the test metrics of the runs of the session's project, and its
     role contract says it loads no result of an earlier run. So the flow keeps to a project of
-    its own: never the pilot's (named after its protocol), and never one that held runs before
-    the flow asked for an execution at gate 3. Runs after that request may be the flow's own.
+    its own: never the pilot's (named after its protocol, or after the article the protocol names:
+    `store.project_name`), and never one that held runs before the flow asked for an execution at
+    gate 3. Runs after that request may be the flow's own.
     """
-    if project == protocol_id:
-        return (f"'{project}' is the pilot's project of protocol {protocol_id}: the agents' flow "
+    if project == pilot_project:
+        return (f"'{project}' is the pilot's project of this protocol: the agents' flow "
                 "runs in a project of its own (ADR-027); name another project")
     row = db.one("SELECT id FROM project WHERE name = ?", (project,))
     if row is None:
@@ -3860,7 +3915,8 @@ def flow_init(project: str, protocol_dir: str, data_kind: str) -> None:
     db = _db()
     try:
         inputs = agentrun.load_inputs(protocol_dir, _home(), data=data_kind)
-        problem = _flow_project_problem(db, project, inputs.body["id"], _home().resolve())
+        problem = (charter.outside_track(db, project, 3)
+                   or _flow_project_problem(db, project, store.project_name(inputs.body), _home().resolve()))
         if problem:
             raise click.ClickException(problem)
         ids = agentrun.setup_project(db, project, inputs)
@@ -4025,13 +4081,14 @@ def flow_run(project: str, protocol_dir: str, data_kind: str, job_runner: str,
             inputs = agentrun.load_inputs(protocol_dir, home, data=data_kind)
         except (agentrun.AgentRunError, FileNotFoundError, ContractError) as error:
             raise click.ClickException(str(error)) from error
-        problem = _flow_project_problem(db, project, inputs.body["id"], home)
+        problem = (charter.outside_track(db, project, 3)
+                   or _flow_project_problem(db, project, store.project_name(inputs.body), home))
         if problem:
             raise click.ClickException(problem)
         setup = flow_workers.Setup(
             inputs=inputs, executor_name=job_runner,
             runner=agentrun.docker_runner(),
-            reference_project=inputs.body["id"],
+            reference_project=store.project_name(inputs.body),
             db=db, home=home, project=project, project_id=project_id,
             workspace=Path(workspace).resolve(), control=home / "control",
             request=request_text, branch=branch, providers=[ClaudeCodeProvider()],
