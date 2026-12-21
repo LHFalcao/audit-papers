@@ -12,7 +12,7 @@ A phase is in one of four states:
   closed       a record closes it, and the record is named
   open         records of it exist and none closes it
   not started  no record of it exists
-  not built    no code of this system runs it (ideation, submission, response)
+  not built    no code of this system runs it (ideation, response)
 
 A phase is never shown as closed because a later one started. Two things are said as they are:
 
@@ -24,6 +24,8 @@ A phase is never shown as closed because a later one started. Two things are sai
     phase 7 counts the claims of the literature and nothing closes it.
   - the internal review (phase 9) is read with `manuscript_review.state`, for each manuscript: it
     is closed when it is closed for each of them, and not started while no build was read.
+  - the submission (phase 10) is read with `submission.state`: closed when the owner recorded a
+    submission whose build is still approved and not stale; open once a bundle was exported.
   - phases 3 to 7 are not computed again here. An agents' experiment is read with
     `flow.position`; a study with its signature, the state of its planned runs (`grid.state`) and
     the request on its conclusions. With several studies a phase is closed when it is closed for
@@ -45,14 +47,14 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import approvals, charter, design, flow, grid, hypotheses, manuscript_review
+from . import approvals, charter, design, flow, grid, hypotheses, manuscript_review, submission
 from .db import Database
 from .signing import RATIONALE
 
 CLOSED, OPEN, NOT_STARTED, NOT_BUILT = "closed", "open", "not started", "not built"
 OWNER = flow.OWNER
 # Phases no code of this system runs. They are in a track and nothing records them.
-UNBUILT = (2, 10, 11)
+UNBUILT = (2, 11)
 # The stage of the agents' flow that is each phase, in the order the flow goes through them.
 _FLOW = (("plan", 3, ("plan",)), ("code", 4, ("code", "review")), ("execution", 5, ("execution",)),
          ("conclusions", 7, ("conclusions",)))
@@ -296,6 +298,20 @@ def _internal_review(db: Database, project_id: str) -> Phase:
     return _phase(9, OPEN if any(state["rounds"] for _, state in found) else NOT_STARTED, said, ids, mover=OWNER)
 
 
+def _submission(db: Database, project_id: str) -> Phase:
+    found = submission.state(db, project_id)
+    said = submission.sentence(found)
+    if found["closed"]:
+        last = found["holding"][-1]
+        return _phase(10, CLOSED, said, [last["id"], last["bundle"]])
+    if found["submissions"] or found["bundles"]:
+        return _phase(10, OPEN, said, [row["bundle"] for row in found["bundles"] if not row["stale"]][-1:],
+                      mover=OWNER)
+    reviewed = any(manuscript_review.state(db, project_id, row["id"])["closed"] for row in db.query(
+        "SELECT id FROM manuscript WHERE project_id = ?", (project_id,)))
+    return _phase(10, NOT_STARTED, said, mover=OWNER if reviewed else None)
+
+
 def _archive(db: Database, project_id: str) -> Phase:
     counts = {row["status"]: row["n"] for row in db.query(
         "SELECT status, COUNT(*) AS n FROM lesson WHERE project_id = ? GROUP BY status", (project_id,))}
@@ -324,7 +340,8 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
         lines.append(agents)
     lines += [_study_line(db, project_id, name, study) for name, study in sorted(_studies(db, project_id).items())]
     every = {0: _charter_phase(found), 1: _literature(db, project_id), 6: _analysis(db, project_id),
-             8: _manuscript(db, project_id), 9: _internal_review(db, project_id), 12: _archive(db, project_id)}
+             8: _manuscript(db, project_id), 9: _internal_review(db, project_id), 10: _submission(db, project_id),
+             12: _archive(db, project_id)}
     every.update({number: _together(number, lines) for number in (3, 4, 5, 7)})
     every.update({number: _phase(number, NOT_BUILT, "no code of this system runs this phase; nothing records it",
                                  closes=False) for number in UNBUILT})

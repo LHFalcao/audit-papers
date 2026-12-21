@@ -216,7 +216,7 @@ Executed, and where:
 | Pilot on real ETTh1 | Windows 11, once, under the signed protocol; the five seeds re-run on Linux with identical metrics |
 | Sandbox escape tests: network, file writes, host secrets, user, time and memory limits | Hosted CI and Windows 11 with Docker Desktop |
 | Parquet prediction tables | Hosted CI and Windows 11 |
-| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21 |
+| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21, and so were those of migration 017 (the keep-out list and the owner's record of a submission) |
 | Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
 | Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
@@ -469,6 +469,51 @@ Not executed, or not yet shown:
   of a build, a comment fixed, one accepted as a limitation, one rejected, a second build
   read again, the review closed). Migration 016 ran on SQLite and on a disposable
   PostgreSQL 17, where its guards were tried.**
+- **The submission of an article.** Code prepares and checks; it never submits, and no gate
+  is added: the text was approved at gate 4 as a build. *The keep-out list* is a record of
+  the article. The owner records a text file of the terms its texts must not hold, one per
+  line (`auditpapers article keep-out`); the file is copied under `private/keep-out/` of the
+  home, and the database keeps its hash, where the copy is and how many terms it has, never
+  a term (`keepout.py`; table `keep_out_list`, append-only, written by a person only). The
+  list recorded last is in force, and a file with no term is a list that says nothing is
+  kept out. `manuscript state`, `check`, `build` and `write` read it and take no file of
+  their own; an article with no list on record is not built; a copy that is gone or changed
+  is refused, never read as "no list". A project with no charter is built as before.
+  *What the venue asks*: the charter may state `venue.page_limit` and `venue.requirements`
+  (each with what is asked, the venue's text quoted, and where it was read). Both are
+  optional, `charter show` prints them, and a charter that gains them is signed as a new
+  version. *The checklist* (`auditpapers article checklist`, `submission.py`) reads the
+  newest build of a manuscript and says of each item `passed`, `failed` or `the owner's
+  judgment`. Code passes or fails seven items: the build is approved at gate 4 and not
+  stale; its files are the ones the build wrote; the internal review is closed; no term of
+  the list on record is in a file (it says the file and the line, not the term); no file
+  has a hygiene finding (`hygiene.py`: an e-mail address outside the example domains, a path
+  of a personal machine, a person named as an actor, the shape of a secret); the statement
+  of the use of AI is in the text; the charter names a template. The rest is shown and left
+  to the owner: whether the text follows the template, the venue's policy on AI as the
+  charter quotes it, whether that policy asks for a first-page footnote, the page limit, and
+  each requirement of the venue. *The bundle* (`auditpapers article bundle`) copies the two
+  files of that build to `submissions/<manuscript>/<bundle>/` of the home and records the
+  folder as an artifact of kind `package` that depends on the build, so it goes stale with
+  it. Any failed item stops it and nothing is written; a second export of the same build
+  returns the first. *The record* (`auditpapers article submitted --bundle <id> --on
+  YYYY-MM-DD`) is the owner's: one row of `venue_submission` for one bundle, append-only.
+  The database refuses it unless the build holds that text, is not stale and was approved
+  at gate 4, and the bundle is a package of that build with that hash (both engines).
+  **Limits.** "Anonymized" means checked against the owner's list and a few shapes: nothing
+  proves that a text does not identify its authors. The bundle is the same whatever review
+  the charter names: a text that shows its authors is not exported by this code. The
+  checklist reads the manuscript, its review and its files; it does not ask whether the
+  earlier phases of the article are closed. No PDF is made, so the page limit is not
+  checked, and no class file is read, so neither is the template. The day of a submission
+  is the one the owner states (at most one day ahead of this machine's date). A statement
+  recorded before a term was listed stays on record; the next check, build or checklist
+  finds it. **Tested on scratch databases. Rehearsed once through the command line in a
+  scratch home with placeholder content, stand-in judges and a stand-in owner (a build
+  refused for want of a list, a bundle refused for a listed term, the statement reworded, a
+  second build read, the bundle exported, a submission recorded). Migration 017 ran on
+  SQLite and on a disposable PostgreSQL 17, where its guards were tried. No bundle of a real
+  article was made and nothing was submitted.**
 - **An article is a project with a signed charter (ADR-061).** Three things, and no runner.
   *Identity*: a protocol (`protocol`, `review_protocol`, `study_protocol`) and a
   `study_request` may carry `article`, the `id` of the article's charter; its records then go
@@ -486,7 +531,9 @@ Not executed, or not yet shown:
   `auditpapers status`) reads from the database the phases of the article's track and says
   of each `closed` (a record closes it, and the record is named), `open` (it has records and
   none closes it), `not started`, or `not built` (no code of this system runs it: ideation,
-  submission, response). A phase is never shown as closed because a later one started. The
+  response). A phase is never shown as closed because a later one started. The submission is
+  open once a bundle was exported and closed when the owner recorded a submission whose build
+  is still approved and not stale. The
   internal review is read for each manuscript of the article and is closed when it is closed
   for each of them. No record can close the literature (gate 6 is asked for by no code), the
   analysis (no gate by design), the code of a study (no gate looks at it) or the conclusions
@@ -685,7 +732,8 @@ Not executed, or not yet shown:
 - **Manuscript check.** `manuscript_lint.py` reads a LaTeX source and reports a number
   written by hand instead of through the result macro, a result id or a citation key
   that does not exist, a quotation with no citation in its sentence, a missing statement
-  of the use of AI tools, and terms of a keep-out list. A quotation is read in any of its
+  of the use of AI tools, and terms of a keep-out list (the article's, which the owner records
+  with `auditpapers article keep-out`). A quotation is read in any of its
   marks (two backquotes closed by two apostrophes, straight, typographic and T1 quotes, guillemets, `\enquote`,
   `\textquote`, `\blockquote` and the quote environments); a single closing quote that a
   letter follows is read as an apostrophe. A decimal or a percentage in mathematics is
@@ -1055,7 +1103,9 @@ decision does not change what they read yet.
 |---|---|
 | `auditpapers status` | The home and the database it opens first (a PostgreSQL URL without its credentials), then projects, runs, one line per article (where its next move is), pending approvals and the state of the audit chain |
 | `auditpapers manuscript review` / `comments` / `resolve` | The internal review: one judge reads a build through one profile and its comments are recorded; the comments with the owner's answers and whether the review is closed; the owner's answer to one comment (fix, limitation, rejected). A judge of the family that wrote the text is refused |
-| `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, compute, what only the owner does. Signing is refused until the policy text is recorded; it records the signed body in the database, which makes the project an article (ADR-061) |
+| `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, what the venue asks (page limit, requirements, when stated), compute, what only the owner does. Signing is refused until the policy text is recorded; it records the signed body in the database, which makes the project an article (ADR-061) |
+| `auditpapers article keep-out --project <name> <file>` | Record the keep-out list of the article: the terms its texts must not hold, one per line. The file is copied under `private/` of the home; the database keeps its hash, never a term. The list recorded last is in force, and an article with none is not built |
+| `auditpapers article checklist` / `bundle` / `submitted` | The submission: what a submission of the newest build needs, each item passed, failed or the owner's to judge; the files of that build copied to a folder of their own and recorded with their hash, refused while an item fails; the owner's record that he submitted a bundle on a day. Nothing is sent anywhere |
 | `auditpapers article status --project <name>` (`--json`) | Where an article stands: each phase of its track as closed, open, not started or not built, with the records that say so, the requests that wait, and whose move it is. Reads the database; writes nothing and calls no model |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
@@ -1114,6 +1164,9 @@ src/auditpapers/
   manuscript_text.py what the LaTeX of one statement may hold
   manuscript_build.py the LaTeX text built from the records, checked, sent to gate 4
   manuscript_review.py the internal review: readings of a build, comments, the owner's answers
+  keepout.py         the keep-out list of an article: a file under private/, its hash on record
+  hygiene.py         what a text that leaves this machine must not hold: address, path, person, secret
+  submission.py      the submission checklist, the bundle of a build, the owner's record
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there

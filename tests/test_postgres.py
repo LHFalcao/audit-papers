@@ -9,7 +9,8 @@ the newer tables are checked as present, not yet as firing. The reading of the t
 from the files runs everywhere. The charter record of migration 015 has a test of its own here:
 a charter is signed in a schema, then its guards are tried. So has the internal review of
 migration 016: a manuscript is built, read and its comment answered in a schema, then the guards
-of the three tables are tried.
+of the three tables are tried. So has the submission of migration 017: a keep-out list is
+recorded, a build exported as a bundle and its submission recorded, then the guards are tried.
 """
 
 import math
@@ -45,7 +46,7 @@ class PostgresTriggerNames(unittest.TestCase):
         files = set(postgres_triggers().values())
         for name in ("002_guards", "004_claim_evidence", "005_literature_guards", "007_agent_call_guards",
                      "008_lead_guards", "013_manuscript_guards", "014_state_guards", "015_charter_guards",
-                     "016_internal_review_guards"):
+                     "016_internal_review_guards", "017_submission_guards"):
             with self.subTest(file=name):
                 self.assertIn(f"postgres/{name}.sql", files)
         self.assertIn("audit_log_append_only", postgres_triggers())
@@ -262,3 +263,91 @@ class PostgresStorage(unittest.TestCase):
                 db.execute(statement_sql)
         self.assertEqual([len(db.query(f"SELECT id FROM {table}")) for table in  # nosec B608
                           ("manuscript_review", "review_comment", "comment_resolution")], [1, 1, 1])
+
+    def test_a_keep_out_list_a_bundle_and_the_owner_s_record_of_a_submission(self):
+        """Migration 017 on PostgreSQL: the same acts as tests/test_submission.py tries on SQLite."""
+        import datetime
+        from pathlib import Path
+
+        import yaml
+        from psycopg.errors import Error, RaiseException
+        from psycopg.sql import SQL, Identifier
+        from test_charter import complete
+        from test_manuscript import OUTLINE
+
+        from auditpapers import (
+            approvals,
+            charter,
+            keepout,
+            manuscript,
+            manuscript_build,
+            signing,
+            submission,
+        )
+        from auditpapers import manuscript_review as review
+        from auditpapers.provenance import Provenance
+
+        db = Database(os.environ["AUDITPAPERS_TEST_DB_URL"])
+        self.addCleanup(db.close)
+        schema = Identifier("audit_test_" + uuid4().hex)
+        db._conn.execute(SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(db._conn.execute, SQL("DROP SCHEMA {} CASCADE").format(schema))
+        db._conn.execute(SQL("SET search_path TO {}").format(schema))
+        db.migrate()
+        owner = Provenance("human:owner", "tests")
+        today = datetime.date.today().isoformat()
+        with temp_home() as tmp:
+            home = Path(tmp) / "home"
+            folder = Path(tmp) / "charter"
+            home.mkdir()
+            folder.mkdir()
+            (folder / charter.FILE_NAME).write_text(yaml.safe_dump(complete()), encoding="utf-8")
+            project = signing.sign(db, folder, owner, shown_sha256=charter.load(folder).sha256,
+                                   contract="charter")["project_id"]
+            paper = manuscript.create(db, project, "article", owner)
+            asked = manuscript.record_outline(db, project, paper, OUTLINE, owner)
+            approvals.decide(db, asked["approval"], verdict="approved", prov=owner, review_seconds=1.0)
+            manuscript.add_statement(db, project, paper, "results", "A sentence of the owner.", [], owner)
+            with self.assertRaises(manuscript_build.BuildError):         # an article with no list is not built
+                manuscript_build.build(db, project, paper, home, owner)
+            listed = Path(tmp) / "keep-out.txt"
+            listed.write_text("Kestrel\n", encoding="utf-8")
+            first = keepout.record(db, project, listed, home, owner)
+            self.assertEqual((first["terms"], keepout.record(db, project, listed, home, owner)["already"]), (1, True))
+            self.assertEqual(keepout.terms(db, project, home)[0], ("Kestrel",))
+            built = manuscript_build.build(db, project, paper, home, owner)
+            approvals.decide(db, built["approval"], verdict="approved", prov=owner, review_seconds=1.0)
+            for profile in review.REQUIRED:
+                for family in ("openai", "google") if profile == review.BOARD else ("openai",):
+                    review.record_round(db, project, built["build"], profile, provider="codex", model="default",
+                                        family=family, run_ref="run_pg", answer={"summary": "Read.", "comments": []})
+            self.assertEqual(submission.checklist(db, project, paper, home)["failed"], [])
+            bundle = submission.bundle(db, project, paper, home, owner)
+            self.assertEqual(submission.bundle(db, project, paper, home, owner)["bundle"], bundle["bundle"])
+            recorded = submission.record(db, project, bundle["bundle"], today, home, owner, reference="paper 1")
+            with self.assertRaises(submission.SubmissionError):
+                submission.record(db, project, bundle["bundle"], today, home, owner)
+        state = submission.state(db, project)
+        self.assertEqual(([row["id"] for row in state["holding"]], state["closed"]), ([recorded["submission"]], True))
+        copy = ("INSERT INTO venue_submission (id, project_id, manuscript_id, build_id, tex_sha256, bundle_id, "
+                "bundle_sha256, venue, submitted_on, actor, source, created_at) SELECT {id}, project_id, "
+                "manuscript_id, build_id, {tex}, {bundle}, {sha}, venue, submitted_on, {actor}, source, created_at "
+                "FROM venue_submission LIMIT 1")
+        for statement in (
+            "UPDATE keep_out_list SET terms = terms", "DELETE FROM keep_out_list", "TRUNCATE keep_out_list",
+            "UPDATE venue_submission SET venue = venue", "DELETE FROM venue_submission", "TRUNCATE venue_submission",
+            copy.format(id="'vsb_a'", tex="repeat('b', 64)", bundle="bundle_id", sha="bundle_sha256", actor="actor"),
+            copy.format(id="'vsb_b'", tex="tex_sha256", bundle="bundle_id", sha="repeat('b', 64)", actor="actor"),
+        ):
+            with self.subTest(statement=statement), self.assertRaises(RaiseException):
+                db.execute(statement)
+        for statement in (
+            copy.format(id="'vsb_c'", tex="tex_sha256", bundle="bundle_id", sha="bundle_sha256", actor="actor"),
+            copy.format(id="'vsb_d'", tex="tex_sha256", bundle="'art_nothing'", sha="bundle_sha256", actor="actor"),
+            ("INSERT INTO keep_out_list (id, project_id, sha256, uri, terms, actor, source, created_at) "
+             "SELECT 'kol_a', project_id, sha256, uri, terms, 'tool:submission', source, created_at FROM keep_out_list"),
+        ):
+            with self.subTest(statement=statement), self.assertRaises(Error):
+                db.execute(statement)
+        self.assertEqual([len(db.query(f"SELECT id FROM {table}")) for table in  # nosec B608
+                          ("keep_out_list", "venue_submission")], [1, 1])

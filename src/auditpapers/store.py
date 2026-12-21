@@ -44,7 +44,8 @@ _PREFIX = {
     "manuscript": "man", "manuscript_outline": "otl", "manuscript_section": "sec", "statement": "stm",
     "binding": "bnd", "manuscript_build": "bld", "manuscript_build_binding": "bbd",
     "charter": "chr",
-    "manuscript_review": "mrv", "review_comment": "cmt", "comment_resolution": "res",
+    "manuscript_review": "mrv", "review_comment": "cmt", "comment_resolution": "res", "keep_out_list": "kol",
+    "venue_submission": "vsb",
 }
 
 # Tables that are global by design (no project_id column or nullable project).

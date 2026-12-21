@@ -1,12 +1,12 @@
 """Repository hygiene: no personal data, no secrets, no data files, license present."""
 
 import os
-import re
 import unittest
 from pathlib import Path
 
 from _util import ROOT
 
+from auditpapers import hygiene
 from auditpapers.security.redact import contains_secret
 
 # Every file is scanned unless it is a known binary or does not read as UTF-8 (docs-truth-P9: a list of
@@ -17,27 +17,11 @@ BINARY_SUFFIXES = {".pyc", ".pyo", ".so", ".dll", ".exe", ".zip", ".gz", ".tar",
                    ".ckpt", ".pkl"}
 SKIP_ANYWHERE = {".git", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
 SKIP_AT_ROOT = {"var", "data", "papers_manual", "private", "notes"}       # local state, never committed
-EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-ALLOWED_EMAIL_DOMAINS = ("example.org", "example.com", "users.noreply.github.com")
-USER_PATH = re.compile(r"(?i)(c:\\users\\|/users/[a-z]|/home/[a-z]|/sessions/)")
-# An actor of a person, in any quote and any file. Outside tests the owner is the only human actor.
-# The whole token is read, to the next space, quote or bracket (docs-check-3: an actor that went on
-# after 'owner' with a dot or an at sign was read as the owner), and a space after the colon is allowed. A token that does not start with a letter is a
-# pattern ('human:%' in SQL, 'human:<id>' in a docstring), not an actor.
-PERSON_ACTOR = re.compile(r"\bhuman:\s*([A-Za-z][^\s'\"`,;)}\]>]*)")
+# The shapes looked for are the ones the export of a submission bundle looks for (auditpapers/hygiene.py).
+EMAIL, USER_PATH = hygiene.EMAIL, hygiene.USER_PATH
+actors, email_allowed = hygiene.actors, hygiene.email_allowed
 # Stand-in humans the tests use to show that a second person is refused or recorded apart.
 TEST_STAND_INS = {"someone", "someone-else", "forged", "review-rehearsal"}
-
-
-def actors(text: str) -> list[str]:
-    """The human actors a text names, without the punctuation that ends a sentence."""
-    return [found.rstrip(".:!?") for found in PERSON_ACTOR.findall(text)]
-
-
-def email_allowed(address: str) -> bool:
-    """True when the domain of the address is an allowed domain, or a subdomain of one."""
-    domain = address.rsplit("@", 1)[-1].lower()
-    return any(domain == allowed or domain.endswith("." + allowed) for allowed in ALLOWED_EMAIL_DOMAINS)
 
 
 def _walk():

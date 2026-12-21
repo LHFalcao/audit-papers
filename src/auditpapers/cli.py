@@ -32,6 +32,7 @@ from . import (
     grid,
     gridrun,
     invalidation,
+    keepout,
     leads,
     ledger,
     lessons,
@@ -47,6 +48,7 @@ from . import (
     signing,
     store,
     studydraft,
+    submission,
     synthesis,
     third_party,
     training,
@@ -956,12 +958,12 @@ def _manuscript_id(db, project_id: str, name: str) -> str:
     return row["id"]
 
 
-def _keep_out(path: str | None) -> tuple[str, ...]:
-    """The terms of a keep-out file: one per line; a line that starts with # is a comment."""
-    if not path:
-        return ()
-    lines = Path(path).read_text(encoding="utf-8").splitlines()
-    return tuple(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
+def _keep_out(db, project_id: str) -> tuple[str, ...]:
+    """The terms of the keep-out list on record (`auditpapers article keep-out`); none when no list is."""
+    try:
+        return keepout.terms(db, project_id, _home())[0]
+    except keepout.KeepOutError as error:
+        raise click.ClickException(str(error)) from error
 
 
 def _bindings(given: tuple[str, ...]) -> list[dict]:
@@ -1050,17 +1052,19 @@ def manuscript_show(project: str, name: str) -> None:
 @click.option("--section", required=True)
 @click.option("--bind", "bound", multiple=True, help="key=kind:record, or key=analysis:record:field for a test")
 @click.option("--supersedes", default=None, help="the statement this wording replaces")
-@click.option("--keep-out", "keep_out", type=click.Path(exists=True, dir_okay=False), default=None)
 @click.argument("text")
 def manuscript_state(project: str, name: str, section: str, bound: tuple[str, ...], supersedes: str | None,
-                     keep_out: str | None, text: str) -> None:
-    """Record a statement of yours in a section, with the bindings of its keys."""
+                     text: str) -> None:
+    """Record a statement of yours in a section, with the bindings of its keys.
+
+    The text is checked against the keep-out list on record (`auditpapers article keep-out`).
+    """
     db = _db()
     project_id = _project(db, project)
     try:
         found = manuscript.add_statement(db, project_id, _manuscript_id(db, project_id, name), section, text,
                                          _bindings(bound), _human(), supersedes=supersedes,
-                                         keep_out=_keep_out(keep_out))
+                                         keep_out=_keep_out(db, project_id))
     except manuscript.ManuscriptError as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"statement {found['statement']} with {len(found['bindings'])} binding(s)")
@@ -1085,12 +1089,15 @@ def manuscript_withdraw(project: str, name: str, reason: str, statement: str) ->
 @manuscript_group.command("check")
 @click.option("--project", required=True)
 @click.option("--manuscript", "name", required=True)
-@click.option("--keep-out", "keep_out", type=click.Path(exists=True, dir_okay=False), default=None)
-def manuscript_check(project: str, name: str, keep_out: str | None) -> None:
+def manuscript_check(project: str, name: str) -> None:
     """What keeps the manuscript from being built, over the records as they are now. Writes nothing."""
     db = _db()
     project_id = _project(db, project)
-    problems = manuscript.problems(db, project_id, _manuscript_id(db, project_id, name), keep_out=_keep_out(keep_out))
+    problems = manuscript.problems(db, project_id, _manuscript_id(db, project_id, name),
+                                   keep_out=_keep_out(db, project_id))
+    absent = keepout.missing(db, project_id)
+    if absent:
+        problems.append(absent)
     for problem in problems:
         click.echo(f"problem: {problem}")
     if problems:
@@ -1101,14 +1108,16 @@ def manuscript_check(project: str, name: str, keep_out: str | None) -> None:
 @manuscript_group.command("build")
 @click.option("--project", required=True)
 @click.option("--manuscript", "name", required=True)
-@click.option("--keep-out", "keep_out", type=click.Path(exists=True, dir_okay=False), default=None)
-def manuscript_build_command(project: str, name: str, keep_out: str | None) -> None:
-    """Build the LaTeX text from the records and send it to gate 4. No PDF is made."""
+def manuscript_build_command(project: str, name: str) -> None:
+    """Build the LaTeX text from the records and send it to gate 4. No PDF is made.
+
+    The text is checked against the keep-out list on record, and an article with no list on
+    record is not built (`auditpapers article keep-out`).
+    """
     db = _db()
     project_id = _project(db, project)
     try:
-        found = manuscript_build.build(db, project_id, _manuscript_id(db, project_id, name), _home(), _human(),
-                                       keep_out=_keep_out(keep_out))
+        found = manuscript_build.build(db, project_id, _manuscript_id(db, project_id, name), _home(), _human())
     except manuscript_build.BuildError as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"build {found['build']}: {found['tex']} (sha256 {found['tex_sha256'][:12]}) and {found['bib']}")
@@ -1174,7 +1183,7 @@ def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, 
         keyed = writer.records(db, project_id, manuscript_id, metrics=metrics, tests=tests, claims=claims,
                                citations=citations)
         ctx = RunContext(db=db, run_id=new_id("wrt"), project_id=project_id, agent=writer.ROLE)
-        found = writer.propose(ctx, [adapter], manuscript_id, section, keyed)
+        found = writer.propose(ctx, [adapter], manuscript_id, section, keyed, keep_out=_keep_out(db, project_id))
     except (writer.WriterError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"{found['provider']} was asked {found['rounds']} time(s)")
@@ -1446,6 +1455,107 @@ def article_status(project: str, as_json: bool) -> None:
     click.echo(found.what)
 
 
+@article_group.command("keep-out")
+@click.option("--project", required=True)
+@click.argument("path", type=click.Path(exists=True, dir_okay=False))
+def article_keep_out(project: str, path: str) -> None:
+    """Record the keep-out list of the article: the terms its texts must not hold. Yours alone.
+
+    PATH is a text file, one term per line; a line that starts with # is a comment, and a file
+    with no term says that nothing is to be kept out. The file is copied under `private/` of the
+    home; the database keeps its hash and where the copy is, never a term. The list recorded
+    last is the one in force: every manuscript command and the submission bundle read it, and an
+    article with no list on record is not built. Keep your own copy out of any repository.
+    """
+    db = _db()
+    try:
+        found = keepout.record(db, _project(db, project), path, _home(), _human())
+    except (keepout.KeepOutError, PermissionError) as error:
+        raise click.ClickException(str(error)) from error
+    if found["already"]:
+        click.echo(f"keep-out list {found['record']}: already the list in force ({found['terms']} term(s))")
+        return
+    click.echo(f"keep-out list {found['record']}: {found['terms']} term(s), sha256 {found['sha256'][:12]}")
+    click.echo("statements, builds and bundles are checked against it from now on; a build made before it was "
+               "checked against the list of its day: build again")
+
+
+@article_group.command("checklist")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+@click.option("--json", "as_json", is_flag=True)
+def article_checklist(project: str, name: str, as_json: bool) -> None:
+    """What a submission of the newest build needs: each item passed, failed, or yours to judge. Writes nothing.
+
+    Code passes or fails what it can read: the build approved and not stale, its files unchanged,
+    the internal review closed, no keep-out term and no hygiene finding in a file, the statement
+    of the use of AI in the text, a template named in the charter. The venue's policy on AI, its
+    page limit and its requirements are shown as the charter quotes them and left to you: no PDF
+    is made here and code decides none of them.
+    """
+    db = _db()
+    project_id = _project(db, project)
+    try:
+        found = submission.checklist(db, project_id, _manuscript_id(db, project_id, name), _home())
+    except submission.SubmissionError as error:
+        raise click.ClickException(str(error)) from error
+    if as_json:
+        click.echo(json.dumps(found, indent=2, ensure_ascii=False))
+    else:
+        for item in found["items"]:
+            click.echo(f"{item['state']:20s}  {item['key']:18s}  {item['what']}")
+        states = [item["state"] for item in found["items"]]
+        click.echo(f"{states.count(submission.FAILED)} failed, {states.count(submission.PASSED)} passed, "
+                   f"{states.count(submission.OWNERS)} yours to judge")
+    if found["failed"]:
+        raise click.ClickException("no bundle can be exported while an item fails: " + ", ".join(found["failed"]))
+
+
+@article_group.command("bundle")
+@click.option("--project", required=True)
+@click.option("--manuscript", "name", required=True)
+def article_bundle(project: str, name: str) -> None:
+    """Export the newest build as a submission bundle: its files, checked again, in a folder of their own.
+
+    Refused while any item of the checklist fails. The bundle holds the files of the manuscript
+    and nothing else, and is recorded with its hash; it goes stale with its build. Nothing is
+    sent anywhere: you submit by hand, then record it with `auditpapers article submitted`.
+    """
+    db = _db()
+    project_id = _project(db, project)
+    manuscript_id = _manuscript_id(db, project_id, name)
+    try:
+        found = submission.bundle(db, project_id, manuscript_id, _home(), _human())
+        items = submission.checklist(db, project_id, manuscript_id, _home())["items"]
+    except submission.SubmissionError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"bundle {found['bundle']} of the build {found['build']}: {found['folder']} "
+               f"(sha256 {found['sha256'][:12]}){', already exported' if found['already'] else ''}")
+    yours = [item for item in items if item["state"] == submission.OWNERS]
+    click.echo(f"{len(yours)} item(s) of the checklist are yours to judge before you submit "
+               f"(`auditpapers article checklist --project {project} --manuscript {name}`)")
+    click.echo(f"next: submit by hand, then `auditpapers article submitted --project {project} "
+               f"--bundle {found['bundle']} --on YYYY-MM-DD`")
+
+
+@article_group.command("submitted")
+@click.option("--project", required=True)
+@click.option("--bundle", "bundle_id", required=True, help="the bundle you submitted")
+@click.option("--on", "submitted_on", required=True, help="the day you submitted: YYYY-MM-DD")
+@click.option("--reference", default=None, help="what the venue calls the submission, if it gave it a name")
+def article_submitted(project: str, bundle_id: str, submitted_on: str, reference: str | None) -> None:
+    """Record that you submitted a bundle to the venue of the charter. Yours alone; nothing is sent."""
+    db = _db()
+    prov = _human()
+    try:
+        found = submission.record(db, _project(db, project), bundle_id, submitted_on, _home(), prov,
+                                  reference=reference)
+    except (submission.SubmissionError, PermissionError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"submission {found['submission']}: the build {found['build']} was submitted to {found['venue']} "
+               f"on {found['submitted_on']}, recorded by {prov.actor}")
+
+
 # ---------------------------------------------------------------- charter
 def _charter(directory: str):
     try:
@@ -1474,6 +1584,13 @@ def charter_show(directory: str) -> None:
     click.echo("phases    " + ", ".join(f"{n} {charter.PHASES[n]}" for n in loaded.phases))
     click.echo(f"venue     {venue['name']} ({venue['class']}, {venue['review'].replace('_', '-')}, "
                f"deadline {venue['deadline'] or 'none'})")
+    limit = venue.get("page_limit")
+    click.echo(f"          template {venue['template'] or 'not named'}; "
+               f"{'page limit ' + str(limit) if limit else 'no page limit stated'}")
+    for asked in venue.get("requirements") or []:
+        click.echo(f"asks      {asked['asks']}: \"{asked['quoted_text']}\" ({asked['url']})")
+    if not venue.get("requirements"):
+        click.echo("asks      no requirement of the venue is recorded")
     click.echo(f"compute   {', '.join(body['compute']['executors'])}; "
                f"GPU ceiling {body['compute']['gpu_hours_ceiling']} h; API budget ${body['budget_usd']}")
     click.echo(f"data      {body['data']['classification']}")

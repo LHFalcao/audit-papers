@@ -73,7 +73,11 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("nothing keeps the manuscript from being built", self.run_ok("check", *on))
         keep_out = self.home / "keep-out.txt"
         keep_out.write_text("# terms the text must not hold\nreaches\n", encoding="utf-8")
-        self.assertIn("M005", self.run_refused("check", *on, "--keep-out", str(keep_out)))
+        listed = self.runner.invoke(main, ["article", "keep-out", "--project", "alpha", str(keep_out)])
+        self.assertEqual(listed.exit_code, 0, listed.output)
+        self.assertIn("M005", self.run_refused("check", *on))
+        keep_out.write_text("# nothing is to be kept out\n", encoding="utf-8")
+        self.runner.invoke(main, ["article", "keep-out", "--project", "alpha", str(keep_out)])
         built = self.run_ok("build", *on)
         build = built.split("build ")[1].split(":")[0]
         self.assertTrue((self.home / "manuscripts").is_dir())

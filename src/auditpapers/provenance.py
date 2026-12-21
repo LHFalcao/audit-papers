@@ -85,7 +85,8 @@ _EVIDENCE_TABLES = frozenset(
 
 # A charter is recorded by the person who signs it, beside the decision (ADR-061). A comment of
 # the internal review is resolved by the owner and by no one else.
-_HUMAN_ONLY = frozenset({"decision", "budget", "lesson_tombstone", "charter", "comment_resolution"})
+_HUMAN_ONLY = frozenset({"decision", "budget", "lesson_tombstone", "charter", "comment_resolution", "keep_out_list",
+                         "venue_submission"})
 
 _AGENT_WRITES = {
     # Agents propose. They never write evidence, decisions, budgets or approvals' outcomes.

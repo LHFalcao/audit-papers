@@ -213,7 +213,7 @@ def _inputs(db: Database, project_id: str, manuscript_id: str, section: dict, ou
 
 
 def _record(db: Database, project_id: str, manuscript_id: str, section: str, proposal: dict, keyed: dict,
-            to_revise: list[dict], prov: Provenance) -> list[str]:
+            to_revise: list[dict], prov: Provenance, keep_out: tuple[str, ...] = ()) -> list[str]:
     """Record every proposed statement, or none: the problems of each refused one are raised together."""
     revisable = {item["statement"] for item in to_revise}
     problems, recorded = [], []
@@ -231,7 +231,8 @@ def _record(db: Database, project_id: str, manuscript_id: str, section: str, pro
                       **({"field": keyed[key]["field"]} if keyed[key]["field"] else {})} for key in item["bindings"]]
             try:
                 recorded.append(manuscript.add_statement(db, project_id, manuscript_id, section, item["text"], bound,
-                                                         prov, supersedes=revises)["statement"])
+                                                         prov, supersedes=revises,
+                                                         keep_out=keep_out)["statement"])
             except manuscript.ManuscriptError as error:
                 problems.append(f"statement {number}: {error}")
         if problems:
@@ -240,11 +241,13 @@ def _record(db: Database, project_id: str, manuscript_id: str, section: str, pro
 
 
 def propose(ctx: RunContext, providers: list[StructuredProvider], manuscript_id: str, section: str,
-            keyed: dict[str, dict]) -> dict:
+            keyed: dict[str, dict], *, keep_out: tuple[str, ...] = ()) -> dict:
     """Ask the writer for the statements of one section, and record them if every one passes.
 
     ``keyed``: the records the writer may rest statements on, from `records`. The writer's own
-    stale statements of the section are given to it to revise. Returns the ids recorded (none
+    stale statements of the section are given to it to revise. ``keep_out``: the terms of the
+    article's keep-out list, which each proposed statement is checked against; a refusal names
+    the term to the model whose text held it. Returns the ids recorded (none
     when a statement was still refused after the last round), the problems, what the model
     said no record supports, and how many times it was asked.
     """
@@ -275,7 +278,7 @@ def propose(ctx: RunContext, providers: list[StructuredProvider], manuscript_id:
         hits += found
         proposal = generation.data
         try:
-            recorded = _record(db, project_id, manuscript_id, section, proposal, keyed, to_revise, prov)
+            recorded = _record(db, project_id, manuscript_id, section, proposal, keyed, to_revise, prov, keep_out)
             problems = []
         except _Refused as refused:
             problems = refused.problems

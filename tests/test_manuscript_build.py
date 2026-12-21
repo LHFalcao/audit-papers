@@ -13,7 +13,14 @@ from unittest import mock
 from _util import HUMAN, agent, temp_home, tool
 from test_manuscript import WRITER, World, a_claim, a_test, approve
 
-from auditpapers import approvals, invalidation, manuscript, manuscript_build, manuscript_lint
+from auditpapers import (
+    approvals,
+    invalidation,
+    keepout,
+    manuscript,
+    manuscript_build,
+    manuscript_lint,
+)
 from auditpapers.manuscript_build import BuildError, format_value
 
 
@@ -173,8 +180,11 @@ class Built(World):
             manuscript_build.build(self.db, self.alpha, empty, self.home, HUMAN)
         self.assertIn("no outline of the manuscript is approved", str(raised.exception))
         self.draft()
-        with self.assertRaises(BuildError):
-            self.build(keep_out=("baseline",))
+        listed = Path(self.home) / "keep-out.txt"
+        listed.write_text("baseline\n", encoding="utf-8")
+        keepout.record(self.db, self.alpha, listed, self.home, HUMAN)
+        with self.assertRaisesRegex(BuildError, "M005"):
+            self.build()
         self.assertFalse((self.home / "manuscripts").exists())
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM manuscript_build")["n"], 0)
 

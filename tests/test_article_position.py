@@ -4,6 +4,7 @@ An article is a project with a charter in force. Its position is the phases of i
 with what the records say of it, and where the next move is. It never shows a phase as closed
 because a later one started, and it says so when no record can close a phase or no code runs it.
 """
+import datetime
 import os
 from pathlib import Path
 from unittest import mock
@@ -19,12 +20,14 @@ from auditpapers import (
     article,
     charter,
     flow,
+    keepout,
     lessons,
     manuscript,
     manuscript_build,
     protocol,
     signing,
     store,
+    submission,
 )
 from auditpapers import manuscript_review as review
 from auditpapers.cli import main
@@ -80,7 +83,7 @@ class AFreshArticle(Article):
         states = {phase.number: phase.state for phase in found.phases}
         self.assertEqual(states, {0: "closed", 1: "not started", 3: "not started", 4: "not started",
                                   5: "not started", 6: "not started", 7: "not started", 8: "not started",
-                                  9: "not started", 10: "not built", 11: "not built", 12: "not started"})
+                                  9: "not started", 10: "not started", 11: "not built", 12: "not started"})
         self.assertIn(signed["decision_id"], self.phase(0).ids)
         self.assertEqual((found.first_open, found.at, found.next), (1, 1, "human:owner"))
         self.assertIn("phase 1 literature", found.what)
@@ -268,18 +271,21 @@ class ManuscriptAndArchive(Article):
             self.assertEqual(self.phase(12).state, "closed")
 
 
-class TheInternalReview(Article):
-    """Phase 9 is read from the readings of the builds, the comments and the owner's answers."""
+class Built(Article):
+    """An article with one manuscript, built and approved; a reading is recorded as a stand-in judge would."""
 
     def a_build(self):
         self.charter()
-        man = manuscript.create(self.db, self.project_id, "main", OWNER)
+        man = self.manuscript_id = manuscript.create(self.db, self.project_id, "main", OWNER)
         outline = {"sections": [{"key": "results", "title": "Results", "role": "results", "says": "What came out."}],
                    "open": []}
         asked = manuscript.record_outline(self.db, self.project_id, man, outline, OWNER)
         approvals.decide(self.db, asked["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
         self.statement = manuscript.add_statement(self.db, self.project_id, man, "results", "A sentence of the owner.",
                                                   [], OWNER)["statement"]
+        listed = self.root / "keep-out.txt"
+        listed.write_text("# nothing is to be kept out of this rehearsal\n", encoding="utf-8")
+        keepout.record(self.db, self.project_id, listed, self.home, OWNER)
         built = manuscript_build.build(self.db, self.project_id, man, self.home, OWNER)
         approvals.decide(self.db, built["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
         return built["build"]
@@ -288,6 +294,15 @@ class TheInternalReview(Article):
         return review.record_round(self.db, self.project_id, build, profile, provider=f"judge-{family}",
                                    model="default", family=family, run_ref="run_review",
                                    answer={"summary": "Read.", "comments": list(comments)})
+
+    def read_by_all(self, build):
+        for profile in review.REQUIRED:
+            self.read(build, profile)
+        self.read(build, "board", "google")
+
+
+class TheInternalReview(Built):
+    """Phase 9 is read from the readings of the builds, the comments and the owner's answers."""
 
     def test_with_no_build_it_is_not_started_and_the_move_is_not_here(self):
         self.charter()
@@ -329,6 +344,31 @@ class TheInternalReview(Article):
         self.assertIn("1 comment(s) wait for the owner's answer", found.what)
 
 
+class TheSubmission(Built):
+    """Phase 10 is read from the bundles exported and the submissions the owner recorded."""
+
+    def test_nothing_exported_is_not_started_and_the_move_comes_with_a_closed_review(self):
+        build = self.a_build()
+        self.assertEqual((self.phase(10).state, self.phase(10).next, self.phase(10).closes), ("not started", None, True))
+        self.read_by_all(build)
+        found = self.phase(10)
+        self.assertEqual((found.state, found.next), ("not started", "human:owner"))
+        self.assertIn("no bundle was exported", found.what)
+
+    def test_a_bundle_opens_it_and_the_owner_s_record_closes_it(self):
+        build = self.a_build()
+        self.read_by_all(build)
+        bundle = submission.bundle(self.db, self.project_id, self.manuscript_id, self.home, OWNER)["bundle"]
+        found = self.phase(10)
+        self.assertEqual((found.state, found.next, found.ids), ("open", "human:owner", (bundle,)))
+        self.assertIn("no submission is recorded", found.what)
+        recorded = submission.record(self.db, self.project_id, bundle, datetime.date.today().isoformat(), self.home,
+                                     OWNER)["submission"]
+        found = self.phase(10)
+        self.assertEqual((found.state, found.next, found.ids), ("closed", None, (recorded, bundle)))
+        self.assertIn(f"the build {build} was submitted to", found.what)
+
+
 class TheCommand(Article):
     def cli(self, *words):
         with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(self.home)}):
@@ -352,7 +392,8 @@ class TheCommand(Article):
         self.assertEqual(sum(1 for line in lines if line.startswith("phase ")), len(charter.TRACKS["reproduction"]))
         self.assertRegex(done.output, r"phase  0 charter +closed")
         self.assertRegex(done.output, r"phase  9 internal review +not started")
-        self.assertRegex(done.output, r"phase 10 submission +not built")
+        self.assertRegex(done.output, r"phase 10 submission +not started")
+        self.assertRegex(done.output, r"phase 11 peer-review response +not built")
         self.assertIn("next      human:owner", done.output)
         as_json = self.cli("article", "status", "--project", NAME, "--json")
         import json

@@ -29,7 +29,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import approvals, manuscript, manuscript_lint, store
+from . import approvals, keepout, manuscript, manuscript_lint, store
 from .db import Database
 from .hashing import sha256_bytes, sha256_json
 from .ids import new_id
@@ -222,9 +222,12 @@ def _paper(db: Database, project_id: str, claim_passage_id: str) -> dict:
                   "WHERE cp.project_id = ? AND cp.id = ?", (project_id, claim_passage_id))
 
 
-def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, prov: Provenance, *,
-          keep_out: tuple[str, ...] = ()) -> dict:
+def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, prov: Provenance) -> dict:
     """Build the manuscript as its records stand, or refuse and write nothing. See the module docstring.
+
+    The text is checked against the keep-out list on record (keepout.py), and the build records
+    which list that was. An article (a project with a charter in force) with no list on record
+    is not built.
 
     Returns the build's id, the paths of the two files, their hashes and the id of the request
     for approval at gate 4.
@@ -233,6 +236,13 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
         raise BuildError("a build is asked for by a person or a tool: an agent proposes statements only")
     home = Path(home)
     with db.tx():
+        try:
+            keep_out, listed = keepout.terms(db, project_id, home)
+        except keepout.KeepOutError as error:
+            raise BuildError(f"the manuscript was not built: {error}") from None
+        absent = keepout.missing(db, project_id)
+        if absent:
+            raise BuildError(f"the manuscript was not built: {absent}")
         wrong = manuscript.problems(db, project_id, manuscript_id, keep_out=keep_out)
         if wrong:
             raise BuildError("the manuscript was not built: " + "; ".join(wrong))
@@ -273,7 +283,8 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
                              + "; ".join(f"{f.rule} at line {f.line}: {f.message}" for f in findings))
         record = {"outline": {"id": outline["id"], "version": outline["version"],
                               "body_sha256": outline["body_sha256"]},
-                  "statements": made_from, "keep_out_sha256": sha256_json(sorted(keep_out))}
+                  "statements": made_from, "keep_out_sha256": sha256_json(sorted(keep_out)),
+                  "keep_out": listed and {"record": listed["id"], "sha256": listed["sha256"]}}
         folder = home / FOLDER / manuscript_id / build_id
         folder.mkdir(parents=True, exist_ok=False)
         try:
