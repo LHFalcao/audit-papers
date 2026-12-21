@@ -10,7 +10,8 @@ from the files runs everywhere. The charter record of migration 015 has a test o
 a charter is signed in a schema, then its guards are tried. So has the internal review of
 migration 016: a manuscript is built, read and its comment answered in a schema, then the guards
 of the three tables are tried. So has the submission of migration 017: a keep-out list is
-recorded, a build exported as a bundle and its submission recorded, then the guards are tried.
+recorded, a build exported as a bundle and its submission recorded, then the guards are tried;
+the release bundle of phase 12, which adds no table, is made and verified in the same schema.
 """
 
 import math
@@ -281,6 +282,7 @@ class PostgresStorage(unittest.TestCase):
             keepout,
             manuscript,
             manuscript_build,
+            release,
             signing,
             submission,
         )
@@ -327,6 +329,12 @@ class PostgresStorage(unittest.TestCase):
             recorded = submission.record(db, project, bundle["bundle"], today, home, owner, reference="paper 1")
             with self.assertRaises(submission.SubmissionError):
                 submission.record(db, project, bundle["bundle"], today, home, owner)
+            made = release.make(db, project, home, owner)          # phase 12: no migration, the same tables
+            self.assertEqual((made["already"], made["counts"]["builds"], made["counts"]["submissions"]),
+                             (False, 1, 1))
+            self.assertEqual(release.verify(db, project, made["release"], home), [])
+            self.assertEqual(release.make(db, project, home, owner)["release"], made["release"])
+            self.assertEqual(release.newest(db, project)["id"], made["release"])
         state = submission.state(db, project)
         self.assertEqual(([row["id"] for row in state["holding"]], state["closed"]), ([recorded["submission"]], True))
         copy = ("INSERT INTO venue_submission (id, project_id, manuscript_id, build_id, tex_sha256, bundle_id, "

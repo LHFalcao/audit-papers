@@ -21,10 +21,12 @@ from auditpapers import (
     charter,
     flow,
     keepout,
+    ledger,
     lessons,
     manuscript,
     manuscript_build,
     protocol,
+    release,
     signing,
     store,
     submission,
@@ -367,6 +369,47 @@ class TheSubmission(Built):
         found = self.phase(10)
         self.assertEqual((found.state, found.next, found.ids), ("closed", None, (recorded, bundle)))
         self.assertIn(f"the build {build} was submitted to", found.what)
+
+
+class TheArchive(Built):
+    """Phase 12 says whether a release bundle exists; only the owner's archiving closes it."""
+
+    def test_a_release_opens_it_and_is_named(self):
+        self.a_build()
+        found = self.phase(12)
+        self.assertEqual((found.state, found.next), ("not started", "human:owner"))
+        self.assertIn("no release bundle was made (`auditpapers article release`)", found.what)
+        made = release.make(self.db, self.project_id, self.home, OWNER)["release"]
+        found = self.phase(12)
+        self.assertEqual((found.state, found.ids, found.next), ("open", (made,), "human:owner"))
+        self.assertIn(f"release bundle {made}", found.what)
+        self.assertIn("the project is not archived", found.what)
+
+    def test_archiving_closes_it_with_or_without_a_release_and_says_which(self):
+        self.a_build()
+        ledger.set_project_status(self.db, self.project_id, "archived", OWNER, reason="the article is done")
+        found = self.phase(12)
+        self.assertEqual((found.state, found.ids), ("closed", ()))
+        self.assertIn("the project is archived with no release bundle", found.what)
+        made = release.make(self.db, self.project_id, self.home, OWNER)["release"]
+        found = self.phase(12)
+        self.assertEqual((found.state, found.ids), ("closed", (made,)))
+        self.assertIn(f"the project is archived; release bundle {made}", found.what)
+
+    def test_an_approved_build_that_is_not_in_the_release_is_said(self):
+        self.a_build()
+        made = release.make(self.db, self.project_id, self.home, OWNER)["release"]
+        self.assertNotIn("is not in it", self.phase(12).what)
+        manuscript.add_statement(self.db, self.project_id, self.manuscript_id, "results",
+                                 "One more sentence of the owner.", [], OWNER)
+        built = manuscript_build.build(self.db, self.project_id, self.manuscript_id, self.home, OWNER)
+        self.assertNotIn("is not in it", self.phase(12).what)             # not approved: not to be released
+        approvals.decide(self.db, built["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
+        found = self.phase(12)
+        self.assertIn(f"release bundle {made}", found.what)
+        self.assertIn("an approved build is not in it: make a new one", found.what)
+        newer = release.make(self.db, self.project_id, self.home, OWNER)["release"]
+        self.assertEqual((self.phase(12).ids, "is not in it" in self.phase(12).what), ((newer,), False))
 
 
 class TheCommand(Article):

@@ -216,7 +216,7 @@ Executed, and where:
 | Pilot on real ETTh1 | Windows 11, once, under the signed protocol; the five seeds re-run on Linux with identical metrics |
 | Sandbox escape tests: network, file writes, host secrets, user, time and memory limits | Hosted CI and Windows 11 with Docker Desktop |
 | Parquet prediction tables | Hosted CI and Windows 11 |
-| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21, and so were those of migration 017 (the keep-out list and the owner's record of a submission) |
+| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21, and so were those of migration 017 (the keep-out list and the owner's record of a submission); the release bundle, which adds no table, was made and verified in the same schema |
 | Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
 | Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
@@ -514,6 +514,39 @@ Not executed, or not yet shown:
   second build read, the bundle exported, a submission recorded). Migration 017 ran on
   SQLite and on a disposable PostgreSQL 17, where its guards were tried. No bundle of a real
   article was made and nothing was submitted.**
+- **The release bundle of an article.** `auditpapers article release` (`release.py`) writes a
+  folder under `releases/` of the home with what the article stands on, as the records hold
+  it that day, and a manifest with the hash and the size of every file: each signed charter
+  and signed protocol with the decisions that signed them, the datasets, the code state of
+  each run (commit, hash of the source tree, whether it was dirty, hash of the configuration),
+  each prediction table by its hash, the metrics and the analyses, the text, the bibliography
+  and the record of what it was made from for each build approved at gate 4, the readings and
+  comments of the internal review with the owner's answers, the decisions and approval
+  requests, the submissions. The manifest also holds the counts, the position of the article
+  on that day and what is not in the folder. The release is recorded as an artifact of kind
+  `package`, format `release`, whose hash is the hash of the manifest. `auditpapers article
+  verify-release` computes every hash again: a file changed, gone or added is named, and so
+  is a manifest that is not the one recorded. No table is added and no phase is closed:
+  archiving stays the owner's act (`auditpapers project status <name> archived`), and
+  `article status` names the newest release, says when an approved build is not in it, and
+  says when the project was archived with none. **What is left out on purpose.** Only the
+  columns named in `release.py` are written. The prediction tables, the datasets and the code
+  are named by their hashes, not copied. The configuration and the environment of a run are
+  not written (they can hold names of machines and paths). The keep-out list is not written,
+  nor its hash, and the record of what a build was made from is written without it, so the
+  hash recorded for that record is not the hash of the released file. **Limits.** A release
+  is a snapshot: it does not go stale, and the verification compares the folder with its
+  manifest, not with the records of today. Every build approved at gate 4 is in it, an older
+  one too. Lines with a hygiene finding or a term of the keep-out list are listed ("look at",
+  by file and line, never the term) and stop nothing: the records cannot be edited, and
+  whether the folder is published is the owner's. An approved build whose files changed on
+  disk stops the release. A second release of the same records returns the first. Nothing
+  of the literature (papers, texts, citations) is in it, and it does not ask whether the
+  phases of the article are closed. **Tested on scratch databases. Rehearsed once through
+  the command line in a scratch home with placeholder content (a release made, verified, one
+  file changed by hand and the verification failing on it, the article archived, a new
+  release). Made and verified once on a disposable PostgreSQL 17. No release of a real
+  article was made.**
 - **An article is a project with a signed charter (ADR-061).** Three things, and no runner.
   *Identity*: a protocol (`protocol`, `review_protocol`, `study_protocol`) and a
   `study_request` may carry `article`, the `id` of the article's charter; its records then go
@@ -533,7 +566,8 @@ Not executed, or not yet shown:
   none closes it), `not started`, or `not built` (no code of this system runs it: ideation,
   response). A phase is never shown as closed because a later one started. The submission is
   open once a bundle was exported and closed when the owner recorded a submission whose build
-  is still approved and not stale. The
+  is still approved and not stale. The archive is closed by the owner's archiving of the
+  project and by nothing else; its line names the newest release bundle. The
   internal review is read for each manuscript of the article and is closed when it is closed
   for each of them. No record can close the literature (gate 6 is asked for by no code), the
   analysis (no gate by design), the code of a study (no gate looks at it) or the conclusions
@@ -1106,6 +1140,7 @@ decision does not change what they read yet.
 | `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, what the venue asks (page limit, requirements, when stated), compute, what only the owner does. Signing is refused until the policy text is recorded; it records the signed body in the database, which makes the project an article (ADR-061) |
 | `auditpapers article keep-out --project <name> <file>` | Record the keep-out list of the article: the terms its texts must not hold, one per line. The file is copied under `private/` of the home; the database keeps its hash, never a term. The list recorded last is in force, and an article with none is not built |
 | `auditpapers article checklist` / `bundle` / `submitted` | The submission: what a submission of the newest build needs, each item passed, failed or the owner's to judge; the files of that build copied to a folder of their own and recorded with their hash, refused while an item fails; the owner's record that he submitted a bundle on a day. Nothing is sent anywhere |
+| `auditpapers article release` / `verify-release` | The release bundle: a folder with what the article stands on and a manifest with a hash for every file, recorded with the hash of the manifest; the same hashes computed again, naming any file changed, gone or added. Nothing is sent anywhere and no phase is closed |
 | `auditpapers article status --project <name>` (`--json`) | Where an article stands: each phase of its track as closed, open, not started or not built, with the records that say so, the requests that wait, and whose move it is. Reads the database; writes nothing and calls no model |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
@@ -1167,6 +1202,7 @@ src/auditpapers/
   keepout.py         the keep-out list of an article: a file under private/, its hash on record
   hygiene.py         what a text that leaves this machine must not hold: address, path, person, secret
   submission.py      the submission checklist, the bundle of a build, the owner's record
+  release.py         the release bundle of an article: a folder, a manifest, a hash for every item
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there

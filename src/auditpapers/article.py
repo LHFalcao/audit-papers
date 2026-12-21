@@ -26,6 +26,9 @@ A phase is never shown as closed because a later one started. Two things are sai
     is closed when it is closed for each of them, and not started while no build was read.
   - the submission (phase 10) is read with `submission.state`: closed when the owner recorded a
     submission whose build is still approved and not stale; open once a bundle was exported.
+  - the archive (phase 12) is closed by the owner's archiving of the project and by nothing
+    else. Its sentence names the newest release bundle (`release.newest`), says when an approved
+    build is not in it, and says when the project was archived with none.
   - phases 3 to 7 are not computed again here. An agents' experiment is read with
     `flow.position`; a study with its signature, the state of its planned runs (`grid.state`) and
     the request on its conclusions. With several studies a phase is closed when it is closed for
@@ -47,7 +50,17 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import approvals, charter, design, flow, grid, hypotheses, manuscript_review, submission
+from . import (
+    approvals,
+    charter,
+    design,
+    flow,
+    grid,
+    hypotheses,
+    manuscript_review,
+    release,
+    submission,
+)
 from .db import Database
 from .signing import RATIONALE
 
@@ -312,16 +325,25 @@ def _submission(db: Database, project_id: str) -> Phase:
     return _phase(10, NOT_STARTED, said, mover=OWNER if reviewed else None)
 
 
-def _archive(db: Database, project_id: str) -> Phase:
+def _archive(db: Database, project_id: str, home: Path) -> Phase:
     counts = {row["status"]: row["n"] for row in db.query(
         "SELECT status, COUNT(*) AS n FROM lesson WHERE project_id = ? GROUP BY status", (project_id,))}
     lessons = ", ".join(f"{counts[status]} {status}" for status in ("proposed", "approved", "rejected", "revoked")
                         if status in counts) or "none"
+    made = release.newest(db, project_id)
+    if made is None:
+        bundle, ids = "no release bundle was made (`auditpapers article release`)", []
+    else:
+        missing = release.not_in(db, project_id, made, home)
+        behind = ("; its manifest cannot be read (`auditpapers article verify-release`)" if missing is None else
+                  "; an approved build is not in it: make a new one" if missing else "")
+        bundle, ids = f"release bundle {made['id']} of {made['created_at'][:10]}{behind}", [made["id"]]
     if _project(db, project_id)["status"] == "archived":
-        return _phase(12, CLOSED, f"the project is archived; lessons of the article: {lessons}")
-    return _phase(12, OPEN if counts else NOT_STARTED,
-                  f"lessons of the article: {lessons}; the project is not archived, and no release bundle is built",
-                  mover=OWNER)
+        said = (f"the project is archived; {bundle}" if made else "the project is archived with no release bundle")
+        return _phase(12, CLOSED, f"{said}; lessons of the article: {lessons}", ids)
+    return _phase(12, OPEN if counts or made else NOT_STARTED,
+                  f"lessons of the article: {lessons}; {bundle}; the project is not archived "
+                  "(`auditpapers project status <name> archived` is yours)", ids, mover=OWNER)
 
 
 # ------------------------------------------------------------------ the position
@@ -341,7 +363,7 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
     lines += [_study_line(db, project_id, name, study) for name, study in sorted(_studies(db, project_id).items())]
     every = {0: _charter_phase(found), 1: _literature(db, project_id), 6: _analysis(db, project_id),
              8: _manuscript(db, project_id), 9: _internal_review(db, project_id), 10: _submission(db, project_id),
-             12: _archive(db, project_id)}
+             12: _archive(db, project_id, Path(home))}
     every.update({number: _together(number, lines) for number in (3, 4, 5, 7)})
     every.update({number: _phase(number, NOT_BUILT, "no code of this system runs this phase; nothing records it",
                                  closes=False) for number in UNBUILT})

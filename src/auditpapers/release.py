@@ -1,0 +1,314 @@
+"""The release bundle of an article (phase 12): a folder, a manifest, a hash for every item.
+
+    make(db, project_id, home, prov)                -> the release: id, folder, hash, what to look at
+    verify(db, project_id, release_id, home)        -> what no longer holds of it; empty when all holds
+    newest(db, project_id), releases(db, project_id)
+    not_in(db, project_id, release_row, home)       -> the approved builds a release does not hold
+
+A release is what the article stands on, written out as the records hold it on one day:
+
+    charter/<version>.json        each signed charter, as it was signed
+    protocols/<name>-<version>.json   each signed protocol
+    signatures.json               the decisions that signed them (the lock, as the database holds it)
+    datasets.json                 each dataset: name, kind, hash, license, origin, split
+    runs.json                     each run: commit, hash of the source tree, whether it was dirty,
+                                  hash of its configuration, seed, executor, status
+    predictions.json              each prediction table by its hash (the table is not copied)
+    metrics.json, analyses.json   every number and every test on record
+    builds/<build>/               the text, the bibliography and the record of what it was made
+                                  from, for each build approved at gate 4. That record is written
+                                  without the keep-out list it was checked against, so the hash
+                                  recorded for it (`made_from_sha256`) is not the hash of this file
+    review.json                   the readings of the internal review, the comments, the answers
+    decisions.json                the decisions and the approval requests of the project
+    submissions.json              the submissions the owner recorded
+    manifest.json                 every file above with its hash and size, the counts, the position
+                                  of the article on that day, what is not in the folder, and what
+                                  to look at before publishing it
+
+Only the columns named here are written, so a column added later is not released by default.
+The environment and the configuration of a run are not written (a hash of the configuration is):
+they can hold names of machines and paths. The keep-out list is not written, nor its hash: a
+short list can be guessed from its hash.
+
+The release is recorded as an artifact of kind `package` and format `release`, whose hash is the
+hash of the manifest. It is a snapshot: it does not go stale, and `verify` compares the folder
+with the manifest and the manifest with that record, not with the records of today. A second
+release of the same records returns the first. An approved build whose files changed on disk
+stops the release. Nothing closes phase 12 here: archiving is the owner's act
+(`auditpapers project status <name> archived`), and `article.position` says whether a release
+exists.
+
+`look` lists what a person should read before the folder leaves the machine: lines with a
+hygiene finding (hygiene.py) and lines that hold a term of the keep-out list on record (the file
+and the line, never the term). It stops nothing: the records cannot be edited, and whether the
+folder is published, and when, is the owner's.
+
+STATUS: tested on scratch databases. No release of a real article was made.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from pathlib import Path
+
+from . import charter, hygiene, keepout, manuscript_build, store
+from .db import Database
+from .hashing import sha256_bytes, sha256_json
+from .ids import new_id
+from .provenance import Provenance
+
+ACTOR = "tool:release"
+FOLDER = "releases"
+FORMAT = "release"
+MANIFEST = "manifest.json"
+NOT_IN_IT = (
+    "the prediction tables: predictions.json names each by its hash",
+    "the datasets: datasets.json names each by its hash and its origin",
+    "the code: runs.json names the commit and the hash of the source tree of each run",
+    "the configuration and the environment of a run: runs.json holds the hash of the configuration",
+    "the papers of the literature and their texts",
+    "the keep-out list and its hash",
+    "builds that were not approved at gate 4",
+)
+
+# What is written of each table: only these columns, in this order of rows.
+_TABLES = {
+    "datasets.json": ("dataset", "id, name, kind, sha256, license, origin, split_json, created_at"),
+    "runs.json": ("run", ("id, experiment_id, model_id, dataset_id, status, seed, config_sha256, code_commit, "
+                          "code_tree_sha256, code_dirty, executor")),
+    "metrics.json": ("metric", ("id, run_id, predictions_artifact_id, name, value, scale, n_obs, formula_ref, "
+                                "formula_sha256, status, supersedes_id, correction_reason, actor, created_at")),
+    "analyses.json": ("analysis", ("id, experiment_id, kind, test, design_json, result_json, protocol_sha256, "
+                                   "deviation, actor, created_at")),
+    "submissions.json": ("venue_submission", ("id, manuscript_id, build_id, tex_sha256, bundle_id, bundle_sha256, "
+                                              "venue, submitted_on, reference, actor, created_at")),
+}
+_JSON_COLUMNS = ("split_json", "design_json", "result_json", "refused_json")
+
+
+class ReleaseError(ValueError):
+    """The release was not made."""
+
+
+def _rows(db: Database, table: str, columns: str, project_id: str, where: str = "") -> list[dict]:
+    rows = db.query(f"SELECT {columns} FROM {table} WHERE project_id = ?{where} ORDER BY created_at, id",  # nosec B608
+                    (project_id,))                      # the table, the columns and the condition are fixed names
+    for row in rows:
+        for column in _JSON_COLUMNS:
+            if isinstance(row.get(column), str):
+                row[column] = json.loads(row[column])
+    return rows
+
+
+def _text(value) -> bytes:
+    return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _file_name(*parts: str) -> str:
+    return "-".join(re.sub(r"[^A-Za-z0-9._]+", "_", part) for part in parts) + ".json"
+
+
+def _collect(db: Database, project_id: str, home: Path) -> tuple[dict[str, bytes], dict[str, int]]:
+    """The files of a release, by their path in the folder, and how many records of each kind."""
+    files: dict[str, bytes] = {}
+    counts: dict[str, int] = {}
+    charters = db.query("SELECT version, sha256, body_json FROM charter WHERE project_id = ? ORDER BY created_at, id",
+                        (project_id,))
+    for row in charters:
+        files[f"charter/{_file_name(row['version'])}"] = _text(json.loads(row["body_json"]))
+    protocols = db.query("SELECT name, version, sha256, body_json FROM protocol WHERE project_id = ? AND signed = 1 "
+                         "ORDER BY created_at, id", (project_id,))
+    for row in protocols:
+        files[f"protocols/{_file_name(row['name'], row['version'], row['sha256'][:12])}"] = _text(
+            json.loads(row["body_json"]) if row["body_json"] else {})
+    signatures = _rows(db, "decision", "id, subject_type, subject_id, subject_sha256, verdict, rationale, actor, "
+                                       "created_at", project_id, " AND subject_type IN ('charter', 'protocol')")
+    files["signatures.json"] = _text(signatures)
+    for name, (table, columns) in _TABLES.items():
+        rows = _rows(db, table, columns, project_id)
+        files[name] = _text(rows)
+        counts[name.removesuffix(".json")] = len(rows)
+    predictions = _rows(db, "artifact", "id, run_id, uri, sha256, format, bytes, stale, stale_reason", project_id,
+                        " AND kind = 'predictions'")
+    files["predictions.json"] = _text(predictions)
+
+    builds = db.query(
+        "SELECT b.* FROM manuscript_build b JOIN approval a ON a.subject_id = b.id AND a.project_id = b.project_id "
+        "AND a.gate = 4 AND a.subject_type = 'manuscript_build' AND a.state = 'approved' "
+        "WHERE b.project_id = ? ORDER BY b.created_at, b.id", (project_id,))
+    for row in builds:
+        changed = [problem for problem in manuscript_build.verify(db, project_id, row["id"], home)
+                   if "missing" in problem or "changed after the build" in problem]
+        if changed:
+            raise ReleaseError(f"the approved build {row['id']} is not released as it is: " + "; ".join(changed))
+        files[f"builds/{row['id']}/main.tex"] = (home / row["tex_uri"]).read_bytes()
+        files[f"builds/{row['id']}/references.bib"] = (home / row["bib_uri"]).read_bytes()
+        made_from = {key: value for key, value in json.loads(row["made_from_json"]).items()
+                     if not key.startswith("keep_out")}           # the list is not released, nor its hash
+        files[f"builds/{row['id']}/made_from.json"] = _text(
+            {**made_from, "manuscript": row["manuscript_id"], "stale": bool(row["stale"]),
+             "stale_reason": row["stale_reason"], "tex_sha256": row["tex_sha256"], "bib_sha256": row["bib_sha256"],
+             "made_from_sha256": row["made_from_sha256"],
+             "keep_out_checked": any(key.startswith("keep_out") and value
+                                     for key, value in json.loads(row["made_from_json"]).items())})
+    review = {
+        "readings": _rows(db, "manuscript_review", "id, manuscript_id, build_id, profile, provider, model, family, "
+                                                   "summary, refused_json, actor, created_at", project_id),
+        "comments": _rows(db, "review_comment", "id, manuscript_id, build_id, review_id, severity, target_kind, "
+                                                "target_id, text, resolve_by, failure_scenario, actor, created_at",
+                          project_id),
+        "resolutions": _rows(db, "comment_resolution", "id, comment_id, resolution, reason, statement_id, actor, "
+                                                       "created_at", project_id)}
+    files["review.json"] = _text(review)
+    decisions = {
+        "decisions": _rows(db, "decision", "id, subject_type, subject_id, subject_sha256, verdict, rationale, "
+                                           "approval_id, actor, created_at", project_id),
+        "approvals": _rows(db, "approval", "id, gate, action, subject_type, subject_id, bundle_sha256, protocol_sha256, "
+                                           "requested_by, state, state_reason, decided_by, decided_at, created_at",
+                           project_id)}
+    files["decisions.json"] = _text(decisions)
+    counts.update(charters=len(charters), protocols=len(protocols), signatures=len(signatures),
+                  predictions=len(predictions), builds=len(builds), readings=len(review["readings"]),
+                  comments=len(review["comments"]), resolutions=len(review["resolutions"]),
+                  decisions=len(decisions["decisions"]), approvals=len(decisions["approvals"]))
+    return files, counts
+
+
+def _look(db: Database, project_id: str, home: Path, files: dict[str, bytes]) -> list[str]:
+    """What to read before the folder leaves the machine: hygiene findings, lines with a keep-out term."""
+    try:
+        terms = keepout.terms(db, project_id, home)[0]
+        found = []
+    except keepout.KeepOutError as error:
+        terms, found = (), [f"the keep-out list could not be read, so no file was checked against it: {error}"]
+    for name in sorted(files):
+        text = files[name].decode("utf-8", errors="replace")
+        found += [f"{name}, {finding}" for finding in hygiene.findings(text)]
+        lines = set()
+        for term in terms:
+            pattern = r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
+            lines |= {text.count("\n", 0, hit.start()) + 1 for hit in re.finditer(pattern, text, re.IGNORECASE)}
+        found += [f"{name}, line {line}: a term of the keep-out list" for line in sorted(lines)]
+    return found
+
+
+def releases(db: Database, project_id: str) -> list[dict]:
+    """The releases of the project, oldest first."""
+    return db.query("SELECT id, uri, sha256, bytes, actor, created_at FROM artifact WHERE project_id = ? "
+                    "AND kind = 'package' AND format = ? ORDER BY created_at, id", (project_id, FORMAT))
+
+
+def newest(db: Database, project_id: str) -> dict | None:
+    found = releases(db, project_id)
+    return found[-1] if found else None
+
+
+def _manifest(folder: Path) -> dict | None:
+    try:
+        return json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def not_in(db: Database, project_id: str, release_row: dict, home: str | Path) -> list[str] | None:
+    """The builds approved at gate 4 that a release does not hold; None when its manifest cannot be read."""
+    manifest = _manifest(Path(home) / release_row["uri"])
+    if manifest is None or not isinstance(manifest.get("items"), list):
+        return None
+    held = {item["path"].split("/")[1] for item in manifest["items"] if item["path"].startswith("builds/")}
+    approved = db.query("SELECT subject_id FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
+                        "'manuscript_build' AND state = 'approved' ORDER BY created_at, id", (project_id,))
+    return [row["subject_id"] for row in approved if row["subject_id"] not in held]
+
+
+def make(db: Database, project_id: str, home: str | Path, prov: Provenance) -> dict:
+    """Write the release of the article as the records are now, or return the one already made of them.
+
+    Returns the release (the artifact's id), its folder, its hash, the counts, what to look at
+    before publishing it, and ``already``.
+    """
+    if not prov.actor.startswith("human:"):
+        raise ReleaseError("a release is made by a person, never by an agent or a tool on its own")
+    found = charter.in_force(db, project_id)
+    if found is None:
+        raise ReleaseError("the project is not an article: no signed charter is recorded in it "
+                           "(`auditpapers charter sign`)")
+    home = Path(home)
+    with db.tx():
+        files, counts = _collect(db, project_id, home)
+        items = [{"path": name, "sha256": sha256_bytes(data), "bytes": len(data)} for name, data in sorted(files.items())]
+        content = sha256_json(items)
+        look = _look(db, project_id, home, files)
+        last = newest(db, project_id)
+        if last is not None:
+            folder = home / last["uri"]
+            earlier = _manifest(folder)
+            if earlier and earlier.get("content_sha256") == content and earlier.get("look") == look \
+                    and not verify(db, project_id, last["id"], home):
+                return {"release": last["id"], "folder": folder, "sha256": last["sha256"], "counts": counts,
+                        "look": look, "already": True}
+        from . import article  # article.position reads the releases: imported here, not at the top
+
+        position = article.position(db, project_id, home)
+        release_id = new_id(store._PREFIX["artifact"])
+        maker = Provenance(ACTOR, f"release asked by {prov.actor}", run_ref=prov.run_ref or release_id)
+        manifest = _text({
+            "release": release_id, "project": position.project, "made_by": prov.actor,
+            "charter": {"name": found["name"], "version": found["version"], "sha256": found["sha256"],
+                        "article_type": found["article_type"]},
+            "position": [{"number": phase.number, "name": phase.name, "state": phase.state, "what": phase.what}
+                         for phase in position.phases],
+            "counts": counts, "items": items, "content_sha256": content, "not_in_it": list(NOT_IN_IT), "look": look})
+        folder = home / FOLDER / project_id / release_id
+        folder.mkdir(parents=True, exist_ok=False)
+        try:
+            for name, data in files.items():
+                path = folder / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            (folder / MANIFEST).write_bytes(manifest)
+            digest = sha256_bytes(manifest)
+            store.insert(db, "artifact", {
+                "id": release_id, "project_id": project_id, "run_id": None, "kind": "package",
+                "uri": folder.relative_to(home).as_posix(), "sha256": digest, "format": FORMAT,
+                "bytes": len(manifest) + sum(item["bytes"] for item in items)}, maker)
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+    return {"release": release_id, "folder": folder, "sha256": digest, "counts": counts, "look": look,
+            "already": False}
+
+
+def verify(db: Database, project_id: str, release_id: str, home: str | Path) -> list[str]:
+    """What no longer holds of a release: every hash is computed again. Empty when all holds.
+
+    The folder is compared with its manifest, and the manifest with the hash recorded when the
+    release was made. The records of today are not looked at: a release is a snapshot.
+    """
+    row = db.one("SELECT uri, sha256 FROM artifact WHERE project_id = ? AND id = ? AND kind = 'package' "
+                 "AND format = ?", (project_id, release_id, FORMAT))
+    if row is None:
+        return [f"{release_id} is not a release of this project"]
+    folder = Path(home) / row["uri"]
+    if not (folder / MANIFEST).is_file():
+        return [f"the manifest {row['uri']}/{MANIFEST} is missing"]
+    wrong = []
+    if sha256_bytes((folder / MANIFEST).read_bytes()) != row["sha256"]:
+        wrong.append(f"{MANIFEST} is not the manifest that was recorded")
+    manifest = _manifest(folder)
+    if manifest is None or not isinstance(manifest.get("items"), list):
+        return [*wrong, f"{MANIFEST} cannot be read"]
+    named = set()
+    for item in manifest["items"]:
+        named.add(item["path"])
+        path = folder / item["path"]
+        if not path.is_file():
+            wrong.append(f"{item['path']} is missing")
+        elif sha256_bytes(path.read_bytes()) != item["sha256"]:
+            wrong.append(f"{item['path']} is not the file the manifest names")
+    on_disk = sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file())
+    wrong += [f"{name} is not in the manifest" for name in on_disk if name not in named and name != MANIFEST]
+    return wrong

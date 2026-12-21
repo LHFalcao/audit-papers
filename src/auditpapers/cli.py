@@ -42,6 +42,7 @@ from . import (
     manuscript_build,
     manuscript_review,
     measure,
+    release,
     remote,
     roles,
     screening,
@@ -1554,6 +1555,72 @@ def article_submitted(project: str, bundle_id: str, submitted_on: str, reference
         raise click.ClickException(str(error)) from error
     click.echo(f"submission {found['submission']}: the build {found['build']} was submitted to {found['venue']} "
                f"on {found['submitted_on']}, recorded by {prov.actor}")
+
+
+@article_group.command("release")
+@click.option("--project", required=True)
+@click.option("--json", "as_json", is_flag=True)
+def article_release(project: str, as_json: bool) -> None:
+    """Write the release bundle of the article: a folder and a manifest with a hash for every item.
+
+    It holds the signed charter and protocols with the decisions that signed them, the datasets,
+    the code state of each run, each prediction table by its hash, the metrics and the analyses,
+    the builds approved at gate 4, the internal review with your answers, the decisions and the
+    submissions, as the records are now. The tables, the datasets and the code are named by
+    their hashes, not copied; the keep-out list is not written. Nothing is sent anywhere and
+    no phase is closed: archiving is `auditpapers project status <name> archived`, yours.
+    """
+    db = _db()
+    try:
+        found = release.make(db, _project(db, project), _home(), _human())
+    except release.ReleaseError as error:
+        raise click.ClickException(str(error)) from error
+    if as_json:
+        click.echo(json.dumps({**found, "folder": str(found["folder"])}, indent=2, ensure_ascii=False))
+        return
+    counts = found["counts"]
+    click.echo(f"release {found['release']}: {found['folder']} (manifest sha256 {found['sha256'][:12]})"
+               f"{', already made of these records' if found['already'] else ''}")
+    click.echo(f"it holds {counts['charters']} charter(s), {counts['protocols']} signed protocol(s), "
+               f"{counts['runs']} run(s), {counts['predictions']} prediction table(s) by their hash, "
+               f"{counts['metrics']} metric(s), {counts['builds']} approved build(s), {counts['readings']} reading(s) "
+               f"and {counts['comments']} comment(s) of the internal review, {counts['decisions']} decision(s), "
+               f"{counts['submissions']} submission(s)")
+    click.echo("not in it: " + "; ".join(release.NOT_IN_IT))
+    for line in found["look"]:
+        click.echo(f"look at: {line}")
+    click.echo(f"{len(found['look'])} line(s) to read before the folder leaves this machine: nothing here stops you"
+               if found["look"] else "nothing was found to look at before publishing it (a filter for accidents, "
+                                     "not a proof)")
+    click.echo(f"next: `auditpapers article verify-release --project {project}` computes every hash again; "
+               f"`auditpapers project status {project} archived` closes the article, and is yours")
+
+
+@article_group.command("verify-release")
+@click.option("--project", required=True)
+@click.argument("release_id", required=False)
+def article_verify_release(project: str, release_id: str | None) -> None:
+    """Compute every hash of a release again; the newest one when no id is given. Writes nothing.
+
+    The folder is compared with its manifest and the manifest with the hash recorded when the
+    release was made. A release is a snapshot: the records of today are not looked at.
+    """
+    db = _db()
+    project_id = _project(db, project)
+    if release_id is None:
+        made = release.newest(db, project_id)
+        if made is None:
+            raise click.ClickException("no release of this article was made (`auditpapers article release`)")
+        release_id = made["id"]
+    problems = release.verify(db, project_id, release_id, _home())
+    for problem in problems:
+        click.echo(f"problem: {problem}")
+    if problems:
+        raise click.ClickException(f"the release {release_id} no longer holds")
+    row = db.one("SELECT uri FROM artifact WHERE id = ?", (release_id,))
+    files = sum(1 for path in (_home() / row["uri"]).rglob("*") if path.is_file()) - 1
+    click.echo(f"the release {release_id} holds: {files} file(s) match the manifest, and the manifest is the one "
+               "recorded")
 
 
 # ---------------------------------------------------------------- charter
