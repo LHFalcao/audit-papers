@@ -44,6 +44,14 @@ def human() -> Provenance:
     return Provenance("human:owner", "tests")
 
 
+def include(db, project, protocol_id, paper) -> None:
+    """The owner includes a paper at every stage its protocol names (its full text needs a stored text)."""
+    _, body = lit._review_protocol(db, project, protocol_id)
+    for stage in lit.stages_of(body):
+        lit.screen(db, project_id=project, protocol_id=protocol_id, paper_id=paper, stage=stage, verdict="include",
+                   prov=human())
+
+
 def record(**changes) -> dict:
     base = {"registry": "openalex", "title": "Are Transformers Effective for Time Series Forecasting?",
             "authors": ["Ailing Zeng", "Muxi Chen"], "year": 2023, "venue": "AAAI",

@@ -14,6 +14,8 @@ import yaml
 from click.testing import CliRunner
 from test_charter import complete
 from test_gridrun import Runner
+from test_literature import REVIEW
+from test_synthesis import ZENG_MSE, build, provider, statement
 
 from auditpapers import (
     approvals,
@@ -23,6 +25,7 @@ from auditpapers import (
     keepout,
     ledger,
     lessons,
+    literature_gate,
     manuscript,
     manuscript_build,
     protocol,
@@ -31,7 +34,9 @@ from auditpapers import (
     signing,
     store,
     submission,
+    synthesis,
 )
+from auditpapers import literature as lit
 from auditpapers import manuscript_review as review
 from auditpapers.cli import main
 from auditpapers.db import connect
@@ -117,20 +122,153 @@ class AFreshArticle(Article):
 
 
 class Literature(Article):
-    def test_a_signed_review_opens_the_phase_and_no_record_closes_it(self):
+    """Phase 1 is closed by the two requests of gate 6 on each review (`literature_gate.state`)."""
+
+    def a_review(self):
+        """A signed review of the article with two included papers, their texts and extractions."""
+        folder = self.root / "review"
+        folder.mkdir()
+        (folder / "protocol.yaml").write_text(yaml.safe_dump(REVIEW), encoding="utf-8")
+        self.pid, self.zeng, self.nie = build(self.db, self.project_id,
+                                              protocol.sign(folder, "human:owner", "review_protocol"))
+        return self.pid
+
+    def ask(self, part):
+        return literature_gate.submit(self.db, self.project_id, self.pid, part, OWNER)
+
+    def approve(self, approval_id):
+        approvals.decide(self.db, approval_id, verdict="approved", prov=OWNER, review_seconds=None)
+
+    def judged(self):
+        out = synthesis.synthesize(self.db, self.project_id, self.pid, run_ref="run_test", home=self.home, providers=[
+            provider({"statements": [statement("Zeng2023 reports an MSE of 0.375 on ETTh1.", ZENG_MSE)]})])
+        (link,) = lit.citation_status(self.db, project_id=self.project_id, claim_id=out["recorded"][0]["claim_id"])
+        synthesis.judge(self.db, self.project_id, link["claim_passage_id"], supports=True, prov=OWNER)
+        return link["claim_passage_id"]
+
+    def test_a_signed_review_with_no_recorded_version_opens_the_phase_and_names_nobody(self):
         self.charter()
         decision = store.insert(self.db, "decision", {
             "project_id": self.project_id, "subject_type": "protocol", "subject_id": "the-review",
             "subject_sha256": "c" * 64, "verdict": "approved",
             "rationale": signing.RATIONALE["review_protocol"]}, OWNER)
         found = self.phase(1)
-        self.assertEqual((found.state, found.closes, found.next), ("open", False, None))
+        self.assertEqual((found.state, found.closes, found.next), ("open", True, None))
         self.assertIn(decision, found.ids)
-        self.assertIn("no record closes this phase", found.what)
+        self.assertIn("no signed version of a review is recorded with its papers yet", found.what)
         # It stays the first phase that is not closed; the next move is looked for after it.
         position = self.position()
         self.assertEqual((position.first_open, position.at), (1, 3))
         self.assertIn("phase 1 literature", position.what)
+
+    def test_a_list_that_can_be_asked_for_is_the_owner_s_move_and_the_citations_are_not_ready(self):
+        self.charter()
+        self.a_review()
+        found = self.phase(1)
+        self.assertEqual((found.state, found.closes, found.next), ("open", True, "human:owner"))
+        self.assertIn(f"the inclusion list of {REVIEW['id']}: can be asked for (`literature submit --part inclusion`)",
+                      found.what)
+        self.assertIn(f"the citations of {REVIEW['id']}: not ready to be asked for (1 thing(s) missing: "
+                      "`literature submit --part citations` lists them)", found.what)
+        self.assertEqual(self.position().at, 1)
+
+    def test_while_neither_request_can_be_asked_for_the_records_name_nobody(self):
+        self.charter()
+        self.a_review()
+        lit.screen(self.db, project_id=self.project_id, protocol_id=self.pid, paper_id=self.nie,
+                   stage="full_text", verdict="unsure", prov=OWNER)
+        found = self.phase(1)
+        self.assertEqual((found.state, found.next), ("open", None))
+        self.assertIn(f"the inclusion list of {REVIEW['id']}: not ready to be asked for (1 thing(s) missing", found.what)
+
+    def test_a_request_that_waits_is_named_and_one_he_rejected_is_said(self):
+        self.charter()
+        self.a_review()
+        asked = self.ask("inclusion")
+        found = self.phase(1)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn(f"the inclusion list of {REVIEW['id']}: waits for the owner at gate 6 ({asked})", found.what)
+        self.assertIn(asked, found.ids)
+        approvals.decide(self.db, asked, verdict="rejected", prov=OWNER, review_seconds=None, rationale="not yet")
+        self.assertIn(f"the owner rejected the request ({asked}); can be asked for", self.phase(1).what)
+        again = self.ask("inclusion")                         # and asking does make a request he can decide
+        self.assertNotEqual(again, asked)
+        self.assertIn(f"the inclusion list of {REVIEW['id']}: waits for the owner at gate 6 ({again})", self.phase(1).what)
+
+    def closed(self):
+        self.charter()
+        self.a_review()
+        self.approve(self.ask("inclusion"))
+        self.judged()
+        self.approve(self.ask("citations"))
+        self.signing_decision(REVIEW["id"], self.db.one("SELECT sha256 FROM protocol WHERE id = ?", (self.pid,))["sha256"])
+        self.assertEqual(self.phase(1).state, "closed")           # signed as `literature sign` records it
+
+    def signing_decision(self, name, sha256):
+        return store.insert(self.db, "decision", {
+            "project_id": self.project_id, "subject_type": "protocol", "subject_id": name, "subject_sha256": sha256,
+            "verdict": "approved", "rationale": signing.RATIONALE["review_protocol"]}, OWNER)
+
+    def test_a_newer_signature_on_a_version_that_is_not_recorded_keeps_the_phase_open(self):
+        self.closed()
+        self.signing_decision(REVIEW["id"], "d" * 64)
+        found = self.phase(1)
+        self.assertEqual(found.state, "open")
+        self.assertIn(f"{REVIEW['id']}: the version signed last is not recorded yet", found.what)
+
+    def test_a_second_review_that_is_not_approved_keeps_the_phase_open(self):
+        self.closed()
+        folder = self.root / "another"
+        folder.mkdir()
+        (folder / "protocol.yaml").write_text(yaml.safe_dump(dict(REVIEW, id="another-review")), encoding="utf-8")
+        lit.register_protocol(self.db, self.project_id, protocol.sign(folder, "human:owner", "review_protocol"), OWNER)
+        found = self.phase(1)
+        self.assertEqual(found.state, "open")
+        self.assertIn(f"the inclusion list of {REVIEW['id']}: approved", found.what)
+        self.assertIn("the inclusion list of another-review: not ready to be asked for", found.what)
+
+    def test_a_signed_review_with_no_recorded_version_keeps_the_phase_open_beside_a_closed_one(self):
+        self.closed()
+        store.insert(self.db, "decision", {
+            "project_id": self.project_id, "subject_type": "protocol", "subject_id": "a-review-never-recorded",
+            "subject_sha256": "c" * 64, "verdict": "approved",
+            "rationale": signing.RATIONALE["review_protocol"]}, OWNER)
+        found = self.phase(1)
+        self.assertEqual((found.state, found.next), ("open", None))
+        self.assertIn("a-review-never-recorded: signed, and no version of it is recorded with its papers yet", found.what)
+
+    def test_both_requests_approved_close_it_and_a_change_since_reopens_it(self):
+        self.charter()
+        self.a_review()
+        first = self.ask("inclusion")
+        self.approve(first)
+        found = self.phase(1)
+        self.assertEqual(found.state, "open")
+        self.assertIn(f"the inclusion list of {REVIEW['id']}: approved ({first})", found.what)
+        link = self.judged()
+        second = self.ask("citations")
+        self.approve(second)
+        found = self.phase(1)
+        self.assertEqual((found.state, found.closes, found.next), ("closed", True, None))
+        self.assertIn("approved at gate 6 and the records are what was approved", found.what)
+        self.assertTrue({first, second} <= set(found.ids))
+        self.assertNotEqual(self.position().first_open, 1)
+        synthesis.judge(self.db, self.project_id, link, supports=False, prov=OWNER)
+        found = self.phase(1)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn(f"the citations of {REVIEW['id']}: approved at gate 6, and the records changed since: ask again",
+                      found.what)
+        self.assertIn(f"the inclusion list of {REVIEW['id']}: approved ({first})", found.what)
+
+    def test_a_waiting_request_that_no_longer_matches_the_records_says_to_ask_again(self):
+        self.charter()
+        self.a_review()
+        asked = self.ask("inclusion")
+        lit.screen(self.db, project_id=self.project_id, protocol_id=self.pid, paper_id=self.nie,
+                   stage="full_text", verdict="exclude", criterion="E1", prov=OWNER)
+        found = self.phase(1)
+        self.assertIn(f"the request ({asked}) is no longer for what the records hold: ask again", found.what)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
 
 
 class AStudy(Article):

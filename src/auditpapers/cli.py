@@ -38,6 +38,7 @@ from . import (
     lessons,
     lineage,
     literature,
+    literature_gate,
     manuscript,
     manuscript_build,
     manuscript_review,
@@ -573,6 +574,55 @@ def inbox_show(approval_id: str) -> None:
             click.echo("           these are NOT the conclusions the request was made for. Changed since the request: "
                        + ", ".join(found["changed"]) + "."
                        + (" An approval will be refused and the request cancelled" if row["state"] == "waiting" else ""))
+    if literature_gate.part_of(row):
+        _echo_gate_six(literature_gate.shown(db, row), row)
+
+
+def _echo_gate_six(found: dict, row: dict) -> None:
+    """A request of gate 6 on a review, as the records stand now. Titles, statements and quotes are text
+    of someone else (a registry, a model, a paper): they are shown through `_shown`."""
+    if found["part"] == "inclusion":
+        click.echo(f"list       the inclusion list of the review, at the stages {', '.join(found['stages'])}")
+        for search in found["searches"]:
+            click.echo(f"search     {search['registry']}  found {search['found']}  {_shown(search['query'])}")
+        click.echo(f"papers     {found['distinct']} distinct")
+        for stage in found["stages"]:
+            counts = "; ".join(f"{criterion} {count}" for criterion, count in sorted(found["excluded"][stage].items()))
+            click.echo(f"excluded   at {stage}: {counts or 'none'}")
+        earlier = "included by title and abstract, " if "title_abstract" in found["stages"] else ""
+        click.echo(f"not retrieved  {len(found['not_retrieved'])} ({earlier}no text stored: neither included nor "
+                   "excluded)")
+        for paper in found["not_retrieved"]:
+            click.echo(f"  {paper['paper_id']}  {_shown(paper['title'])}")
+        click.echo(f"included   {len(found['included'])}")
+        for paper in found["included"]:
+            click.echo(f"  {paper['paper_id']}  {_shown(paper['title'])}")
+        for line in found["waiting"]:
+            click.echo(f"waiting    {line}")
+    else:
+        click.echo(f"statements {len(found['statements'])}, of the newest synthesis, as they are recorded now")
+        for item in found["statements"]:
+            strength = item["strength"]
+            off = f", {strength['off_list']} of a paper not on the inclusion list" if strength.get("off_list") else ""
+            click.echo(f"  {item['claim_id']}  [{strength['label']}; {strength['citations']} citation(s), "
+                       f"{strength['usable']} usable{off}]")
+            click.echo(f"      {_shown(item['text'])}")
+            for link in item["citations"]:
+                usable = "usable" if link["usable"] else "NOT usable" + (
+                    "" if link["on_list"] else " (its paper is not on the inclusion list)")
+                click.echo(f"      {link['claim_passage_id']}  recorded as: {link['relation']}  paper {_shown(link['paper'])}  "
+                           f"your judgment: {link['owner'] or 'none'}  {usable}")
+                click.echo(f"          \"{_shown(link['quote'])}\"")
+                if link["left_out"]:
+                    click.echo(f"          left out of its sentence: {', '.join(link['left_out'])}")
+    if found["same"]:
+        click.echo("           this is what the request was made for")
+        for line in found.get("problems", []) if row["state"] == "waiting" else []:
+            click.echo(f"           an approval will be refused: {line}")
+    else:
+        click.echo("           this is NOT what the request was made for. Changed since the request: "
+                   + ", ".join(found["changed"]) + "."
+                   + (" An approval will be refused and the request cancelled" if row["state"] == "waiting" else ""))
 
 
 def _reviewed_by_an_agent(review: dict | None) -> bool:
@@ -1985,6 +2035,36 @@ def _review_ids(db, proto, *, record: bool = True) -> tuple[str, str]:
     return project_id, literature.register_protocol(db, project_id, proto, _human())
 
 
+def _reader(provider: str, answers_path: str | None, standin: str):
+    """The adapter a literature command asks: a real CLI, or scripted answers in a scratch home.
+
+    `--provider answers` reads a JSON list of answers from `--answers FILE`, one for each call the
+    command makes, in order. It is a stand-in for a model, for a rehearsal that spends nothing, and
+    what it writes is recorded in the name of a stand-in: only in a scratch home.
+    """
+    from .providers.base import Capabilities, FakeProvider
+
+    if provider != "answers":
+        if answers_path:
+            raise click.ClickException("--answers goes with --provider answers")
+        return ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    if not answers_path:
+        raise click.ClickException("--provider answers needs --answers FILE")
+    _scratch_only(f"what a stand-in {standin} answers is not recorded in the main database")
+    try:
+        scripted = json.loads(Path(answers_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise click.ClickException(f"the answers file cannot be read: {error}") from error
+    if not isinstance(scripted, list) or not scripted:
+        raise click.ClickException("the answers file is a JSON list of answers")
+    return FakeProvider(name=f"answers-{standin}", model="scripted", script=[json.dumps(item) for item in scripted],
+                        capabilities=Capabilities(billing="subscription", family=f"standin-{standin}",
+                                                  auth_context="file"))
+
+
+_ANSWERS_HELP = "with --provider answers: a JSON list of scripted answers, a stand-in for a model (scratch home only)"
+
+
 @main.group("literature")
 def literature_group() -> None:
     """Literature review: protocol, searches, screening and citations."""
@@ -2261,20 +2341,22 @@ def literature_add_pdf(paper_id: str, pdf: str, directory: str) -> None:
 
 @literature_group.command("screen")
 @click.option("--dir", "directory", required=True)
-@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True,
+@click.option("--provider", type=click.Choice(["claude", "codex", "answers"]), default="claude", show_default=True,
               help="which family reads the papers; run once with each for two screeners")
+@click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
+              help=_ANSWERS_HELP)
 @click.option("--limit", type=click.IntRange(1), default=None, help="at most this many papers now")
-def literature_screen(directory: str, provider: str, limit: int | None) -> None:
+def literature_screen(directory: str, provider: str, answers_path: str | None, limit: int | None) -> None:
     """Ask a model for a screening proposal on each paper it has not seen (title and abstract).
 
     One short call per paper, with no tools, on the subscription login. The answer is a
     proposal: only `literature decide` binds. The model is not shown the other screener's
     proposals or your decisions.
     """
+    adapter = _reader(provider, answers_path, "screener")
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
-    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
     found = screening.screen_waiting(db, project_id, protocol_id, providers=[adapter],
                                      run_ref=new_id("lit"), limit=limit)
     if not found:
@@ -2294,19 +2376,22 @@ def literature_screen(directory: str, provider: str, limit: int | None) -> None:
 
 @literature_group.command("extract")
 @click.option("--dir", "directory", required=True)
-@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True)
+@click.option("--provider", type=click.Choice(["claude", "codex", "answers"]), default="claude", show_default=True)
+@click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
+              help=_ANSWERS_HELP)
 @click.option("--limit", type=click.IntRange(1), default=None, help="at most this many papers now")
-def literature_extract(directory: str, provider: str, limit: int | None) -> None:
+def literature_extract(directory: str, provider: str, answers_path: str | None, limit: int | None) -> None:
     """Ask a model what each included paper reports for the protocol's fields.
 
     One call per paper (two when an answer fails a check), with no tools, on the
-    subscription login. The papers are those you included by title and abstract whose PDF
-    was read. Every quote is checked against the passage; what fails is not recorded.
+    subscription login. The papers are those on your inclusion list (with two screening stages,
+    those you included on the full text) whose PDF was read. Every quote is checked against the
+    passage; what fails is not recorded.
     """
+    adapter = _reader(provider, answers_path, "extractor")
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
-    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
     found = extractor.extract_waiting(db, project_id, protocol_id, providers=[adapter],
                                       run_ref=new_id("lit"), home=_home(), limit=limit)
     if not found:
@@ -2411,17 +2496,19 @@ def literature_field(paper_id: str, field: str, directory: str, values: tuple[st
 
 @literature_group.command("synthesize")
 @click.option("--dir", "directory", required=True)
-@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True)
-def literature_synthesize(directory: str, provider: str) -> None:
+@click.option("--provider", type=click.Choice(["claude", "codex", "answers"]), default="claude", show_default=True)
+@click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
+              help=_ANSWERS_HELP)
+def literature_synthesize(directory: str, provider: str, answers_path: str | None) -> None:
     """Ask a model for statements about what the included papers report, each with its words.
 
     One call with no tools. The model sees only passages a recorded extraction points to.
     A statement whose quote, paper or number fails a check is not recorded.
     """
+    adapter = _reader(provider, answers_path, "synthesizer")
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
-    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
     try:
         out = synthesis.synthesize(db, project_id, protocol_id, providers=[adapter],
                                    run_ref=new_id("lit"), home=_home())
@@ -2444,19 +2531,21 @@ def literature_synthesize(directory: str, provider: str) -> None:
 
 @literature_group.command("challenge")
 @click.option("--dir", "directory", required=True)
-@click.option("--provider", type=click.Choice(["claude", "codex"]), default="claude", show_default=True,
+@click.option("--provider", type=click.Choice(["claude", "codex", "answers"]), default="claude", show_default=True,
               help="the second reader; a different family from the synthesizer is the better test")
+@click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
+              help=_ANSWERS_HELP)
 @click.option("--limit", type=click.IntRange(1), default=None, help="at most this many citations now")
-def literature_challenge(directory: str, provider: str, limit: int | None) -> None:
+def literature_challenge(directory: str, provider: str, answers_path: str | None, limit: int | None) -> None:
     """A second reader judges whether each cited passage supports its statement.
 
     One short call per citation, with no tools. The judgment is a proposal: a citation is
     usable only after `literature judge`.
     """
+    adapter = _reader(provider, answers_path, "challenger")
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
-    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
     found = synthesis.challenge(db, project_id, protocol_id, providers=[adapter], run_ref=new_id("lit"),
                                 limit=limit)
     if not found:
@@ -2472,6 +2561,52 @@ def literature_challenge(directory: str, provider: str, limit: int | None) -> No
     if judged:
         click.echo(f"{sum(1 for row in judged if row['agrees'])} of {len(judged)} citations: the second "
                    f"reader agrees with the relation claimed")
+
+
+@literature_group.command("submit")
+@click.option("--dir", "directory", required=True)
+@click.option("--part", required=True, type=click.Choice(list(literature_gate.PARTS)))
+def literature_submit(directory: str, part: str) -> None:
+    """Ask for your approval, at gate 6, of one part of a review: its inclusion list or its citations.
+
+    The inclusion list is your screening decisions at the last stage the protocol names; the
+    citations are those of the statements of the newest synthesis. While something on it is
+    still yours to decide (a paper, a citation), it is listed and nothing is asked. The request
+    is written in a tool's name; you approve or reject it in the inbox. What changes what a
+    request was made for, so that its approval is refused and you ask again: a decision or a
+    judgment of yours; a search or a resolved lead that brings a paper the review did not have;
+    a text stored for a paper that was not retrieved; a synthesis that records a statement; a
+    check of a citation whose outcome changes (a failure, or a version you attest later); a
+    cited paper that leaves the list. A newer signed version of the review is asked for anew,
+    both parts. Asking again after a
+    rejection makes a new request. While the newest request waits or is approved and the records
+    are what it was made for, nothing new is asked.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto, record=False)
+    noun = literature_gate.NOUN[part]
+    try:
+        missing = literature_gate.problems(db, project_id, protocol_id, part)
+        if missing:
+            for line in missing:
+                click.echo(f"missing  {line}")
+            raise click.ClickException(f"{len(missing)} thing(s) stand between this review and a request for "
+                                       f"{noun}; nothing was asked")
+        waited = {row["id"] for row in approvals.pending(db)}
+        approval_id = literature_gate.submit(db, project_id, protocol_id, part, _human())
+    except literature_gate.GateError as error:
+        raise click.ClickException(str(error)) from error
+    if approval_id in waited:
+        click.echo(f"waiting  {approval_id}  gate 6, {noun} of {proto.body['id']}: it already waits for you in the "
+                   "inbox and the records are what it was made for; nothing was asked")
+        return
+    if approvals.get(db, approval_id)["state"] == "approved":
+        click.echo(f"approved {approval_id}  gate 6, {noun} of {proto.body['id']}: it is approved and the records are "
+                   "what was approved; nothing was asked")
+        return
+    click.echo(f"asked    {approval_id}  gate 6, {noun} of {proto.body['id']}")
+    click.echo(f"         `auditpapers inbox show {approval_id}` shows what it is for; you decide it in the inbox")
 
 
 @literature_group.command("claims")
@@ -2510,24 +2645,40 @@ def literature_claims(directory: str) -> None:
 @click.argument("verdict", type=click.Choice(["supports", "does-not-support"]))
 @click.option("--dir", "directory", required=True)
 @click.option("--note", default=None)
-def literature_judge(citation_id: str, verdict: str, directory: str, note: str | None) -> None:
+@click.option("--yes", is_flag=True, help="Do not ask before a refusal that marks text of a manuscript stale.")
+def literature_judge(citation_id: str, verdict: str, directory: str, note: str | None, yes: bool) -> None:
     """Your judgment of one citation: does the passage say what the statement claims it says?
 
     This is the fourth check, and the only one that makes a citation usable. Read the whole
     sentence first: `literature trace <claim id> --project <review id>`.
+
+    Refusing a citation a manuscript already cites marks the statements that cite it stale, with
+    the builds made from them, and cancels the approvals of those builds. That is not undone by
+    judging again: the statements are written again. So the command lists them first and asks.
     """
     proto = _review(directory)
     db = _db()
     project_id = _project(db, store.project_name(proto.body))
     seconds = _review_clock_read(citation_id)
     earlier = synthesis.fourth_check(db, citation_id)
+    reach = synthesis.refusal_reach(db, project_id, citation_id) if verdict == "does-not-support" else []
+    if reach and not yes:
+        click.echo(f"refusing {citation_id} makes these go stale for good (judging again does not bring them back; "
+                   "an approval of a build listed here is cancelled):")
+        for kind, row_id in reach:
+            click.echo(f"  {kind.replace('_', ' ')} {row_id}")
+        click.confirm("record the refusal?", abort=True)
+    marked: list[tuple[str, str]] = []
     try:
         row_id = synthesis.judge(db, project_id, citation_id, supports=verdict == "supports",
-                                 prov=_human(), note=note, review_seconds=seconds)
+                                 prov=_human(), note=note, review_seconds=seconds, marked=marked)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
     _review_clock_clear(citation_id)
     click.echo(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
+    for kind, stale_id in marked:
+        click.echo(f"marked stale: {kind.replace('_', ' ')} {stale_id}"
+                   + ("" if (kind, stale_id) in reach or yes else "  (written while you were asked: it was not listed)"))
     if earlier and earlier["by"] != "owner":
         click.echo(f"the second reader had said: {earlier['verdict']}")
 
@@ -4225,7 +4376,7 @@ def _fresh_copies(run: str):
 
 
 @measure_group.command("review-standin")
-@click.argument("what", type=click.Choice(["screening", "citations"]))
+@click.argument("what", type=click.Choice(["screening", "full-text", "citations"]))
 @click.option("--dir", "directory", required=True)
 @click.option("--family", default="screener:claude-code/default", show_default=True,
               help="whose screening proposals stand in for the owner's decisions")

@@ -57,7 +57,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import callguard, literature, roles, store
+from . import callguard, invalidation, literature, roles, store
 from .data.fetch import store_bronze
 from .db import Database
 from .hashing import canonical_json
@@ -129,11 +129,18 @@ def cite_keys(papers: list[dict], *, rule: int = KEY_RULE) -> dict[str, str]:
     return keys
 
 
-def _included(db: Database, project_id: str, protocol_id: str, *, before: str | None = None) -> list[dict]:
-    """The included papers; with ``before``, those included when that row was written."""
-    wanted = [row["paper_id"] for row in literature.screening_status(
-        db, project_id=project_id, protocol_id=protocol_id, stage="title_abstract", before=before)
-        if row["verdict"] == "include"]
+def _included(db: Database, project_id: str, protocol_id: str, *, before: str | None = None,
+              rule: int = KEY_RULE) -> list[dict]:
+    """The papers on the owner's inclusion list (`literature.inclusion`: the last screening stage the
+    protocol names); with ``before``, those on it when that row was written. Under the key rules
+    1 and 2 the papers were those he had included by title and abstract: a statement written
+    then is read back over that list, so its keys stay the ones it was shown."""
+    if rule < 3:
+        wanted = [row["paper_id"] for row in literature.screening_status(
+            db, project_id=project_id, protocol_id=protocol_id, stage="title_abstract", before=before)
+            if row["verdict"] == "include"]
+    else:
+        wanted = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id, before=before)["included"]
     return [db.one("SELECT id, authors_json, year, title FROM paper WHERE id = ? AND project_id = ?",
                    (paper_id, project_id)) for paper_id in wanted]
 
@@ -149,8 +156,8 @@ def keys_of(db: Database, project_id: str, protocol_id: str, claim_id: str) -> d
     """
     row = db.one("SELECT source FROM claim WHERE id = ? AND project_id = ?", (claim_id, project_id))
     found = _RULE_MARK.search(row["source"] or "") if row else None
-    return cite_keys(_included(db, project_id, protocol_id, before=claim_id),
-                     rule=int(found.group(1)) if found else 1)
+    rule = int(found.group(1)) if found else 1
+    return cite_keys(_included(db, project_id, protocol_id, before=claim_id, rule=rule), rule=rule)
 
 
 def evidence(db: Database, project_id: str, protocol_id: str) -> tuple[str, dict]:
@@ -422,15 +429,44 @@ def challenge(
 
 
 def judge(db: Database, project_id: str, claim_passage_id: str, *, supports: bool, prov: Provenance,
-          note: str | None = None, review_seconds: float | None = None) -> str:
-    """The owner's own judgment of one citation: the fourth check, the one that counts."""
+          note: str | None = None, review_seconds: float | None = None,
+          marked: list[tuple[str, str]] | None = None) -> str:
+    """The owner's own judgment of one citation: the fourth check, the one that counts.
+
+    When he refuses a citation, what a manuscript wrote on it no longer holds: the statements
+    that cite it go stale, with the builds made from them, and the approvals of those builds are
+    cancelled (``refusal_reach`` says which, before anything is written). That is all it reaches:
+    narrower than a corrected metric, which reaches every dependent. A bundle or a diff exported
+    from such a build is not marked; the build it names is. Stale is for good: a later judgment
+    that the citation does support brings nothing back, the statement is written again.
+    ``marked``, a list of the caller, receives ``(kind, id)`` of what this call marked stale.
+    """
     if prov.kind != "human":
         raise literature.LiteratureError("whether a passage supports a statement is judged by a human")
     details = {key: value for key, value in (("note", note), ("review_seconds", review_seconds))
                if value is not None}
-    return literature.check(db, project_id=project_id, claim_passage_id=claim_passage_id, level=4,
-                            outcome="pass" if supports else "fail", method="human-judgment", prov=prov,
-                            details=details)
+    with db.tx():
+        row_id = literature.check(db, project_id=project_id, claim_passage_id=claim_passage_id, level=4,
+                                  outcome="pass" if supports else "fail", method="human-judgment", prov=prov,
+                                  details=details)
+        if not supports:
+            went = invalidation.propagate(
+                db, project_id, "claim_passage", claim_passage_id,
+                f"the owner judged that the citation {claim_passage_id} does not support its statement", prov,
+                only=_REFUSAL_REACHES)
+            if marked is not None:
+                marked.extend(went)
+    return row_id
+
+
+# What a refused citation reaches: the text written on it and the builds made from that text.
+_REFUSAL_REACHES = frozenset({"statement", "manuscript_build"})
+
+
+def refusal_reach(db: Database, project_id: str, claim_passage_id: str) -> list[tuple[str, str]]:
+    """What goes stale if the owner refuses this citation now: ``(kind, id)`` of the statements of
+    a manuscript that cite it and of the builds made from them, those not stale already. Reads only."""
+    return invalidation.reach(db, project_id, "claim_passage", claim_passage_id, only=_REFUSAL_REACHES)
 
 
 def next_for_owner(db: Database, project_id: str, protocol_id: str) -> dict | None:

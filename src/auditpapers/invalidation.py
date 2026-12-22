@@ -74,7 +74,25 @@ def propagate(db: Database, project_id: str, root_type: str, root_id: str, reaso
     on its grade, not a report that lists the claim). A dependent of another kind is neither
     marked nor followed. Without it every dependent is reached, as a correction needs.
     """
-    marked: list[tuple[str, str]] = []
+    return [key for key in _dependents(db, project_id, root_type, root_id, only)
+            if _mark_stale(db, key[0], key[1], reason, prov)]
+
+
+def reach(db: Database, project_id: str, root_type: str, root_id: str,
+          *, only: Collection[str] | None = None) -> list[tuple[str, str]]:
+    """What ``propagate`` would mark stale now: the dependents that are not stale yet. Reads only."""
+    found = []
+    for kind, row_id in _dependents(db, project_id, root_type, root_id, only):
+        table = _STALE_TABLES.get(kind)
+        if table and db.one(f"SELECT 1 AS fresh FROM {table} WHERE id = ? AND stale = 0", (row_id,)):  # nosec B608
+            found.append((kind, row_id))
+    return found
+
+
+def _dependents(db: Database, project_id: str, root_type: str, root_id: str,
+                only: Collection[str] | None) -> list[tuple[str, str]]:
+    """Everything that depends, directly or not, on a row, in the order it is reached."""
+    reached: list[tuple[str, str]] = []
     queue = [(root_type, root_id)]
     seen = set(queue)
     while queue:
@@ -97,10 +115,9 @@ def propagate(db: Database, project_id: str, root_type: str, root_id: str, reaso
             if key in seen or (only is not None and key[0] not in only):
                 continue
             seen.add(key)
-            if _mark_stale(db, key[0], key[1], reason, prov):
-                marked.append(key)
+            reached.append(key)
             queue.append(key)
-    return marked
+    return reached
 
 
 def correct_metric(

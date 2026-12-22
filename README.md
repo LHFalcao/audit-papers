@@ -645,10 +645,18 @@ Not executed, or not yet shown:
   the letter of an answer is a manuscript of the project and is left out of the phases of
   the manuscript and of the internal review. The
   internal review is read for each manuscript of the article and is closed when it is closed
-  for each of them. No record can close the literature (gate 6 is asked for by no code), the
-  analysis (no gate by design), the code of a study (no gate looks at it) or the conclusions
-  of a survey (its product is not built): they are shown open with that sentence, and the
-  next move is looked for after them. Phases 3 to 7 are read from `flow.position` for an
+  for each of them. The literature is closed when, for each review of the article, its
+  inclusion list and its citations are approved at gate 6 (`literature submit`) and what each
+  request was made for is still what the database holds. What reopens it after an approval:
+  a decision or a judgment of the owner, a search or a resolved lead that brings a paper the
+  review did not have, a text stored for a paper that was not retrieved, a synthesis that
+  records a statement, a check of a citation whose outcome changes, a cited paper that
+  leaves the list; the line then says to ask again. A newer signed version of the review is
+  asked for anew, both parts. A review whose newest signature is on a version not recorded
+  yet keeps the phase open. No record can
+  close the analysis (no gate by design), the code of a study (no gate looks at it) or the
+  conclusions of a survey (its product is not built): they are shown open with that sentence,
+  and the next move is looked for after them. Phases 3 to 7 are read from `flow.position` for an
   agents' experiment and from the signature, the planned runs and the gate-4 request of each
   study. *Two refusals*, in an article only: a phase outside the track of its type (signing a
   study or a pilot protocol, `study run`, `flow init` and `flow run` in a survey), and
@@ -973,8 +981,8 @@ Not executed, or not yet shown:
   invented title, which stayed leads). Not run: a review by the owner; the arXiv
   search of a protocol query and the doi.org check for a DOI of another agency against
   the network (the arXiv test feed is hand-built); screening by a model on the full text
-  and the report, which are not built (a full-text decision of the owner is recorded and
-  not yet read by extraction or synthesis). The PostgreSQL guards of this layer were written and not executed.
+  and the report, which are not built; the two requests of gate 6 on a real review (they ran
+  on made-up papers, with scripted answers in place of every model). The PostgreSQL guards of this layer were written and not executed.
 
 ## The pilot
 
@@ -1101,9 +1109,10 @@ memory**. What is in place:
   every extractor's, in what synthesis reads too.
 - A synthesizer is a model given the review question and only the passages a recorded
   extraction points to, under a key per paper: the manuscript writer's key, the first
-  author's family name folded to ASCII letters and the year (key rule 2, written as `k2`
-  at the end of a statement's source; statements written before keep rule 1 and the keys
-  they were shown). All the evidence goes in one call: evidence over the synthesizer's
+  author's family name folded to ASCII letters and the year, over the papers of the
+  inclusion list (key rule 3, written as `k3` at the end of a statement's source;
+  statements written before keep the rule they name, rule 1 or `k2`, the papers included
+  by title and abstract at the time and the keys they were shown). All the evidence goes in one call: evidence over the synthesizer's
   budget is refused with a message, and the synthesis is not split. It writes one-sentence
   statements about what named papers report, each with its passages and words. Code
   refuses a statement whose quote is not in the passage, that names a paper it does not
@@ -1166,6 +1175,9 @@ auditpapers literature synthesize --dir <your review>               # statements
 auditpapers literature challenge --dir <your review> --provider codex   # a second reader for each citation
 auditpapers literature claims --dir <your review>                   # statements, their strength, their citations
 auditpapers literature judge <citation id> supports --dir <your review>  # your judgment: the fourth check
+auditpapers literature decide <paper id> include --stage full_text --dir <your review>  # the second stage, for a paper whose text is stored
+auditpapers literature submit --dir <your review> --part inclusion   # gate 6: ask for your approval of the inclusion list
+auditpapers literature submit --dir <your review> --part citations   # gate 6: and of the citations of the newest synthesis
 auditpapers literature attest-version <citation id> --as arxiv:<id>v<N> --dir <your review>  # or doi:<DOI>: level 2 of a PDF you registered
 auditpapers literature status --dir <your review>   # searches, screening, each second reader's agreement with you
 auditpapers literature trace  <claim id> --project <review id>
@@ -1202,10 +1214,73 @@ Searching, adding a paper by hand, fetching its PDF and reading it into passages
 steps that run today, and a model can propose a screening verdict from title and
 abstract, extract the protocol's fields from a paper that was read, write statements
 from what was extracted and give a second reading of each citation. No model screens the
-full text, and the report is not built. The owner's screening decisions at the full-text
-stage can be recorded (`literature decide --stage full_text`, for a paper whose PDF is
-stored), but extraction and synthesis read the title-and-abstract stage only: a full-text
-decision does not change what they read yet.
+full text, and the report is not built.
+
+**The inclusion list and gate 6.** The inclusion list of a review is the owner's screening
+decisions and nothing else, read at the last stage the signed protocol names. With the two
+stages (`title_abstract`, `full_text`) a paper is on the list when he included it on its
+full text (`literature decide --stage full_text`, for a paper whose text is stored); a
+paper he included by title and abstract whose text was never stored is *not retrieved*:
+neither included nor excluded, and named. The first stage he did not include a paper at
+says its state. Extraction and synthesis read this list, so in a two-stage review a paper
+is extracted only after his full-text decision. The papers of the list are those the
+review found (its searches, and every resolved lead of the project: a lead records no
+review, so a paper added by hand is in each review of its project) and those a person
+decided on. A proposal of a screener changes no state, and one made on a paper the review
+did not find adds no paper.
+
+`literature submit --part inclusion` and `--part citations` ask for his approval at gate 6:
+one request for the list, one for the citations of the statements of the newest synthesis.
+While a paper has no decision of his (or `unsure`), or a citation of a paper on the list
+has no judgment of his, the command lists what is missing and asks nothing. The request is
+written in a tool's name (a request in any other name is refused) and says who ordered it. It is
+decided in the inbox, where `inbox show` prints what each search found, the
+exclusions by criterion and stage, the papers not retrieved and the included ones by title,
+or each statement with its citations, the relation recorded and his judgment. An approval
+is refused, and the request cancelled, when what it was made for changed since, or when
+something on it still waits for him; a newer request replaces the one still waiting.
+Asking again after a rejection, or for records that are back at a state asked for before,
+makes a new request: he decides the list again, an approval is never taken from an older
+request. While the newest request waits, or is approved and still matches, the command
+asks nothing new and says so (`waiting ...` or `approved ...`, `nothing was asked`). A
+request still waiting on an earlier signed version is cancelled when the newer one is asked for. Pointed at an earlier signed version of a review, it asks
+nothing: the phase reads the newest one.
+
+For gate 6 a citation is usable when its four checks passed and its paper is on the
+inclusion list; the request counts that, and says how many citations are of a paper off the
+list. `literature claims`, `literature trace` and a manuscript count the four checks only.
+A citation of a paper he excluded later is shown as not usable and needs no judgment;
+excluding a cited paper makes an approval of the citations stop holding, so that part is
+asked again. No new synthesis is forced by it.
+
+When he judges that a citation does not support its statement (`literature judge ...
+does-not-support`), the statements of a manuscript that cite it go stale, with the builds
+made from them, and the approvals of those builds are cancelled. That is for good: judging
+again does not bring them back. So the command first lists what would go stale and asks
+(`--yes` skips the question); with nothing to mark it asks nothing. It reaches no further:
+a bundle or a diff exported from such a build keeps its own flag, and it is the build it
+names that reads stale.
+
+A statement of a synthesis is named by keys given over the papers of the list. Statements
+written before gate 6 (key rules 1 and 2) are read back over the papers included by title
+and abstract, as they were shown; from rule 3 on, over the inclusion list.
+
+`literature screen`, `extract`, `synthesize` and `challenge` take `--provider answers
+--answers FILE` (a JSON list of scripted answers, one for each call, in place of a model):
+for a rehearsal that spends nothing. They are refused when no home is set, on the main
+home (`var/` of the project) and with a database outside the home; any other folder is
+taken as scratch. `measure review-standin full-text`, refused unless the home's name
+starts with `scratch-`, includes on the full text every paper that waits there with a
+stored text: in a two-stage review, one he included by title and abstract and has not
+decided on its full text (not one he marked `unsure`).
+
+Not built: the "must find" papers and the sampling of screening and citations (the owner
+decides every paper and every citation); a request for the citations of one manuscript; a
+citation written by hand; a lead that names its review. Known limits: a manuscript may
+still cite a citation whose paper left the list afterwards (nothing marks it); a protocol
+row recorded unsigned stays unsigned (the commands record signed versions only); `inbox
+show` lists the searches as they stand now, also one made after the request that found
+nothing new. No real review went through gate 6.
 
 ## Other commands
 

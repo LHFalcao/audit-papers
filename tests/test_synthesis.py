@@ -9,7 +9,7 @@ from unittest import mock
 
 from _util import HUMAN, agent, tool
 from click.testing import CliRunner
-from test_literature import QUERY, TEXT, World, record, spend_the_day
+from test_literature import QUERY, TEXT, World, include, record, spend_the_day
 
 from auditpapers import callguard, cli, roles, store, synthesis
 from auditpapers import literature as lit
@@ -51,8 +51,9 @@ def build(db, project, proto):
     for paper, text, version in ((zeng, TEXT, "arxiv:2205.13504v3"), (nie, OTHER_TEXT, "arxiv:2211.14730v2")):
         doc = lit.add_document(db, project_id=project, paper_id=paper, text=text, version=version,
                                extractor="pdftotext", access="open", prov=tool(name="tool:reader"))
-        lit.screen(db, project_id=project, protocol_id=pid, paper_id=paper, stage="title_abstract",
-                   verdict="include", prov=HUMAN)
+        for stage in lit.stages_of(proto.body):               # he includes it at every stage the protocol names
+            lit.screen(db, project_id=project, protocol_id=pid, paper_id=paper, stage=stage,
+                       verdict="include", prov=HUMAN)
         passages = db.query("SELECT id, text FROM passage WHERE document_id = ? ORDER BY ordinal", (doc["document_id"],))
         for passage in passages[1:]:
             lit.extract(db, project_id=project, protocol_id=pid, paper_id=paper, field="dataset",
@@ -321,8 +322,7 @@ class Synthesizing(World):
         twice = self.search([record(doi=None, openalex_id="W77", year=2022)])["paper_ids"][0]
         doc = lit.add_document(self.db, project_id=self.a, paper_id=twice, text=TEXT, version="arxiv:2205.13504v3",
                                extractor="pdftotext", access="open", prov=tool(name="tool:reader"))
-        lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=twice, stage="title_abstract",
-                   verdict="include", prov=HUMAN)
+        include(self.db, self.a, self.pid, twice)
         passage = self.db.one("SELECT id FROM passage WHERE document_id = ? AND ordinal = 2", (doc["document_id"],))
         lit.extract(self.db, project_id=self.a, protocol_id=self.pid, paper_id=twice, field="mse", value=0.375,
                     passage_id=passage["id"], quote="DLinear reaches an MSE of 0.375", prov=agent("agent:extractor"))
@@ -558,8 +558,10 @@ class KeysAsShown(World):
         return synthesis.synthesize(self.db, self.a, self.pid, providers=[given], run_ref="run_test", home=None)
 
     def include_the_other(self):
-        lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=self.other, stage="title_abstract",
-                   verdict="include", prov=HUMAN)
+        lit.add_document(self.db, project_id=self.a, paper_id=self.other, text=PLAIN_TEXT,
+                         version="doi:10.5555/other-zeng", extractor="pdftotext", access="open",
+                         prov=tool(name="tool:reader"))
+        include(self.db, self.a, self.pid, self.other)
 
     def test_a_paper_included_later_does_not_rename_the_paper_a_statement_names(self):
         out = self.synthesize(provider({"statements": [statement("Zeng2023 reports an MSE of 0.375 on ETTh1.",
@@ -655,7 +657,7 @@ class KeyRule(unittest.TestCase):
         for rule in (1, 2):
             self.assertEqual(lit.paper_key({"authors_json": "[]", "year": 2019}, rule), "Paper2019")
             self.assertEqual(lit.paper_key({"authors_json": None, "year": None}, rule), "Paper")
-        self.assertEqual((lit.KEY_RULE, synthesis.KEY_RULE), (2, 2))
+        self.assertEqual((lit.KEY_RULE, synthesis.KEY_RULE), (3, 3))
 
     def test_the_first_rule_is_kept_for_the_statements_written_with_it(self):
         self.assertEqual(synthesis.cite_keys(papers_named(NAMES), rule=1),
@@ -685,8 +687,7 @@ class KeysAsWritten(World):
         doc = lit.add_document(self.db, project_id=self.a, paper_id=paper, text=PLAIN_TEXT,
                                version=f"arxiv:{arxiv_id}", extractor="pdftotext", access="open",
                                prov=tool(name="tool:reader"))
-        lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=paper, stage="title_abstract",
-                   verdict="include", prov=HUMAN)
+        include(self.db, self.a, self.pid, paper)
         passage = self.db.one("SELECT id FROM passage WHERE document_id = ? AND ordinal = 1", (doc["document_id"],))
         lit.extract(self.db, project_id=self.a, protocol_id=self.pid, paper_id=paper, field="mse", value=0.38,
                     passage_id=passage["id"], quote="a linear model reaches an MSE of 0.380", prov=agent("agent:extractor"))

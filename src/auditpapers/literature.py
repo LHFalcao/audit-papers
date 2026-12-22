@@ -95,8 +95,12 @@ class QuoteCut(LiteratureError):
 # reader or to the owner never changes. A change of how a paper is named is a new number.
 #   1 (until 2026-12-15): the last run of letters of the name, as written. A name with an
 #     accent gave a key the answers' schemas refuse, and "Smith-Jones" gave Jones.
-#   2: the last word of the name folded to ASCII letters: "Núñez-Müller" gives NunezMuller.
-KEY_RULE = 2
+#   2 (until 2026-12-21): the last word of the name folded to ASCII letters: "Núñez-Müller"
+#     gives NunezMuller.
+#   3: the name of rule 2. What changed is the papers the synthesis tells apart by a letter:
+#     those of the inclusion list (the last screening stage the protocol names), where rules 1
+#     and 2 took the papers the owner included by title and abstract (``synthesis.keys_of``).
+KEY_RULE = 3
 _KEY_NAME = re.compile(r"[^\W\d_]+")
 _KEY_ASCII = re.compile(r"[A-Za-z]+")
 
@@ -744,6 +748,20 @@ def written_before(row_id: str, other_id: str) -> bool:
     return row_id.split("_", 1)[1] < other_id.split("_", 1)[1]
 
 
+def found_papers(db: Database, project_id: str, protocol_id: str) -> set[str]:
+    """The papers a review has to screen: those its searches found and those a lead resolved to.
+
+    A resolved lead records no review (``lead_resolution`` names the project only), so a paper
+    the owner added by hand is in every review of its project.
+    """
+    papers = {r["paper_id"] for r in db.query(
+        "SELECT DISTINCT h.paper_id FROM search_hit h JOIN search_run s ON s.id = h.search_run_id "
+        "WHERE s.project_id = ? AND s.protocol_id = ?", (project_id, protocol_id))}
+    return papers | {r["paper_id"] for r in db.query(
+        "SELECT DISTINCT paper_id FROM lead_resolution WHERE project_id = ? AND outcome = 'resolved'",
+        (project_id,))}
+
+
 def screening_status(db: Database, *, project_id: str, protocol_id: str, stage: str,
                      before: str | None = None) -> list[dict]:
     """Per paper to screen: the latest proposal and the human's decision.
@@ -754,12 +772,7 @@ def screening_status(db: Database, *, project_id: str, protocol_id: str, stage: 
     With ``before``, the id of a row of any table, the decisions are those written before
     that row: the state as it was when the row was written.
     """
-    papers = {r["paper_id"] for r in db.query(
-        "SELECT DISTINCT h.paper_id FROM search_hit h JOIN search_run s ON s.id = h.search_run_id "
-        "WHERE s.project_id = ? AND s.protocol_id = ?", (project_id, protocol_id))}
-    papers |= {r["paper_id"] for r in db.query(
-        "SELECT DISTINCT paper_id FROM lead_resolution WHERE project_id = ? AND outcome = 'resolved'",
-        (project_id,))}
+    papers = found_papers(db, project_id, protocol_id)
     state: dict[str, dict] = {}
     for row in db.query(
         "SELECT * FROM screening_decision WHERE project_id = ? AND protocol_id = ? AND stage = ? "
@@ -781,6 +794,75 @@ def screening_digest(db: Database, *, project_id: str, protocol_id: str, stage: 
     row, _ = _review_protocol(db, project_id, protocol_id)
     status = screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
     return sha256_json({"protocol_sha256": row["sha256"], "stage": stage, "papers": status})
+
+
+_TEXT_WAITS = "has a stored text and no decision of the owner at full_text"
+
+
+def stages_of(body: dict) -> list[str]:
+    """The screening stages a review protocol names, in the order a paper goes through them."""
+    return [stage for stage in STAGES if stage in body["screening"]["stages"]]
+
+
+def inclusion(db: Database, *, project_id: str, protocol_id: str, before: str | None = None) -> dict:
+    """The inclusion list of a review: the owner's decisions and nothing else (gate 6).
+
+    A paper goes through the stages the protocol names, in order, and is ``included`` when the
+    owner included it at the last one. He excludes it at any stage (``excluded``). A stage where
+    he said ``unsure``, or said nothing, is his to decide (``unsure``, ``undecided``): both are
+    in ``waiting``, each with its sentence. One case is neither: a paper that reached the full-text
+    stage and whose text was never stored cannot be decided on its full text. It is ``not
+    retrieved``: not included, not excluded, and named. The first stage he did not include a
+    paper at says its state: a later decision of his is not read past it.
+
+    The papers are those the review found (``found_papers``) and those a person decided on. A
+    proposal of an agent is not read here: it changes no state, and one made on a paper the
+    review did not find adds no paper. ``to_read`` names the papers whose stored text waits for
+    his full-text decision.
+    With ``before``, the id of a row of any table, the decisions and the stored texts are those
+    written before that row; the papers found are those found by now.
+    """
+    row, body = _review_protocol(db, project_id, protocol_id)
+    stages = stages_of(body)
+    decided = {stage: {item["paper_id"]: item for item in screening_status(
+        db, project_id=project_id, protocol_id=protocol_id, stage=stage, before=before)} for stage in stages}
+    listed = found_papers(db, project_id, protocol_id) | {
+        paper_id for found in decided.values() for paper_id, item in found.items() if item["verdict"]}
+    stored = {item["paper_id"] for item in db.query(
+        "SELECT id, paper_id FROM document WHERE project_id = ? ORDER BY id", (project_id,))
+        if before is None or written_before(item["id"], before)}
+    papers, waiting = [], []
+    for paper_id in sorted(listed):
+        decisions: dict[str, dict | None] = {}
+        state = None
+        for stage in stages:
+            found = decided[stage].get(paper_id) or {}
+            verdict = found.get("verdict")
+            decisions[stage] = {"verdict": verdict, "criterion": found.get("criterion")} if verdict else None
+            if state is not None or verdict == "include":
+                continue
+            if verdict == "exclude":
+                state = "excluded"
+            elif verdict == "unsure":
+                state = "unsure"
+                waiting.append({"paper_id": paper_id, "stage": stage,
+                                "why": f"{paper_id} is 'unsure' at {stage}: the owner decides it"})
+            elif stage == "full_text" and paper_id not in stored:
+                state = "not retrieved"
+            else:
+                state = "undecided"
+                why = _TEXT_WAITS if stage == "full_text" else f"has no decision of the owner at {stage}"
+                waiting.append({"paper_id": paper_id, "stage": stage, "why": f"{paper_id} {why}"})
+        papers.append({"paper_id": paper_id, "state": state or "included", "decisions": decisions})
+
+    def those(state: str) -> list[str]:
+        return [paper["paper_id"] for paper in papers if paper["state"] == state]
+
+    return {"protocol_id": protocol_id, "stages": stages, "papers": papers, "included": those("included"),
+            "excluded": those("excluded"), "not_retrieved": those("not retrieved"), "waiting": waiting,
+            "to_read": [item["paper_id"] for item in waiting
+                        if item["stage"] == "full_text" and item["why"].endswith(_TEXT_WAITS)],
+            "sha256": sha256_json({"protocol_sha256": row["sha256"], "stages": stages, "papers": papers})}
 
 
 # --- venue tiers -----------------------------------------------------------

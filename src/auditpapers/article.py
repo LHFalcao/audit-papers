@@ -16,10 +16,15 @@ A phase is in one of four states:
 
 A phase is never shown as closed because a later one started. Two things are said as they are:
 
-  - no record can close some phases today (``closes`` is False): the literature (gate 6 is named
-    and no code asks for it), the analysis (no gate by design) and the code of a study (no gate
-    looks at it). They are shown open, with that sentence, and the next move is looked for after
-    them. An open earlier phase is reported, never refused (ADR-061).
+  - no record can close some phases today (``closes`` is False): the analysis (no gate by design)
+    and the code of a study (no gate looks at it). They are shown open, with that sentence, and
+    the next move is looked for after them. An open earlier phase is reported, never refused
+    (ADR-061).
+  - the literature (phase 1) is read with `literature_gate.state`: closed when, for each review of
+    the project, the inclusion list and the citations are approved at gate 6 and what each request
+    hashed is still what the database holds. A change since reopens it, and the sentence says to
+    ask again. The owner is named as the one to move when a request waits for him, when one must
+    be asked again, or when one can be asked for.
   - the conclusions of a survey come from its review, and no code sends them to a gate yet: its
     phase 7 counts the claims of the literature and nothing closes it.
   - the internal review (phase 9) is read with `manuscript_review.state`, for each manuscript: it
@@ -62,6 +67,7 @@ from . import (
     flow,
     grid,
     hypotheses,
+    literature_gate,
     manuscript_review,
     release,
     response,
@@ -133,17 +139,62 @@ def _charter_phase(found: dict) -> Phase:
 
 
 def _literature(db: Database, project_id: str) -> Phase:
-    signed = db.query("SELECT id, subject_id FROM decision WHERE project_id = ? AND subject_type = 'protocol' "
+    signed = db.query("SELECT id, subject_id, subject_sha256 FROM decision WHERE project_id = ? AND subject_type = 'protocol' "
                       "AND rationale = ? AND verdict = 'approved' ORDER BY created_at, id",
                       (project_id, RATIONALE["review_protocol"]))
     searches = db.one("SELECT COUNT(*) AS n FROM search_run WHERE project_id = ?", (project_id,))["n"]
     if not signed and not searches:
         return _phase(1, NOT_STARTED, "no review protocol of this article is signed and no search is recorded",
-                      closes=False, mover=OWNER)
+                      mover=OWNER)
     names = ", ".join(sorted({row["subject_id"] for row in signed})) or "none"
-    return _phase(1, OPEN, f"review protocol signed: {names}; searches recorded: {searches}; {_NO_CLOSING} "
-                           "(gate 6, citations, is asked for by no code): `literature status` says where it stands",
-                  [row["id"] for row in signed], closes=False)
+    head = f"review protocol signed: {names}; searches recorded: {searches}"
+    ids = [row["id"] for row in signed]
+    reviews = literature_gate.state(db, project_id)
+    if not reviews:
+        return _phase(1, OPEN, f"{head}; no signed version of a review is recorded with its papers yet, so nothing "
+                               "can be asked at gate 6: `literature status` says where it stands", ids)
+    ids += [review[part]["approval"] for review in reviews for part in literature_gate.PARTS
+            if review[part]["approval"]]
+    # A review whose newest signature is on a version that is not recorded (no search of it ran, or the
+    # version he signed last was never recorded) is not a closed one: gate 6 would be read on another text.
+    newest = {row["subject_id"]: row["subject_sha256"] for row in signed}       # ordered: the last one stays
+    recorded = {(row["name"], row["sha256"]) for row in db.query(
+        "SELECT name, sha256 FROM protocol WHERE project_id = ? AND signed = 1", (project_id,))}
+    unrecorded = sorted(name for name, sha256 in newest.items() if (name, sha256) not in recorded)
+    if all(review["closed"] for review in reviews) and not unrecorded:
+        return _phase(1, CLOSED, f"{head}; the inclusion list and the citations of each review are approved at gate 6 "
+                                 "and the records are what was approved", ids)
+    said, owner = [], False
+    for review in reviews:
+        for part in literature_gate.PARTS:
+            sentence, his = _gate_six(db, project_id, review, part)
+            said.append(sentence)
+            owner = owner or his
+    said += [f"{name}: signed, and no version of it is recorded with its papers yet (nothing of it can be asked at "
+             "gate 6)" if name not in {review["review"] for review in reviews} else
+             f"{name}: the version signed last is not recorded yet (`literature sign` or a search of it records "
+             "it); gate 6 is read on the version before" for name in unrecorded]
+    return _phase(1, OPEN, f"{head}; " + "; ".join(said), ids, mover=OWNER if owner else None)
+
+
+def _gate_six(db: Database, project_id: str, review: dict, part: str) -> tuple[str, bool]:
+    """One sentence on one request of gate 6 of a review, and whether the next move on it is the owner's."""
+    found, noun = review[part], f"{literature_gate.NOUN[part]} of {review['review']}"
+    if found["state"] == "approved":
+        if found["current"]:
+            return f"{noun}: approved ({found['approval']})", False
+        return f"{noun}: approved at gate 6, and the records changed since: ask again", True
+    if found["state"] == "waiting":
+        if found["current"]:
+            return f"{noun}: waits for the owner at gate 6 ({found['approval']})", True
+        return f"{noun}: the request ({found['approval']}) is no longer for what the records hold: ask again", True
+    earlier = {"rejected": f"the owner rejected the request ({found['approval']}); ",
+               "cancelled": f"the request ({found['approval']}) was cancelled; "}.get(found["state"], "")
+    missing = literature_gate.problems(db, project_id, review["protocol_id"], part)
+    if missing:
+        listed = f"{len(missing)} thing(s) missing: `literature submit --part {part}` lists them"
+        return f"{noun}: {earlier}not ready to be asked for ({listed})", False
+    return f"{noun}: {earlier}can be asked for (`literature submit --part {part}`)", True
 
 
 # ------------------------------------------------------------------ phases 3 to 7

@@ -235,13 +235,12 @@ def extract_paper(
 
 
 def waiting(db: Database, project_id: str, protocol_id: str, extractor: str) -> list[str]:
-    """Papers the owner included, with a text stored, that this extractor has not answered about.
+    """Papers on the owner's inclusion list (`literature.inclusion`: with two screening stages, those he
+    included on the full text), with a text stored, that this extractor has not answered about.
 
     ``extractor`` carries the contract's version: after a rewording, every paper waits again.
     """
-    included = [row["paper_id"] for row in literature.screening_status(
-        db, project_id=project_id, protocol_id=protocol_id, stage="title_abstract")
-        if row["verdict"] == "include"]
+    included = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)["included"]
     done = {row["paper_id"] for row in db.query(
         "SELECT DISTINCT paper_id FROM extraction WHERE project_id = ? AND protocol_id = ? "
         "AND actor = ? AND source = ?", (project_id, protocol_id, ROLE, extractor))}

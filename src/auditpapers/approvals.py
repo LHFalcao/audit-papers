@@ -28,6 +28,13 @@ from .provenance import Provenance
 GATES = {1: "plan", 2: "code", 3: "execution", 4: "conclusions", 5: "lessons", 6: "citations"}
 # A request on the conclusions of an experiment: (gate, action, subject_type).
 _CONCLUSIONS = (4, "approve_conclusions", "experiment")
+# The requests of gate 6 (`literature_gate.PARTS`): the inclusion list and the citations of a review.
+_INCLUSION = (6, "approve_inclusion", "inclusion_list")
+_CITATIONS = (6, "approve_citations", "citation_list")
+# A request of one of these kinds is approved only while what it hashed is what the database holds,
+# and a newer request on the same subject cancels the one still waiting. Each says what it is on.
+_LITERATURE = "tool:literature"  # `literature_gate.ACTOR`: the one requester of the two kinds of gate 6
+_BOUND = {_CONCLUSIONS: "these conclusions", _INCLUSION: "this inclusion list", _CITATIONS: "these citations"}
 
 _TRANSITIONS = {
     "waiting": {"approved", "rejected", "cancelled"},
@@ -93,7 +100,13 @@ def request(
     A new request on an experiment's conclusions (gate 4) cancels the older ones on them that
     are still waiting. Asking again for conclusions whose request was cancelled makes a new
     request (or returns the newest one on the same bundle that was not cancelled): a cancelled
-    request is never handed back as if it could still be decided.
+    request is never handed back as if it could still be decided. The same holds for the two
+    requests of gate 6 on a review (its inclusion list, its citations): the kinds of ``_BOUND``.
+    Those two are refused unless the requester is ``tool:literature``, the name
+    ``literature_gate.submit`` writes in: it checks that nothing waits for the owner and gives a
+    key of its own when an earlier request exists, so a list he rejected, or one back at a state
+    asked for before, gets a new request he can decide. A request written in that name by another
+    caller is not checked here; its approval is refused while something on it waits.
     """
     if gate not in GATES:
         raise ApprovalError(f"unknown gate {gate}")
@@ -103,7 +116,11 @@ def request(
                 "max_budget_usd": float(max_budget_usd), "estimated_cost_usd": float(estimated_cost_usd),
                 "protocol_sha256": protocol_sha256}
     key = idempotency_key or sha256_json(identity)
-    conclusions = (gate, action, subject_type) == _CONCLUSIONS
+    kind = (gate, action, subject_type)
+    bound = kind in _BOUND
+    if kind in (_INCLUSION, _CITATIONS) and prov.actor != _LITERATURE:
+        raise ApprovalError("a request of gate 6 on a review is made by `literature submit`, on the owner's order "
+                            "(`literature_gate.submit`): it checks that nothing on it waits for him")
     with db.tx():
         existing = db.one("SELECT * FROM approval WHERE idempotency_key = ?", (key,))
         if not existing and idempotency_key is None:
@@ -114,9 +131,9 @@ def request(
         if existing:
             if any(existing[field] != value for field, value in identity.items()):
                 raise ApprovalError("this idempotency key already belongs to a different artifact")
-            if not (conclusions and existing["state"] == "cancelled"):
+            if not (bound and existing["state"] == "cancelled"):
                 return existing["id"]
-            # The request on these conclusions was cancelled (a newer one replaced it, or what it
+            # The request on this subject was cancelled (a newer one replaced it, or what it
             # hashed changed): asking again gives the newest request on the same bundle if it was
             # not cancelled, and otherwise a new one, never the cancelled request.
             where = " AND ".join(f"{field} = ?" for field in identity)
@@ -133,14 +150,16 @@ def request(
             "idempotency_key": key,
         }, prov, audit_action="approval:requested")
         _event(db, approval_id, None, "waiting", None, prov)
-        if conclusions:
-            _replace_waiting_conclusions(db, approval_id, project_id, subject_id, prov)
+        if bound:
+            _replace_waiting(db, approval_id, project_id, kind, subject_id, prov)
     return approval_id
 
 
-def _replace_waiting_conclusions(db: Database, approval_id: str, project_id: str, experiment_id: str,
-                                 prov: Provenance) -> None:
-    """Cancel the requests still waiting on an experiment's conclusions once a newer one is made.
+def _replace_waiting(db: Database, approval_id: str, project_id: str, kind: tuple, subject_id: str,
+                     prov: Provenance) -> None:
+    """Cancel the requests still waiting on a subject of a kind of ``_BOUND`` once a newer one is made.
+
+    Written for an experiment's conclusions, and the same for the two requests of gate 6:
 
     A newer request is what the conclusions are asked for now, so it replaces the older ones
     (ADR-005: any change cancels the approval). The same conclusions give the same request
@@ -154,8 +173,8 @@ def _replace_waiting_conclusions(db: Database, approval_id: str, project_id: str
     canceller = Provenance("tool:gates", f"approval:{approval_id}", run_ref=prov.run_ref or approval_id)
     for row in db.query("SELECT id FROM approval WHERE project_id = ? AND gate = ? AND action = ? AND subject_type = ? "
                         "AND subject_id = ? AND state = 'waiting' AND id <> ?",
-                        (project_id, *_CONCLUSIONS, experiment_id, approval_id)):
-        invalidate(db, row["id"], f"a newer request on these conclusions replaces it: {approval_id}", canceller)
+                        (project_id, *kind, subject_id, approval_id)):
+        invalidate(db, row["id"], f"a newer request on {_BOUND[kind]} replaces it: {approval_id}", canceller)
 
 
 def get(db: Database, approval_id: str) -> dict:
@@ -201,6 +220,17 @@ def _changed_conclusions(db: Database, row: dict) -> str | None:
     return f"the conclusions changed after the request ({' and '.join(changed)}); ask again"
 
 
+def _changed(db: Database, row: dict) -> str | None:
+    """What changed under a request of a kind of ``_BOUND`` since it was made, or None."""
+    kind = (row["gate"], row["action"], row["subject_type"])
+    if kind == _CONCLUSIONS:
+        return _changed_conclusions(db, row)
+    if kind in _BOUND:
+        from . import literature_gate  # literature_gate imports this module
+        return literature_gate.refusal(db, row)
+    return None
+
+
 def latest_conclusions(db: Database, project_id: str, experiment_id: str) -> dict | None:
     """The newest request on an experiment's conclusions (gate 4), whoever made it and from where."""
     return db.one("SELECT * FROM approval WHERE project_id = ? AND gate = ? AND action = ? AND subject_type = ? "
@@ -218,8 +248,8 @@ def decide(
     an untimed decision is stored with no time, so that it is not counted as a review of 0 s.
 
     An approval of conclusions that changed after the request is refused and the request
-    cancelled (ADR-005: any change cancels the approval). A rejection is recorded whatever
-    changed.
+    cancelled (ADR-005: any change cancels the approval); so is an approval of an inclusion list
+    or of the citations of a review (gate 6). A rejection is recorded whatever changed.
     """
     prov.validate()
     if verdict not in ("approved", "rejected"):
@@ -237,7 +267,7 @@ def decide(
             raise SelfApproval("whoever generated the artifact cannot approve it")
         if row["state"] != "waiting":
             raise InvalidTransition(f"approval is '{row['state']}', not waiting")
-        changed = _changed_conclusions(db, row) if verdict == "approved" else None
+        changed = _changed(db, row) if verdict == "approved" else None
         if changed is None:
             # A decision is its own kind of information. It does not turn the subject into evidence.
             # It is written first: the database moves an approval only with its decision on record.

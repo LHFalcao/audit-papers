@@ -10,7 +10,7 @@ from unittest import mock
 import yaml
 from _util import HUMAN, tool
 from click.testing import CliRunner
-from test_literature import QUERY, REVIEW, TEXT, World, record, spend_the_day
+from test_literature import QUERY, REVIEW, TEXT, World, include, record, spend_the_day
 
 from auditpapers import callguard, cli, extractor, roles, store, synthesis
 from auditpapers import literature as lit
@@ -306,8 +306,7 @@ class Extracting(World):
         contract = roles.load("extractor")
         small = dataclasses.replace(contract, budget={**contract.budget, "context_tokens": 300})
         load = roles.load
-        lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=self.paper_id, stage="title_abstract",
-                   verdict="include", prov=HUMAN)
+        include(self.db, self.a, self.pid, self.paper_id)
         given = provider(answer(DATASET, MSE, CODE))
         with mock.patch.object(extractor.roles, "load",
                                lambda name, *rest: small if name == "extractor" else load(name, *rest)):
@@ -323,8 +322,7 @@ class Extracting(World):
         lit.add_document(self.db, project_id=self.a, paper_id=second, text=TEXT, version="arxiv:2401.00002v1",
                          extractor="pdftotext", access="open", prov=tool(name="tool:reader"))
         for paper in (self.paper_id, second):
-            lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=paper,
-                       stage="title_abstract", verdict="include", prov=HUMAN)
+            include(self.db, self.a, self.pid, paper)
         given = provider(answer(DATASET, MSE, CODE), answer(DATASET, MSE, CODE))
         waiting = extractor.waiting(self.db, self.a, self.pid, extractor.label(given))
         self.assertEqual(len(waiting), 2)
@@ -342,8 +340,7 @@ class Extracting(World):
         lit.add_document(self.db, project_id=self.a, paper_id=second, text=TEXT, version="arxiv:2401.00002v1",
                          extractor="pdftotext", access="open", prov=tool(name="tool:reader"))
         for paper in (self.paper_id, second):
-            lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=paper,
-                       stage="title_abstract", verdict="include", prov=HUMAN)
+            include(self.db, self.a, self.pid, paper)
         waiting = extractor.waiting(self.db, self.a, self.pid, extractor.label(provider()))
         self.assertEqual(len(waiting), 2)
 
@@ -372,9 +369,9 @@ class Extracting(World):
         given = provider(QuotaExceeded("quota reached"))
         self.assertEqual(extractor.waiting(self.db, self.a, self.pid, extractor.label(given)), [])
         other = self.paper(doi="10.5555/other", arxiv_id=None, openalex_id="W8", title="No text stored")
-        for paper in (self.paper_id, other):
-            lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=paper,
-                       stage="title_abstract", verdict="include", prov=HUMAN)
+        include(self.db, self.a, self.pid, self.paper_id)
+        lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=other, stage="title_abstract",
+                   verdict="include", prov=HUMAN)                # by its abstract; never retrieved, so not on the list
         self.assertEqual(extractor.waiting(self.db, self.a, self.pid, extractor.label(given)), [self.paper_id])
         found = extractor.extract_waiting(self.db, self.a, self.pid, providers=[given], run_ref="run_test")
         self.assertEqual([(row["paper_id"], row.get("stopped")) for row in found], [(self.paper_id, True)])
@@ -392,8 +389,7 @@ class OwnerAnswers(World):
         out = self.search([record()])
         self.pid, (self.paper_id,) = out["protocol_id"], out["paper_ids"]
         self.document(self.paper_id)
-        lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=self.paper_id, stage="title_abstract",
-                   verdict="include", prov=HUMAN)
+        include(self.db, self.a, self.pid, self.paper_id)
         extractor.extract_paper(self.db, self.a, self.pid, self.paper_id, providers=[provider(answer(DATASET, MSE, CODE))],
                                 run_ref="run_test")
 
@@ -487,9 +483,12 @@ class CommandLine(World):
         lit.add_document(db, project_id=project, paper_id=paper, text=TEXT, version="arxiv:2205.13504v3",
                          extractor="pdftotext", access="open", prov=tool(name="tool:reader"))
         self.assertIn("no included paper", self.run_cli("extract", claude=provider()).output)
-        decided = CliRunner().invoke(main, ["literature", "decide", paper, "include", "--dir", str(self.dir)],
-                                     env=self.env)
-        self.assertEqual(decided.exit_code, 0, decided.output)
+        for stage in ("title_abstract", "full_text"):        # the protocol names both; the list is the last one
+            decided = CliRunner().invoke(main, ["literature", "decide", paper, "include", "--stage", stage,
+                                                "--dir", str(self.dir)], env=self.env)
+            self.assertEqual(decided.exit_code, 0, decided.output)
+            if stage == "title_abstract":
+                self.assertIn("no included paper", self.run_cli("extract", claude=provider()).output)
         invented = dict(MSE, quote="DLinear reaches an MSE of 0.375 on every dataset")
         done = self.run_cli("extract", claude=provider(answer(DATASET, invented, NOT_SAID), answer(invented),
                                                        name="claude-code", model="default"))

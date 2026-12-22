@@ -422,7 +422,10 @@ def review_standin(db: Database, home: Path, project_id: str, protocol_id: str, 
     """Stand in for the owner in a review, in a scratch home, to test the flow end to end.
 
     ``what="screening"``: every paper the owner has not decided gets, as the owner's row,
-    what the screener ``family`` proposed under the current contract. ``what="citations"``:
+    what the screener ``family`` proposed under the current contract. ``what="full-text"``: every
+    paper included by title and abstract, with a text stored and no decision on it, is included
+    on its full text (no model reads a whole paper, so nothing is proposed for this stage; a paper
+    with no text stored stays not retrieved). ``what="citations"``:
     every citation the owner has not judged gets the second reader's latest verdict.
     Each row says in its own text that a script wrote it. Nothing here is a judgment: it
     makes the later steps run, and no accuracy can be measured against it.
@@ -443,6 +446,15 @@ def review_standin(db: Database, home: Path, project_id: str, protocol_id: str, 
                               stage=screening.STAGE, verdict=answer["verdict"], criterion=answer["criterion"],
                               rationale=SCRIPT_REASON, prov=by_script)
             done[answer["verdict"]] = done.get(answer["verdict"], 0) + 1
+    elif what == "full-text":
+        listed = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)
+        undecided = {paper["paper_id"] for paper in listed["papers"] if paper["state"] == "undecided"}
+        for item in listed["waiting"]:
+            if item["stage"] != "full_text" or item["paper_id"] not in undecided:
+                continue
+            literature.screen(db, project_id=project_id, protocol_id=protocol_id, paper_id=item["paper_id"],
+                              stage="full_text", verdict="include", rationale=SCRIPT_REASON, prov=by_script)
+            done["include"] = done.get("include", 0) + 1
     elif what == "citations":
         for claim in synthesis.statements(db, project_id, protocol_id):
             for link in literature.citation_status(db, project_id=project_id, claim_id=claim["id"]):
@@ -454,7 +466,7 @@ def review_standin(db: Database, home: Path, project_id: str, protocol_id: str, 
                 key = "supports" if found["outcome"] == "pass" else "does not support"
                 done[key] = done.get(key, 0) + 1
     else:
-        raise ValueError("what is 'screening' or 'citations'")
+        raise ValueError("what is 'screening', 'full-text' or 'citations'")
     return {"what": what, "family": family, "written_by_script": done}
 
 
