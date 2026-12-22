@@ -806,3 +806,90 @@ class PostgresStorage(unittest.TestCase):
             self.assertEqual((kept["ideas"], len(kept["refused"])), ([], 1))
             found = ideas.state(db, project)
             self.assertEqual((found["count"], found["rejected"], found["approved"]["id"]), (3, 1, second))
+
+    def test_the_next_act_of_an_article_and_the_protocol_of_an_experiment_are_read_on_postgresql(self):
+        """No migration here: every query `article_acts` and `protocol.of_experiment` add is run once."""
+        from pathlib import Path
+
+        import yaml
+        from psycopg.sql import SQL, Identifier
+        from test_charter import complete
+        from test_literature import QUERY, REVIEW, record
+        from test_synthesis import build, tool
+
+        from auditpapers import (
+            approvals,
+            article,
+            article_acts,
+            charter,
+            flow,
+            lessons,
+            literature_gate,
+            manuscript,
+            protocol,
+            signing,
+            store,
+        )
+        from auditpapers import literature as lit
+        from auditpapers.provenance import Provenance
+
+        db = Database(os.environ["AUDITPAPERS_TEST_DB_URL"])
+        self.addCleanup(db.close)
+        schema = Identifier("audit_test_" + uuid4().hex)
+        db._conn.execute(SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(db._conn.execute, SQL("DROP SCHEMA {} CASCADE").format(schema))
+        db._conn.execute(SQL("SET search_path TO {}").format(schema))
+        db.migrate()
+        owner = Provenance("human:owner", "tests")
+        tmp = temp_home()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "charter").mkdir()
+        (root / "charter" / charter.FILE_NAME).write_text(yaml.safe_dump(complete()), encoding="utf-8")
+        signed = signing.sign(db, root / "charter", owner, shown_sha256=charter.load(root / "charter").sha256,
+                              contract="charter")
+        project, name = signed["project_id"], complete()["id"]
+
+        def act():
+            return article_acts.next_act(db, project, root / "home").act
+
+        self.assertEqual(act().name, "literature.sign")                       # the count of signing decisions
+        (root / "review").mkdir()
+        (root / "review" / "protocol.yaml").write_text(yaml.safe_dump(REVIEW), encoding="utf-8")
+        proto = protocol.sign(root / "review", "human:owner", "review_protocol")
+        pid, _, _ = build(db, project, proto)
+        lit.record_search(db, project_id=project, protocol=proto, registry="openalex", query=QUERY,
+                          prov=tool(name="tool:openalex"),
+                          records=[record(doi="10.5555/third", openalex_id="W3", title="A third paper", year=2024)])
+        self.assertEqual(act().name, "literature.screen")                     # the count of a screener's proposals
+        third = lit.inclusion(db, project_id=project, protocol_id=pid)["waiting"][0]["paper_id"]
+        lit.screen(db, project_id=project, protocol_id=pid, paper_id=third, stage="title_abstract", verdict="exclude",
+                   criterion="E1", prov=owner)
+        approvals.decide(db, literature_gate.submit(db, project, pid, "inclusion", owner), verdict="approved",
+                         prov=owner, review_seconds=None)
+        self.assertEqual(act().name, "literature.synthesize")                 # the stored texts and the extractions
+        # The phases after the first are asked for directly: their queries, not the walk to them.
+        waiting = approvals.request(
+            db, project_id=project, gate=2, action="approve_code", subject_type="artifact", subject_id="art_code",
+            bundle={"code": "d" * 64, "data": "d" * 64, "config": "d" * 64}, estimated_cost_usd=0.0,
+            max_budget_usd=0.0, protocol_sha256="e" * 64, prov=Provenance("tool:conclude", "tests", run_ref="r"))
+        at_gate = article._phase(4, "open", "code waits", mover=flow.OWNER)
+        self.assertEqual(article_acts._flow_act(db, project, name, 4, at_gate).ids, (waiting,))
+        man = manuscript.create(db, project, "main", owner)
+        outline = {"sections": [{"key": "results", "title": "Results", "role": "results", "says": "What came out."}],
+                   "open": []}
+        asked = manuscript.record_outline(db, project, man, outline, owner)["approval"]
+        self.assertEqual(article_acts._manuscript(db, project, name).ids, (asked,))
+        self.assertIsNone(article_acts._response(db, project, name))
+        self.assertEqual(article_acts._archive(db, project, name, root / "home").name, "archive.release")
+        claim = store.insert(db, "claim", {"project_id": project, "text": "A placeholder claim."},
+                             Provenance("tool:conclude", "tests", run_ref="r"))
+        lesson = lessons.propose(db, project_id=project, scope="project", text="Check the split first.",
+                                 conditions="any study", evidence=[{"type": "claim", "id": claim}],
+                                 prov=Provenance("tool:lessons", "tests", run_ref="r"))
+        self.assertEqual(article_acts._archive(db, project, name, root / "home").ids, (lesson,))
+        # The experiment's protocol is not the review's, which is the newest row of the project here.
+        self.assertIsNone(protocol.of_experiment(db, project))
+        store.insert(db, "protocol", {"project_id": project, "name": "cell", "version": "1", "sha256": "9" * 64,
+                                      "signed": 1, "body_json": {"id": "cell"}}, owner)
+        self.assertEqual(protocol.of_experiment(db, project)["sha256"], "9" * 64)

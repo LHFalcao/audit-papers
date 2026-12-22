@@ -750,6 +750,11 @@ Not executed, or not yet shown:
   request to the owner carries the hash of the newest signed protocol of the project, whichever
   it is. The agents' flow still refuses a project that holds runs it did not make (ADR-027),
   so an article holds studies or one agents' experiment started before any run, not both.
+  In an article the agents' experiment is planned against its own protocol: the newest
+  recorded protocol of the project that is neither a review's nor a study's
+  (`protocol.of_experiment`), so a version of the review recorded after `flow init` does not
+  become the protocol of the plan (before 2026-12-22 it did, and the plan was refused; found
+  by reading and by a test, never met in a run).
   **Tested on scratch databases, and rehearsed once through the command line in a scratch
   home with placeholder content and a stand-in owner (two studies run and one concluded, a
   manuscript opened, a survey refusing a study and the flow, a charter signed again with

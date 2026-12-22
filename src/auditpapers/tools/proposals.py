@@ -26,6 +26,7 @@ import subprocess  # nosec B404 - fixed argv, no shell
 from pathlib import Path
 
 from .. import answers, approvals, contracts, flow, store
+from .. import protocol as protocol_mod
 from ..hashing import sha256_file, sha256_json, sha256_tree
 from ..provenance import Provenance
 from ..security.static_checks import check_code
@@ -71,8 +72,7 @@ def _plan_propose(session: Session, arguments: dict) -> dict:
                       retry="Send a specification with every required field and no other.",
                       stop="Stop after two refused specifications.")
     db, project_id = session.db, session.project_id
-    protocol = db.one("SELECT sha256 FROM protocol WHERE project_id = ? "
-                      "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
+    protocol = protocol_mod.of_experiment(db, project_id)     # not a review's nor a study's: an article holds those too
     if protocol is None:
         raise Refusal("This project has no registered protocol to plan against.",
                       cause="a plan is tied to a pre-registered protocol",

@@ -71,6 +71,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import agentrun, approvals, callguard, flow, memory, roles
+from .. import protocol as protocol_mod
 from ..agents import reviewer
 from ..db import Database
 from ..flow import PLANNER, PROGRAMMER, REVIEWER, Position
@@ -130,12 +131,11 @@ def _specification(setup: Setup, plan_id: str) -> dict:
 
 def _protocol_text(setup: Setup) -> str:
     """The registered protocol in full, as the planner is given it."""
-    row = setup.db.one("SELECT sha256, signed, body_json FROM protocol WHERE project_id = ? "
-                       "ORDER BY created_at DESC, id DESC LIMIT 1", (setup.project_id,))
+    row = protocol_mod.of_experiment(setup.db, setup.project_id)
     if row is None:
         raise WorkerFailed("the project has no registered protocol")
     return json.dumps({"protocol_sha256": row["sha256"], "signed": bool(row["signed"]),
-                       "protocol": json.loads(row["body_json"])}, indent=2, sort_keys=True)
+                       "protocol": row["body"]}, indent=2, sort_keys=True)
 
 
 def _plan(setup: Setup, position: Position) -> None:

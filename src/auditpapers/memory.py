@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 
 from . import lessons, store
+from . import protocol as protocol_mod
 from .db import Database
 from .provenance import Provenance, check_read
 
@@ -75,10 +76,9 @@ def agent_context(db: Database, project_id: str, actor: str, token_limit: int = 
     check_read(actor, "protocol")
     parts: list[dict] = []
     used = 0
-    protocol = db.one("SELECT name, version, sha256, signed, body_json FROM protocol WHERE project_id = ? "
-                      "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
+    protocol = protocol_mod.of_experiment(db, project_id)     # the experiment's, also in an article with a review
     if protocol:
-        body = json.loads(protocol["body_json"])
+        body = protocol["body"]
         text = json.dumps({"id": body.get("id"), "task": body.get("task"), "split": body.get("split"),
                            "normalization": body.get("normalization"), "metrics": body.get("metrics"),
                            "protocol_sha256": protocol["sha256"], "signed": bool(protocol["signed"])},

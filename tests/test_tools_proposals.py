@@ -85,6 +85,34 @@ class ProposingAPlan(WithProject):
         self.assertEqual((again["status"], again["data"]["state"]), ("warning", "rejected"))
         self.assertEqual(self.count("approval"), 1)
 
+    def later(self, sha, **body):
+        """A protocol of another kind recorded in the same project after the experiment's (an article holds both)."""
+        store.insert(self.db, "protocol", {"project_id": self.alpha, "name": "later", "version": "1", "sha256": sha,
+                                           "signed": 1, "body_json": {"id": "later", **body}}, HUMAN)
+
+    def test_a_review_or_a_study_recorded_later_is_not_the_protocol_a_plan_is_tied_to(self):
+        self.later("7" * 64, inclusion_criteria=[{"id": "I1", "text": "Reports an error."}])
+        self.later("6" * 64, hypotheses=[{"id": "H1"}])
+        refused = self.call("plan_propose", {"spec": spec(protocol_sha256="7" * 64)}, PLANNER)
+        self.assertEqual(refused["status"], "refused")
+        self.assertEqual(self.count("approval"), 0)
+        answer = self.call("plan_propose", {"spec": spec()}, PLANNER)
+        self.assertEqual(answer["status"], "ok")
+        (approval_id,) = answer["ids"]["approval"]
+        self.assertEqual(approvals.get(self.db, approval_id)["protocol_sha256"], PROTOCOL_SHA)
+
+    def test_a_newer_protocol_of_the_experiment_is_the_one_a_plan_is_tied_to(self):
+        self.later("5" * 64)
+        self.assertEqual(self.call("plan_propose", {"spec": spec()}, PLANNER)["status"], "refused")
+        self.assertEqual(self.call("plan_propose", {"spec": spec(protocol_sha256="5" * 64)}, PLANNER)["status"], "ok")
+
+    def test_a_project_that_holds_only_a_review_has_no_protocol_to_plan_against(self):
+        store.insert(self.db, "protocol", {"project_id": self.beta, "name": "r", "version": "1", "sha256": "7" * 64,
+                                           "signed": 1, "body_json": {"id": "r", "inclusion_criteria": []}}, HUMAN)
+        refused = self.call("plan_propose", {"spec": spec(protocol_sha256="7" * 64)}, PLANNER, project=self.beta)
+        self.assertEqual(refused["status"], "refused")
+        self.assertIn("no registered protocol", json.dumps(refused))
+
     def test_a_plan_that_breaks_its_contract_or_its_protocol_writes_nothing(self):
         cases = [{"spec": {"title": "x"}}, {"spec": spec(protocol_sha256="0" * 64)},
                  {"spec": spec(result_mse=0.38)}, {"spec": "a plan in words"}, {}]

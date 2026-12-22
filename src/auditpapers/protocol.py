@@ -14,7 +14,8 @@ passes the hash it showed, and records the owner's decision with the lock.
 STATUS: tested with a protocol of each contract (pilot, literature review,
 study): loading, signing, a body changed after it was shown, an edit after
 signing, and the sign commands signing through `signing.sign` with the shown
-hash.
+hash. `of_experiment` is tested on a project that holds a review and a study beside the
+experiment's protocol, through the plan tool and the planner's step.
 """
 
 from __future__ import annotations
@@ -99,3 +100,28 @@ def sign(directory: str | Path, signer: str, contract: str = "protocol", *,
             "protocol_id": protocol.body["id"], "version": protocol.body["version"]}
     (Path(directory) / LOCK_NAME).write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
     return load(directory, contract)
+
+
+# What tells the three kinds of recorded protocol apart: a key only that contract has.
+_OTHER_KINDS = ("inclusion_criteria", "hypotheses")     # a literature review; a study
+
+
+def of_experiment(db, project_id: str) -> dict | None:
+    """The protocol an agents' experiment of the project is tied to: the newest recorded one that is
+    neither a review's nor a study's. None when the project has none.
+
+    An article holds its review and its experiment in one project (ADR-061), and a literature
+    command records a newly signed version of the review when it runs: "the newest protocol of the
+    project" would then be the review's. A row whose body cannot be read is passed over.
+    Returns the row's ``name``, ``version``, ``sha256``, ``signed`` and ``body`` (parsed).
+    """
+    for row in db.query("SELECT name, version, sha256, signed, body_json FROM protocol WHERE project_id = ? "
+                        "ORDER BY created_at DESC, id DESC", (project_id,)):
+        try:
+            body = json.loads(row["body_json"] or "{}")
+        except ValueError:
+            continue
+        if isinstance(body, dict) and not any(key in body for key in _OTHER_KINDS):
+            return {"name": row["name"], "version": row["version"], "sha256": row["sha256"],
+                    "signed": row["signed"], "body": body}
+    return None

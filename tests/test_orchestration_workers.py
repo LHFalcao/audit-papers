@@ -247,6 +247,20 @@ class Planning(WithWorkers):
         self.assertEqual((task["role"], task["status"]), ("agent:planner", "ok"))
         self.assertEqual(audit.verify(self.db), (True, None))
 
+    def test_a_review_recorded_after_the_experiment_s_protocol_is_not_what_the_planner_is_given(self):
+        # An article holds its review and its experiment in one project (ADR-061), and a literature command
+        # records a newly signed version of the review when it runs.
+        store.insert(self.db, "protocol", {
+            "project_id": self.project, "name": "the-review", "version": "2", "sha256": "7" * 64, "signed": 1,
+            "body_json": {"id": "the-review", "question": "Which papers?", "inclusion_criteria": []}}, HUMAN)
+        self.script.append(spec_json())
+        step = self.step()
+        self.assertEqual((step.did, step.moved, step.after.next), ("plan", True, flow.OWNER), step.note)
+        asked = self.provider.calls[0]
+        self.assertIn(PROTOCOL_SHA, asked)
+        self.assertNotIn("7" * 64, asked)
+        self.assertNotIn("Which papers?", asked)                     # neither in full nor in the summary
+
     def test_a_plan_the_tool_refuses_stalls_the_flow_with_the_reason(self):
         self.script.append(spec_json(protocol_sha256="0" * 64))
         step = self.step()
