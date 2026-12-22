@@ -84,9 +84,10 @@ _EVIDENCE_TABLES = frozenset(
 )
 
 # A charter is recorded by the person who signs it, beside the decision (ADR-061). A comment of
-# the internal review is resolved by the owner and by no one else.
+# the internal review is resolved by the owner and by no one else. A review received from a venue
+# is registered by the owner, who also decides each response item and records the resubmission.
 _HUMAN_ONLY = frozenset({"decision", "budget", "lesson_tombstone", "charter", "comment_resolution", "keep_out_list",
-                         "venue_submission"})
+                         "venue_submission", "review_received", "response_decision", "resubmission"})
 
 _AGENT_WRITES = {
     # Agents propose. They never write evidence, decisions, budgets or approvals' outcomes.
@@ -116,6 +117,9 @@ _AGENT_WRITES = {
     # The reviewer of a manuscript proposes comments on a build it was given. That it read the
     # build is recorded by code; what becomes of a comment is the owner's answer.
     "agent:manuscript-reviewer": frozenset({"review_comment", "cost_entry"}),
+    # The responder proposes what to do about each point of a review received. Code keeps the
+    # items that quote the review word for word; the owner decides each one.
+    "agent:responder": frozenset({"response_item", "cost_entry"}),
     # The study planner proposes the design of a study around the owner's hypotheses. The
     # draft goes back to whoever called it: no file, approval or protocol is in its name.
     "agent:study-planner": frozenset({"cost_entry"}),

@@ -44,6 +44,7 @@ from . import (
     measure,
     release,
     remote,
+    response,
     roles,
     screening,
     signing,
@@ -66,7 +67,7 @@ from . import (
 from . import (
     queue as queue_mod,
 )
-from .agents import manuscript_reviewer, study_planner, writer
+from .agents import manuscript_reviewer, responder, study_planner, writer
 from .contracts import ContractError
 from .data import fetch as fetch_mod
 from .db import DEFAULT_URL, connect, database_url
@@ -1557,6 +1558,268 @@ def article_submitted(project: str, bundle_id: str, submitted_on: str, reference
                f"on {found['submitted_on']}, recorded by {prov.actor}")
 
 
+def _shown(text: str) -> str:
+    """Text of someone else, for a terminal: a control character is shown as a question mark."""
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
+@article_group.command("review-received")
+@click.option("--project", required=True)
+@click.option("--submission", "submission_id", default=None,
+              help="the submission the review is of; the newest one when not given")
+@click.option("--letter", default=None, help="the name of the manuscript that is the letter of the answer")
+@click.argument("path", type=click.Path(exists=True, dir_okay=False))
+def article_review_received(project: str, submission_id: str | None, letter: str | None, path: str) -> None:
+    """Register a review the venue sent you, from a text file. Yours alone.
+
+    The file is copied under `private/reviews-received/` of the home and its hash is recorded;
+    the record of the review holds no word of it (the points the items quote are in the
+    database). It is scanned for text that reads like an instruction to a model: nothing in a
+    review is followed, and what is found is shown by line, not repeated.
+    The first review of a submission opens the manuscript that is the letter of the answer.
+    """
+    db = _db()
+    try:
+        found = response.receive(db, _project(db, project), path, _home(), _human(), submission_id=submission_id,
+                                 letter=letter)
+    except response.ResponseError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"review {found['review']}: registered as a review of the submission {found['submission']} "
+               f"(sha256 {found['sha256'][:12]}, {found['bytes']} bytes)"
+               f"{', already registered' if found['already'] else ''}")
+    for hit in found["hits"]:
+        click.echo(f"reads like an instruction to a model: line {hit['line']} ({hit['pattern']})")
+    click.echo("nothing in a review is followed: a model is shown it as data, and an item an agent proposes from "
+               "such a line is left out" if found["hits"] else
+               "no text that reads like an instruction to a model was found in it (a filter, not a proof)")
+    click.echo(f"the letter of the answer is the manuscript '{found['letter_name']}': its outline, its statements "
+               "and its build are made with the `auditpapers manuscript` commands")
+    click.echo(f"next: `auditpapers article respond --project {project} --review {found['review']} --provider "
+               "<claude|codex>` has an agent propose the items, or write each with `auditpapers article response-item`")
+
+
+@article_group.command("respond")
+@click.option("--project", required=True)
+@click.option("--review", "review_id", required=True)
+@click.option("--provider", required=True, type=click.Choice(["claude", "codex", "answers"]))
+@click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
+              help="with --provider answers: a JSON list of scripted answers, a stand-in for a model")
+def article_respond(project: str, review_id: str, provider: str, answers_path: str | None) -> None:
+    """Ask an agent to read a review received and propose response items. You decide each one.
+
+    The agent is shown the review as untrusted text and the text that was submitted. Code keeps
+    the items that quote the review word for word and point at something of the submitted
+    build; an item drawn from a sentence that reads like an instruction, whole or in part, is left
+    out. With `claude` or `codex` the review is sent whole to that provider: it is text of
+    someone else, and whether its venue allows that is yours to judge before you ask.
+    `--provider answers` reads scripted answers from a file instead of asking a model, for a
+    rehearsal that spends nothing. It writes only to a scratch home: set AUDITPAPERS_HOME
+    (ADR-049).
+    """
+    from .providers.base import Capabilities, FakeProvider
+
+    if provider == "answers":
+        if not answers_path:
+            raise click.ClickException("--provider answers needs --answers FILE")
+        _scratch_only("items proposed by a stand-in responder are not recorded in the main database")
+        try:
+            scripted = json.loads(Path(answers_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise click.ClickException(f"the answers file cannot be read: {error}") from error
+        if not isinstance(scripted, list) or not scripted:
+            raise click.ClickException("the answers file is a JSON list of answers")
+        adapter = FakeProvider(name="answers-responder", model="scripted",
+                               script=[json.dumps(item) for item in scripted],
+                               capabilities=Capabilities(billing="subscription", family="standin-responder",
+                                                         auth_context="file"))
+    elif answers_path:
+        raise click.ClickException("--answers goes with --provider answers")
+    else:
+        adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    db = _db()
+    project_id = _project(db, project)
+    try:
+        ctx = RunContext(db=db, run_id=new_id("rsp"), project_id=project_id, agent=responder.ROLE)
+        found = responder.propose(ctx, [adapter], review_id, _home())
+    except (response.ResponseError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"the responder proposed {len(found['items'])} item(s) from {review_id}: {found['provider']}")
+    click.echo(f"it said: {_shown(found['summary'])}")
+    for item in found["refused"]:
+        click.echo(f"refused (item {item['number']} of its answer, {_shown(item['action'])}): {_shown(item['why'])}")
+    if found["injection_hits"]:
+        click.echo(f"{len(found['injection_hits'])} passage(s) of what it was shown read like an instruction to a "
+                   "model: read its items with that in mind")
+    click.echo(f"next: `auditpapers article response --project {project}`, then decide each item "
+               "(`auditpapers article response-decide`)")
+
+
+@article_group.command("response-item")
+@click.option("--project", required=True)
+@click.option("--review", "review_id", required=True)
+@click.option("--quote", required=True, help="the point, copied from the review word for word")
+@click.option("--action", required=True, type=click.Choice(list(response.ACTIONS)))
+@click.option("--proposal", required=True, help="what is done about the point, or what is answered")
+@click.option("--target", "targets", multiple=True,
+              help="kind:id of what the item changes or rests on in the submitted build "
+                   "(statement, section, claim, run, citation)")
+@click.option("--amendment", nargs=2, default=None, metavar="NAME VERSION",
+              help="for a new experiment: the amendment of the study protocol it needs")
+def article_response_item(project: str, review_id: str, quote: str, action: str, proposal: str,
+                          targets: tuple[str, ...], amendment: tuple[str, str] | None) -> None:
+    """Write a response item yourself: one point of a review and what is done about it."""
+    pairs = []
+    for target in targets:
+        kind, _, name = target.partition(":")
+        if not kind or not name:
+            raise click.ClickException(f"a target is written kind:id, as statement:stm_...: '{target}' is not")
+        pairs.append((kind, name))
+    db = _db()
+    prov = _human()
+    try:
+        made = response.add_item(db, _project(db, project), review_id, _home(), prov, quote=quote, action=action,
+                                 proposal=proposal, targets=pairs, amendment=amendment or None)
+    except response.ResponseError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"item {made}: a {action}, accepted as written by {prov.actor}")
+
+
+@article_group.command("response-decide")
+@click.option("--project", required=True)
+@click.option("--reason", required=True)
+@click.argument("item_id")
+@click.argument("verdict", type=click.Choice(list(response.VERDICTS)))
+def article_response_decide(project: str, reason: str, item_id: str, verdict: str) -> None:
+    """Accept or reject a response item, with the reason. Yours alone; the newest decision counts."""
+    db = _db()
+    prov = _human()
+    try:
+        made = response.decide(db, _project(db, project), item_id, verdict, reason, prov)
+    except response.ResponseError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"{item_id} is {verdict} by {prov.actor} ({made})")
+
+
+@article_group.command("response")
+@click.option("--project", required=True)
+@click.option("--json", "as_json", is_flag=True)
+def article_response(project: str, as_json: bool) -> None:
+    """Where the answer to reviewers stands: the reviews, each item and its state, what is missing. Writes nothing."""
+    db = _db()
+    project_id = _project(db, project)
+    found = response.state(db, project_id)
+    listed = response.items(db, project_id)
+    if as_json:
+        click.echo(json.dumps({"state": found, "items": listed}, indent=2))    # escaped: the words are of others
+        return
+    if not found["rounds"]:
+        click.echo(response.sentence(found))
+        return
+    for at in found["rounds"]:
+        click.echo(f"submission {at['submission']} (build {at['build']}): {len(at['reviews'])} review(s) received: "
+                   f"{', '.join(at['reviews'])}")
+        for item in (row for row in listed if row["submission"] == at["submission"]):
+            click.echo(f"{item['id']}  {item['state']}  {item['action']}  by {item['actor']}  review {item['review']}")
+            click.echo(f"    \"{_shown(item['quote'])}\"")
+            click.echo(f"    {_shown(item['proposal'])}")
+            if item["targets"]:
+                click.echo("    on: " + ", ".join(f"{target['kind']} {target['id']}" for target in item["targets"]))
+            if item["amendment_name"]:
+                click.echo(f"    amendment: {_shown(item['amendment_name'])} {_shown(item['amendment_version'])} ("
+                           + ("a signed protocol of that name and version is on record"
+                              if item["amendment_signed"] else
+                              "no signed protocol of that name and version is on record") + ")")
+            if item["decision"]:
+                click.echo(f"    decided by {item['decided_by']}: {item['reason']}")
+        name = db.one("SELECT name FROM manuscript WHERE id = ?", (at["letter"],))["name"]
+        click.echo(f"letter: the manuscript '{name}'" + (f", build {at['letter_build']}" if at["letter_build"] else ""))
+        if at["revised"]:
+            click.echo(f"revised build: {at['revised']}")
+        if at["resubmission"]:
+            click.echo(f"resubmitted on {at['resubmitted_on']} as {at['resubmitted_as']} ({at['resubmission']})")
+        for line in at["missing"]:
+            click.echo(f"missing: {line}")
+        for line in at["since"]:
+            click.echo(f"since then: {line}")
+        if not at["missing"]:
+            click.echo("nothing is missing: the answer was resubmitted" + (
+                "; what was sent no longer stands on the records as it was" if at["since"] else
+                " and still stands on the records"))
+
+
+@article_group.command("diff")
+@click.option("--project", required=True)
+@click.option("--from", "from_build", default=None, help="the earlier build; the one submitted when not given")
+@click.option("--to", "to_build", default=None,
+              help="the later build; the newest approved build of the manuscript when not given")
+def article_diff(project: str, from_build: str | None, to_build: str | None) -> None:
+    """List, statement by statement, what changed between the submitted build and the revised one.
+
+    The list is stored as an artifact that depends on both builds. With no build named it
+    compares the build of the submission that waits for an answer with the newest approved
+    build made after it.
+    """
+    db = _db()
+    project_id = _project(db, project)
+    if from_build is None or to_build is None:
+        waiting = [at for at in response.state(db, project_id)["rounds"] if at["resubmission"] is None]
+        if not waiting:
+            raise click.ClickException("no submission waits for an answer: name the two builds with --from and --to")
+        from_build = from_build or waiting[-1]["build"]
+        to_build = to_build or waiting[-1]["revised"]
+        if to_build is None:
+            raise click.ClickException("no build of the manuscript newer than the one submitted is approved and not "
+                                       "stale: revise, build, have it approved (`auditpapers manuscript build`)")
+    try:
+        found = response.diff(db, project_id, from_build, to_build, _home(), _human())
+    except response.ResponseError as error:
+        raise click.ClickException(str(error)) from error
+    counts, listed = found["counts"], found["listed"]
+    click.echo(f"what changed between {from_build} and {to_build}: {counts['reworded']} reworded, {counts['added']} "
+               f"added, {counts['removed']} removed, {listed['unchanged']} as they were"
+               + (f", {counts['printed']} with another value printed" if counts.get("printed") else "")
+               + ("; the outline changed" if listed["outline"]["changed"] else ""))
+    for item in listed["changes"]:
+        click.echo(f"{item['change']}  {item['section']}  {item.get('from_statement') or item['to_statement']}")
+        if "from_text" in item:
+            click.echo(f"    was: {item['from_text']}")
+        if "to_text" in item:
+            click.echo(f"    is:  {item['to_text']}")
+    click.echo(f"diff {found['diff']}: {found['path']} (sha256 {found['sha256'][:12]})"
+               f"{', already listed' if found['already'] else ''}")
+
+
+@article_group.command("resubmitted")
+@click.option("--project", required=True)
+@click.option("--bundle", "bundle_id", required=True, help="the bundle of the revised build that you resubmitted")
+@click.option("--on", "submitted_on", required=True, help="the day you resubmitted: YYYY-MM-DD")
+@click.option("--answers", default=None, help="the submission answered; the one that waits for an answer when not given")
+@click.option("--reference", default=None, help="what the venue calls the resubmission, if it gave it a name")
+def article_resubmitted(project: str, bundle_id: str, submitted_on: str, answers: str | None,
+                        reference: str | None) -> None:
+    """Record that you answered the reviews of a submission with a revised build and a letter. Yours alone.
+
+    Nothing is sent. Refused while an item waits for your decision, while the letter has no
+    approved build, when nothing was revised, and when an item you accepted as a change of the
+    text names a statement or a section that the revised build holds as it was.
+    """
+    db = _db()
+    prov = _human()
+    try:
+        found = response.resubmit(db, _project(db, project), bundle_id, submitted_on, _home(), prov, answers=answers,
+                                  reference=reference)
+    except (response.ResponseError, PermissionError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"resubmission {found['resubmission']}: the build {found['build']} answers the review(s) of "
+               f"{found['answers']}, submitted to {found['venue']} on {found['submitted_on']} as "
+               f"{found['submission']}, with the letter {found['letter_build']}, recorded by {prov.actor}"
+               + (" (the submission was already on record and is now tied to the answer)" if found["taken"] else ""))
+    if found["venue_of_the_reviews"]:
+        click.echo(f"note: the reviews answered came from {found['venue_of_the_reviews']}, and this was submitted to "
+                   f"{found['venue']}: nothing here compares the two")
+    click.echo(f"what changed between the two builds: {found['diff_path']} ({found['diff']})")
+
+
 @article_group.command("release")
 @click.option("--project", required=True)
 @click.option("--json", "as_json", is_flag=True)
@@ -1585,7 +1848,8 @@ def article_release(project: str, as_json: bool) -> None:
                f"{counts['runs']} run(s), {counts['predictions']} prediction table(s) by their hash, "
                f"{counts['metrics']} metric(s), {counts['builds']} approved build(s), {counts['readings']} reading(s) "
                f"and {counts['comments']} comment(s) of the internal review, {counts['decisions']} decision(s), "
-               f"{counts['submissions']} submission(s)")
+               f"{counts['submissions']} submission(s), {counts['reviews_received']} review(s) received by their "
+               f"hash, {counts['response_items']} response item(s), {counts['resubmissions']} resubmission(s)")
     click.echo("not in it: " + "; ".join(release.NOT_IN_IT))
     for line in found["look"]:
         click.echo(f"look at: {line}")

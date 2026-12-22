@@ -1,0 +1,53 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "response_items",
+  "description": "What one reading of a review received proposes: a word on the review as a whole, and the items, each quoting one point of the review word for word, with the action proposed and the records of the submitted build it changes or rests on.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "items"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1, "maxLength": 600},
+    "items": {
+      "type": "array",
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["quoted_point", "action", "proposal", "targets"],
+        "properties": {
+          "quoted_point": {
+            "type": "string",
+            "minLength": 12,
+            "maxLength": 1200,
+            "description": "The point, copied from the review word for word."
+          },
+          "action": {"enum": ["text_change", "new_analysis", "new_experiment", "rebuttal"]},
+          "proposal": {"type": "string", "minLength": 3, "maxLength": 800},
+          "targets": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "id"],
+              "properties": {
+                "kind": {"enum": ["statement", "claim", "run", "section", "citation"]},
+                "id": {"type": "string", "minLength": 1, "maxLength": 80}
+              }
+            }
+          },
+          "amendment": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "version"],
+            "description": "For a new experiment: the amendment of the study protocol it needs.",
+            "properties": {
+              "name": {"type": "string", "minLength": 1, "maxLength": 80},
+              "version": {"type": "string", "minLength": 1, "maxLength": 40}
+            }
+          }
+        }
+      }
+    }
+  }
+}

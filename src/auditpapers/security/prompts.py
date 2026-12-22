@@ -50,6 +50,11 @@ def scan_injection(text: str) -> list[dict]:
     return hits
 
 
+def injection_spans(text: str) -> list[tuple[str, int, int]]:
+    """Where each instruction-like pattern is found in ``text``: its name, where it begins and where it ends."""
+    return [(name, match.start(), match.end()) for name, pattern in _COMPILED for match in pattern.finditer(text)]
+
+
 def wrap_untrusted(label: str, content: str) -> str:
     """Delimit untrusted content. The boundary is random, so the content cannot close its own block."""
     boundary = secrets.token_hex(12)

@@ -216,7 +216,7 @@ Executed, and where:
 | Pilot on real ETTh1 | Windows 11, once, under the signed protocol; the five seeds re-run on Linux with identical metrics |
 | Sandbox escape tests: network, file writes, host secrets, user, time and memory limits | Hosted CI and Windows 11 with Docker Desktop |
 | Parquet prediction tables | Hosted CI and Windows 11 |
-| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21, and so were those of migration 017 (the keep-out list and the owner's record of a submission); the release bundle, which adds no table, was made and verified in the same schema |
+| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21, and so were those of migration 017 (the keep-out list and the owner's record of a submission); the release bundle, which adds no table, was made and verified in the same schema. The guards of migration 018 (the review received, the response items, the owner's decisions and the resubmission) were run and tried there on 2026-12-21 |
 | Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
 | Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
@@ -432,7 +432,7 @@ Not executed, or not yet shown:
   **Tested with stand-in providers only: no real model has written a statement. No PDF is
   made and the LaTeX was not compiled here (no LaTeX on this machine).** The PostgreSQL
   guards were written and not run.
-- **The internal review of a manuscript.** A build of the manuscript is read by judges, each
+- **The internal review of a manuscript (ADR-062).** A build of the manuscript is read by judges, each
   through one profile: statistician, results auditor, reproducibility assessor, devil's
   advocate, board, and (optional) language editor (`manuscript_review.py`,
   `agents/manuscript_reviewer.py`, role `manuscript-reviewer`). A judge is shown the
@@ -462,14 +462,14 @@ Not executed, or not yet shown:
   the board cannot reach two families with real models, and the review of such a text cannot
   close; with a text the owner wrote alone it can (Claude Code and Codex). Nothing checks
   that a fix was made: the judge reads the new build and the owner answers what it says.
-  The decision record of this part is written when the submission, the response and the
-  archive are built. **Tested on scratch databases with stand-in judges only: no real model
+  The decision record of this part is ADR-062. **Tested on scratch databases with stand-in
+  judges only: no real model
   has read a manuscript. Rehearsed once through the command line in a scratch home with
   placeholder content, a stand-in writer, stand-in judges and a stand-in owner (six readings
   of a build, a comment fixed, one accepted as a limitation, one rejected, a second build
   read again, the review closed). Migration 016 ran on SQLite and on a disposable
   PostgreSQL 17, where its guards were tried.**
-- **The submission of an article.** Code prepares and checks; it never submits, and no gate
+- **The submission of an article (ADR-062).** Code prepares and checks; it never submits, and no gate
   is added: the text was approved at gate 4 as a build. *The keep-out list* is a record of
   the article. The owner records a text file of the terms its texts must not hold, one per
   line (`auditpapers article keep-out`); the file is copied under `private/keep-out/` of the
@@ -514,7 +514,7 @@ Not executed, or not yet shown:
   second build read, the bundle exported, a submission recorded). Migration 017 ran on
   SQLite and on a disposable PostgreSQL 17, where its guards were tried. No bundle of a real
   article was made and nothing was submitted.**
-- **The release bundle of an article.** `auditpapers article release` (`release.py`) writes a
+- **The release bundle of an article (ADR-062).** `auditpapers article release` (`release.py`) writes a
   folder under `releases/` of the home with what the article stands on, as the records hold
   it that day, and a manifest with the hash and the size of every file: each signed charter
   and signed protocol with the decisions that signed them, the datasets, the code state of
@@ -522,7 +522,8 @@ Not executed, or not yet shown:
   each prediction table by its hash, the metrics and the analyses, the text, the bibliography
   and the record of what it was made from for each build approved at gate 4, the readings and
   comments of the internal review with the owner's answers, the decisions and approval
-  requests, the submissions. The manifest also holds the counts, the position of the article
+  requests, the submissions, the records of the answer to reviewers (each review received by
+  its hash). The manifest also holds the counts, the position of the article
   on that day and what is not in the folder. The release is recorded as an artifact of kind
   `package`, format `release`, whose hash is the hash of the manifest. `auditpapers article
   verify-release` computes every hash again: a file changed, gone or added is named, and so
@@ -547,6 +548,77 @@ Not executed, or not yet shown:
   file changed by hand and the verification failing on it, the article archived, a new
   release). Made and verified once on a disposable PostgreSQL 17. No release of a real
   article was made.**
+- **The answer to reviewers (ADR-062).** Four tables (migration 018) and one module (`response.py`).
+  *The review received*: `auditpapers article review-received <file>` is the owner's act. The
+  text file is copied under `private/reviews-received/` of the home and its hash is
+  recorded; the record of the review holds no word of it (the points the items quote, and what a
+  responder answered, are in the database). It is scanned for text that reads like an
+  instruction to a model, and what is found is shown by line. Nothing in a review is
+  followed: a model is shown it as untrusted text. The first review of a submission opens
+  the manuscript that is the letter of the answer (`response-<n>`). *The items*: each point
+  answered is a `response_item` that quotes the review word for word (runs of spaces and
+  line breaks aside), names one action (a change of the text, a new analysis, a new
+  experiment, a rebuttal with evidence) and the records of the submitted build it changes or
+  rests on. A change of the text names a statement or a section; a rebuttal names at least
+  one record; a new experiment names the amendment of the study protocol it needs. The owner
+  writes items (`article response-item`), or the responder proposes them (`article respond`;
+  `roles/responder.yaml`, `agents/responder.py`): code keeps the proposals that quote the
+  review word for word, that touch no sentence that reads like an instruction, whole or in part (the review is
+  scanned as written and with its line breaks removed, so an order wrapped over two lines is
+  found too), and whose targets, when they name any, are of the submitted build. What a
+  responder wrote is echoed as plain characters, and an amendment is named in plain words. The responder is shown the review as
+  untrusted text, the submitted text with its records, and the protocols the owner signed. The owner decides each item, with a reason, and
+  may decide again (`article response-decide`); an item he wrote stands as accepted until he
+  rejects it. *The letter* is a manuscript of the same project, built by the same code: an
+  outline at gate 1, statements, a build at gate 4. *The diff*: `auditpapers article diff`
+  lists, statement by statement, what changed between two builds of one manuscript
+  (reworded, added, removed, or printed with another value) and stores the list as an artifact
+  that depends on both.
+  *The resubmission*: `auditpapers article resubmitted` is the owner's act and sends
+  nothing. In one transaction it records the submission of the bundle of the revised build
+  and a `resubmission` row that ties it to the submission it answers, the build of the
+  letter and the diff. It is refused while an item waits for a decision, while the letter
+  has no approved build, while a review of the round has no item, when nothing was revised, when the build is older
+  than the one submitted, when the day is before the submission answered, when more than one
+  round waits and none is named, and when an item accepted as a change of the text names a statement or a section
+  that the revised build holds as it was. A submission of the revised bundle that the owner
+  had already recorded is taken, not doubled (with its day and its reference as recorded). A
+  resubmission to another venue than the one that sent the reviews is recorded, and said. *What
+  closes the phase*: every reviewed submission has a recorded resubmission, which closes its round as a
+  signature does (the database then takes no new review, item or decision of it); with no review registered the phase is `not started`. What goes stale after
+  a resubmission is said in the line of the phase and reopens nothing here: the phases of the
+  manuscript say what is next. **Limits.** The quote is matched as written: one that joins two separate
+  passages of the review, or differs in letter case, is refused. The scan for instruction-like
+  text is a few patterns: it misses what it does not know, and a line it flags by mistake
+  cannot be proposed by the agent (the owner may still quote it). A new experiment only
+  names its amendment: that the amendment is signed before it runs is the rule of the study
+  and is not checked here. Nothing checks that a new analysis was made, that a rebuttal's
+  records say what the letter says, or that the letter answers every item; the internal
+  review is not asked of the letter. A review that asks for nothing has no closing, and an
+  answer that changes nothing in the text is not covered: a resubmission answers at least
+  one item with a newer build. A review is a text file: a PDF is not read. A round that will
+  never be answered (a rejection, a text sent to another venue) cannot be closed, and the
+  phase stays open. A resubmission is recorded even when every item was rejected. A letter
+  that goes stale after the resubmission is said and asks nothing. The letter is checked like a
+  manuscript (keep-out list, bindings), not for personal data or paths: read it before it
+  leaves. A registration cannot be undone: a file registered against the wrong submission
+  opens a round, and the same file is then refused for the right one. A review that asks for
+  nothing still needs one item. The order of records is the order of their ids, which follows
+  the clock of the machine between two commands. Sentences are found by their marks: an order
+  with no full stop takes its neighbours with it, and the agent's proposals from them are left
+  out (the owner may still quote them). With `--provider claude`
+  or `codex` the review is sent whole to that provider: whether its venue allows that is the
+  owner's to judge. The responder's whole answer is stored with the record of its call. A
+  review and a submitted text that do not fit together in the responder's 30,000 tokens are
+  refused with a sentence. The release
+  holds the points the items quote from a review, and the review itself by its hash only.
+  The decision record of this part is ADR-062.
+  **Tested on scratch databases with made-up reviews and a stand-in responder: no real model
+  has read a review, and no review of a real article was registered. Rehearsed through
+  the command line in a scratch home with placeholder content (a review with an order in
+  it, items proposed and written, a revised build, a letter, a resubmission). Migration 018
+  ran on SQLite and on a disposable PostgreSQL 17, where its guards were tried, and is
+  applied to no real database.**
 - **An article is a project with a signed charter (ADR-061).** Three things, and no runner.
   *Identity*: a protocol (`protocol`, `review_protocol`, `study_protocol`) and a
   `study_request` may carry `article`, the `id` of the article's charter; its records then go
@@ -563,11 +635,15 @@ Not executed, or not yet shown:
   position*: `auditpapers article status --project <name>` (and one line per article in
   `auditpapers status`) reads from the database the phases of the article's track and says
   of each `closed` (a record closes it, and the record is named), `open` (it has records and
-  none closes it), `not started`, or `not built` (no code of this system runs it: ideation,
-  response). A phase is never shown as closed because a later one started. The submission is
+  none closes it), `not started`, or `not built` (no code of this system runs it:
+  ideation). A phase is never shown as closed because a later one started. The submission is
   open once a bundle was exported and closed when the owner recorded a submission whose build
   is still approved and not stale. The archive is closed by the owner's archiving of the
-  project and by nothing else; its line names the newest release bundle. The
+  project and by nothing else; its line names the newest release bundle. The answer to
+  reviewers is not started while no review of a submission is registered, and closed when
+  every reviewed submission has a recorded resubmission;
+  the letter of an answer is a manuscript of the project and is left out of the phases of
+  the manuscript and of the internal review. The
   internal review is read for each manuscript of the article and is closed when it is closed
   for each of them. No record can close the literature (gate 6 is asked for by no code), the
   analysis (no gate by design), the code of a study (no gate looks at it) or the conclusions
@@ -1141,6 +1217,11 @@ decision does not change what they read yet.
 | `auditpapers article keep-out --project <name> <file>` | Record the keep-out list of the article: the terms its texts must not hold, one per line. The file is copied under `private/` of the home; the database keeps its hash, never a term. The list recorded last is in force, and an article with none is not built |
 | `auditpapers article checklist` / `bundle` / `submitted` | The submission: what a submission of the newest build needs, each item passed, failed or the owner's to judge; the files of that build copied to a folder of their own and recorded with their hash, refused while an item fails; the owner's record that he submitted a bundle on a day. Nothing is sent anywhere |
 | `auditpapers article release` / `verify-release` | The release bundle: a folder with what the article stands on and a manifest with a hash for every file, recorded with the hash of the manifest; the same hashes computed again, naming any file changed, gone or added. Nothing is sent anywhere and no phase is closed |
+| `auditpapers article review-received --project <name> <file>` | Register a review the venue sent, from a text file: copied under `private/` of the home, its hash recorded, scanned for text that reads like an instruction to a model. Opens the manuscript that is the letter of the answer. The owner's act; nothing in a review is followed |
+| `auditpapers article respond` / `response-item` / `response-decide` | The response items: an agent proposes them from a review (`--provider answers` is a stand-in, scratch home only), or the owner writes one; each quotes the review word for word. The owner accepts or rejects each, with a reason |
+| `auditpapers article response --project <name>` (`--json`) | Where the answer stands: the reviews, each item and its state, the letter, the revised build, what is missing. Writes nothing |
+| `auditpapers article diff --project <name>` | List, statement by statement, what changed between the submitted build and the revised one, and store the list as an artifact |
+| `auditpapers article resubmitted --project <name> --bundle <id> --on <day>` | Record that the owner answered the reviews of a submission with a revised build and a letter. Refused while an item waits, the letter is not approved, nothing was revised, the build is older than the one submitted, or an accepted change of the text was not made. Nothing is sent |
 | `auditpapers article status --project <name>` (`--json`) | Where an article stands: each phase of its track as closed, open, not started or not built, with the records that say so, the requests that wait, and whose move it is. Reads the database; writes nothing and calls no model |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
@@ -1203,6 +1284,7 @@ src/auditpapers/
   hygiene.py         what a text that leaves this machine must not hold: address, path, person, secret
   submission.py      the submission checklist, the bundle of a build, the owner's record
   release.py         the release bundle of an article: a folder, a manifest, a hash for every item
+  response.py        the answer to reviewers: the review received, the items, the diff, the resubmission
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there

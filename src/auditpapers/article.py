@@ -26,6 +26,11 @@ A phase is never shown as closed because a later one started. Two things are sai
     is closed when it is closed for each of them, and not started while no build was read.
   - the submission (phase 10) is read with `submission.state`: closed when the owner recorded a
     submission whose build is still approved and not stale; open once a bundle was exported.
+  - the answer to reviewers (phase 11) is read with `response.state`: not started while no review
+    of a submission is registered, closed when every reviewed submission has a recorded resubmission
+    (what goes stale afterwards is said in the line and reopens nothing here). The letter of an answer is a
+    manuscript of the project, and it is left out of phases 8 and 9: they are about the texts of
+    the article.
   - the archive (phase 12) is closed by the owner's archiving of the project and by nothing
     else. Its sentence names the newest release bundle (`release.newest`), says when an approved
     build is not in it, and says when the project was archived with none.
@@ -39,7 +44,7 @@ track that have records are listed in ``outside``.
 
 STATUS: tested on scratch databases: a fresh article of each type, a signed review, one and two
 studies signed and run, a request at gate 4 and its decision, a charter signed again with
-another type, a manuscript, the readings and comments of its internal review, lessons. The reading of an agents' flow is tested on positions made
+another type, a manuscript, the readings and comments of its internal review, the answer to a review received, lessons. The reading of an agents' flow is tested on positions made
 by the tests, not on a flow that ran; the closing of the manuscript's phase on build rows made by
 the tests. Never run on a real article.
 """
@@ -59,6 +64,7 @@ from . import (
     hypotheses,
     manuscript_review,
     release,
+    response,
     submission,
 )
 from .db import Database
@@ -67,7 +73,7 @@ from .signing import RATIONALE
 CLOSED, OPEN, NOT_STARTED, NOT_BUILT = "closed", "open", "not started", "not built"
 OWNER = flow.OWNER
 # Phases no code of this system runs. They are in a track and nothing records them.
-UNBUILT = (2, 11)
+UNBUILT = (2,)
 # The stage of the agents' flow that is each phase, in the order the flow goes through them.
 _FLOW = (("plan", 3, ("plan",)), ("code", 4, ("code", "review")), ("execution", 5, ("execution",)),
          ("conclusions", 7, ("conclusions",)))
@@ -273,8 +279,15 @@ def _builds(db: Database, project_id: str) -> list[dict]:
     return found
 
 
+def _texts(db: Database, project_id: str) -> list[dict]:
+    """The manuscripts of the article, without the letters of its answers to reviewers (phase 11)."""
+    letters = response.letters(db, project_id)
+    return [row for row in db.query("SELECT id, name FROM manuscript WHERE project_id = ? ORDER BY created_at, id",
+                                    (project_id,)) if row["id"] not in letters]
+
+
 def _manuscript(db: Database, project_id: str) -> Phase:
-    rows = db.query("SELECT id, name FROM manuscript WHERE project_id = ? ORDER BY created_at, id", (project_id,))
+    rows = _texts(db, project_id)
     if not rows:
         return _phase(8, NOT_STARTED, "no manuscript of this article is open", mover=OWNER)
     builds = {build["manuscript_id"]: build for build in _builds(db, project_id)}
@@ -300,7 +313,7 @@ def _manuscript(db: Database, project_id: str) -> Phase:
 
 
 def _internal_review(db: Database, project_id: str) -> Phase:
-    rows = db.query("SELECT id, name FROM manuscript WHERE project_id = ? ORDER BY created_at, id", (project_id,))
+    rows = _texts(db, project_id)
     found = [(row["name"], manuscript_review.state(db, project_id, row["id"])) for row in rows]
     if not any(state["build"] for _, state in found):
         return _phase(9, NOT_STARTED, "no build of a manuscript of this article exists to be read")
@@ -323,6 +336,17 @@ def _submission(db: Database, project_id: str) -> Phase:
     reviewed = any(manuscript_review.state(db, project_id, row["id"])["closed"] for row in db.query(
         "SELECT id FROM manuscript WHERE project_id = ?", (project_id,)))
     return _phase(10, NOT_STARTED, said, mover=OWNER if reviewed else None)
+
+
+def _response(db: Database, project_id: str) -> Phase:
+    found = response.state(db, project_id)
+    said = response.sentence(found)
+    if not found["rounds"]:
+        return _phase(11, NOT_STARTED, said)                      # the venue's move, not one the records can name
+    ids = [row for at in found["rounds"] for row in (*at["reviews"], at["resubmission"]) if row]
+    if found["closed"]:
+        return _phase(11, CLOSED, said, ids)
+    return _phase(11, OPEN, said, ids, mover=OWNER)
 
 
 def _archive(db: Database, project_id: str, home: Path) -> Phase:
@@ -363,7 +387,7 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
     lines += [_study_line(db, project_id, name, study) for name, study in sorted(_studies(db, project_id).items())]
     every = {0: _charter_phase(found), 1: _literature(db, project_id), 6: _analysis(db, project_id),
              8: _manuscript(db, project_id), 9: _internal_review(db, project_id), 10: _submission(db, project_id),
-             12: _archive(db, project_id, Path(home))}
+             11: _response(db, project_id), 12: _archive(db, project_id, Path(home))}
     every.update({number: _together(number, lines) for number in (3, 4, 5, 7)})
     every.update({number: _phase(number, NOT_BUILT, "no code of this system runs this phase; nothing records it",
                                  closes=False) for number in UNBUILT})

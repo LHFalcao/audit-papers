@@ -27,6 +27,7 @@ from auditpapers import (
     manuscript_build,
     protocol,
     release,
+    response,
     signing,
     store,
     submission,
@@ -85,7 +86,7 @@ class AFreshArticle(Article):
         states = {phase.number: phase.state for phase in found.phases}
         self.assertEqual(states, {0: "closed", 1: "not started", 3: "not started", 4: "not started",
                                   5: "not started", 6: "not started", 7: "not started", 8: "not started",
-                                  9: "not started", 10: "not started", 11: "not built", 12: "not started"})
+                                  9: "not started", 10: "not started", 11: "not started", 12: "not started"})
         self.assertIn(signed["decision_id"], self.phase(0).ids)
         self.assertEqual((found.first_open, found.at, found.next), (1, 1, "human:owner"))
         self.assertIn("phase 1 literature", found.what)
@@ -371,6 +372,67 @@ class TheSubmission(Built):
         self.assertIn(f"the build {build} was submitted to", found.what)
 
 
+class TheAnswerToReviewers(Built):
+    """Phase 11 reads the reviews received, the items, the letter and the resubmission."""
+
+    REVIEW = "Report (placeholder).\n\nThe sentence of the owner says nothing a reader can check.\n"
+
+    def submitted(self):
+        build = self.a_build()
+        self.read_by_all(build)
+        bundle = submission.bundle(self.db, self.project_id, self.manuscript_id, self.home, OWNER)["bundle"]
+        today = datetime.date.today().isoformat()
+        return build, submission.record(self.db, self.project_id, bundle, today, self.home, OWNER)["submission"]
+
+    def received(self):
+        path = self.root / "review.txt"
+        path.write_text(self.REVIEW, encoding="utf-8")
+        return response.receive(self.db, self.project_id, path, self.home, OWNER)
+
+    def test_no_review_is_not_started_and_names_no_one_to_move(self):
+        self.submitted()
+        found = self.phase(11)
+        self.assertEqual((found.state, found.next, found.ids), ("not started", None, ()))
+        self.assertIn("no review of a submission of this article was registered", found.what)
+
+    def test_a_review_opens_it_and_the_letter_is_not_a_text_of_the_article(self):
+        _, sent = self.submitted()
+        got = self.received()
+        found = self.phase(11)
+        self.assertEqual((found.state, found.next, found.ids), ("open", "human:owner", (got["review"],)))
+        self.assertIn(f"the submission {sent}: 1 review(s) received", found.what)
+        self.assertIn("the letter 'response-1' has no build", found.what)
+        for number in (8, 9, 10):                                   # the letter leaves the article's phases as they were
+            self.assertEqual(self.phase(number).state, "closed", number)
+            self.assertNotIn("response-1", self.phase(number).what)
+
+    def test_a_resubmission_closes_it(self):
+        self.submitted()
+        got = self.received()
+        response.add_item(self.db, self.project_id, got["review"], self.home, OWNER,
+                          quote="The sentence of the owner says nothing a reader can check.", action="text_change",
+                          proposal="Say what was measured.", targets=[("statement", self.statement)])
+        manuscript.add_statement(self.db, self.project_id, self.manuscript_id, "results",
+                                 "A sentence of the owner, said again.", [], OWNER, supersedes=self.statement)
+        revised = manuscript_build.build(self.db, self.project_id, self.manuscript_id, self.home, OWNER)
+        approvals.decide(self.db, revised["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
+        outline = {"sections": [{"key": "answers", "title": "Answers", "role": "other", "says": "Each point."}],
+                   "open": []}
+        asked = manuscript.record_outline(self.db, self.project_id, got["letter"], outline, OWNER)
+        approvals.decide(self.db, asked["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
+        manuscript.add_statement(self.db, self.project_id, got["letter"], "answers", "We answer each point.", [], OWNER)
+        letter = manuscript_build.build(self.db, self.project_id, got["letter"], self.home, OWNER)
+        approvals.decide(self.db, letter["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
+        self.assertIn("no resubmission is recorded", self.phase(11).what)
+        bundle = submission.bundle(self.db, self.project_id, self.manuscript_id, self.home, OWNER)["bundle"]
+        again = response.resubmit(self.db, self.project_id, bundle, datetime.date.today().isoformat(), self.home, OWNER)
+        found = self.phase(11)
+        self.assertEqual((found.state, found.ids), ("closed", (got["review"], again["resubmission"])))
+        self.assertIn(f"was resubmitted on {datetime.date.today().isoformat()} as {again['submission']}", found.what)
+        self.assertEqual((self.phase(8).state, self.phase(9).state, self.phase(10).state), ("closed",) * 3)
+        self.assertIn(revised["build"], self.phase(10).what)
+
+
 class TheArchive(Built):
     """Phase 12 says whether a release bundle exists; only the owner's archiving closes it."""
 
@@ -436,7 +498,7 @@ class TheCommand(Article):
         self.assertRegex(done.output, r"phase  0 charter +closed")
         self.assertRegex(done.output, r"phase  9 internal review +not started")
         self.assertRegex(done.output, r"phase 10 submission +not started")
-        self.assertRegex(done.output, r"phase 11 peer-review response +not built")
+        self.assertRegex(done.output, r"phase 11 peer-review response +not started")
         self.assertIn("next      human:owner", done.output)
         as_json = self.cli("article", "status", "--project", NAME, "--json")
         import json

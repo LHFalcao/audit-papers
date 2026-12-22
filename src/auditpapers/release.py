@@ -22,6 +22,10 @@ A release is what the article stands on, written out as the records hold it on o
     review.json                   the readings of the internal review, the comments, the answers
     decisions.json                the decisions and the approval requests of the project
     submissions.json              the submissions the owner recorded
+    response.json                 the answer to reviewers: each review received by its hash, the
+                                  response items with the points they quote, the owner's
+                                  decisions, the resubmissions with the hash of the letter and of
+                                  the list of what changed
     manifest.json                 every file above with its hash and size, the counts, the position
                                   of the article on that day, what is not in the folder, and what
                                   to look at before publishing it
@@ -71,6 +75,7 @@ NOT_IN_IT = (
     "the configuration and the environment of a run: runs.json holds the hash of the configuration",
     "the papers of the literature and their texts",
     "the keep-out list and its hash",
+    "the reviews received: response.json names each by its hash, and holds the points the response items quote",
     "builds that were not approved at gate 4",
 )
 
@@ -86,7 +91,7 @@ _TABLES = {
     "submissions.json": ("venue_submission", ("id, manuscript_id, build_id, tex_sha256, bundle_id, bundle_sha256, "
                                               "venue, submitted_on, reference, actor, created_at")),
 }
-_JSON_COLUMNS = ("split_json", "design_json", "result_json", "refused_json")
+_JSON_COLUMNS = ("split_json", "design_json", "result_json", "refused_json", "targets_json")
 
 
 class ReleaseError(ValueError):
@@ -170,10 +175,22 @@ def _collect(db: Database, project_id: str, home: Path) -> tuple[dict[str, bytes
                                            "requested_by, state, state_reason, decided_by, decided_at, created_at",
                            project_id)}
     files["decisions.json"] = _text(decisions)
+    answer = {
+        "reviews": _rows(db, "review_received", "id, submission_id, letter_manuscript_id, sha256, bytes, "
+                                                "instruction_like, actor, created_at", project_id),
+        "items": _rows(db, "response_item", "id, review_id, quoted_point, action, proposal, targets_json, "
+                                            "amendment_name, amendment_version, actor, created_at", project_id),
+        "decisions": _rows(db, "response_decision", "id, item_id, verdict, reason, actor, created_at", project_id),
+        "resubmissions": _rows(db, "resubmission", "id, answers_submission_id, submission_id, letter_build_id, "
+                                                   "letter_tex_sha256, diff_id, diff_sha256, actor, created_at",
+                               project_id)}
+    files["response.json"] = _text(answer)
     counts.update(charters=len(charters), protocols=len(protocols), signatures=len(signatures),
                   predictions=len(predictions), builds=len(builds), readings=len(review["readings"]),
                   comments=len(review["comments"]), resolutions=len(review["resolutions"]),
-                  decisions=len(decisions["decisions"]), approvals=len(decisions["approvals"]))
+                  decisions=len(decisions["decisions"]), approvals=len(decisions["approvals"]),
+                  reviews_received=len(answer["reviews"]), response_items=len(answer["items"]),
+                  resubmissions=len(answer["resubmissions"]))
     return files, counts
 
 
