@@ -70,6 +70,9 @@ _EVIDENCE_TABLES = frozenset(
         "extraction", "claim_passage", "citation_check",
         # A lead is a suggestion that a paper exists; its resolution is the registry's answer.
         "lead", "lead_resolution",
+        # A count of a review is written by the report tool and by nothing else (the table refuses
+        # every other actor).
+        "review_count",
         # The manuscript (ADR-060). A statement may be an agent's proposal; a binding never is,
         # nor the outline, a build or what a build was made from.
         "manuscript", "manuscript_outline", "manuscript_section", "statement", "binding", "manuscript_build",

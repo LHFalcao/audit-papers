@@ -47,7 +47,8 @@ class PostgresTriggerNames(unittest.TestCase):
         files = set(postgres_triggers().values())
         for name in ("002_guards", "004_claim_evidence", "005_literature_guards", "007_agent_call_guards",
                      "008_lead_guards", "013_manuscript_guards", "014_state_guards", "015_charter_guards",
-                     "016_internal_review_guards", "017_submission_guards"):
+                     "016_internal_review_guards", "017_submission_guards", "018_response_guards",
+                     "019_review_product_guards"):
             with self.subTest(file=name):
                 self.assertIn(f"postgres/{name}.sql", files)
         self.assertIn("audit_log_append_only", postgres_triggers())
@@ -540,3 +541,130 @@ class PostgresStorage(unittest.TestCase):
         self.assertEqual([len(db.query(f"SELECT id FROM {table}")) for table in  # nosec B608
                           ("review_received", "response_item", "response_decision", "resubmission",
                            "venue_submission")], [1, 3, 2, 1, 2])
+
+    def test_the_counts_of_a_review_and_a_count_bound_by_a_manuscript(self):
+        """Migration 019 on PostgreSQL: the same acts as tests/test_review_report.py tries on SQLite."""
+        from pathlib import Path
+
+        import yaml
+        from psycopg.errors import Error, RaiseException
+        from psycopg.sql import SQL, Identifier
+        from test_literature import REVIEW
+        from test_manuscript import OUTLINE
+        from test_synthesis import ZENG_MSE, build, provider, statement
+
+        from auditpapers import (
+            approvals,
+            manuscript,
+            manuscript_build,
+            protocol,
+            review_report,
+            store,
+            synthesis,
+        )
+        from auditpapers import literature as lit
+        from auditpapers import review_conclusions as conclusions
+        from auditpapers.provenance import Provenance
+
+        db = Database(os.environ["AUDITPAPERS_TEST_DB_URL"])
+        self.addCleanup(db.close)
+        schema = Identifier("audit_test_" + uuid4().hex)
+        db._conn.execute(SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(db._conn.execute, SQL("DROP SCHEMA {} CASCADE").format(schema))
+        db._conn.execute(SQL("SET search_path TO {}").format(schema))
+        db.migrate()
+        owner = Provenance("human:owner", "tests")
+
+        def approved(asked):
+            approvals.decide(db, asked, verdict="approved", prov=owner, review_seconds=1.0)
+
+        def count(**changed):
+            """One recorded count inserted once more, with some columns changed."""
+            columns = {"id": "'rct_a'", "project": "project_id", "protocol": "protocol_id", "report": "report",
+                       "name": "'other'", "value": "value", "state": "state_sha256", "actor": "actor", **changed}
+            return ("INSERT INTO review_count (id, project_id, protocol_id, report, name, value, state_sha256, actor, "
+                    "source, run_ref, created_at) SELECT {id}, {project}, {protocol}, {report}, {name}, {value}, "
+                    "{state}, {actor}, source, run_ref, created_at FROM review_count WHERE name = 'included' "
+                    "ORDER BY id DESC LIMIT 1").format(**columns)
+
+        with temp_home() as tmp:
+            home = Path(tmp) / "home"
+            folder = Path(tmp) / "review"
+            home.mkdir()
+            folder.mkdir()
+            (folder / "protocol.yaml").write_text(yaml.safe_dump(REVIEW), encoding="utf-8")
+            project = store.ensure_project(db, REVIEW["id"], owner)
+            other = store.ensure_project(db, "another", owner)
+            pid, _, nie = build(db, project, protocol.sign(folder, "human:owner", "review_protocol"))
+            out = synthesis.synthesize(db, project, pid, run_ref="run_test", home=home, providers=[
+                provider({"statements": [statement("Zeng2023 reports an MSE of 0.375 on ETTh1.", ZENG_MSE)]})])
+            claim = out["recorded"][0]["claim_id"]
+            (link,) = lit.citation_status(db, project_id=project, claim_id=claim)
+            synthesis.judge(db, project, link["claim_passage_id"], supports=True, prov=owner)
+            graded = conclusions.conclude(db, project, pid, owner)
+            self.assertEqual([item["grade"] for item in graded["statements"]], ["supported"])
+            first = review_report.report(db, project, pid, owner)
+            counts = {item["name"]: item["id"] for item in first["counts"]}
+            self.assertFalse(review_report.report(db, project, pid, owner)["written"])
+
+            for sql in ("UPDATE review_count SET value = value", "DELETE FROM review_count",
+                        "TRUNCATE review_count"):
+                with self.subTest(statement=sql), self.assertRaisesRegex(RaiseException, "append-only"):
+                    db.execute(sql)
+            for sql in (count(actor="'human:owner'"), count(value="-1"), count(state="repeat('a', 63)"),
+                        count(name="'included'"),                           # the same name twice in a report
+                        count(project=f"'{other}'", report="'rep_x'")):     # a review of another project
+                with self.subTest(statement=sql), self.assertRaises(Error):
+                    db.execute(sql)
+            with self.assertRaisesRegex(RaiseException, "were counted from one state"):
+                db.execute(count(state="repeat('b', 64)"))
+
+            paper = manuscript.create(db, project, "article", owner)
+            approved(manuscript.record_outline(db, project, paper, OUTLINE, owner)["approval"])
+            written = manuscript.add_statement(
+                db, project, paper, "results", r"The review included \res{n1} papers.",
+                [{"key": "n1", "kind": "count", "record": counts["included"]}], owner)["statement"]
+            rests = manuscript.add_statement(db, project, paper, "results", "Linear models hold up.",
+                                             [{"key": "c1", "kind": "claim", "record": claim}], owner)["statement"]
+            made = manuscript_build.build(db, project, paper, home, owner)
+            self.assertIn(r"\csname res@n1\endcsname{\ensuremath{2}}", made["tex"].read_text(encoding="utf-8"))
+            approved(made["approval"])
+            asked = conclusions.submit(db, project, pid, owner)
+            approved(asked)
+            self.assertTrue(conclusions.state(db, project)[0]["closed"])
+
+            binding = ("INSERT INTO binding (id, project_id, manuscript_id, statement_id, key, kind, record_id, field, "
+                       "actor, source, run_ref, created_at) SELECT {id}, project_id, manuscript_id, statement_id, "
+                       "{key}, kind, {record}, {field}, actor, source, run_ref, created_at FROM binding "
+                       "WHERE kind = 'count'")
+            said = "a citation, or a count of the newest report of its review"
+            for sql in (binding.format(id="'bnd_a'", key="'n2'", record="'rct_nothing'", field="field"),
+                        binding.format(id="'bnd_b'", key="'n3'", record="record_id", field="'n'")):
+                with self.subTest(statement=sql), self.assertRaisesRegex(RaiseException, said):
+                    db.execute(sql)
+            db.execute(binding.format(id="'bnd_c'", key="'n4'", record="record_id", field="field"))
+
+            lit.screen(db, project_id=project, protocol_id=pid, paper_id=nie, stage="title_abstract",
+                       verdict="exclude", criterion="E1", prov=owner)        # included goes from two to one
+            self.assertEqual(conclusions.changed(db, approvals.get(db, asked)), ["the counts of the review"])
+            second = review_report.report(db, project, pid, owner)
+            self.assertEqual(second["stale"], [("statement", written), ("manuscript_build", made["build"])])
+            self.assertEqual(approvals.get(db, made["approval"])["state"], "cancelled")
+            self.assertEqual([db.one("SELECT stale FROM statement WHERE id = ?", (row,))["stale"]
+                              for row in (written, rests)], [1, 0])
+            with self.assertRaisesRegex(RaiseException, said):               # a count of a former report
+                db.execute(binding.format(id="'bnd_d'", key="'n5'", record="record_id", field="field"))
+            with self.assertRaisesRegex(RaiseException, "a report is written once"):
+                db.execute(count(report=f"'{first['report']}'", state=f"'{first['state_sha256']}'"))
+            again = next(item["id"] for item in second["counts"] if item["name"] == "included")
+            self.assertEqual(review_report.count_problem(db, project, counts["included"]),
+                             f"the count {counts['included']} (included) is of a former report: the newest report "
+                             f"holds it as {again}; say the statement again with that count")
+
+            synthesis.judge(db, project, link["claim_passage_id"], supports=False, prov=owner)
+            held = db.one("SELECT assessment, stale FROM claim WHERE id = ?", (claim,))
+            self.assertEqual((held["assessment"], held["stale"]), ("proposed", 0))
+            self.assertEqual(db.one("SELECT stale FROM statement WHERE id = ?", (rests,))["stale"], 1)
+            self.assertFalse(conclusions.state(db, project)[0]["closed"])
+        self.assertEqual(db.one("SELECT COUNT(*) AS n FROM review_count WHERE report = ?",
+                                (first["report"],))["n"], len(first["counts"]))

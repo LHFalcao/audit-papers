@@ -46,6 +46,8 @@ from . import (
     release,
     remote,
     response,
+    review_conclusions,
+    review_report,
     roles,
     screening,
     signing,
@@ -576,6 +578,8 @@ def inbox_show(approval_id: str) -> None:
                        + (" An approval will be refused and the request cancelled" if row["state"] == "waiting" else ""))
     if literature_gate.part_of(row):
         _echo_gate_six(literature_gate.shown(db, row), row)
+    if review_conclusions.is_request(row):
+        _echo_review_conclusions(review_conclusions.shown(db, row), row)
 
 
 def _echo_gate_six(found: dict, row: dict) -> None:
@@ -623,6 +627,49 @@ def _echo_gate_six(found: dict, row: dict) -> None:
         click.echo("           this is NOT what the request was made for. Changed since the request: "
                    + ", ".join(found["changed"]) + "."
                    + (" An approval will be refused and the request cancelled" if row["state"] == "waiting" else ""))
+
+
+def _echo_review_conclusions(found: dict, row: dict) -> None:
+    """A request of gate 4 on the conclusions of a review, as the records stand now. Statements, quotes
+    and paper keys are text of someone else (a model, a paper): they are shown through `_shown`."""
+    click.echo(f"review     {_shown(found['review'])} version {_shown(found['version'])}")
+    click.echo(f"statements {len(found['statements'])} with a grade, of the newest synthesis, as they are recorded now")
+    for item in found["statements"]:
+        strength = item["strength"]
+        now = "" if item["now"] == item["grade"] else (
+            f"  OUT OF DATE: the records now give {_grade(item['now'])}")
+        click.echo(f"  [{item['grade']}] {item['claim_id']}  ({strength['label']}; {strength['citations']} citation(s), "
+                   f"{strength['usable']} usable){now}")
+        click.echo(f"      {_shown(item['text'])}")
+        for link in item["citations"]:
+            usable = "usable" if link["usable"] else "NOT usable" + (
+                "" if link["on_list"] else " (its paper is not on the inclusion list)")
+            click.echo(f"      {link['claim_passage_id']}  recorded as: {link['relation']}  paper {_shown(link['paper'])}  "
+                       f"your judgment: {link['owner'] or 'none'}  {usable}")
+            click.echo(f"          \"{_shown(link['quote'])}\"")
+            if link["left_out"]:
+                click.echo(f"          left out of its sentence: {', '.join(link['left_out'])}")
+    click.echo(f"left out   {len(found['left_out'])} statement(s) with no grade: no manuscript can rest on them")
+    for item in found["left_out"]:
+        click.echo(f"  {item['claim_id']}  {_shown(item['text'])}")
+        for reason in item["reasons"]:
+            click.echo(f"      {reason}")
+    click.echo(f"counts     {len(found['counts'])}, of the report {found['report'] or '(none)'}")
+    for count in found["counts"]:
+        click.echo(f"  {count['id']}  {count['value']:6d}  {_shown(count['name'])}")
+    if found["same"]:
+        click.echo("           this is what the request was made for")
+        for line in found["problems"] if row["state"] == "waiting" else []:
+            click.echo(f"           an approval will be refused: {line}")
+    else:
+        click.echo("           this is NOT what the request was made for. Changed since the request: "
+                   + ", ".join(found["changed"]) + "."
+                   + (" An approval will be refused and the request cancelled" if row["state"] == "waiting" else ""))
+
+
+def _grade(value: str) -> str:
+    """A grade of a review statement in words: the stored value of one with no grade is `proposed`."""
+    return "no grade" if value == review_conclusions.UNGRADED else value
 
 
 def _reviewed_by_an_agent(review: dict | None) -> bool:
@@ -1199,11 +1246,12 @@ def manuscript_verify(project: str, build: str) -> None:
 @click.option("--test", "tests", multiple=True, help="an analysis: every number of it that can be printed")
 @click.option("--claim", "claims", multiple=True)
 @click.option("--citation", "citations", multiple=True, help="a verified claim_passage, one per paper")
+@click.option("--count", "counts", multiple=True, help="a count of the newest report of a review")
 @click.option("--provider", type=click.Choice(["claude", "codex", "answers"]), default="claude", show_default=True)
 @click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
               help="with --provider answers: a JSON list of scripted answers, a stand-in for a model")
 def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, ...], tests: tuple[str, ...],
-                     claims: tuple[str, ...], citations: tuple[str, ...], provider: str,
+                     claims: tuple[str, ...], citations: tuple[str, ...], counts: tuple[str, ...], provider: str,
                      answers_path: str | None) -> None:
     """Ask the writer for statements of a methods or results section, from the records you name.
 
@@ -1233,7 +1281,7 @@ def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, 
     manuscript_id = _manuscript_id(db, project_id, name)
     try:
         keyed = writer.records(db, project_id, manuscript_id, metrics=metrics, tests=tests, claims=claims,
-                               citations=citations)
+                               citations=citations, counts=counts)
         ctx = RunContext(db=db, run_id=new_id("wrt"), project_id=project_id, agent=writer.ROLE)
         found = writer.propose(ctx, [adapter], manuscript_id, section, keyed, keep_out=_keep_out(db, project_id))
     except (writer.WriterError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
@@ -2565,9 +2613,10 @@ def literature_challenge(directory: str, provider: str, answers_path: str | None
 
 @literature_group.command("submit")
 @click.option("--dir", "directory", required=True)
-@click.option("--part", required=True, type=click.Choice(list(literature_gate.PARTS)))
+@click.option("--part", required=True, type=click.Choice([*literature_gate.PARTS, review_conclusions.PART]))
 def literature_submit(directory: str, part: str) -> None:
-    """Ask for your approval, at gate 6, of one part of a review: its inclusion list or its citations.
+    """Ask for your approval of one part of a review: its inclusion list or its citations at gate 6,
+    its conclusions at gate 4.
 
     The inclusion list is your screening decisions at the last stage the protocol names; the
     citations are those of the statements of the newest synthesis. While something on it is
@@ -2581,38 +2630,124 @@ def literature_submit(directory: str, part: str) -> None:
     both parts. Asking again after a
     rejection makes a new request. While the newest request waits or is approved and the records
     are what it was made for, nothing new is asked.
+
+    `--part conclusions` asks at gate 4 for the statements of the newest synthesis that hold a
+    grade (`literature conclude`) with the counts of the newest report (`literature report`).
+    It does not wait for gate 6. What changes it: a grade, a statement, a judgment or a check
+    of a citation, a cited paper that leaves the list, a count.
     """
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto, record=False)
-    noun = literature_gate.NOUN[part]
+    fourth = part == review_conclusions.PART
+    gate, noun = (review_conclusions.GATE, review_conclusions.NOUN) if fourth else (6, literature_gate.NOUN[part])
     try:
-        missing = literature_gate.problems(db, project_id, protocol_id, part)
+        missing = (review_conclusions.problems(db, project_id, protocol_id) if fourth
+                   else literature_gate.problems(db, project_id, protocol_id, part))
         if missing:
             for line in missing:
                 click.echo(f"missing  {line}")
             raise click.ClickException(f"{len(missing)} thing(s) stand between this review and a request for "
                                        f"{noun}; nothing was asked")
         waited = {row["id"] for row in approvals.pending(db)}
-        approval_id = literature_gate.submit(db, project_id, protocol_id, part, _human())
-    except literature_gate.GateError as error:
+        approval_id = (review_conclusions.submit(db, project_id, protocol_id, _human()) if fourth
+                       else literature_gate.submit(db, project_id, protocol_id, part, _human()))
+    except (literature_gate.GateError, review_conclusions.ConclusionsError) as error:
         raise click.ClickException(str(error)) from error
     if approval_id in waited:
-        click.echo(f"waiting  {approval_id}  gate 6, {noun} of {proto.body['id']}: it already waits for you in the "
-                   "inbox and the records are what it was made for; nothing was asked")
+        click.echo(f"waiting  {approval_id}  gate {gate}, {noun} of {proto.body['id']}: it already waits for you in "
+                   "the inbox and the records are what it was made for; nothing was asked")
         return
     if approvals.get(db, approval_id)["state"] == "approved":
-        click.echo(f"approved {approval_id}  gate 6, {noun} of {proto.body['id']}: it is approved and the records are "
-                   "what was approved; nothing was asked")
+        click.echo(f"approved {approval_id}  gate {gate}, {noun} of {proto.body['id']}: it is approved and the records "
+                   "are what was approved; nothing was asked")
         return
-    click.echo(f"asked    {approval_id}  gate 6, {noun} of {proto.body['id']}")
+    click.echo(f"asked    {approval_id}  gate {gate}, {noun} of {proto.body['id']}")
     click.echo(f"         `auditpapers inbox show {approval_id}` shows what it is for; you decide it in the inbox")
+
+
+@literature_group.command("conclude")
+@click.option("--dir", "directory", required=True)
+@click.option("--yes", is_flag=True, help="Do not ask before a grade that changes marks text of a manuscript stale.")
+def literature_conclude(directory: str, yes: bool) -> None:
+    """Grade the statements of the newest synthesis from your judgments of their citations.
+
+    Code applies one rule and calls no model. `supported`: every citation is usable and all
+    support the statement. `weak`: every citation is usable, at least one supports it and at
+    least one contradicts it. Anything else leaves the statement with no grade, and the reasons
+    are listed: a manuscript cannot rest on it. A citation is usable when its paper is on the
+    inclusion list, its three checks passed and you judged that the passage says what is
+    claimed. The rule never says a statement is refuted.
+
+    A grade is given again each time and a statement of a review never goes stale by it. What a
+    manuscript wrote on a grade that changes does: those statements, their builds and the
+    approvals of the builds. The command lists them first and asks. Run it again after anything
+    changes a citation; a run with nothing changed writes nothing.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto, record=False)
+    try:
+        reach = review_conclusions.reach(db, project_id, protocol_id)
+        if reach and not yes:
+            click.echo("grading again makes these go stale for good (an approval of a build listed here is "
+                       "cancelled):")
+            for kind, row_id in reach:
+                click.echo(f"  {kind.replace('_', ' ')} {row_id}")
+            click.confirm("grade the statements?", abort=True)
+        found = review_conclusions.conclude(db, project_id, protocol_id, _human())
+    except (review_conclusions.ConclusionsError, literature_gate.GateError) as error:
+        raise click.ClickException(str(error)) from error
+    for item in found["statements"]:
+        was = f"  (was {_grade(item['was'])})" if item["changed"] else ""
+        click.echo(f"{_grade(item['grade']):9s} {item['claim_id']}{was}")
+        click.echo(f"    {_shown(item['text'])}")
+        for reason in item["reasons"]:
+            click.echo(f"    no grade: {reason}")
+    for kind, stale_id in found["stale"]:
+        click.echo(f"marked stale: {kind.replace('_', ' ')} {stale_id}"
+                   + ("" if (kind, stale_id) in reach or yes else "  (written while you were asked: it was not listed)"))
+    held = sum(1 for item in found["statements"] if item["grade"] != review_conclusions.UNGRADED and not item["stale"])
+    click.echo(f"{held} of {len(found['statements'])} statement(s) hold a grade; "
+               f"{sum(1 for item in found['statements'] if item['changed'])} changed in this run")
+
+
+@literature_group.command("report")
+@click.option("--dir", "directory", required=True)
+def literature_report(directory: str) -> None:
+    """Count the flow of a review and record each count, so that a manuscript can print it.
+
+    The counts are computed by code from the records: what each search returned (the registry's
+    number, and the records kept as papers), the distinct papers, those no search found (they
+    came from leads), the papers you decided and excluded at each stage, by criterion, those not
+    retrieved, those included, and your answers to each yes/no extraction field. A statement of
+    a manuscript binds one with `--count` and prints it with the macro of a number.
+
+    A count holds while nothing the report read changes. After a change, run this again: the
+    statements of a manuscript that print a number that is different now go stale, with their
+    builds and the approvals of those builds; the others are left. A run with nothing changed
+    writes nothing.
+    """
+    proto = _review(directory)
+    db = _db()
+    project_id, protocol_id = _review_ids(db, proto, record=False)
+    try:
+        found = review_report.report(db, project_id, protocol_id, _human())
+    except (review_report.ReportError, literature_gate.GateError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"report   {found['report']}  " + ("recorded" if found["written"] else
+                                                   "nothing changed since it was recorded; nothing was written"))
+    for count in found["counts"]:
+        click.echo(f"  {count['id']}  {count['value']:6d}  {_shown(count['name'])}")
+    for kind, stale_id in found["stale"]:
+        click.echo(f"marked stale: {kind.replace('_', ' ')} {stale_id}")
 
 
 @literature_group.command("claims")
 @click.option("--dir", "directory", required=True)
 def literature_claims(directory: str) -> None:
-    """The recorded statements, how much each rests on, and the state of each citation."""
+    """The recorded statements, how much each rests on, the grade each holds and the state of each
+    citation. The grade is the one `literature conclude` stored, not one computed now."""
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto, record=False)
@@ -2621,9 +2756,11 @@ def literature_claims(directory: str) -> None:
         click.echo("no statement recorded")
     for row in rows:
         found = synthesis.strength(db, project_id, row["id"])
+        held = db.one("SELECT assessment, stale FROM claim WHERE project_id = ? AND id = ?", (project_id, row["id"]))
         click.echo(f"{row['id']}  [{found['label']}: {found['papers_supporting']} supporting, "
                    f"{found['papers_contradicting']} contradicting; {found['usable']} of "
-                   f"{found['citations']} citations usable]")
+                   f"{found['citations']} citations usable]  grade: {_grade(held['assessment'])}"
+                   f"{' (stale)' if held['stale'] else ''}")
         click.echo(f"    {row['text']}")
         for link in literature.citation_status(db, project_id=project_id, claim_id=row["id"]):
             found = synthesis.fourth_check(db, link["claim_passage_id"])
@@ -2655,6 +2792,10 @@ def literature_judge(citation_id: str, verdict: str, directory: str, note: str |
     Refusing a citation a manuscript already cites marks the statements that cite it stale, with
     the builds made from them, and cancels the approvals of those builds. That is not undone by
     judging again: the statements are written again. So the command lists them first and asks.
+
+    A refusal also takes away, at once, the grade of the review statement the citation belongs
+    to, and what a manuscript wrote on that grade goes stale too (it is in the same list).
+    Judging again does not give the grade back: `literature conclude` does.
     """
     proto = _review(directory)
     db = _db()

@@ -31,6 +31,8 @@ from auditpapers import (
     protocol,
     release,
     response,
+    review_conclusions,
+    review_report,
     signing,
     store,
     submission,
@@ -105,14 +107,14 @@ class AFreshArticle(Article):
         self.charter(article_type="survey")
         self.assertEqual(tuple(phase.number for phase in self.position().phases), charter.TRACKS["survey"])
 
-    def test_the_conclusions_of_a_survey_are_its_review_s_and_no_gate_closes_them_yet(self):
+    def test_the_conclusions_of_a_survey_with_no_review_are_not_started_and_a_gate_can_close_them(self):
         self.charter(article_type="survey")
-        self.assertEqual((self.phase(7).state, self.phase(7).closes), ("not started", False))
+        found = self.phase(7)
+        self.assertEqual((found.state, found.closes, found.next), ("not started", True, None))
+        self.assertIn("no signed version of a review of this article is recorded with its papers", found.what)
         store.insert(self.db, "claim", {"project_id": self.project_id, "text": "A placeholder claim of a review."},
                      Provenance("tool:synthesis", "tests", run_ref="r"))
-        found = self.phase(7)
-        self.assertEqual((found.state, found.closes, found.next), ("open", False, None))
-        self.assertIn("claims from the literature: 1", found.what)
+        self.assertEqual(self.phase(7).state, "not started")     # a claim nobody tied to a review opens nothing
 
     def test_it_is_said_as_a_dict_that_json_can_carry(self):
         import json
@@ -126,9 +128,12 @@ class Literature(Article):
 
     def a_review(self):
         """A signed review of the article with two included papers, their texts and extractions."""
-        folder = self.root / "review"
+        return self.review_of(REVIEW, "review")
+
+    def review_of(self, body, name):
+        folder = self.root / name
         folder.mkdir()
-        (folder / "protocol.yaml").write_text(yaml.safe_dump(REVIEW), encoding="utf-8")
+        (folder / "protocol.yaml").write_text(yaml.safe_dump(body), encoding="utf-8")
         self.pid, self.zeng, self.nie = build(self.db, self.project_id,
                                               protocol.sign(folder, "human:owner", "review_protocol"))
         return self.pid
@@ -269,6 +274,134 @@ class Literature(Article):
         found = self.phase(1)
         self.assertIn(f"the request ({asked}) is no longer for what the records hold: ask again", found.what)
         self.assertEqual((found.state, found.next), ("open", "human:owner"))
+
+
+class SurveyConclusions(Literature):
+    """Phase 7 of a survey is closed by the request of gate 4 on each review (`review_conclusions.state`)."""
+
+    NOUN = f"the conclusions of {REVIEW['id']}"
+
+    def survey(self):
+        self.charter(article_type="survey")
+        return self.a_review()
+
+    def graded(self):
+        """One statement of the review, judged by the owner, graded, with a report that is current."""
+        link = self.judged()
+        review_conclusions.conclude(self.db, self.project_id, self.pid, OWNER)
+        review_report.report(self.db, self.project_id, self.pid, OWNER)
+        return link
+
+    def ask_four(self):
+        return review_conclusions.submit(self.db, self.project_id, self.pid, OWNER)
+
+    def test_a_review_with_no_statement_and_nothing_asked_is_not_started(self):
+        self.survey()
+        found = self.phase(7)
+        self.assertEqual((found.state, found.closes, found.next, found.ids), ("not started", True, None, ()))
+        self.assertIn(f"no statement of a synthesis is recorded for {REVIEW['id']}", found.what)
+
+    def test_what_is_missing_is_his_to_run_when_it_is_only_the_grading_and_the_report(self):
+        self.survey()
+        self.judged()
+        found = self.phase(7)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn(f"{self.NOUN}: not ready to be asked for (2 thing(s) missing: `literature submit --part "
+                      "conclusions` lists them)", found.what)
+
+    def test_a_statement_that_cannot_be_graded_names_nobody_here(self):
+        self.survey()
+        synthesis.synthesize(self.db, self.project_id, self.pid, run_ref="run_test", home=self.home, providers=[
+            provider({"statements": [statement("Zeng2023 reports an MSE of 0.375 on ETTh1.", ZENG_MSE)]})])
+        found = self.phase(7)                                 # its citation waits for him: phase 1 says so
+        self.assertEqual((found.state, found.next), ("open", None))
+        self.assertIn("not ready to be asked for (2 thing(s) missing", found.what)
+
+    def test_it_can_be_asked_for_waits_and_is_closed_by_his_approval(self):
+        self.survey()
+        self.graded()
+        found = self.phase(7)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn(f"{self.NOUN}: can be asked for (`literature submit --part conclusions`)", found.what)
+        asked = self.ask_four()
+        found = self.phase(7)
+        self.assertEqual((found.state, found.next, found.ids), ("open", "human:owner", (asked,)))
+        self.assertIn(f"{self.NOUN}: waits for the owner at gate 4 ({asked})", found.what)
+        self.approve(asked)
+        found = self.phase(7)
+        self.assertEqual((found.state, found.closes, found.next, found.ids), ("closed", True, None, (asked,)))
+        self.assertIn("the conclusions of each review are approved at gate 4 and the records are what was approved",
+                      found.what)
+
+    def test_a_change_after_the_approval_reopens_it_and_a_change_under_a_waiting_request_is_said(self):
+        self.survey()
+        link = self.graded()
+        asked = self.ask_four()
+        lit.check(self.db, project_id=self.project_id, claim_passage_id=link, level=2, outcome="fail",
+                  method="version-match", prov=Provenance("tool:literature", "tests", run_ref="r"))
+        found = self.phase(7)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn(f"{self.NOUN}: the request ({asked}) is no longer for what the records hold: ask again",
+                      found.what)
+        lit.check(self.db, project_id=self.project_id, claim_passage_id=link, level=2, outcome="pass",
+                  method="version-match", prov=Provenance("tool:literature", "tests", run_ref="r"))
+        self.approve(asked)
+        self.assertEqual(self.phase(7).state, "closed")
+        synthesis.judge(self.db, self.project_id, link, supports=False, prov=OWNER)
+        found = self.phase(7)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn(f"{self.NOUN}: approved at gate 4, and the records changed since: ask again", found.what)
+
+    def test_a_request_he_rejected_is_said_and_can_be_asked_again(self):
+        self.survey()
+        self.graded()
+        asked = self.ask_four()
+        approvals.decide(self.db, asked, verdict="rejected", prov=OWNER, review_seconds=None, rationale="not yet")
+        found = self.phase(7)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn(f"{self.NOUN}: the owner rejected the request ({asked}); can be asked for", found.what)
+
+    def test_two_reviews_close_it_only_together(self):
+        self.survey()
+        self.graded()
+        self.approve(self.ask_four())
+        self.assertEqual(self.phase(7).state, "closed")
+        first = self.pid
+        folder = self.root / "another-review"
+        folder.mkdir()
+        (folder / "protocol.yaml").write_text(yaml.safe_dump(dict(REVIEW, id="another-review")), encoding="utf-8")
+        other = lit.record_search(
+            self.db, project_id=self.project_id, protocol=protocol.sign(folder, "human:owner", "review_protocol"),
+            registry="openalex", query=REVIEW["searches"][0]["query"], records=[],
+            prov=Provenance("tool:openalex", "tests", run_ref="r"))["protocol_id"]
+        found = self.phase(7)
+        self.assertEqual((found.state, found.next), ("open", None))
+        self.assertIn(f"{self.NOUN}: approved", found.what)
+        self.assertIn("the conclusions of another-review: not ready to be asked for", found.what)
+        self.assertEqual([review["closed"] for review in review_conclusions.state(self.db, self.project_id)],
+                         [False, True])                       # sorted by name: another-review comes first
+        self.assertNotEqual(first, other)
+
+    def test_a_survey_that_holds_experiment_records_reads_phase_seven_from_them(self):
+        self.charter()                                        # a study is signed while the article has that phase,
+        self.a_study()
+        self.charter(article_type="survey", version="0.2.0")  # and its owner signs it again as a survey
+        self.a_review()
+        self.graded()
+        self.approve(self.ask_four())
+        found = self.phase(7)
+        self.assertNotEqual(found.state, "closed")
+        self.assertNotIn("the conclusions of each review", found.what)
+        self.assertIn("study the-study", found.what)
+
+    def test_an_article_of_another_type_does_not_read_phase_seven_from_its_review(self):
+        self.charter()
+        self.a_review()
+        self.graded()
+        asked = self.ask_four()
+        found = self.phase(7)
+        self.assertNotIn("conclusions of", found.what)
+        self.assertIn(asked, [row["id"] for row in self.position().waiting])   # it is still listed as waiting
 
 
 class AStudy(Article):

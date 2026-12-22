@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import json
 
-from . import approvals, literature, synthesis
+from . import approvals, literature, review_report, synthesis
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
@@ -90,25 +90,41 @@ def citations(db: Database, project_id: str, protocol_id: str) -> list[dict]:
     is on the list. A citation of a paper that left the list is shown and is not usable.
     """
     listed = set(literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)["included"])
-    found = []
-    for claim in synthesis.statements(db, project_id, protocol_id):
-        keys = synthesis.keys_of(db, project_id, protocol_id, claim["id"])
-        links = []
-        for link in literature.citation_status(db, project_id=project_id, claim_id=claim["id"]):
-            judged = synthesis.fourth_check(db, link["claim_passage_id"])
-            owner = None
-            if judged and judged["by"] == "owner":
-                owner = "supports" if judged["outcome"] == "pass" else "does not support"
-            quote = db.one("SELECT quote FROM claim_passage WHERE id = ?", (link["claim_passage_id"],))["quote"]
-            links.append({
-                "claim_passage_id": link["claim_passage_id"], "relation": link["relation"],
-                "paper": keys.get(link["paper_id"], link["paper_id"]), "quote": quote,
-                "left_out": link["context"]["negations"] + link["context"]["hedges"],
-                "owner": owner, "on_list": link["paper_id"] in listed,
-                "usable": bool(link["verified"]) and link["paper_id"] in listed, "passage_id": link["passage_id"],
-                "checks": [link["levels"][level] for level in (1, 2, 3)]})
-        found.append({"claim_id": claim["id"], "text": claim["text"], "citations": links})
-    return found
+    return [{"claim_id": claim["id"], "text": claim["text"],
+             "citations": _links(db, project_id, protocol_id, claim["id"], listed)}
+            for claim in synthesis.statements(db, project_id, protocol_id)]
+
+
+def _links(db: Database, project_id: str, protocol_id: str, claim_id: str, listed: set[str]) -> list[dict]:
+    keys = synthesis.keys_of(db, project_id, protocol_id, claim_id)
+    links = []
+    for link in literature.citation_status(db, project_id=project_id, claim_id=claim_id):
+        judged = synthesis.fourth_check(db, link["claim_passage_id"])
+        owner = None
+        if judged and judged["by"] == "owner":
+            owner = "supports" if judged["outcome"] == "pass" else "does not support"
+        quote = db.one("SELECT quote FROM claim_passage WHERE id = ?", (link["claim_passage_id"],))["quote"]
+        links.append({
+            "claim_passage_id": link["claim_passage_id"], "relation": link["relation"],
+            "paper": keys.get(link["paper_id"], link["paper_id"]), "quote": quote,
+            "left_out": link["context"]["negations"] + link["context"]["hedges"],
+            "owner": owner, "on_list": link["paper_id"] in listed,
+            "usable": bool(link["verified"]) and link["paper_id"] in listed, "passage_id": link["passage_id"],
+            "checks": [link["levels"][level] for level in (1, 2, 3)]})
+    return links
+
+
+def links_of(db: Database, project_id: str, protocol_id: str, claim_id: str) -> list[dict]:
+    """The citations of one statement of a review as they stand, whatever synthesis wrote it (``citations``)."""
+    listed = set(literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)["included"])
+    return _links(db, project_id, protocol_id, claim_id, listed)
+
+
+def hashed_links(statements: list[dict]) -> str:
+    """The hash of the citations of statements: what a request over them is approved for."""
+    return sha256_json([[item["claim_id"], [
+        [link["claim_passage_id"], link["relation"], link["passage_id"], link["quote"], link["checks"],
+         link["owner"], link["on_list"]] for link in item["citations"]]] for item in statements])
 
 
 def bundle(db: Database, project_id: str, protocol_id: str, part: str) -> dict:
@@ -130,25 +146,14 @@ def bundle(db: Database, project_id: str, protocol_id: str, part: str) -> dict:
                 "config": row["sha256"]}
     statements = citations(db, project_id, protocol_id)
     return {"code": sha256_json([[item["claim_id"], item["text"]] for item in statements]),
-            "data": sha256_json([[item["claim_id"], [
-                [link["claim_passage_id"], link["relation"], link["passage_id"], link["quote"], link["checks"],
-                 link["owner"], link["on_list"]] for link in item["citations"]]] for item in statements]),
-            "config": row["sha256"]}
+            "data": hashed_links(statements), "config": row["sha256"]}
 
 
 def problems(db: Database, project_id: str, protocol_id: str, part: str) -> list[str]:
     """What stops a request of this part, one sentence each; empty when it can be made."""
     if part not in PARTS:
         raise GateError(f"'{part}' is not a part of gate 6 ({', '.join(PARTS)})")
-    row = _review(db, project_id, protocol_id)
-    found = []
-    if not row["signed"]:
-        found.append(f"version {row['version']} of the review protocol {row['name']} is not signed")
-    else:
-        newest = next((review for review in reviews(db, project_id) if review["name"] == row["name"]), row)
-        if newest["id"] != row["id"]:
-            found.append(f"version {row['version']} of the review protocol {row['name']} is not its newest signed "
-                         f"version ({newest['version']}): the literature phase reads the newest one")
+    found = version_problems(db, project_id, _review(db, project_id, protocol_id))
     if part == "inclusion":
         listed = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)
         found += [item["why"] for item in listed["waiting"]]
@@ -164,6 +169,17 @@ def problems(db: Database, project_id: str, protocol_id: str, part: str) -> list
     if not any(link["usable"] for _, link in links):
         found.append("no citation is usable")
     return found
+
+
+def version_problems(db: Database, project_id: str, row: dict) -> list[str]:
+    """Why no request is made for this version of a review: it is not signed, or a newer one is."""
+    if not row["signed"]:
+        return [f"version {row['version']} of the review protocol {row['name']} is not signed"]
+    newest = next((review for review in reviews(db, project_id) if review["name"] == row["name"]), row)
+    if newest["id"] != row["id"]:
+        return [(f"version {row['version']} of the review protocol {row['name']} is not its newest signed "
+                 f"version ({newest['version']}): the literature phase reads the newest one")]
+    return []
 
 
 def submit(db: Database, project_id: str, protocol_id: str, part: str, prov: Provenance) -> str:
@@ -267,13 +283,7 @@ def shown(db: Database, row: dict) -> dict:
                                                       "owner", "on_list", "usable")} for link in item["citations"]],
         } for item in statements]}
     listed = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)
-    excluded: dict[str, dict[str, int]] = {stage: {} for stage in listed["stages"]}
-    for paper in listed["papers"]:
-        if paper["state"] != "excluded":
-            continue
-        stage, decision = next((stage, found) for stage, found in paper["decisions"].items()
-                               if found and found["verdict"] == "exclude")
-        excluded[stage][decision["criterion"]] = excluded[stage].get(decision["criterion"], 0) + 1
+    excluded = review_report.excluded_by_criterion(listed)
     searches = [{"registry": run["registry"], "query": run["query"], "found": run["found"]} for run in db.query(
         "SELECT s.registry, s.query, (SELECT COUNT(*) FROM search_hit h WHERE h.search_run_id = s.id) AS found "
         "FROM search_run s WHERE s.project_id = ? AND s.protocol_id = ? ORDER BY s.id", (project_id, protocol_id))]

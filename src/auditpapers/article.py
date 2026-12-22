@@ -25,8 +25,11 @@ A phase is never shown as closed because a later one started. Two things are sai
     hashed is still what the database holds. A change since reopens it, and the sentence says to
     ask again. The owner is named as the one to move when a request waits for him, when one must
     be asked again, or when one can be asked for.
-  - the conclusions of a survey come from its review, and no code sends them to a gate yet: its
-    phase 7 counts the claims of the literature and nothing closes it.
+  - the conclusions of a survey come from its review (phase 7, read with
+    `review_conclusions.state`): closed when, for each review of the project, the request of gate 4
+    on its graded statements and its counts is approved and what it hashed is still what the
+    database holds. A change since reopens it. It is read so only for an article with no experiment
+    line; one that holds experiment records reads phase 7 from them.
   - the internal review (phase 9) is read with `manuscript_review.state`, for each manuscript: it
     is closed when it is closed for each of them, and not started while no build was read.
   - the submission (phase 10) is read with `submission.state`: closed when the owner recorded a
@@ -71,6 +74,7 @@ from . import (
     manuscript_review,
     release,
     response,
+    review_conclusions,
     submission,
 )
 from .db import Database
@@ -298,13 +302,50 @@ def _together(number: int, lines: list[dict[int, Phase]]) -> Phase:
 
 
 def _survey_conclusions(db: Database, project_id: str) -> Phase:
-    """The conclusions of an article with no experiment: what its review says. No code sends them to a
-    gate yet (the product of a survey is not built), so the claims are counted and nothing closes it."""
-    count = db.one("SELECT COUNT(*) AS n FROM claim WHERE project_id = ? AND experiment_id IS NULL AND stale = 0",
-                   (project_id,))["n"]
-    return _phase(7, OPEN if count else NOT_STARTED,
-                  f"claims from the literature: {count}; no gate decides the conclusions of a survey yet: "
-                  f"{_NO_CLOSING}", closes=False)
+    """The conclusions of an article with no experiment: what its reviews say, graded by code from the
+    owner's judgments and approved by him at gate 4 (`review_conclusions`)."""
+    reviews = review_conclusions.state(db, project_id)
+    if not reviews:
+        return _phase(7, NOT_STARTED, "no signed version of a review of this article is recorded with its papers")
+    ids = [review["approval"] for review in reviews if review["approval"]]
+    if all(review["closed"] for review in reviews):
+        return _phase(7, CLOSED, "the conclusions of each review are approved at gate 4 and the records are what "
+                                 "was approved", ids)
+    if not ids and not any(review["statements"] for review in reviews):
+        return _phase(7, NOT_STARTED, "no statement of a synthesis is recorded for "
+                                      + ", ".join(review["review"] for review in reviews))
+    said, owner = [], False
+    for review in reviews:
+        sentence, his = _gate_four(db, project_id, review)
+        said.append(sentence)
+        owner = owner or his
+    return _phase(7, OPEN, "; ".join(said), ids, mover=OWNER if owner else None)
+
+
+# What `review_conclusions.problems` says when the missing thing is a command of the owner that calls no model.
+_HIS_COMMANDS = ("run `literature conclude`", "run `literature report`", "run `literature report` again")
+
+
+def _gate_four(db: Database, project_id: str, review: dict) -> tuple[str, bool]:
+    """One sentence on the request of gate 4 of a review, and whether the next move on it is the owner's."""
+    noun = f"the conclusions of {review['review']}"
+    if review["state"] == "approved":
+        if review["current"]:
+            return f"{noun}: approved ({review['approval']})", False
+        return f"{noun}: approved at gate 4, and the records changed since: ask again", True
+    if review["state"] == "waiting":
+        if review["current"]:
+            return f"{noun}: waits for the owner at gate 4 ({review['approval']})", True
+        return f"{noun}: the request ({review['approval']}) is no longer for what the records hold: ask again", True
+    earlier = {"rejected": f"the owner rejected the request ({review['approval']}); ",
+               "cancelled": f"the request ({review['approval']}) was cancelled; "}.get(review["state"], "")
+    part = review_conclusions.PART
+    missing = review_conclusions.problems(db, project_id, review["protocol_id"])
+    if missing:
+        listed = f"{len(missing)} thing(s) missing: `literature submit --part {part}` lists them"
+        return (f"{noun}: {earlier}not ready to be asked for ({listed})",
+                all(line.endswith(_HIS_COMMANDS) for line in missing))
+    return f"{noun}: {earlier}can be asked for (`literature submit --part {part}`)", True
 
 
 def _analysis(db: Database, project_id: str) -> Phase:

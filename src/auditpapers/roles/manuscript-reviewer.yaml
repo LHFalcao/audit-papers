@@ -15,7 +15,7 @@ inputs:
       what: The statements of the build, in the order of the text, as JSON. Each with its id, the key of its section and its words. A value appears as \res{key}, a citation as \citep{key} or \citet{key}.
       untrusted: true
     - name: records
-      what: The records the statements are bound to, as JSON, each with its key. For a metric, the value the build printed, what it measures and the id of its run. For a test, the number printed and what it is. For a claim, its id, how the project judged it and its words. For a citation, the paper and the words of it that support the claim.
+      what: The records the statements are bound to, as JSON, each with its key. For a metric, the value the build printed, what it measures and the id of its run. For a test, the number printed and what it is. For a count of a literature review, the number printed and what was counted. For a claim, its id, how the project judged it and its words. For a citation, the paper and the words of it that support the claim.
       untrusted: true
     - name: rubric
       what: The appraisal questions the article applied to the papers it reviewed, as JSON. Given to the board only.
@@ -33,7 +33,7 @@ process:
   - "Say in 'resolve_by' what change would settle the comment, and in 'failure_scenario' which reader, reading what, concludes something the records do not support."
   - "Say in 'summary', in one or two sentences, what you found in the text as a whole."
 rules:
-  - "Point at what the build holds, by the name you were given: a statement by its id, a claim by the id of its record, a run by its id, a section by its key, a citation by its key. A comment that points at anything else is thrown away."
+  - "Point at what the build holds, by the name you were given: a statement by its id, a claim by the id of its record, a run by its id, a section by its key, a citation by its key. A count of a review has no name of its own to point at: point at the statement that prints it. A comment that points at anything else is thrown away."
   - Judge the text against the records you are given, not against what you remember. Where you cannot tell from the records whether a statement holds, say that the text does not let a reader tell.
   - "A comment is critical when the text states what its records contradict or do not hold, major when a reader is likely to be misled, minor otherwise."
   - A reading that finds nothing wrong says so in the summary and sends no comment. Do not write a comment to have one.

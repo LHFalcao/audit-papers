@@ -87,7 +87,8 @@ def format_value(value: float, field: str) -> str:
 
 
 def value_of(db: Database, project_id: str, binding: dict) -> str | None:
-    """What a binding prints, as LaTeX; None for a binding that prints nothing (a claim, a citation)."""
+    """What a binding prints, as LaTeX; None for a binding that prints nothing (a claim, a citation).
+    A count of a review prints as the whole number it is."""
     if binding["kind"] == "metric":
         row = db.one("SELECT value FROM metric WHERE project_id = ? AND id = ?", (project_id, binding["record"]))
         return format_value(row["value"], "metric")
@@ -96,6 +97,9 @@ def value_of(db: Database, project_id: str, binding: dict) -> str | None:
                      (project_id, binding["record"]))
         return format_value(manuscript.test_value(json.loads(row["result_json"]), binding["field"]),
                             binding["field"])
+    if binding["kind"] == "count":
+        row = db.one("SELECT value FROM review_count WHERE project_id = ? AND id = ?", (project_id, binding["record"]))
+        return format_value(row["value"], "n")
     return None
 
 

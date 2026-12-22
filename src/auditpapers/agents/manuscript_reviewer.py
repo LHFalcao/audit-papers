@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 
-from .. import manuscript_review, roles
+from .. import manuscript_review, review_report, roles
 from ..db import Database
 from ..providers.base import RunContext, StructuredProvider
 from . import writer
@@ -46,6 +46,11 @@ def _record(db: Database, project_id: str, key: str, kind: str, record: str, fie
     if kind == "claim":
         row = db.one("SELECT text, assessment FROM claim WHERE project_id = ? AND id = ?", (project_id, record))
         return {"key": key, "kind": "claim", "record": record, "judged": row["assessment"], "words": row["text"]}
+    if kind == "count":
+        return {"key": key, "kind": "count", "record": record, "value": value,
+                "what": review_report.about(db, project_id, record)}
+    if kind != "citation":
+        raise ValueError(f"'{kind}' is not a kind of record a statement is bound to")
     row = db.one("SELECT p.title, p.year, c.text AS claim, cp.quote FROM claim_passage cp "
                  "JOIN claim c ON c.id = cp.claim_id JOIN passage g ON g.id = cp.passage_id "
                  "JOIN document d ON d.id = g.document_id JOIN paper p ON p.id = d.paper_id "

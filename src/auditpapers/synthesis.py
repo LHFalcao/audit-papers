@@ -439,6 +439,9 @@ def judge(db: Database, project_id: str, claim_passage_id: str, *, supports: boo
     narrower than a corrected metric, which reaches every dependent. A bundle or a diff exported
     from such a build is not marked; the build it names is. Stale is for good: a later judgment
     that the citation does support brings nothing back, the statement is written again.
+    The grade of the statement the citation belongs to falls in the same act when it holds one
+    (``review_conclusions.regrade``): what a manuscript wrote on that grade goes stale too, and
+    the grade rises again only when he runs `literature conclude`.
     ``marked``, a list of the caller, receives ``(kind, id)`` of what this call marked stale.
     """
     if prov.kind != "human":
@@ -454,6 +457,10 @@ def judge(db: Database, project_id: str, claim_passage_id: str, *, supports: boo
                 db, project_id, "claim_passage", claim_passage_id,
                 f"the owner judged that the citation {claim_passage_id} does not support its statement", prov,
                 only=_REFUSAL_REACHES)
+            from . import review_conclusions  # review_conclusions imports this module
+            link = db.one("SELECT claim_id FROM claim_passage WHERE id = ?", (claim_passage_id,))
+            went += review_conclusions.regrade(db, project_id, link["claim_id"], prov,
+                                               cause=f"after the owner refused the citation {claim_passage_id}")
             if marked is not None:
                 marked.extend(went)
     return row_id
@@ -465,8 +472,12 @@ _REFUSAL_REACHES = frozenset({"statement", "manuscript_build"})
 
 def refusal_reach(db: Database, project_id: str, claim_passage_id: str) -> list[tuple[str, str]]:
     """What goes stale if the owner refuses this citation now: ``(kind, id)`` of the statements of
-    a manuscript that cite it and of the builds made from them, those not stale already. Reads only."""
-    return invalidation.reach(db, project_id, "claim_passage", claim_passage_id, only=_REFUSAL_REACHES)
+    a manuscript that cite it, of those bound to its statement when that statement holds a grade
+    (the grade falls), and of the builds made from either; those not stale already. Reads only."""
+    from . import review_conclusions  # review_conclusions imports this module
+    found = invalidation.reach(db, project_id, "claim_passage", claim_passage_id, only=_REFUSAL_REACHES)
+    return found + [key for key in review_conclusions.refusal_reach(db, project_id, claim_passage_id)
+                    if key not in found]
 
 
 def next_for_owner(db: Database, project_id: str, protocol_id: str) -> dict | None:

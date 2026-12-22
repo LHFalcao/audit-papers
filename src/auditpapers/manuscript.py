@@ -21,9 +21,12 @@ manuscript check (`manuscript_lint`): what the build would refuse is refused her
 statement is recorded, not left for the build.
 
 **Bindings.** A binding names a current metric of a final run, a recorded test of a hypothesis
-(with the number of it the macro prints), a judged claim that is not stale, or a citation: the
+(with the number of it the macro prints), a judged claim that is not stale, a citation (the
 link between a claim and the words of a passage, verified at the four levels, the fourth by a
-person. A claim may also be bound without a key in the text: the statement rests on it.
+person), or a count of a review: a row of its newest report, while nothing the report read has
+changed (`review_report`). A claim may also be bound without a key in the text: the statement
+rests on it. A statement of a review is bound while the grade it holds is the grade the owner's
+judgments give now (`review_conclusions.current_problem`).
 
 **Who writes.** A statement records who wrote it: a person or an agent. The writer (an agent)
 writes only in a methods or results section, and revises or withdraws only what an agent wrote.
@@ -44,7 +47,7 @@ import json
 import math
 from typing import Any
 
-from . import approvals, charter, literature, manuscript_lint, manuscript_text, store
+from . import approvals, charter, literature, manuscript_lint, manuscript_text, review_report, store
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
@@ -53,7 +56,7 @@ ACTOR = "tool:manuscript"
 ROLES = ("introduction", "methods", "results", "discussion", "other")
 # ADR-060: the writer proposes statements for the methods and the results.
 WRITER_ROLES = ("methods", "results")
-KINDS = ("metric", "analysis", "claim", "citation")
+KINDS = ("metric", "analysis", "claim", "citation", "count")
 # The tests of a hypothesis a statement may be bound to: the study's, and the pilot's.
 TESTS = ("hypothesis_test", "diebold_mariano")
 # What the result macro may print of a test, and where the number is in its record.
@@ -68,8 +71,9 @@ FIELDS = {
 OUTLINE_GATE = 1
 OUTLINE_SUBJECT = "manuscript_outline"
 # What a statement depends on, by the kind of its binding.
-_DEPENDS = {"metric": "metric", "analysis": "analysis", "claim": "claim", "citation": "claim_passage"}
-_PRINTED = ("metric", "analysis")
+_DEPENDS = {"metric": "metric", "analysis": "analysis", "claim": "claim", "citation": "claim_passage",
+            "count": "review_count"}
+_PRINTED = ("metric", "analysis", "count")
 
 
 class ManuscriptError(ValueError):
@@ -370,7 +374,11 @@ def record_problem(db: Database, project_id: str, kind: str, record: str, field:
             return f"the claim {record} is stale"
         if row["assessment"] == "proposed":
             return f"the claim {record} was not judged"
-        return None
+        from . import review_conclusions  # it imports the synthesis and the gates
+
+        return review_conclusions.current_problem(db, project_id, record)
+    if kind == "count":
+        return review_report.count_problem(db, project_id, record)
     row = db.one("SELECT id FROM claim_passage WHERE project_id = ? AND id = ?", (project_id, record))
     if row is None:
         return f"{record} is not a citation of this project"
@@ -411,7 +419,7 @@ def _given(bound: Any) -> tuple[dict, list[str]]:
 def _uses(kind: str, key: str, results: list[str], cited: list[str]) -> str | None:
     """Why a binding of this kind may not serve this key as the text uses it; None when it may."""
     if key in results and kind not in _PRINTED:
-        return f"\\res{{{key}}} prints a number: it is bound to a metric or a test, not to a {kind}"
+        return f"\\res{{{key}}} prints a number: it is bound to a metric, a test or a count, not to a {kind}"
     if key in cited and kind != "citation":
         return f"'{key}' is cited, so it is bound to a passage of a paper, not to a {kind}"
     if key not in results and key not in cited and kind != "claim":

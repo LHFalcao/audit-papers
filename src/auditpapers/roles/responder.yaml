@@ -16,7 +16,7 @@ inputs:
       what: The statements of the text that was submitted, in order, as JSON. Each with its id, the key of its section and its words. A value appears as \res{key}, a citation as \citep{key} or \citet{key}.
       untrusted: true
     - name: records
-      what: The records the statements are bound to, as JSON, each with its key. For a metric, the value printed, what it measures and the id of its run. For a test, the number printed and what it is. For a claim, its id, how the project judged it and its words. For a citation, the paper and the words of it that support the claim.
+      what: The records the statements are bound to, as JSON, each with its key. For a metric, the value printed, what it measures and the id of its run. For a test, the number printed and what it is. For a count of a literature review, the number printed and what was counted. For a claim, its id, how the project judged it and its words. For a citation, the paper and the words of it that support the claim.
       untrusted: true
     - name: protocols
       what: The protocols of the article that the owner signed, as JSON. The name and the version of each. The list may be empty.

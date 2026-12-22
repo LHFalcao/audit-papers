@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import re
 
-from .. import literature, manuscript, roles
+from .. import literature, manuscript, review_report, roles
 from ..db import Database
 from ..provenance import Provenance
 from ..providers.base import RunContext, StructuredProvider
@@ -111,11 +111,12 @@ def about_test(db: Database, project_id: str, analysis_id: str, field: str) -> s
 
 
 def records(db: Database, project_id: str, manuscript_id: str, *, metrics: tuple[str, ...] = (),
-            tests: tuple[str, ...] = (), claims: tuple[str, ...] = (), citations: tuple[str, ...] = ()
-            ) -> dict[str, dict]:
+            tests: tuple[str, ...] = (), claims: tuple[str, ...] = (), citations: tuple[str, ...] = (),
+            counts: tuple[str, ...] = ()) -> dict[str, dict]:
     """The records the writer may rest statements on, by key: ``{key: {kind, record, field, about}}``.
 
-    ``tests`` gives every number of each test that can be printed. A record the current
+    ``tests`` gives every number of each test that can be printed. ``counts`` are counts of a
+    review (`review_report`), each under a key ``n<number>``. A record the current
     statements of the manuscript already bind keeps its key. A record that may not be bound now
     is refused here, with the reason: the writer is given nothing the manuscript would refuse.
     """
@@ -160,6 +161,13 @@ def records(db: Database, project_id: str, manuscript_id: str, *, metrics: tuple
             continue
         key = by_record.get(("claim", claim, None)) or _free("c", used | set(found))
         take("claim", claim, None, f"a claim the project judged {row['assessment']}: {row['text']}", key)
+    for count in dict.fromkeys(counts):
+        problem = review_report.count_problem(db, project_id, count)
+        if problem:
+            wrong.append(problem)
+            continue
+        key = by_record.get(("count", count, None)) or _free("n", used | set(found))
+        take("count", count, None, review_report.about(db, project_id, count), key)
     papers: dict[str, str] = {}
     for link in dict.fromkeys(citations):
         paper_id = manuscript.paper_of(db, project_id, link)

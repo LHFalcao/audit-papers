@@ -216,7 +216,7 @@ Executed, and where:
 | Pilot on real ETTh1 | Windows 11, once, under the signed protocol; the five seeds re-run on Linux with identical metrics |
 | Sandbox escape tests: network, file writes, host secrets, user, time and memory limits | Hosted CI and Windows 11 with Docker Desktop |
 | Parquet prediction tables | Hosted CI and Windows 11 |
-| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21, and so were those of migration 017 (the keep-out list and the owner's record of a submission); the release bundle, which adds no table, was made and verified in the same schema. The guards of migration 018 (the review received, the response items, the owner's decisions and the resubmission) were run and tried there on 2026-12-21 |
+| PostgreSQL schema and immutability guards | A disposable PostgreSQL 17, by an independent reviewer. Not in hosted CI. The PostgreSQL guards of migration 014 (born state, one-way states, append-only tables, project scope, the judgment of a citation: `014_state_guards`, `014_project_scope`, `014_citation_judgment`) were written and not executed. The guards of migration 015 (the charter record) were run and tried on a disposable PostgreSQL 17 on 2026-12-20. The guards of migration 016 (the readings, the comments and the answers of the internal review) were run and tried there on 2026-12-21, and so were those of migration 017 (the keep-out list and the owner's record of a submission); the release bundle, which adds no table, was made and verified in the same schema. The guards of migration 018 (the review received, the response items, the owner's decisions and the resubmission) were run and tried there on 2026-12-21. The guards of migration 019 (the counts of a review, and a count bound by a manuscript) were run and tried there on 2026-12-22 |
 | Secret scan (gitleaks), ruff, bandit | Hosted CI, blocking |
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
 | Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
@@ -408,8 +408,9 @@ Not executed, or not yet shown:
   `manuscript.py` records a statement only when every result macro (`\res{<key>}`) and
   every citation in it has a binding to a record of the project that may be bound now: a
   current metric of a run that is not a tuning run, a number of a recorded test of a
-  hypothesis, a judged claim that is not stale, or a citation whose four checks passed,
-  the fourth by a person. A key means one record in every current statement; a citation
+  hypothesis, a judged claim that is not stale, a citation whose four checks passed,
+  the fourth by a person, or a count of the newest report of a literature review that is
+  still current (kind `count`, printed by `\res{<key>}` as a whole number). A key means one record in every current statement; a citation
   key names one paper, and a paper has one key. The text of a statement is read by
   `manuscript_text.py`, a closed list of LaTeX commands, and by the manuscript check, so
   what the build would refuse is refused when the statement is recorded. A statement's
@@ -653,10 +654,14 @@ Not executed, or not yet shown:
   records a statement, a check of a citation whose outcome changes, a cited paper that
   leaves the list; the line then says to ask again. A newer signed version of the review is
   asked for anew, both parts. A review whose newest signature is on a version not recorded
-  yet keeps the phase open. No record can
-  close the analysis (no gate by design), the code of a study (no gate looks at it) or the
-  conclusions of a survey (its product is not built): they are shown open with that sentence,
-  and the next move is looked for after them. Phases 3 to 7 are read from `flow.position` for an
+  yet keeps the phase open. The conclusions of a survey (an article with no experiment
+  record) are closed when, for each review of the article, its conclusions are approved at
+  gate 4 (`literature submit --part conclusions`) and what the request was made for is still
+  what the database holds; a change reopens the phase and the line says to ask again. A
+  survey whose project also holds experiment records reads its conclusions from them, as
+  the other types do. No record can
+  close the analysis (no gate by design) or the code of a study (no gate looks at it): they
+  are shown open with that sentence, and the next move is looked for after them. Phases 3 to 7 are read from `flow.position` for an
   agents' experiment and from the signature, the planned runs and the gate-4 request of each
   study. *Two refusals*, in an article only: a phase outside the track of its type (signing a
   study or a pilot protocol, `study run`, `flow init` and `flow run` in a survey), and
@@ -1179,6 +1184,9 @@ auditpapers literature decide <paper id> include --stage full_text --dir <your r
 auditpapers literature submit --dir <your review> --part inclusion   # gate 6: ask for your approval of the inclusion list
 auditpapers literature submit --dir <your review> --part citations   # gate 6: and of the citations of the newest synthesis
 auditpapers literature attest-version <citation id> --as arxiv:<id>v<N> --dir <your review>  # or doi:<DOI>: level 2 of a PDF you registered
+auditpapers literature conclude --dir <your review>                  # grade each statement from your judgments of its citations
+auditpapers literature report --dir <your review>                    # count the flow of the review; a manuscript prints a count
+auditpapers literature submit --dir <your review> --part conclusions # gate 4: ask for your approval of the graded statements and the counts
 auditpapers literature status --dir <your review>   # searches, screening, each second reader's agreement with you
 auditpapers literature trace  <claim id> --project <review id>
 ```
@@ -1261,6 +1269,52 @@ again does not bring them back. So the command first lists what would go stale a
 a bundle or a diff exported from such a build keeps its own flag, and it is the build it
 names that reads stale.
 
+**The product of a review.** `literature conclude` grades each statement of the newest
+synthesis by one rule, in code, with no model: `supported` when every citation is usable
+and all support it; `weak` when every citation is usable, at least one supports it and at
+least one contradicts it; otherwise it holds no grade and the reasons are listed (a
+citation that waits for him, one he refused, a check that failed or was never made, a paper
+off the inclusion list, no citation that supports it). The rule never says a statement is
+refuted. A grade is written in a tool's name on the owner's order, with an audit row and an
+observation that says what it was before. A manuscript binds a statement of a review only
+while it holds a grade and the grade is what the rule gives now. A graded statement of an
+earlier synthesis may still be bound: `conclude` grades the newest synthesis only, and a
+refusal lowers any statement that holds a grade.
+
+A grade is given again and a statement of a review never goes stale by it. What a
+manuscript wrote on a grade that changes does go stale, with its builds and their
+approvals; `literature conclude` lists that first and asks (`--yes` skips the question).
+When he refuses a citation, the grade of its statement falls in the same act, and what was
+written on it is in the list `literature judge` shows before. Judging again does not raise
+it: `literature conclude` does. A statement with one refused citation stays without a grade
+until a new synthesis leaves that citation out. A cited paper he excludes later takes the
+grade away at the next `literature conclude`; until then nothing new can be bound to the
+statement and no request for the conclusions is made or approved.
+
+`literature report` counts the flow of the review from the records and stores each count
+(table `review_count`, migration 019, append-only, written by `tool:review-report`): what
+each search returned (the registry's number) and the records of it kept as papers, the
+distinct papers, those no search of the review found, at each stage the papers he decided
+and those excluded under each criterion, those not retrieved, those included, and his
+answers to each yes/no extraction field. A paper that came from a resolved lead is counted
+in every review of its project, as the inclusion list reads it. A count holds while nothing
+the report read changed; after a change the command is run again, and the statements of a
+manuscript that print a number that is different now go stale with their builds and the
+approvals of those builds. The others are left, and the build already made stands; before
+the next build a statement that prints a count of a former report is said again with the row
+of the newest one (the refusal names it). A comment of the internal review cannot
+point at a count: it points at the statement that prints it.
+
+`literature submit --part conclusions` asks for his approval at gate 4: one request per
+review, for the statements that hold a grade, their citations and the counts of the newest
+report. It does not wait for gate 6. It lists what is missing and asks nothing while a
+grade is out of date, no statement can be graded, or the report is not current. `inbox
+show` prints each graded statement with its citations, the statements left out with the
+reasons, and the counts. An approval is refused and the request cancelled when a grade, a
+statement, a judgment or a check of a citation, the place of a cited paper on the list, or
+a count changed since. **Tested with stand-in providers only: no real review was graded,
+counted or sent to gate 4.**
+
 A statement of a synthesis is named by keys given over the papers of the list. Statements
 written before gate 6 (key rules 1 and 2) are read back over the papers included by title
 and abstract, as they were shown; from rule 3 on, over the inclusion list.
@@ -1309,7 +1363,8 @@ nothing new. No real review went through gate 6.
 | `auditpapers budget apply [--known-projects-only]` / `summary` | Spending ceilings and the cost ledger. With `--known-projects-only`, a file that names a project the database does not know is refused whole, instead of creating that project |
 | `auditpapers project status <name> active\|paused\|archived [--reason]` | Set a project active, paused or archived: the owner's act, audited; a repeat writes nothing |
 | `auditpapers lessons list` / `propose` / `decide` / `revoke` / `reopen` | Governed lessons. `lessons propose [--project P] --text T --conditions C --evidence <type>:<id>`: the owner proposes a lesson, which waits at gate 5 like any other. `lessons reopen <lesson> --reason R` lets the words of a rejected or revoked lesson be proposed again: it prints the decision a new proposal names with `lessons propose ... --reopen <decision>` (repeatable) |
-| `auditpapers manuscript create` / `outline` / `show` / `state` / `withdraw` / `check` / `build` / `verify` / `write` | Manuscript records bound to metrics, tests, claims and verified passages, approved outline at gate 1, LaTeX build sent to gate 4, and the writer agent (ADR-060) |
+| `auditpapers literature conclude` / `report` / `submit --part conclusions` | The product of a review: grade each statement of the newest synthesis from the owner's judgments (code, no model), count the flow of the review so that a manuscript can print a count, and ask for gate 4 on both |
+| `auditpapers manuscript create` / `outline` / `show` / `state` / `withdraw` / `check` / `build` / `verify` / `write` | Manuscript records bound to metrics, tests, claims, verified passages and counts of a review, approved outline at gate 1, LaTeX build sent to gate 4, and the writer agent (ADR-060) |
 | `auditpapers apuana package` / `validate` | Package for manual submission to the cluster, and hash validation of what comes back |
 | `auditpapers audit verify` / `tail` | Hash-chained audit log. `verify` prints the head of the log (entries, last seq, hash): keep a copy outside the database, since a log cut at the end still verifies |
 | `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session try-probe --probe <id> --workspace <dir>` / `session try-tools --workspace <dir>` / `session try-limit --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. `first-call`, `try-probe`, `try-tools` and `try-limit` call a real CLI on the subscription login |
@@ -1360,6 +1415,8 @@ src/auditpapers/
   submission.py      the submission checklist, the bundle of a build, the owner's record
   release.py         the release bundle of an article: a folder, a manifest, a hash for every item
   response.py        the answer to reviewers: the review received, the items, the diff, the resubmission
+  review_report.py   the counts of the flow of a literature review, recorded so a manuscript can print one
+  review_conclusions.py the grade of a review statement from the owner's judgments, and gate 4 on a review
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there

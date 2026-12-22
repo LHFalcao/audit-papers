@@ -31,10 +31,14 @@ _CONCLUSIONS = (4, "approve_conclusions", "experiment")
 # The requests of gate 6 (`literature_gate.PARTS`): the inclusion list and the citations of a review.
 _INCLUSION = (6, "approve_inclusion", "inclusion_list")
 _CITATIONS = (6, "approve_citations", "citation_list")
+# A request on the conclusions of a review (`review_conclusions`): its graded statements and its counts.
+_SYNTHESIS = (4, "approve_synthesis", "review_conclusions")
 # A request of one of these kinds is approved only while what it hashed is what the database holds,
 # and a newer request on the same subject cancels the one still waiting. Each says what it is on.
-_LITERATURE = "tool:literature"  # `literature_gate.ACTOR`: the one requester of the two kinds of gate 6
-_BOUND = {_CONCLUSIONS: "these conclusions", _INCLUSION: "this inclusion list", _CITATIONS: "these citations"}
+_LITERATURE = "tool:literature"  # `literature_gate.ACTOR`: the one requester of the three kinds on a review
+_REVIEW = (_INCLUSION, _CITATIONS, _SYNTHESIS)
+_BOUND = {_CONCLUSIONS: "these conclusions", _INCLUSION: "this inclusion list", _CITATIONS: "these citations",
+          _SYNTHESIS: "these conclusions of the review"}
 
 _TRANSITIONS = {
     "waiting": {"approved", "rejected", "cancelled"},
@@ -100,13 +104,14 @@ def request(
     A new request on an experiment's conclusions (gate 4) cancels the older ones on them that
     are still waiting. Asking again for conclusions whose request was cancelled makes a new
     request (or returns the newest one on the same bundle that was not cancelled): a cancelled
-    request is never handed back as if it could still be decided. The same holds for the two
-    requests of gate 6 on a review (its inclusion list, its citations): the kinds of ``_BOUND``.
-    Those two are refused unless the requester is ``tool:literature``, the name
-    ``literature_gate.submit`` writes in: it checks that nothing waits for the owner and gives a
-    key of its own when an earlier request exists, so a list he rejected, or one back at a state
-    asked for before, gets a new request he can decide. A request written in that name by another
-    caller is not checked here; its approval is refused while something on it waits.
+    request is never handed back as if it could still be decided. The same holds for the three
+    requests on a review (its inclusion list and its citations at gate 6, its conclusions at gate
+    4): the kinds of ``_BOUND``. Those three are refused unless the requester is
+    ``tool:literature``, the name ``literature_gate.submit`` and ``review_conclusions.submit``
+    write in: each checks that nothing waits for the owner and gives a key of its own when an
+    earlier request exists, so a list he rejected, or one back at a state asked for before, gets a
+    new request he can decide. A request written in that name by another caller is not checked
+    here; its approval is refused while something on it waits.
     """
     if gate not in GATES:
         raise ApprovalError(f"unknown gate {gate}")
@@ -118,9 +123,9 @@ def request(
     key = idempotency_key or sha256_json(identity)
     kind = (gate, action, subject_type)
     bound = kind in _BOUND
-    if kind in (_INCLUSION, _CITATIONS) and prov.actor != _LITERATURE:
-        raise ApprovalError("a request of gate 6 on a review is made by `literature submit`, on the owner's order "
-                            "(`literature_gate.submit`): it checks that nothing on it waits for him")
+    if kind in _REVIEW and prov.actor != _LITERATURE:
+        raise ApprovalError(f"a request of gate {gate} on a review is made by `literature submit`, on the owner's "
+                            "order: it checks that nothing on it waits for him")
     with db.tx():
         existing = db.one("SELECT * FROM approval WHERE idempotency_key = ?", (key,))
         if not existing and idempotency_key is None:
@@ -225,6 +230,9 @@ def _changed(db: Database, row: dict) -> str | None:
     kind = (row["gate"], row["action"], row["subject_type"])
     if kind == _CONCLUSIONS:
         return _changed_conclusions(db, row)
+    if kind == _SYNTHESIS:
+        from . import review_conclusions  # review_conclusions imports this module
+        return review_conclusions.refusal(db, row)
     if kind in _BOUND:
         from . import literature_gate  # literature_gate imports this module
         return literature_gate.refusal(db, row)

@@ -74,6 +74,7 @@ NOT_IN_IT = (
     "the code: runs.json names the commit and the hash of the source tree of each run",
     "the configuration and the environment of a run: runs.json holds the hash of the configuration",
     "the papers of the literature and their texts",
+    "the counts of a review and the statements of its synthesis: a build names the ones it printed or rests on",
     "the keep-out list and its hash",
     "the reviews received: response.json names each by its hash, and holds the points the response items quote",
     "builds that were not approved at gate 4",
