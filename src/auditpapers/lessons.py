@@ -72,7 +72,7 @@ def _reopened(db: Database, stone: dict, decision_id: str) -> bool:
     """
     reopening = db.one(
         "SELECT id FROM decision WHERE id = ? AND subject_type = 'lesson_tombstone' AND subject_id = ? "
-        "AND verdict = 'approved' AND actor LIKE 'human:%'", (decision_id, _stone_id(stone)))
+        "AND verdict = 'approved' AND actor LIKE ?", (decision_id, _stone_id(stone), "human:%"))
     if reopening is None:
         return False
     burials = db.query(

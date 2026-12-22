@@ -293,6 +293,19 @@ class TheRequest(Ideation):
         found = ideas.approved(self.db, self.project_id)
         self.assertEqual((found["id"], found["approval_id"], found["others"]), (first, asked_first, [second]))
 
+    def test_decided_last_is_read_from_the_order_of_the_decisions_also_within_one_instant(self):
+        """The time of a decision has milliseconds: two decisions of one instant are told apart by the
+        order their rows were written, never by which request was asked first."""
+        from unittest import mock
+        first, second = (self.idea(contribution=f"{CONTRIBUTION} of kind {n}") for n in "ab")
+        asked_first = ideas.select(self.db, first, OWNER)
+        asked_second = ideas.select(self.db, second, OWNER)
+        with mock.patch("auditpapers.approvals.utcnow", return_value="2026-12-22T00:00:00.000Z"):
+            self.decide(asked_second)
+            self.decide(asked_first)
+        found = ideas.approved(self.db, self.project_id)
+        self.assertEqual((found["id"], found["approval_id"], found["others"]), (first, asked_first, [second]))
+
     def test_a_request_that_waits_or_was_cancelled_is_no_approval(self):
         asked = ideas.select(self.db, self.idea(), OWNER)
         self.assertIsNone(ideas.approved(self.db, self.project_id))

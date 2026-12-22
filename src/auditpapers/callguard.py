@@ -193,9 +193,12 @@ def already_refused(db: Database, *, project_id: str, role: str, contract: str, 
                     input_sha256: str, run_ref: str | None) -> bool:
     """Was a refusal of this call already written in this run? One row says it; a caller that
     keeps asking does not fill the table."""
+    # The pattern and the run go as PostgreSQL takes them too: its driver reads a literal `%` as a
+    # placeholder, and only SQLite compares a parameter with IS.
+    same_run, run = ("run_ref IS NULL", ()) if run_ref is None else ("run_ref = ?", (run_ref,))
     row = db.one(
         "SELECT COUNT(*) AS n FROM task WHERE project_id = ? AND role = ? AND contract = ? "
-        "AND prompt_sha256 = ? AND input_sha256 = ? AND status = 'blocked' AND run_ref IS ? "
-        "AND error LIKE 'CallLimitReached:%'",
-        (project_id, role, contract, prompt_sha256, input_sha256, run_ref))
+        f"AND prompt_sha256 = ? AND input_sha256 = ? AND status = 'blocked' AND {same_run} "  # nosec B608
+        "AND error LIKE ?",
+        (project_id, role, contract, prompt_sha256, input_sha256, *run, "CallLimitReached:%"))
     return int(row["n"]) > 0

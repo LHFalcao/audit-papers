@@ -125,7 +125,7 @@ def owner_minutes(db: Database, project_id: str, protocol_id: str) -> dict:
     row = db.one(
         "SELECT COUNT(*) AS decisions, COALESCE(SUM(review_seconds), 0) / 60.0 AS minutes "
         "FROM screening_decision WHERE project_id = ? AND protocol_id = ? AND stage = ? "
-        "AND actor LIKE 'human:%' AND review_seconds IS NOT NULL", (project_id, protocol_id, STAGE))
+        "AND actor LIKE ? AND review_seconds IS NOT NULL", (project_id, protocol_id, STAGE, "human:%"))
     return {"decisions": row["decisions"], "minutes": row["minutes"]}
 
 

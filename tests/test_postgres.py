@@ -55,8 +55,50 @@ class PostgresTriggerNames(unittest.TestCase):
         self.assertEqual(postgres_triggers()["metric_immutable"], "postgres/002_guards.sql")
 
 
+class QueriesBothEnginesTake(unittest.TestCase):
+    """Two forms SQLite takes and PostgreSQL does not, read from the source so hosted CI sees them.
+
+    The PostgreSQL driver reads `%` in a query as the start of a placeholder, so a literal pattern
+    (`LIKE 'human:%'`) fails there: the pattern goes as a parameter. `IS ?` compares with a
+    parameter only on SQLite.
+    """
+
+    def test_no_query_holds_a_literal_percent_or_compares_with_is_and_a_parameter(self):
+        from pathlib import Path
+
+        import auditpapers
+        found = []
+        for path in sorted(Path(auditpapers.__file__).parent.rglob("*.py")):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if re.search(r"LIKE '[^']*%|\bIS \?", line):
+                    found.append(f"{path.name}:{number}")
+        self.assertEqual(found, [])
+
+
 @unittest.skipUnless(os.environ.get("AUDITPAPERS_TEST_DB_URL"), "no PostgreSQL test URL")
 class PostgresStorage(unittest.TestCase):
+    def test_three_readers_that_match_a_pattern_run_on_postgresql(self):
+        from psycopg.sql import SQL, Identifier
+
+        from auditpapers import callguard, lessons, screening, store
+        from auditpapers.provenance import Provenance
+
+        db = Database(os.environ["AUDITPAPERS_TEST_DB_URL"])
+        self.addCleanup(db.close)
+        schema = Identifier("audit_test_" + uuid4().hex)
+        db._conn.execute(SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(db._conn.execute, SQL("DROP SCHEMA {} CASCADE").format(schema))
+        db._conn.execute(SQL("SET search_path TO {}").format(schema))
+        db.migrate()
+        project = store.ensure_project(db, "a-project", Provenance("human:owner", "tests"))
+        for run_ref in ("run_test", None):
+            with self.subTest(run_ref=run_ref):
+                self.assertFalse(callguard.already_refused(
+                    db, project_id=project, role="agent:planner", contract="plan", prompt_sha256="a" * 64,
+                    input_sha256="b" * 64, run_ref=run_ref))
+        self.assertEqual(screening.owner_minutes(db, project, "prt_nothing")["decisions"], 0)
+        self.assertFalse(lessons._reopened(db, {"fingerprint": "c" * 64, "scope_key": "project"}, "dec_nothing"))
+
     def test_migrations_guards_and_metric_precision(self):
         from psycopg.errors import RaiseException
         from psycopg.sql import SQL, Identifier

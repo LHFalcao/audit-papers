@@ -408,10 +408,14 @@ def ideas(db: Database, project_id: str) -> list[dict]:
 def approved(db: Database, project_id: str) -> dict | None:
     """The idea of the article: the one whose request at gate 1 was approved last, or None.
 
-    ``others`` are the other ideas whose request stands approved.
+    ``others`` are the other ideas whose request stands approved. "Last" is read from the row of the
+    approving decision: decision ids sort in the order they were written (ids.new_id), also within
+    one millisecond, where the time of a decision cannot tell two of them apart.
     """
-    rows = db.query("SELECT id, subject_id FROM approval WHERE project_id = ? AND gate = ? AND subject_type = ? "
-                    "AND state = 'approved' ORDER BY decided_at DESC, id DESC", (project_id, GATE, SUBJECT))
+    rows = db.query(
+        "SELECT a.id, a.subject_id FROM approval a WHERE a.project_id = ? AND a.gate = ? AND a.subject_type = ? "
+        "AND a.state = 'approved' ORDER BY (SELECT MAX(d.id) FROM decision d WHERE d.approval_id = a.id "
+        "AND d.verdict = 'approved') DESC, a.id DESC", (project_id, GATE, SUBJECT))
     if not rows:
         return None
     return {"id": rows[0]["subject_id"], "approval_id": rows[0]["id"], "others": [row["subject_id"] for row in rows[1:]]}
