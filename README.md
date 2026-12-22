@@ -264,8 +264,9 @@ Not executed, or not yet shown:
   specification and is tested with scripted requests, in process and through a pipe; one
   real client, Claude Code 2.1.337, has connected to it, once. Two tools change state
   (`plan_propose`, `code_propose`): each ends at the owner's gate and is safe to repeat.
-  `code_propose` takes the approval of a plan only: the approved outline of a manuscript,
-  which is also a gate 1 request, is refused.
+  `code_propose` takes the approval of a plan only: the approved outline of a manuscript
+  and an approved idea, which are also gate 1 requests, are refused. The status tools of a
+  session (`approval_status`, `project_status`) do not list or count the requests on ideas.
   In the two real cycles they were called by the flow's code on the agent's behalf, not
   by an agent session itself.
 - **Rails for agent sessions.** A policy decides every other tool call of a session
@@ -536,7 +537,10 @@ Not executed, or not yet shown:
   are named by their hashes, not copied. The configuration and the environment of a run are
   not written (they can hold names of machines and paths). The keep-out list is not written,
   nor its hash, and the record of what a build was made from is written without it, so the
-  hash recorded for that record is not the hash of the released file. **Limits.** A release
+  hash recorded for that record is not the hash of the released file. The ideas of the
+  article, the requests of gate 1 on them and the owner's decisions and reasons on them are
+  not written: a signed study names by its id the idea it tests, and the position in the
+  manifest names the approved idea by its id. **Limits.** A release
   is a snapshot: it does not go stale, and the verification compares the folder with its
   manifest, not with the records of today. Every build approved at gate 4 is in it, an older
   one too. Lines with a hygiene finding or a term of the keep-out list are listed ("look at",
@@ -620,6 +624,38 @@ Not executed, or not yet shown:
   it, items proposed and written, a revised build, a letter, a resubmission). Migration 018
   ran on SQLite and on a disposable PostgreSQL 17, where its guards were tried, and is
   applied to no real database.**
+- **Ideation: phase 2 of an article of a new method.** Two append-only tables (migration 020,
+  both engines) and one module (`ideas.py`). An idea is one sentence saying the contribution
+  and one saying the result that would refute it; it may rest on statements of the review and
+  on papers of the article, each with one line saying why, or on nothing. It is recorded only
+  in an article (a project with a signed charter) and never edited: other words are another
+  idea. The owner writes his (`auditpapers article idea`). An agent proposes
+  (`auditpapers article ideate`, role `ideator`, `roles/ideator.yaml`, `agents/ideator.py`,
+  one call, no second round): it is shown, as untrusted text, the statements of the article's
+  reviews whose every citation is usable as gate 6 counts it (the four checks, the owner's
+  judgment, the paper on the inclusion list), each with the keys of the papers it cites, and
+  nothing else. Code keeps a proposal only when it rests on a statement shown, names no
+  paper it was not shown, has enough words, and does not repeat the words of an idea the
+  owner rejected or of an idea already recorded; each one left out is listed with why. "The
+  same words" is exact: order counts, and so do "no", "not", "and", "or", signs, `%` and
+  numbers; case, accents, punctuation and the articles a/an/the do not. A guard of the
+  database refuses the repeat too. **The gate.** `article select-idea` sends one idea to
+  gate 1 (action `approve_idea`); the request hashes the two sentences, what the idea rests
+  on and the words of those records. `inbox show` prints them, how many citations of each
+  statement are usable today, and always the line `not checked  whether the idea is new: no
+  code and no role of this system says so`. An idea is asked once; a rejected idea keeps the
+  owner's reason. `article reject-idea` rejects, with a reason, an idea never sent: a
+  decision with no request. With several approved, the idea of the article is the one decided
+  last, and `article ideas` and `article status` say so. **A study.** A study request and a
+  study protocol may name an idea (`idea: ide_…`, with `article`); `study sign` signs only
+  when that idea stands approved in that article, `study draft` refuses before any call, and
+  `study check`, which opens no database, says the idea is verified at signing. A study that
+  names no idea is signed as before. **Limits.** Nothing judges novelty, feasibility or
+  worth: the gate is the owner reading two sentences and their bases. The ideator sees no
+  full text and no paper outside the reviews. An approval of an idea does not end when a
+  citation under it is later refused; the request shows the count as it stands. No real
+  model has run the role: scripted answers stand in (`--provider answers`, scratch home
+  only), so what a model proposes from real statements is not measured.
 - **An article is a project with a signed charter (ADR-061).** Three things, and no runner.
   *Identity*: a protocol (`protocol`, `review_protocol`, `study_protocol`) and a
   `study_request` may carry `article`, the `id` of the article's charter; its records then go
@@ -637,7 +673,8 @@ Not executed, or not yet shown:
   `auditpapers status`) reads from the database the phases of the article's track and says
   of each `closed` (a record closes it, and the record is named), `open` (it has records and
   none closes it), `not started`, or `not built` (no code of this system runs it:
-  ideation). A phase is never shown as closed because a later one started. The submission is
+  no phase today). Ideation, phase 2 of a new method, is closed by an idea approved at gate 1,
+  open while ideas are recorded and none is approved, and the move is the owner's. A phase is never shown as closed because a later one started. The submission is
   open once a bundle was exported and closed when the owner recorded a submission whose build
   is still approved and not stale. The archive is closed by the owner's archiving of the
   project and by nothing else; its line names the newest release bundle. The answer to
@@ -1351,6 +1388,11 @@ nothing new. No real review went through gate 6.
 | `auditpapers article response --project <name>` (`--json`) | Where the answer stands: the reviews, each item and its state, the letter, the revised build, what is missing. Writes nothing |
 | `auditpapers article diff --project <name>` | List, statement by statement, what changed between the submitted build and the revised one, and store the list as an artifact |
 | `auditpapers article resubmitted --project <name> --bundle <id> --on <day>` | Record that the owner answered the reviews of a submission with a revised build and a letter. Refused while an item waits, the letter is not approved, nothing was revised, the build is older than the one submitted, or an accepted change of the text was not made. Nothing is sent |
+| `auditpapers article idea --project <name> --text <sentence> --refuted-if <sentence>` (`--rests-on <id>:<why>`, repeatable) | Record an idea of yours for an article of a new method: the contribution, the result that would refute it, and the statements of the review or papers it rests on. Asks nothing |
+| `auditpapers article ideate --project <name> --provider claude\|codex\|answers` (`--answers <file>` with `answers`) | Ask the ideator once for ideas from the statements of the review whose citations are all usable; keeps the proposals that pass the checks and lists each one refused with why. Asks nothing. `answers` reads scripted answers and writes only to a scratch home |
+| `auditpapers article ideas --project <name>` (`--json`) | The ideas of an article: who wrote each, what it rests on, its state, the owner's reason for a rejection, and the idea of the article |
+| `auditpapers article select-idea <idea>` | Send one idea to gate 1; an idea is asked once |
+| `auditpapers article reject-idea <idea> --reason <why>` | Reject an idea that was not sent to gate 1: a decision of the owner with no request |
 | `auditpapers article status --project <name>` (`--json`) | Where an article stands: each phase of its track as closed, open, not started or not built, with the records that say so, the requests that wait, and whose move it is. Reads the database; writes nothing and calls no model |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
@@ -1417,6 +1459,7 @@ src/auditpapers/
   response.py        the answer to reviewers: the review received, the items, the diff, the resubmission
   review_report.py   the counts of the flow of a literature review, recorded so a manuscript can print one
   review_conclusions.py the grade of a review statement from the owner's judgments, and gate 4 on a review
+  ideas.py           the ideas of an article of a new method, what each rests on, and gate 1 on one
   results_table.py   a table from metric rows, each number traceable to its rows
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there

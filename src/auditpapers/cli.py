@@ -31,6 +31,7 @@ from . import (
     flow,
     grid,
     gridrun,
+    ideas,
     invalidation,
     keepout,
     leads,
@@ -70,7 +71,7 @@ from . import (
 from . import (
     queue as queue_mod,
 )
-from .agents import manuscript_reviewer, responder, study_planner, writer
+from .agents import ideator, manuscript_reviewer, responder, study_planner, writer
 from .contracts import ContractError
 from .data import fetch as fetch_mod
 from .db import DEFAULT_URL, connect, database_url
@@ -580,6 +581,33 @@ def inbox_show(approval_id: str) -> None:
         _echo_gate_six(literature_gate.shown(db, row), row)
     if review_conclusions.is_request(row):
         _echo_review_conclusions(review_conclusions.shown(db, row), row)
+    if row["subject_type"] == ideas.SUBJECT:
+        _echo_idea(ideas.shown_at_gate(db, row))
+
+
+def _echo_bases(bases: list[dict], *, pad: str = "") -> None:
+    """What an idea rests on, as the records stand. The words of a statement and the title of a paper are
+    text of someone else (a model, a registry): they are shown through `_shown`."""
+    if not bases:
+        click.echo(f"{pad}rests on no record")
+    for basis in bases:
+        if basis["kind"] == "statement":
+            click.echo(f"{pad}rests on   statement {basis['record_id']}: {_shown(basis['why'])}")
+            usable = f"   citations usable today: {basis['usable']} of {basis['citations']}" if "usable" in basis else ""
+            click.echo(f"{pad}           \"{_shown(basis['text'])}\"{usable}")
+        else:
+            year = f" ({basis['year']})" if basis["year"] else ""
+            click.echo(f"{pad}closest    paper {basis['record_id']}  {_shown(basis['title'])}{year}: {_shown(basis['why'])}")
+
+
+def _echo_idea(found: dict) -> None:
+    """A request of gate 1 on an idea: its two sentences, who wrote it and what it rests on. The last
+    line is always printed: at this gate the owner approves with no check of novelty behind him."""
+    click.echo(f"idea       {found['id']}  written by {found['by']} at {found['created_at']}")
+    click.echo(f"           contribution  {_shown(found['contribution'])}")
+    click.echo(f"           refuted if    {_shown(found['refuted_if'])}")
+    _echo_bases(found["bases"])
+    click.echo("not checked  whether the idea is new: no code and no role of this system says so")
 
 
 def _echo_gate_six(found: dict, row: dict) -> None:
@@ -1525,7 +1553,7 @@ def article_status(project: str, as_json: bool) -> None:
 
     Read from the database alone; nothing is written and no model is called. A phase is `closed`
     when a record closes it, `open` when it has records and none closes it, `not started` when it
-    has none, and `not built` when no code of this system runs it. It is never shown as closed
+    has none, and `not built` when no code of this system runs it (no phase today). It is never shown as closed
     because a later phase started.
     """
     db = _db()
@@ -1750,6 +1778,158 @@ def article_respond(project: str, review_id: str, provider: str, answers_path: s
                    "model: read its items with that in mind")
     click.echo(f"next: `auditpapers article response --project {project}`, then decide each item "
                "(`auditpapers article response-decide`)")
+
+
+def _rests_on(values: tuple[str, ...]) -> list[tuple[str, str]]:
+    """The `--rests-on <id>:<why>` of an idea, split at the first colon (an id holds none)."""
+    bases = []
+    for value in values:
+        record_id, colon, why = value.partition(":")
+        if not colon or not record_id.strip() or not why.strip():
+            raise click.ClickException(f"--rests-on takes <id>:<why>, the id of a statement of the review or of a "
+                                       f"paper and one line saying why; got '{value}'")
+        bases.append((record_id.strip(), why.strip()))
+    return bases
+
+
+@article_group.command("idea")
+@click.option("--project", required=True)
+@click.option("--text", required=True, help="what the article would contribute, in one sentence")
+@click.option("--refuted-if", "refuted_if", required=True, help="the result that would refute it, in one sentence")
+@click.option("--rests-on", "rests_on", multiple=True,
+              help="<id>:<why>: a statement of the review or a paper of the article it rests on (repeat it)")
+def article_idea(project: str, text: str, refuted_if: str, rests_on: tuple[str, ...]) -> None:
+    """Record an idea of yours for an article of a new method: phase 2.
+
+    An idea is one sentence saying the contribution and one saying the result that would refute
+    it. It may rest on statements of the review and on papers, or on nothing. It is never
+    edited: other words are another idea. Nothing is asked by recording it, and nothing in this
+    system says whether an idea is new.
+    """
+    bases = _rests_on(rests_on)
+    db = _db()
+    project_id = _project(db, project)
+    try:
+        idea_id = ideas.record(db, project_id, _human(), contribution=text, refuted_if=refuted_if, rests_on=bases)
+    except ideas.IdeaError as error:
+        raise click.ClickException(str(error)) from error
+    (found,) = [item for item in ideas.ideas(db, project_id) if item["id"] == idea_id]
+    click.echo(f"recorded   {idea_id}  in the name of {found['by']}")
+    _echo_bases(found["bases"])
+    click.echo(f"nothing is asked yet: `auditpapers article select-idea {idea_id}` sends it to gate 1")
+
+
+@article_group.command("ideas")
+@click.option("--project", required=True)
+@click.option("--json", "as_json", is_flag=True, help="print the ideas and the idea of the article as JSON")
+def article_ideas(project: str, as_json: bool) -> None:
+    """List the ideas of an article: who wrote each, what it rests on, and what you decided.
+
+    The last line names the idea of the article: the one whose request at gate 1 was approved
+    last. It reads the records and writes nothing.
+    """
+    db = _db()
+    project_id = _project(db, project)
+    found, chosen = ideas.ideas(db, project_id), ideas.approved(db, project_id)
+    if as_json:
+        click.echo(json.dumps({"ideas": found, "approved": chosen}, indent=2, ensure_ascii=False))
+        return
+    pad = " " * 10
+    for item in found:
+        asked = f"   request {item['approval_id']}" if item["approval_id"] else ""
+        click.echo(f"idea      {item['id']}  {item['state']}   by {item['by']}  {item['created_at']}{asked}")
+        click.echo(f"{pad}contribution  {_shown(item['contribution'])}")
+        click.echo(f"{pad}refuted if    {_shown(item['refuted_if'])}")
+        _echo_bases(item["bases"], pad=pad)
+        if item["reason"]:
+            click.echo(f"{pad}reason     {_shown(item['reason'])}")
+    if not found:
+        click.echo("no idea is recorded: `auditpapers article idea` records yours, `auditpapers article ideate` "
+                   "asks for proposals")
+    elif chosen is None:
+        click.echo("no idea is approved")
+    else:
+        more = f" (decided last); also approved: {', '.join(chosen['others'])}" if chosen["others"] else \
+            f" (approved at gate 1, {chosen['approval_id']})"
+        click.echo(f"the idea of the article: {chosen['id']}{more}")
+
+
+@article_group.command("ideate")
+@click.option("--project", required=True)
+@click.option("--provider", required=True, type=click.Choice(["claude", "codex", "answers"]))
+@click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
+              help="with --provider answers: a JSON list of scripted answers, a stand-in for a model")
+def article_ideate(project: str, provider: str, answers_path: str | None) -> None:
+    """Ask an agent for ideas, from the statements of the review whose citations may all be used.
+
+    The agent is shown those statements as untrusted text, each with the keys of the papers it
+    cites, and nothing else: no idea of yours or of an earlier call, and nothing you decided.
+    Code keeps the proposals that rest on a statement shown, name no other paper and repeat no
+    words you rejected; each one left out is listed with why. Nothing is asked and nothing says
+    whether an idea is new: you send one to gate 1 (`article select-idea`) or none. One call.
+    With `claude` or `codex` the statements are sent to that provider. `--provider answers`
+    reads scripted answers from a file instead of asking a model, for a rehearsal that spends
+    nothing. It writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
+    """
+    standin = _reader(provider, answers_path, "ideator") if provider == "answers" else None
+    if standin is None and answers_path:
+        raise click.ClickException("--answers goes with --provider answers")
+    db = _db()
+    project_id = _project(db, project)
+    try:
+        ideas.shown(db, project_id)                  # refused here, no adapter of a real provider is built
+        ctx = RunContext(db=db, run_id=new_id("ida"), project_id=project_id, agent=ideator.ROLE)
+        found = ideator.propose(ctx, [standin or _reader(provider, None, "ideator")])
+    except (ideas.IdeaError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"shown     {found['shown']} statement(s) of {found['reviews']} review(s); {found['left_out']} left out "
+               "(a citation not usable, or none)")
+    click.echo(f"asked     {found['provider']} once")
+    click.echo(f"summary   {_shown(found['summary'])}")
+    kept = {item["id"]: item for item in ideas.ideas(db, project_id)}
+    for idea_id in found["ideas"]:
+        click.echo(f"proposed  {idea_id}  {_shown(kept[idea_id]['contribution'])}")
+    for item in found["refused"]:
+        click.echo(f"refused   proposal {item['number']}: {_shown(item['why'])}")
+    if found["injection_hits"]:
+        click.echo(f"injection {len(found['injection_hits'])} passage(s) of the statements read like an instruction to "
+                   "a model; they were fenced: read the proposals with that in mind")
+    click.echo(f"recorded  {len(found['ideas'])} idea(s) in the name of {ideator.ROLE}; none is asked: "
+               f"`auditpapers article ideas --project {project}`")
+
+
+@article_group.command("select-idea")
+@click.argument("idea_id")
+def article_select_idea(idea_id: str) -> None:
+    """Send an idea to gate 1. You approve or reject it in the inbox.
+
+    An idea is asked once. A rejected idea keeps your reason, and the agent does not get to
+    propose its words again; you may write them again as a new idea of yours.
+    """
+    db = _db()
+    try:
+        asked = ideas.select(db, idea_id, _human())
+    except ideas.IdeaError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"asked     {asked}  gate 1, {ideas.ACTION}, idea {idea_id}")
+    click.echo(f"          auditpapers inbox show {asked}")
+
+
+@article_group.command("reject-idea")
+@click.argument("idea_id")
+@click.option("--reason", required=True, help="why: a rejected idea keeps it")
+def article_reject_idea(idea_id: str, reason: str) -> None:
+    """Reject an idea you did not send to gate 1, with your reason.
+
+    It is recorded as a decision of yours on the idea; no request is written. An idea that waits
+    at the gate is decided in the inbox. The agent does not get to propose the same words again.
+    """
+    db = _db()
+    try:
+        decision = ideas.reject(db, idea_id, _human(), reason=reason)
+    except ideas.IdeaError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"rejected  {idea_id}  decision {decision}")
 
 
 @article_group.command("response-item")
@@ -2470,7 +2650,9 @@ def literature_fields(paper_id: str, directory: str) -> None:
     status = literature.extraction_status(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id)
     standing = {row["id"] for entry in status.values() for row in entry["standing"]}
     for row in rows:
-        who = row["source"].split(":", 1)[1].split("@", 1)[0] if row["actor"].startswith("agent:") else row["actor"]
+        # The reader of an agent's answer is named in its source, between the colon and the "@"; a source
+        # with no colon is shown whole.
+        who = row["source"].split(":", 1)[-1].split("@", 1)[0] if row["actor"].startswith("agent:") else row["actor"]
         stands = "  stands" if row["id"] in standing else ""
         if not row["reported"]:
             click.echo(f"{row['field']}: not reported  [{who}]{stands}")
@@ -3155,7 +3337,10 @@ def _study(directory: str):
 @study_group.command("check")
 @click.argument("directory", type=click.Path(exists=True, file_okay=False))
 def study_check(directory: str) -> None:
-    """Say what is wrong with a study protocol, and how many runs it commits to."""
+    """Say what is wrong with a study protocol, and how many runs it commits to.
+
+    It reads the file and opens no database: an idea the study names is verified at signing.
+    """
     found = _study(directory)
     committed = design.budget(found.body)
     click.echo(f"{found.body['id']} {found.body['version']}  "
@@ -3164,6 +3349,10 @@ def study_check(directory: str) -> None:
                f"runs {committed['runs']} of at most {committed['max_runs']}")
     for name, row in committed["models"].items():
         click.echo(f"  {name}: {row['final']} final run(s), {row['tuning']} tuning run(s)")
+    if found.body.get("idea"):
+        # A check reads one file and opens no database: whether the idea is approved is seen at signing.
+        click.echo(f"idea {found.body['idea']}: the idea is verified at signing (`study sign` signs only under an "
+                   "idea you approved at gate 1 in the article this study names)")
     problems = design.preflight(found.body, directory)
     for problem in problems:
         click.echo(f"problem: {problem}")
@@ -3218,6 +3407,9 @@ def study_draft(request: str, out: str, provider: str) -> None:
     if studydraft.in_use(out):
         raise click.ClickException(f"{out} holds something already: a draft is written in a new folder")
     db = _db()
+    unapproved = ideas.study_problem(db, asked)      # before any call: a draft under an idea that cannot be signed
+    if unapproved:
+        raise click.ClickException(f"the request cannot be drafted: {unapproved}")
     project_id = store.ensure_project(db, store.project_name(asked), _human())
     ctx = RunContext(db=db, run_id=new_id("study"), project_id=project_id, agent=study_planner.ROLE)
     adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()

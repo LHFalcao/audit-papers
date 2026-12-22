@@ -123,6 +123,10 @@ _AGENT_WRITES = {
     # The responder proposes what to do about each point of a review received. Code keeps the
     # items that quote the review word for word; the owner decides each one.
     "agent:responder": frozenset({"response_item", "cost_entry"}),
+    # The ideator proposes ideas for a new-method article from statements of the review, each
+    # with what it rests on. Code keeps the ones that rest on what it was shown; the owner sends
+    # one to gate 1 or none. It reads no table: code builds what it is shown.
+    "agent:ideator": frozenset({"idea", "idea_basis", "cost_entry"}),
     # The study planner proposes the design of a study around the owner's hypotheses. The
     # draft goes back to whoever called it: no file, approval or protocol is in its name.
     "agent:study-planner": frozenset({"cost_entry"}),

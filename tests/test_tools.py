@@ -218,7 +218,7 @@ class Rails(WithPilot):
 class Reading(WithPilot):
     def test_project_status_says_where_the_project_stands(self):
         approval = approvals.request(
-            self.db, project_id=self.project, gate=1, action="plan", subject_type="experiment",
+            self.db, project_id=self.project, gate=1, action="approve_plan", subject_type="experiment",
             subject_id=self.outcome.experiment_id, bundle={"code": "c", "data": "d", "config": "f"},
             max_budget_usd=0.0, protocol_sha256=self.outcome.protocol_sha256,
             prov=Provenance("agent:planner", "tests", run_ref="run_test"))

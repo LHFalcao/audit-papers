@@ -36,7 +36,7 @@ class WithProject(unittest.TestCase):
     def ask(self, gate, source, actor="agent:programmer", code=None):
         bundle = {**BUNDLE, "code": code or f"{next(_n):064d}"}
         return approvals.request(
-            self.db, project_id=self.alpha, gate=gate, action=f"gate{gate}",
+            self.db, project_id=self.alpha, gate=gate, action=flow.PLAN_ACTION if gate == 1 else f"gate{gate}",
             subject_type="x", subject_id=f"s{next(_n)}", bundle=bundle, max_budget_usd=0.0,
             protocol_sha256=PROTOCOL_SHA, prov=Provenance(actor, source, run_ref="run_test"))
 

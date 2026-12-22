@@ -135,6 +135,10 @@ def sign(db: Database, directory: str | Path, prov: Provenance, *, shown_sha256:
         # In an article the charter comes first and its type says which phases there are (ADR-061).
         refused = (charter.without_charter(db, found.body)
                    or charter.outside_track(db, store.project_name(found.body), PHASE[contract]))
+        if not refused and contract == "study_protocol":
+            # The modules of the literature come with this one: only a study needs them here.
+            from . import ideas
+            refused = ideas.study_problem(db, found.body)      # the idea a study names is approved in its article
         if refused:
             raise SigningError(f"the {kind} cannot be signed: {refused}")
     problems = list(check(found)) if check else []

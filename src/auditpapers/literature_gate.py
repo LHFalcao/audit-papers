@@ -83,7 +83,7 @@ def _review(db: Database, project_id: str, protocol_id: str) -> dict:
 def citations(db: Database, project_id: str, protocol_id: str) -> list[dict]:
     """The statements of the newest synthesis of a review, each with its citations as they stand.
 
-    Per citation: the relation the link records, the key of the paper, the words quoted, what the
+    Per citation: the relation the link records, the key of the paper and its id, the words quoted, what the
     quote leaves out of its sentence (negations and hedges), the last outcome of checks 1 to 3,
     the owner's judgment (None while he gave none), whether its paper is on the inclusion list
     now (``on_list``) and whether the citation may be used: the four checks passed and the paper
@@ -106,7 +106,7 @@ def _links(db: Database, project_id: str, protocol_id: str, claim_id: str, liste
         quote = db.one("SELECT quote FROM claim_passage WHERE id = ?", (link["claim_passage_id"],))["quote"]
         links.append({
             "claim_passage_id": link["claim_passage_id"], "relation": link["relation"],
-            "paper": keys.get(link["paper_id"], link["paper_id"]), "quote": quote,
+            "paper": keys.get(link["paper_id"], link["paper_id"]), "paper_id": link["paper_id"], "quote": quote,
             "left_out": link["context"]["negations"] + link["context"]["hedges"],
             "owner": owner, "on_list": link["paper_id"] in listed,
             "usable": bool(link["verified"]) and link["paper_id"] in listed, "passage_id": link["passage_id"],

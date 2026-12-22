@@ -48,7 +48,7 @@ class PostgresTriggerNames(unittest.TestCase):
         for name in ("002_guards", "004_claim_evidence", "005_literature_guards", "007_agent_call_guards",
                      "008_lead_guards", "013_manuscript_guards", "014_state_guards", "015_charter_guards",
                      "016_internal_review_guards", "017_submission_guards", "018_response_guards",
-                     "019_review_product_guards"):
+                     "019_review_product_guards", "020_ideation_guards"):
             with self.subTest(file=name):
                 self.assertIn(f"postgres/{name}.sql", files)
         self.assertIn("audit_log_append_only", postgres_triggers())
@@ -668,3 +668,99 @@ class PostgresStorage(unittest.TestCase):
             self.assertFalse(conclusions.state(db, project)[0]["closed"])
         self.assertEqual(db.one("SELECT COUNT(*) AS n FROM review_count WHERE report = ?",
                                 (first["report"],))["n"], len(first["counts"]))
+
+    def test_an_idea_what_it_rests_on_and_the_words_the_owner_rejected(self):
+        """Migration 020 on PostgreSQL: the same acts as tests/test_ideas.py tries on SQLite."""
+        from pathlib import Path
+
+        import yaml
+        from psycopg.errors import Error, RaiseException
+        from psycopg.sql import SQL, Identifier
+        from test_charter import complete
+        from test_literature import REVIEW
+        from test_synthesis import ZENG_MSE, build, provider, statement
+
+        from auditpapers import approvals, charter, ideas, protocol, signing, store, synthesis
+        from auditpapers import literature as lit
+        from auditpapers.provenance import Provenance
+
+        db = Database(os.environ["AUDITPAPERS_TEST_DB_URL"])
+        self.addCleanup(db.close)
+        schema = Identifier("audit_test_" + uuid4().hex)
+        db._conn.execute(SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(db._conn.execute, SQL("DROP SCHEMA {} CASCADE").format(schema))
+        db._conn.execute(SQL("SET search_path TO {}").format(schema))
+        db.migrate()
+        owner = Provenance("human:owner", "tests")
+        refuted = "The error on horizons above 336 is not lower than that of the linear baseline"
+
+        def again(table, row, **changed):
+            """One recorded row inserted once more, with some columns changed."""
+            new = {**row, **changed}
+            marks = ", ".join("?" for _ in new)
+            return f"INSERT INTO {table} ({', '.join(new)}) VALUES ({marks})", list(new.values())  # nosec B608
+
+        with temp_home() as tmp:
+            home = Path(tmp) / "home"
+            folder, chartered = Path(tmp) / "review", Path(tmp) / "charter"
+            for made in (home, folder, chartered):
+                made.mkdir()
+            (folder / "protocol.yaml").write_text(yaml.safe_dump(REVIEW), encoding="utf-8")
+            (chartered / charter.FILE_NAME).write_text(
+                yaml.safe_dump(complete(id=REVIEW["id"], article_type="new_method")), encoding="utf-8")
+            project = store.ensure_project(db, REVIEW["id"], owner)
+            other = store.ensure_project(db, "another", owner)
+            signing.sign(db, chartered, owner, shown_sha256=charter.load(chartered).sha256, contract="charter")
+            pid, _, nie = build(db, project, protocol.sign(folder, "human:owner", "review_protocol"))
+            out = synthesis.synthesize(db, project, pid, run_ref="run_test", home=home, providers=[
+                provider({"statements": [statement("Zeng2023 reports an MSE of 0.375 on ETTh1.", ZENG_MSE)]})])
+            claim = out["recorded"][0]["claim_id"]
+            (link,) = lit.citation_status(db, project_id=project, claim_id=claim)
+            synthesis.judge(db, project, link["claim_passage_id"], supports=True, prov=owner)
+
+            first = ideas.record(db, project, owner, contribution="A patch decomposition lowers the error",
+                                 refuted_if=refuted, rests_on=[(claim, "it reports the error"), (nie, "the closest")])
+            row = db.one("SELECT * FROM idea WHERE id = ?", (first,))
+            basis = db.one("SELECT * FROM idea_basis WHERE idea_id = ? AND kind = 'paper'", (first,))
+            for sql in ("UPDATE idea SET contribution = contribution", "DELETE FROM idea_basis",
+                        "UPDATE idea_basis SET why = why", "TRUNCATE idea_basis"):
+                with self.subTest(statement=sql), self.assertRaisesRegex(RaiseException, "append-only"):
+                    db.execute(sql)
+            with self.assertRaises(Error):                       # the foreign key of a basis speaks first
+                db.execute("TRUNCATE idea")
+            with self.assertRaisesRegex(RaiseException, "an idea is recorded in an article"):
+                db.execute(*again("idea", row, id="ide_a", project_id=other))
+            with self.assertRaises(Error):                       # a role that writes no idea
+                db.execute(*again("idea", row, id="ide_b", actor="agent:writer"))
+            second = ideas.record(db, project, owner, contribution="Channel mixing gives no gain on long horizons",
+                                  refuted_if=refuted)
+            for said, changed in (
+                    ("a basis is a statement of the review or a paper", {"kind": "lesson"}),
+                    ("a basis names a statement of the review or a paper", {"record_id": "ppr_nothing"}),
+                    ("a basis names a statement of the review or a paper", {"kind": "statement"}),   # a paper's id
+                    ("written by who wrote the idea", {"actor": "agent:ideator"})):
+                with self.subTest(changed=changed), self.assertRaisesRegex(RaiseException, said):
+                    db.execute(*again("idea_basis", basis, id="idb_a", idea_id=second, **changed))
+            db.execute(*again("idea_basis", basis, id="idb_b", idea_id=second))
+
+            asked = ideas.select(db, second, owner)
+            with self.assertRaisesRegex(RaiseException, "takes no new basis"):
+                db.execute(*again("idea_basis", basis, id="idb_c", idea_id=second, kind="statement", record_id=claim))
+            self.assertEqual(ideas.state(db, project)["waiting"], [asked])
+            approvals.decide(db, asked, verdict="approved", prov=owner, review_seconds=1.0)
+            self.assertEqual(ideas.approved(db, project)["id"], second)
+
+            ideas.reject(db, first, owner, reason="the baseline already does this")
+            with self.assertRaisesRegex(RaiseException, "takes no new basis"):
+                db.execute(*again("idea_basis", basis, id="idb_d", kind="statement", record_id=claim))
+            with self.assertRaisesRegex(RaiseException, "does not propose again the words"):
+                db.execute(*again("idea", row, id="ide_c", actor="agent:ideator"))
+            db.execute(*again("idea", row, id="ide_d"))          # the owner may write those words again
+            given = ideas.shown(db, project)
+            kept = ideas.record_proposals(db, project, {"summary": "s", "ideas": [
+                {"contribution": "a patch decomposition, lowers the ERROR", "refuted_if": refuted,
+                 "rests_on": [{"ref": given["statements"][0]["ref"], "why": "it reports the error"}]}]},
+                given, run_ref="ida_test")
+            self.assertEqual((kept["ideas"], len(kept["refused"])), ([], 1))
+            found = ideas.state(db, project)
+            self.assertEqual((found["count"], found["rejected"], found["approved"]["id"]), (3, 1, second))

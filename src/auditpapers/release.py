@@ -68,6 +68,8 @@ ACTOR = "tool:release"
 FOLDER = "releases"
 FORMAT = "release"
 MANIFEST = "manifest.json"
+# A release is what leaves the owner's machine: what he decided about ideas, and why, stays.
+_NOT_IDEAS = " AND subject_type <> 'idea'"
 NOT_IN_IT = (
     "the prediction tables: predictions.json names each by its hash",
     "the datasets: datasets.json names each by its hash and its origin",
@@ -75,6 +77,8 @@ NOT_IN_IT = (
     "the configuration and the environment of a run: runs.json holds the hash of the configuration",
     "the papers of the literature and their texts",
     "the counts of a review and the statements of its synthesis: a build names the ones it printed or rests on",
+    ("the ideas of the article, the requests of gate 1 on them and the owner's decisions and reasons on them: "
+     "a signed study names by its id the idea it tests"),
     "the keep-out list and its hash",
     "the reviews received: response.json names each by its hash, and holds the points the response items quote",
     "builds that were not approved at gate 4",
@@ -171,10 +175,10 @@ def _collect(db: Database, project_id: str, home: Path) -> tuple[dict[str, bytes
     files["review.json"] = _text(review)
     decisions = {
         "decisions": _rows(db, "decision", "id, subject_type, subject_id, subject_sha256, verdict, rationale, "
-                                           "approval_id, actor, created_at", project_id),
+                                           "approval_id, actor, created_at", project_id, _NOT_IDEAS),
         "approvals": _rows(db, "approval", "id, gate, action, subject_type, subject_id, bundle_sha256, protocol_sha256, "
                                            "requested_by, state, state_reason, decided_by, decided_at, created_at",
-                           project_id)}
+                           project_id, _NOT_IDEAS)}
     files["decisions.json"] = _text(decisions)
     answer = {
         "reviews": _rows(db, "review_received", "id, submission_id, letter_manuscript_id, sha256, bytes, "

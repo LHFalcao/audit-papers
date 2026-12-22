@@ -31,7 +31,7 @@ class FlowWorld:
     def ask(self, gate, source, actor):
         bundle = {**BUNDLE, "code": f"{next(_n):064d}"}
         return approvals.request(
-            self.db, project_id=self.project, gate=gate, action=f"gate{gate}",
+            self.db, project_id=self.project, gate=gate, action=flow.PLAN_ACTION if gate == 1 else f"gate{gate}",
             subject_type="x", subject_id=f"s{next(_n)}", bundle=bundle, max_budget_usd=0.0,
             protocol_sha256=PROTOCOL_SHA, prov=Provenance(actor, source, run_ref="run_test"))
 

@@ -24,6 +24,11 @@
       "pattern": "^[a-z0-9][a-z0-9-]{1,62}$",
       "description": "The id of the charter of the article this belongs to. The records then go to the article's project, and `id` stays this file's own name. Without it, the project is the one `id` names (ADR-061)."
     },
+    "idea": {
+      "type": "string",
+      "pattern": "^ide_[0-9a-z]{22}$",
+      "description": "The idea of the article this study tests: the id of an idea the owner approved at gate 1 in the article this file names (`auditpapers article ideas`). Optional. The study is signed only while that approval stands."
+    },
     "version": {
       "type": "string",
       "minLength": 1

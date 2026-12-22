@@ -1,0 +1,90 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "idea_proposals",
+  "description": "What the ideator answers: a word on what the statements leave open, and ideas, each with the statements it rests on. No field holds a verdict, a score of novelty or a hypothesis.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "summary",
+    "ideas"
+  ],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 600
+    },
+    "ideas": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "contribution",
+          "refuted_if",
+          "rests_on"
+        ],
+        "properties": {
+          "contribution": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 400
+          },
+          "refuted_if": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 400
+          },
+          "rests_on": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ref",
+                "why"
+              ],
+              "properties": {
+                "ref": {
+                  "type": "string",
+                  "pattern": "^S[0-9]{1,3}$"
+                },
+                "why": {
+                  "type": "string",
+                  "minLength": 10,
+                  "maxLength": 300
+                }
+              }
+            }
+          },
+          "closest_papers": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "key",
+                "why"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z][A-Za-z0-9]{0,39}$"
+                },
+                "why": {
+                  "type": "string",
+                  "minLength": 10,
+                  "maxLength": 300
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

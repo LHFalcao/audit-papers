@@ -12,7 +12,7 @@ A phase is in one of four states:
   closed       a record closes it, and the record is named
   open         records of it exist and none closes it
   not started  no record of it exists
-  not built    no code of this system runs it (ideation, response)
+  not built    no code of this system runs it (no phase today)
 
 A phase is never shown as closed because a later one started. Two things are said as they are:
 
@@ -70,6 +70,7 @@ from . import (
     flow,
     grid,
     hypotheses,
+    ideas,
     literature_gate,
     manuscript_review,
     release,
@@ -82,8 +83,9 @@ from .signing import RATIONALE
 
 CLOSED, OPEN, NOT_STARTED, NOT_BUILT = "closed", "open", "not started", "not built"
 OWNER = flow.OWNER
-# Phases no code of this system runs. They are in a track and nothing records them.
-UNBUILT = (2,)
+# Phases no code of this system runs: they would be in a track with nothing to record them. There
+# is none today; the state stays so that a phase added to a track before its code can say so.
+UNBUILT = ()
 # The stage of the agents' flow that is each phase, in the order the flow goes through them.
 _FLOW = (("plan", 3, ("plan",)), ("code", 4, ("code", "review")), ("execution", 5, ("execution",)),
          ("conclusions", 7, ("conclusions",)))
@@ -136,7 +138,31 @@ def _phase(number: int, state: str, what: str, ids=(), *, closes: bool = True, m
     return Phase(number, charter.PHASES[number], state, what, tuple(ids), closes, mover)
 
 
-# ------------------------------------------------------------------ phases 0, 1
+# ------------------------------------------------------------------ phases 0, 1, 2
+def _ideation(db: Database, project_id: str) -> Phase:
+    """Phase 2 from the ideas of the article and the owner's decisions on them (`ideas.state`).
+
+    Closed by an idea whose request at gate 1 stands approved: with several, the one decided last
+    is the idea of the article. Open while ideas are recorded and none is approved, not started
+    with none; the move is the owner's in both, since he writes, sends and decides. No reason of
+    his is said here: the position goes into the manifest of a release.
+    """
+    found = ideas.state(db, project_id)
+    chosen = found["approved"]
+    if chosen:
+        more = len(chosen["others"])
+        what = f"the idea of the article is {chosen['id']}, approved at gate 1 ({chosen['approval_id']})"
+        if more:
+            what += f", the one decided last; {more + 1} ideas are approved"
+        return _phase(2, CLOSED, what, (chosen["id"], chosen["approval_id"]))
+    if not found["count"]:
+        return _phase(2, NOT_STARTED, "no idea is recorded: `auditpapers article idea` records yours, "
+                                      "`auditpapers article ideate` asks for proposals", mover=OWNER)
+    return _phase(2, OPEN, f"ideas recorded: {found['count']} (waiting at gate 1: {len(found['waiting'])}; rejected: "
+                           f"{found['rejected']}; not asked: {found['not_asked']}); none is approved: "
+                           "`auditpapers article ideas` lists them", found["waiting"], mover=OWNER)
+
+
 def _charter_phase(found: dict) -> Phase:
     return _phase(0, CLOSED, f"charter {found['version']} ({found['article_type']}) signed by "
                              f"{found['signed_by']} at {found['signed_at']}", (found["id"], found["decision_id"]))
@@ -477,7 +503,8 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
     if agents:
         lines.append(agents)
     lines += [_study_line(db, project_id, name, study) for name, study in sorted(_studies(db, project_id).items())]
-    every = {0: _charter_phase(found), 1: _literature(db, project_id), 6: _analysis(db, project_id),
+    every = {0: _charter_phase(found), 1: _literature(db, project_id), 2: _ideation(db, project_id),
+             6: _analysis(db, project_id),
              8: _manuscript(db, project_id), 9: _internal_review(db, project_id), 10: _submission(db, project_id),
              11: _response(db, project_id), 12: _archive(db, project_id, Path(home))}
     every.update({number: _together(number, lines) for number in (3, 4, 5, 7)})

@@ -40,6 +40,10 @@ _SCALAR = {"type": ["string", "number", "integer", "boolean"]}
 # A lesson reaches an agent only through lessons.applicable, once a human approved it: a
 # proposed lesson waits for the owner, and a rejected one may be what the owner turned away.
 _NOT_THROUGH_READ_TOOLS = frozenset({"lesson"})
+# The subject of a request no session is told of: an idea of an article is the owner's to choose, and
+# the reason he gives when he rejects one says what the idea was (`ideas.SUBJECT`; G12 of the proposal
+# of 2026-12-21). The tools that show approvals leave these requests out, and count them nowhere.
+_NOT_TOLD = "idea"
 
 
 def _read_rule(session: Session, arguments: dict) -> str | None:
@@ -61,12 +65,13 @@ def _project_status(session: Session, arguments: dict) -> dict:
     runs = {row["status"]: row["n"] for row in db.query(
         "SELECT status, COUNT(*) AS n FROM run WHERE project_id = ? GROUP BY status",
         (project_id,))}
+    # The requests on ideas are the owner's alone (_NOT_TOLD): they are not counted and not listed here.
     approvals = {row["state"]: row["n"] for row in db.query(
-        "SELECT state, COUNT(*) AS n FROM approval WHERE project_id = ? GROUP BY state",
-        (project_id,))}
+        "SELECT state, COUNT(*) AS n FROM approval WHERE project_id = ? AND subject_type <> ? GROUP BY state",
+        (project_id, _NOT_TOLD))}
     waiting = db.query(
-        "SELECT id, gate, action FROM approval WHERE project_id = ? AND state = 'waiting' "
-        "ORDER BY id", (project_id,))
+        "SELECT id, gate, action FROM approval WHERE project_id = ? AND state = 'waiting' AND subject_type <> ? "
+        "ORDER BY id", (project_id, _NOT_TOLD))
     steps = []
     if waiting:
         steps.append("Work that needs one of the waiting approvals stays stopped until the "
@@ -140,8 +145,8 @@ def _store_list(session: Session, arguments: dict) -> dict:
 def _approval_status(session: Session, arguments: dict) -> dict:
     rows = session.db.query(
         "SELECT id, gate, action, subject_type, subject_id, state, state_reason, requested_by, "
-        "decided_by, decided_at FROM approval WHERE project_id = ? ORDER BY id DESC LIMIT ?",
-        (session.project_id, MAX_ROWS))
+        "decided_by, decided_at FROM approval WHERE project_id = ? AND subject_type <> ? ORDER BY id DESC LIMIT ?",
+        (session.project_id, _NOT_TOLD, MAX_ROWS))
     wanted = arguments.get("state")
     if wanted:
         rows = [row for row in rows if row["state"] == wanted]

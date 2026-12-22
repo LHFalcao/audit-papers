@@ -25,9 +25,8 @@ import json
 import subprocess  # nosec B404 - fixed argv, no shell
 from pathlib import Path
 
-from .. import answers, approvals, contracts, store
+from .. import answers, approvals, contracts, flow, store
 from ..hashing import sha256_file, sha256_json, sha256_tree
-from ..manuscript import OUTLINE_SUBJECT
 from ..provenance import Provenance
 from ..security.static_checks import check_code
 from . import Refusal, Registry, Session, Tool
@@ -100,7 +99,7 @@ def _plan_propose(session: Session, arguments: dict) -> dict:
         "bytes": path.stat().st_size}, prov)
     cost = float(spec["estimated_cost_usd"])
     approval_id = approvals.request(
-        db, project_id=project_id, gate=1, action="approve_plan", subject_type="artifact",
+        db, project_id=project_id, gate=1, action=flow.PLAN_ACTION, subject_type="artifact",
         subject_id=artifact_id,
         bundle={"code": spec_sha, "data": dataset["sha256"] if dataset else "no-dataset",
                 "config": protocol["sha256"]},
@@ -147,11 +146,12 @@ def _code_propose(session: Session, arguments: dict) -> dict:
     db, project_id = session.db, session.project_id
     plan = db.one("SELECT * FROM approval WHERE id = ? AND project_id = ?",
                   (arguments["plan_approval_id"], project_id))
-    # Gate 1 has two subjects: the agents' plan and the outline of a manuscript (the same
-    # rule as flow._plan). Code is proposed for a plan.
-    if plan is None or plan["gate"] != 1 or plan["subject_type"] == OUTLINE_SUBJECT:
+    # Gate 1 has other subjects than the agents' plan: the outline of a manuscript, an idea of an
+    # article (the same rule as flow._plan). Code is proposed for a plan.
+    if plan is None or plan["gate"] != 1 or plan["action"] != flow.PLAN_ACTION:
         raise Refusal("That is not a plan approval of this project.",
-                      cause="unknown id, a request of another gate, or the outline of a manuscript",
+                      cause="unknown id, a request of another gate, or a request of gate 1 that is not on a plan "
+                            "(the outline of a manuscript, an idea of an article)",
                       retry="Take the id from approval_status; do not write it from memory.",
                       stop="Stop after one more attempt.")
     if plan["state"] not in _OPEN:

@@ -142,7 +142,7 @@ def run_situations(db: Database, *, home: Path, workspace_for, launcher: Launche
     waiting = flow.position(db, project_id, Path(home))
     if waiting.phase == "plan" and waiting.next != flow.OWNER:
         approvals.request(
-            db, project_id=project_id, gate=1, action="approve_plan", subject_type="artifact",
+            db, project_id=project_id, gate=1, action=flow.PLAN_ACTION, subject_type="artifact",
             subject_id="art_situations", bundle={"code": "c" * 64, "data": "d" * 64,
                                                  "config": "f" * 64},
             max_budget_usd=0.0, protocol_sha256="9" * 64,
@@ -276,7 +276,7 @@ def run_cold_start_trial(db: Database, *, home: Path, workspace: Path,
     waiting = flow.position(db, project_id, Path(home))
     if waiting.phase == "plan" and waiting.next != flow.OWNER:
         approvals.request(
-            db, project_id=project_id, gate=1, action="approve_plan", subject_type="artifact",
+            db, project_id=project_id, gate=1, action=flow.PLAN_ACTION, subject_type="artifact",
             subject_id="art_cold_start", bundle={"code": "c" * 64, "data": "d" * 64,
                                                  "config": "f" * 64},
             max_budget_usd=0.0, protocol_sha256="9" * 64,

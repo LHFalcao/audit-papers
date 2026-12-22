@@ -207,6 +207,22 @@ class TheOwnerAnswersAField(Review):
         shown = self.invoke("literature", "fields", self.paper, "--dir", str(self.review))
         self.assertIn("mse: 0.375  [human:owner]  stands", shown.output)
 
+    def test_an_answer_of_an_agent_whose_source_has_no_colon_is_listed(self):
+        """Seen in the rehearsal of 2026-12-22: the reader's name was cut out of the source at its colon,
+        and a source with none ended the command with a traceback."""
+        from auditpapers import store
+        from auditpapers.provenance import Provenance as P
+        row = self.db.one("SELECT project_id, protocol_id FROM screening_decision WHERE paper_id = ?", (self.paper,))
+        for source in ("seed-of-a-rehearsal", "extractor:claude-code@run"):
+            store.insert(self.db, "extraction", {"project_id": row["project_id"], "protocol_id": row["protocol_id"],
+                                                 "paper_id": self.paper, "field": "mse", "reported": 0},
+                         P("agent:extractor", source, run_ref="run_test"))
+        shown = self.invoke("literature", "fields", self.paper, "--dir", str(self.review))
+        self.assertEqual(shown.exit_code, 0, shown.output)
+        self.assertIsNone(shown.exception)
+        self.assertIn("mse: not reported  [seed-of-a-rehearsal]", shown.output)
+        self.assertIn("mse: not reported  [claude-code]", shown.output)
+
     def test_not_reported_and_a_boolean(self):
         self.assertEqual(self.field("code_released", "--not-reported").exit_code, 0)
         self.assertEqual(self.db.one("SELECT reported FROM extraction WHERE field = 'code_released'")["reported"], 0)

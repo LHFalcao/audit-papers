@@ -99,9 +99,9 @@ class AFreshArticle(Article):
         self.assertIn("phase 1 literature", found.what)
         self.assertEqual(found.outside, ())
 
-    def test_a_new_method_has_the_ideation_phase_and_says_it_is_not_built(self):
+    def test_a_new_method_has_the_ideation_phase_and_it_is_the_owner_s_to_start(self):
         self.charter(article_type="new_method")
-        self.assertEqual((self.phase(2).state, self.phase(2).next), ("not built", None))
+        self.assertEqual((self.phase(2).state, self.phase(2).next), ("not started", "human:owner"))
 
     def test_a_survey_has_no_phase_of_experiments(self):
         self.charter(article_type="survey")

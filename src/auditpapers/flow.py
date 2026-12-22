@@ -60,12 +60,12 @@ from . import approvals, conclusions, store
 from . import results as results_mod
 from .db import Database
 from .hashing import sha256_file, sha256_json
-from .manuscript import OUTLINE_SUBJECT
 from .provenance import Provenance
 from .session import records as session_records
 from .signing import RATIONALE
 
 MAX_ROUNDS = 3
+PLAN_ACTION = "approve_plan"     # the action of a request on a plan of the agents, at gate 1
 # How much of the reason of a cancelled gate 4 request the position shows: the longest refusal
 # `approvals.decide` records for changed conclusions names two parts and has 119 characters.
 _CANCELLED_CHARS = 200
@@ -101,9 +101,14 @@ def _latest(db: Database, project_id: str, gate: int, source: str | None = None)
 
 
 def _plan(db: Database, project_id: str) -> dict | None:
-    """The newest plan of the agents: a request at gate 1 that is not a manuscript's outline."""
-    return db.one("SELECT * FROM approval WHERE project_id = ? AND gate = 1 AND subject_type <> ? "
-                  "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id, OUTLINE_SUBJECT))
+    """The newest plan of the agents: the newest request at gate 1 whose action is ``PLAN_ACTION``.
+
+    Gate 1 has other subjects (the outline of a manuscript, an idea of an article). A plan is
+    read by what it is and not by what it is not, so a new kind of request at this gate is not
+    taken for one: it moves no flow and its reason reaches no agent.
+    """
+    return db.one("SELECT * FROM approval WHERE project_id = ? AND gate = 1 AND action = ? "
+                  "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id, PLAN_ACTION))
 
 
 def record_review(db: Database, project_id: str, home: Path, code_sha256: str, report: dict,

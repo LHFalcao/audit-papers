@@ -48,6 +48,7 @@ _PREFIX = {
     "venue_submission": "vsb",
     "review_received": "rcv", "response_item": "rsi", "response_decision": "rsd", "resubmission": "rsb",
     "review_count": "rct",
+    "idea": "ide", "idea_basis": "idb",
 }
 
 # Tables that are global by design (no project_id column or nullable project).

@@ -1,4 +1,5 @@
-"""The agents that need code around their role's contract: reviewer, study planner, writer.
+"""The agents that need code around their role's contract: reviewer, study planner, writer,
+manuscript reviewer, responder, ideator.
 
 Each is a thin layer: build the inputs from records, run the role's contract through the
 one runner of roles (roles/), then check the answer with deterministic code before
