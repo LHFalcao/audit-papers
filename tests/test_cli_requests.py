@@ -34,7 +34,7 @@ class Home(unittest.TestCase):
         self.root = Path(self._tmp.name).resolve()
         self.home = self.root / "home"
         self.env = {"AUDITPAPERS_HOME": str(self.home), "AUDITPAPERS_DB_URL": None, "AUDITPAPERS_HUMAN": None}
-        for name in ("ClaudeCodeProvider", "CodexProvider"):
+        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
             patch = mock.patch(f"auditpapers.cli.{name}", side_effect=no_model)
             patch.start()
             self.addCleanup(patch.stop)

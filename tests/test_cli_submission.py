@@ -37,7 +37,7 @@ class Rehearsal(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         os.environ.pop("AUDITPAPERS_DB_URL", None)
-        for name in ("ClaudeCodeProvider", "CodexProvider"):          # no test here may reach a real provider
+        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):          # no test here may reach a real provider
             real = mock.patch.object(cli, name, side_effect=AssertionError(f"a test reached {name}"))
             real.start()
             self.addCleanup(real.stop)

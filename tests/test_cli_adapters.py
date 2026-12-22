@@ -1,4 +1,4 @@
-"""The two CLI adapters, exercised against a scripted stand-in executable.
+"""The three CLI adapters, exercised against a scripted stand-in executable.
 
 No real CLI is called here. What is tested is the translation: which command line is
 built, what goes in on standard input, and how the answer is read back. The shape of
@@ -24,6 +24,7 @@ from auditpapers.providers.base import (
     RunContext,
 )
 from auditpapers.providers.cli_adapters import (
+    AntigravityProvider,
     ClaudeCodeProvider,
     CodexProvider,
     Launcher,
@@ -350,14 +351,276 @@ class Codex(Scripted):
             self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
 
 
+MODEL = "gemini-4-hydrogen-medium"                 # a slug the vendor's pages show; no call is made
+INIT = {"event": "init", "conversation_id": "c", "init": {
+    "cwd": "/somewhere", "tools": ["ask_permission", "run_command"], "permission_mode": "request-review",
+    "model": MODEL}}
+SPENT = {"input_tokens": 10418, "output_tokens": 589, "thinking_tokens": 551, "cache_read_tokens": 8113,
+         "total_tokens": 11007}                    # the numbers of the vendor's own example
+
+
+def ended(status="SUCCESS", **fields):
+    return {"event": "result", "result": {"conversation_id": "c", "status": status, "response": "",
+                                          "num_turns": 1, "usage": SPENT, **fields}}
+
+
+def tool_step(**info):
+    return {"event": "step_update", "step_update": {"conversation_id": "c", "step_index": 4, "state": "DONE",
+                                                    "step_type": "tool", "tool_name": "run_command",
+                                                    "tool_info": {"name": "run_command", "parameters": {}, **info}}}
+
+
+class Antigravity(Scripted):
+    """The Antigravity CLI (`agy`): the third family, pinned to a Gemini model by the model's name."""
+
+    def provider(self, **kwargs):
+        return AntigravityProvider(model=kwargs.pop("model", MODEL), launcher=kwargs.pop("launcher", self.launcher),
+                                   extra_env=self.extra, **kwargs)
+
+    def answered(self, **kwargs):
+        self.script(stdout=events(INIT, ended(structured_output={"answer": "yes"}, response='{"answer": "yes"}')))
+        return self.provider(**kwargs).generate(PROMPT, SCHEMA, timeout_s=30)
+
+    def refused(self, **kwargs):
+        with self.assertRaises(ProviderError) as caught:
+            self.provider(**kwargs).generate(PROMPT, SCHEMA, timeout_s=kwargs.pop("timeout_s", 30))
+        return caught.exception
+
+    def test_the_prompt_is_one_json_line_on_standard_input_and_never_on_the_command_line(self):
+        self.answered()
+        seen = self.record()
+        self.assertEqual(seen["stdin"].count("\n"), 1)
+        self.assertEqual(json.loads(seen["stdin"]), {"event": "user", "message": {"content": PROMPT}})
+        self.assertFalse(any(PROMPT in word or "Say" in word for word in seen["argv"]))
+        self.assertNotIn("-p", seen["argv"])                    # a prompt given with -p is dropped by the tool
+        self.assertNotIn("--print", seen["argv"])
+
+    def test_the_fixed_words_of_the_command_line(self):
+        self.answered()
+        argv = self.record()["argv"]
+        for flags in (["--input-format", "stream-json"], ["--output-format", "stream-json"], ["--model", MODEL],
+                      ["--print-timeout", "30s"]):
+            at = argv.index(flags[0])
+            self.assertEqual(argv[at:at + 2], flags)
+        for flag in ("--disable-slash-commands", "--sandbox", "--settings", "--json-schema"):
+            self.assertIn(flag, argv)
+        for never in ("-c", "--conversation", "--dangerously-skip-permissions", "--add-dir", "--remote-agent",
+                      "--agent"):
+            self.assertNotIn(never, argv)
+
+    def test_the_settings_of_the_call_ask_for_every_tool_and_deny_each_kind_of_action(self):
+        self.answered()
+        settings = json.loads(self.record()["settings_file"])
+        self.assertEqual(settings["agentMode"], "")              # the documented spelling of the default mode
+        self.assertEqual(settings["toolPermission"], "strict")
+        self.assertEqual(settings["modelProvider"], "")          # "gemini" would use a metered key
+        self.assertIs(settings["useG1Credits"], False)
+        self.assertIs(settings["allowNonWorkspaceAccess"], False)
+        self.assertNotIn("allow", settings["permissions"])
+        self.assertLessEqual({"command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+                              "mcp(*)"}, set(settings["permissions"]["deny"]))
+        self.assertEqual(settings, cli_adapters.antigravity_settings())
+
+    def test_the_folder_is_empty_and_the_two_files_sit_beside_it_and_are_removed(self):
+        self.answered()
+        seen = self.record()
+        self.assertEqual(seen["cwd_listing"], [])
+        argv = seen["argv"]
+        folder = Path(seen["cwd"])
+        for flag in ("--settings", "--json-schema"):
+            given = Path(argv[argv.index(flag) + 1])
+            self.assertEqual(given.parent, folder.parent)
+            self.assertNotEqual(given.parent, folder)
+            self.assertFalse(given.exists())
+        self.assertFalse(folder.exists())
+        self.assertEqual(json.loads(seen["json_schema_file"]), SCHEMA)
+
+    def test_the_structured_answer_comes_back_with_the_tokens_of_the_whole_call(self):
+        raw, usage = self.answered()
+        self.assertEqual(json.loads(raw), {"answer": "yes"})
+        # In: what the tool calls input. Out: the rest of its total, so the record adds up to the total.
+        self.assertEqual((usage.tokens_in, usage.tokens_out, usage.usd), (10418, 589, 0.0))
+        self.assertEqual(cli_adapters.antigravity_tokens({"output_tokens": 5, "thinking_tokens": 7}), (0, 12))
+        self.assertEqual(cli_adapters.antigravity_tokens({"input_tokens": 9, "output_tokens": 5, "thinking_tokens": 7,
+                                                          "total_tokens": 8}), (9, 12))
+        self.assertEqual(cli_adapters.antigravity_tokens({}), (0, 0))
+
+    def test_what_the_first_event_says_of_the_run_is_kept_for_the_caller_to_print(self):
+        provider = self.provider()
+        self.script(stdout=events(INIT, ended(structured_output={"answer": "yes"})))
+        provider.generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertEqual(provider.seen, {"model": MODEL, "permission_mode": "request-review",
+                                         "tools": ["ask_permission", "run_command"]})
+
+    def test_without_a_structured_answer_the_text_goes_to_the_router(self):
+        self.script(stdout="not json at all\n" + events(INIT, ended(response="I would rather not.")))
+        raw, _ = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertEqual(raw, "I would rather not.")
+
+    def test_without_the_native_schema_the_contract_travels_inside_the_prompt(self):
+        self.script(stdout=events(INIT, ended(response='{"answer": "yes"}')))
+        raw, _ = self.provider(native_schema=False).generate(PROMPT, SCHEMA, timeout_s=30)
+        seen = self.record()
+        self.assertNotIn("--json-schema", seen["argv"])
+        said = json.loads(seen["stdin"])["message"]["content"]
+        self.assertTrue(said.startswith(PROMPT))
+        self.assertIn(json.dumps(SCHEMA), said)
+        self.assertEqual(json.loads(raw), {"answer": "yes"})
+
+    def test_a_model_that_is_not_a_gemini_one_is_refused_before_anything_starts(self):
+        for model in ("default", "", "claude-sonnet-5-5", "gemini-pro-orchestrator", "Gemini-Orchestrator-x",
+                      "gpt-5", "gemini-", "gemini-4 neon", "gemini-4;x", "-gemini-4", None):
+            with self.subTest(model=model):
+                error = self.refused(model=model)
+                self.assertIn("gemini", str(error))
+                self.assertFalse((self.home / "record.json").exists())
+        self.assertIsNone(cli_adapters.antigravity_model_problem(MODEL))
+        self.assertIsNone(cli_adapters.antigravity_model_problem("gemini-3.1-pro-high"))
+
+    def test_a_model_other_than_the_one_asked_for_is_an_error(self):
+        other = {**INIT, "init": {**INIT["init"], "model": "claude-sonnet-5-5"}}
+        self.script(stdout=events(other, ended(structured_output={"answer": "yes"})))
+        self.assertIn("claude-sonnet-5-5", str(self.refused()))
+        silent = {**INIT, "init": {key: value for key, value in INIT["init"].items() if key != "model"}}
+        self.script(stdout=events(silent, ended(structured_output={"answer": "yes"})))
+        self.assertIn("did not say which model", str(self.refused()))
+        self.script(stdout=events(ended(structured_output={"answer": "yes"})))
+        self.assertIn("did not say which model", str(self.refused()))
+
+    def test_a_tool_that_ran_is_an_error_and_the_answer_is_thrown_away(self):
+        self.script(stdout=events(INIT, tool_step(output="hello\r\n"), ended(structured_output={"answer": "yes"})))
+        error = self.refused()
+        self.assertIn("run_command", str(error))
+        self.assertIn("discarded", str(error))
+        self.script(stdout=events(INIT, tool_step(output=""), ended(structured_output={"answer": "yes"})))
+        self.assertIn("run_command", str(self.refused()))           # it ran and printed nothing
+
+    def test_a_tool_asked_for_and_denied_leaves_the_answer_standing(self):
+        denied = tool_step(error={"type": "PERMISSION_DENIED", "message": "denied by a rule"})
+        self.script(stdout=events(INIT, tool_step(), denied, ended(structured_output={"answer": "yes"})),
+                    stderr="notice: run_command needs approval\n")
+        raw, _ = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertEqual(json.loads(raw), {"answer": "yes"})
+
+    def test_a_run_that_did_not_end_in_success_names_its_status(self):
+        for status in ("ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING", ""):
+            with self.subTest(status=status):
+                self.script(stdout=events(INIT, ended(status, error="the model is not available", response="x")))
+                error = self.refused()
+                self.assertIn(status or "no status", str(error))
+                self.assertIn("the model is not available", str(error))
+
+    def test_a_run_with_no_result_is_an_error(self):
+        for out in ("", events(INIT), "stray text\n", events(INIT, {"event": "result", "result": "odd"})):
+            with self.subTest(out=out):
+                self.script(stdout=out)
+                self.assertIn("without a result", str(self.refused()))
+
+    def test_a_failed_start_says_what_the_tool_said_and_how_to_log_in(self):
+        self.script(stdout="", stderr="Error: authentication required for a headless run", exit=1)
+        error = self.refused()
+        self.assertIn("authentication required", str(error))
+        self.assertIn("agy login", str(error))
+        self.script(stdout="", stderr="the keyring is locked", exit=1)
+        self.assertIn("agy login", str(self.refused()))
+        self.script(stdout=events(INIT, ended("ERROR", error="unknown model; available: a, b")), stderr="", exit=1)
+        error = self.refused()
+        self.assertIn("unknown model", str(error))
+        self.assertNotIn("agy login", str(error))
+        self.script(stdout='AGY_ERROR {"message": "the agent failed"}\n', stderr="", exit=3)
+        self.assertIn("the agent failed", str(self.refused()))
+
+    def test_a_limit_reached_is_told_apart_from_other_failures(self):
+        for said in ("Quota limit reached", "NON_RETRYABLE_QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED: try later"):
+            with self.subTest(said=said):
+                self.script(stdout="", stderr=said, exit=1)
+                with self.assertRaises(QuotaExceeded):
+                    self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+                self.script(stdout=events(INIT, ended("ERROR", error=said)), stderr="", exit=0)
+                with self.assertRaises(QuotaExceeded):
+                    self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+
+    def test_a_key_or_a_token_in_what_the_tool_said_is_redacted_before_its_words_are_cut(self):
+        key = "AI" + "za" + "a1B2c3D4e5" * 4                    # made up, spelled in parts
+        token = "ya" + "29." + "a1B2c3D4e5" * 4
+        for secret in (key, token):
+            with self.subTest(shape=secret[:4]):
+                self.script(stdout="", stderr="x" * 290 + " key " + secret, exit=1)    # across the cut at 300
+                error = self.refused()
+                self.assertNotIn(secret[:8], str(error))
+                self.assertIn("xxxx", str(error))
+                self.script(stdout=events(INIT, ended("ERROR", error="x" * 290 + " key " + secret)), exit=0)
+                self.assertNotIn(secret[:8], str(self.refused()))
+
+    def test_a_silent_process_is_stopped_at_the_time_limit(self):
+        self.script(stdout=events(INIT, ended(structured_output={"answer": "late"})), sleep=20)
+        with self.assertRaises(ProviderTimeout):
+            self.provider().generate(PROMPT, SCHEMA, timeout_s=1)
+
+    def test_a_program_that_is_not_installed_is_an_error_that_names_it(self):
+        with mock.patch.object(cli_adapters.shutil, "which", return_value=None):
+            error = self.refused(launcher=None)
+        self.assertIn("agy", str(error))
+
+    def test_what_it_declares_of_itself(self):
+        made = self.provider()
+        said = made.capabilities
+        self.assertEqual((made.name, made.executable, made.package), ("antigravity", "agy", None))
+        self.assertEqual((said.family, said.billing, said.code_agent, said.accepts_private_data,
+                          said.structured_output), ("google", "subscription", False, False, True))
+
+    def test_the_router_records_a_subscription_call_with_its_tokens_and_no_price(self):
+        db, project, _ = world()
+        spec = {"title": "DLinear on ETTh1", "protocol_sha256": "a" * 64, "hypothesis": "h",
+                "steps": ["train"], "expected_outputs": ["predictions.parquet"], "estimated_cost_usd": 0.0}
+        self.script(stdout=events(INIT, ended(structured_output=spec)))
+        ctx = RunContext(db=db, run_id="run_test", project_id=project, agent="agent:planner")
+        out = generate_structured(ctx, [self.provider()], "plan it", "experiment_spec")
+        self.assertEqual((out.provider, out.attempts, out.data["title"]), ("antigravity", 1, "DLinear on ETTh1"))
+        entry = db.one("SELECT * FROM cost_entry")
+        self.assertEqual((entry["billing"], entry["usd"], entry["tokens_in"], entry["tokens_out"]),
+                         ("subscription", 0.0, 10418, 589))
+        self.assertEqual(db.one("SELECT model FROM cost_entry")["model"], MODEL)
+
+
+# Names the Antigravity CLI would take another login or another endpoint from. Spelled in parts, as above.
+GOOGLE_PLANTED = ("GEMINI_API_" + "KEY", "GOOGLE_API_" + "KEY", "GOOGLE_APPLICATION_" + "CREDENTIALS",
+                  "GOOGLE_CLOUD_" + "PROJECT", "AGY_ADC_" + "AUTH", "GOOGLE_GEMINI_BASE_" + "URL",
+                  "GOOGLE_GENAI_USE_" + "VERTEXAI", "GOOGLE_GENAI_USE_" + "ENTERPRISE",
+                  "GOOGLE_CLOUD_QUOTA_" + "PROJECT", "GOOGLE_CLOUD_" + "LOCATION")
+BUS = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+
+
 class Environment(Scripted):
     """What a structured call's process starts with: an allow-list, as a session's does."""
 
     def setUp(self):
         super().setUp()
-        patch = mock.patch.dict(os.environ, dict.fromkeys(PLANTED, "planted"))
+        patch = mock.patch.dict(os.environ, dict.fromkeys((*PLANTED, *GOOGLE_PLANTED, *BUS), "planted"))
         patch.start()
         self.addCleanup(patch.stop)
+
+    def test_the_antigravity_cli_gets_the_session_bus_by_name_and_no_key_or_project_of_google(self):
+        self.script(stdout=events(INIT, ended(structured_output={"answer": "yes"})))
+        AntigravityProvider(model=MODEL, launcher=self.launcher, extra_env=self.extra).generate(
+            PROMPT, SCHEMA, timeout_s=30)
+        seen = self.record()
+        names = set(seen["env_names"])
+        for planted in (*PLANTED, *GOOGLE_PLANTED):
+            self.assertNotIn(planted, names)
+        self.assertLessEqual(set(BUS), names)
+        self.assertEqual(seen["updater"], "true")                  # a call does not update the program under the record
+        self.assertLessEqual({name.upper() for name in names} - {"FAKE_CLI_DIR", "AGY_CLI_DISABLE_AUTO_UPDATE", *BUS},
+                             environment.KEEP)
+        with mock.patch.dict(os.environ):
+            for name in BUS:
+                del os.environ[name]
+            AntigravityProvider(model=MODEL, launcher=self.launcher, extra_env=self.extra).generate(
+                PROMPT, SCHEMA, timeout_s=30)
+            self.assertFalse(set(BUS) & set(self.record()["env_names"]))   # absent here: not invented
+
+    def test_the_session_bus_is_not_in_the_list_every_agent_process_gets(self):
+        self.assertFalse({"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"} & environment.KEEP)
 
     def test_keys_and_project_variables_of_the_owner_reach_neither_cli(self):
         claude = ClaudeCodeProvider(launcher=self.launcher, extra_env=self.extra)
@@ -368,7 +631,7 @@ class Environment(Scripted):
                 self.script(stdout=stdout)
                 provider.generate(PROMPT, SCHEMA, timeout_s=30)
                 names = set(self.record()["env_names"])
-                for planted in PLANTED:
+                for planted in (*PLANTED, *GOOGLE_PLANTED, *BUS):
                     self.assertNotIn(planted, names)
                 self.assertIn("PATH", {name.upper() for name in names})
                 self.assertIn("FAKE_CLI_DIR", names)              # added by name, and only so
@@ -471,6 +734,8 @@ class Launchers(unittest.TestCase):
         cli_adapters._check_batch_safe(ClaudeCodeProvider(model="sonnet").command({}, batch))
         cli_adapters._check_batch_safe(
             CodexProvider(model="m").command(batch, "schema.json", "answer.txt"))
+        cli_adapters._check_batch_safe(
+            AntigravityProvider(model=MODEL).command(batch, "settings.json", "schema.json", 30))
 
 
 class StrictSchema(unittest.TestCase):

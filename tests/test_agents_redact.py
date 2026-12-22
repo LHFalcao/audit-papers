@@ -25,6 +25,7 @@ def tokens() -> list[tuple[str, str]]:
         ("GitLab token", made_up("gl" + "pat-", 20)),
         ("Kaggle API token", made_up("KG" + "AT_", 32, "0a1b2c3d4e5f6789")),
         ("Google API key", made_up("AI" + "za", 35, "a1B2c3D4e5F6g7H8_-")),
+        ("Google OAuth access token", made_up("ya" + "29.", 60, "a1B2c3D4e5F6g7H8_-")),
         ("Slack bot token", "xo" + "xb-" + made_up("", 12, "0123456789") + "-" + made_up("", 24)),
         ("npm token", made_up("np" + "m_", 36)),
         ("Stripe secret key", made_up("sk" + "_live_", 24)),

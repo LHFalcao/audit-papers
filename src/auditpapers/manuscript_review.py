@@ -89,7 +89,8 @@ TARGETS = ("statement", "claim", "run", "section", "citation")
 RESOLUTIONS = ("fix", "limitation", "rejected")
 # The family of the providers whose calls code can name. A provider that is not here (a stand-in,
 # a gateway) has no known family: it is told apart by its name alone.
-FAMILIES = {"claude-code": "anthropic", "codex": "openai"}
+# `antigravity` is the Antigravity CLI pinned to one Gemini model by the model's name (its adapter refuses any other).
+FAMILIES = {"claude-code": "anthropic", "codex": "openai", "antigravity": "google"}
 
 
 class ReviewError(ValueError):

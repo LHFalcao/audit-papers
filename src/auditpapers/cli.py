@@ -85,7 +85,12 @@ from .metrics import describe_tolerance
 from .notify import notify
 from .provenance import Provenance
 from .providers.base import ProviderError, RunContext
-from .providers.cli_adapters import ClaudeCodeProvider, CodexProvider
+from .providers.cli_adapters import (
+    AntigravityProvider,
+    ClaudeCodeProvider,
+    CodexProvider,
+    antigravity_model_problem,
+)
 from .redteam import battery
 from .registries import arxiv, crossref, openalex
 from .registries import doi as doi_registry
@@ -1327,30 +1332,55 @@ def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, 
                f"{', '.join(found['recorded'])}")
 
 
+def _third_family(provider: str, model: str | None):
+    """The Antigravity adapter for `--provider antigravity --model NAME`, or None for another provider.
+
+    The model is required and checked before anything is built: there is no default model of the
+    third family, because the tool also serves models of other vendors.
+    """
+    if provider != "antigravity":
+        if model:
+            raise click.ClickException("--model goes with --provider antigravity: another provider answers as its "
+                                       "own default model")
+        return None
+    if not model:
+        raise click.ClickException("--provider antigravity needs --model NAME, one Gemini model: `agy models` "
+                                   "lists the names")
+    problem = antigravity_model_problem(model)
+    if problem:
+        raise click.ClickException(problem)
+    return AntigravityProvider(model=model)
+
+
 @manuscript_group.command("review")
 @click.option("--project", required=True)
 @click.option("--manuscript", "name", required=True)
 @click.option("--profile", required=True, type=click.Choice(list(manuscript_review.PROFILES)))
 @click.option("--build", default=None, help="the build to read; the newest one when not given")
-@click.option("--provider", required=True, type=click.Choice(["claude", "codex", "answers"]),
+@click.option("--provider", required=True, type=click.Choice(["claude", "codex", "antigravity", "answers"]),
               help="the judge; none may be of the family that wrote the text")
+@click.option("--model", default=None, help="with --provider antigravity: the one Gemini model that reads (gemini-...)")
 @click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
               help="with --provider answers: a JSON list of scripted answers, a stand-in for a model")
 @click.option("--judge", default=None, help="with --provider answers: the name of the stand-in judge")
 def manuscript_review_command(project: str, name: str, profile: str, build: str | None, provider: str,
-                              answers_path: str | None, judge: str | None) -> None:
+                              model: str | None, answers_path: str | None, judge: str | None) -> None:
     """Ask one judge to read a build through one profile, and record its comments (internal review).
 
     The judge is shown the statements of the build, the records they are bound to and the lens
     of the profile; not who wrote each statement, nor what another reading said. Its comments
     are proposals: you answer each with `manuscript resolve`. A judge of the family that wrote
     the text is refused, and a judge reads a build once.
+    `--provider antigravity` is the third family: the Antigravity CLI (`agy`) asked as the one
+    Gemini model `--model` names, with every tool denied. Type that command yourself: it is not
+    for an agent session to start. Its adapter has run with a stand-in only.
     `--provider answers` reads scripted answers from a file instead of asking a model, as the
     judge `--judge` names: for a rehearsal that spends nothing. It writes only to a scratch
     home: set AUDITPAPERS_HOME (ADR-049).
     """
     from .providers.base import Capabilities, FakeProvider
 
+    third = _third_family(provider, model)
     if provider == "answers":
         if not answers_path or not judge:
             raise click.ClickException("--provider answers needs --answers FILE and --judge NAME")
@@ -1370,7 +1400,7 @@ def manuscript_review_command(project: str, name: str, profile: str, build: str 
     elif answers_path or judge:
         raise click.ClickException("--judge names a stand-in and --answers its file: both go with --provider answers")
     else:
-        adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+        adapter = third or (ClaudeCodeProvider() if provider == "claude" else CodexProvider())
     db = _db()
     project_id = _project(db, project)
     manuscript_id = _manuscript_id(db, project_id, name)
@@ -4449,21 +4479,29 @@ _FIRST_CALL_PROMPT = ('Answer with the word "ready" in the field "answer" and th
 
 
 @session_group.command("first-call")
-@click.option("--provider", required=True, type=click.Choice(["claude", "codex"]))
+@click.option("--provider", required=True, type=click.Choice(["claude", "codex", "antigravity"]))
+@click.option("--model", default=None, help="with --provider antigravity: the one Gemini model asked (gemini-...)")
 @click.option("--timeout", "timeout_s", default=300, show_default=True, type=click.IntRange(10, 3600))
-def session_first_call(provider: str, timeout_s: int) -> None:
+def session_first_call(provider: str, model: str | None, timeout_s: int) -> None:
     """One small structured question to a real CLI, through its adapter.
 
     Uses the subscription login of that CLI. The session gets no tools and runs in an
-    empty folder. Nothing is written to the project database.
+    empty folder. Nothing is written to the project database. With `--provider antigravity`
+    (the Antigravity CLI, `agy`) a `--model` is required, and the permission mode and the tools
+    the run says it had are printed: look at them before any text is sent to that tool.
     """
-    adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
+    adapter = _third_family(provider, model) or (ClaudeCodeProvider() if provider == "claude" else CodexProvider())
     try:
         raw, usage = adapter.generate(_FIRST_CALL_PROMPT, _FIRST_CALL_SCHEMA, timeout_s=timeout_s)
     except ProviderError as error:
         raise click.ClickException(f"{type(error).__name__}: {error}") from error
     click.echo(f"raw answer: {raw.strip()[:500]}")
     click.echo(f"tokens: {usage.tokens_in} in, {usage.tokens_out} out")
+    if provider == "antigravity":
+        seen = adapter.seen or {}
+        tools = seen.get("tools")
+        click.echo(f"the run said: model {seen.get('model')}; permission mode: {seen.get('permission_mode')}; tools: "
+                   + (", ".join(str(tool) for tool in tools) if isinstance(tools, list) else "not said"))
     try:
         answer = json.loads(raw)
     except json.JSONDecodeError:

@@ -1,7 +1,8 @@
 """Stand-in for a vendor CLI, driven by files in the directory named by FAKE_CLI_DIR.
 
 It records how it was called (arguments, standard input, working directory and what
-that directory holds, the schema file it was pointed at) in `record.json`, then plays
+that directory holds, the schema file it was pointed at, and the files given with
+--settings and --json-schema where those are paths) in `record.json`, then plays
 back what the test scripted: `stdout.txt`, `stderr.txt`, `exit.txt`, `sleep.txt`, and
 `answer.txt` (written to the path given with --output-last-message).
 
@@ -71,6 +72,14 @@ def _play_hooks(home: Path, settings_path: str) -> list:
     return codes
 
 
+def _file(given: str | None) -> str | None:
+    """The text of a file an option names; None when the option is absent or carries no path."""
+    try:
+        return Path(given).read_text(encoding="utf-8") if given and Path(given).is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
 def main() -> int:
     home = Path(os.environ["FAKE_CLI_DIR"])
 
@@ -89,6 +98,9 @@ def main() -> int:
         "cwd_listing": sorted(os.listdir(".")),
         "schema_file": Path(schema_path).read_text(encoding="utf-8") if schema_path else None,
         "env_names": sorted(os.environ),
+        "settings_file": _file(_after("--settings")),
+        "json_schema_file": _file(_after("--json-schema")),
+        "updater": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
     }
     settings_path = _after("--settings")
     if settings_path and (home / "events.json").is_file():

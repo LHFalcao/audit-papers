@@ -34,7 +34,7 @@ class CommandLine(World):
         def never():
             raise AssertionError("a real provider was about to be built in a test")
 
-        for name in ("ClaudeCodeProvider", "CodexProvider"):
+        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
             patcher = mock.patch.object(cli, name, never)
             patcher.start()
             self.addCleanup(patcher.stop)

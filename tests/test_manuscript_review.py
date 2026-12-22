@@ -219,11 +219,40 @@ class TheFamilyThatWroteTheText(Reviewing):
         self.assertIn(written, str(raised.exception))
 
     def test_the_families_code_knows_are_the_ones_the_adapters_declare(self):
-        from auditpapers.providers.cli_adapters import ClaudeCodeProvider, CodexProvider
+        from auditpapers.providers.cli_adapters import (
+            AntigravityProvider,
+            ClaudeCodeProvider,
+            CodexProvider,
+        )
 
-        for adapter in (ClaudeCodeProvider, CodexProvider):
-            made = adapter()
-            self.assertEqual(review.FAMILIES[made.name], made.capabilities.family)
+        made = [ClaudeCodeProvider(), CodexProvider(), AntigravityProvider(model="gemini-4-hydrogen-medium")]
+        for adapter in made:
+            self.assertEqual(review.FAMILIES[adapter.name], adapter.capabilities.family)
+        self.assertEqual({adapter.name for adapter in made}, set(review.FAMILIES))
+        self.assertEqual(len(set(review.FAMILIES.values())), 3)          # three providers, three families
+
+    def test_a_text_the_third_family_wrote_is_not_judged_by_it(self):
+        build = self.written_by_a_model("antigravity")
+        self.assertEqual(review.writers(self.db, self.alpha, build),
+                         {"providers": ["antigravity"], "families": ["google"], "unknown": []})
+        with self.assertRaises(review.ReviewError) as raised:
+            self.read(judge=("another-google", "gemini-x", "google"), build=build)
+        self.assertIn("google", str(raised.exception))
+        self.read(judge=CODEX, build=build)
+
+    def test_a_text_by_claude_closes_with_a_board_of_the_two_other_families(self):
+        build = self.written_by_a_model("claude-code")
+        for profile in review.REQUIRED:
+            self.read(profile, build=build)
+        def board_lacks_a_family():
+            return [item for item in review.state(self.db, self.alpha, self.paper)["missing"] if "openai" in item]
+
+        self.assertEqual(len(board_lacks_a_family()), 1)
+        self.read(review.BOARD, ("antigravity", "gemini-4-hydrogen-medium", "google"), build=build)
+        self.assertEqual(board_lacks_a_family(), [])
+        rows = self.db.query("SELECT family FROM manuscript_review WHERE profile = ? AND build_id = ?",
+                             (review.BOARD, build))
+        self.assertEqual(sorted(row["family"] for row in rows), ["google", "openai"])
 
 
 class WhoWritesWhat(Reviewing):

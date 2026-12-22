@@ -72,7 +72,7 @@ class Status(WithHome):
         # run code an agent wrote, on synthetic data as on real data. Should the refusal
         # regress, the providers and the working copy fail the test before anything runs.
         stop = AssertionError("the command went past its refusal")
-        for name in ("ClaudeCodeProvider", "CodexProvider"):
+        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
             patch = mock.patch(f"auditpapers.cli.{name}", side_effect=stop)
             patch.start()
             self.addCleanup(patch.stop)

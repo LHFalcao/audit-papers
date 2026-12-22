@@ -50,7 +50,8 @@ class Doctor(WithScript):
 
     def test_a_cli_that_is_present_and_recent_is_ready(self):
         report = self.report()
-        self.assertEqual(set(report), {"claude", "codex"})
+        self.assertEqual(set(report), {"claude", "codex", "agy"})
+        self.assertEqual(firstrun.CLIS["agy"], None)                 # a compiled program: no npm package to go around
         for entry in report.values():
             self.assertEqual((entry["found"], entry["ready"], entry["through_batch_file"]),
                              (True, True, False))
@@ -296,15 +297,46 @@ class RealProbe(WithScript):
 
 
 class FirstCall(unittest.TestCase):
-    def call(self, raw=None, error=None, provider="claude"):
+    def call(self, raw=None, error=None, provider="claude", words=()):
         adapter = mock.Mock()
         if error:
             adapter.generate.side_effect = error
         else:
             adapter.generate.return_value = (raw, Usage(40, 9))
-        name = "ClaudeCodeProvider" if provider == "claude" else "CodexProvider"
-        with mock.patch(f"auditpapers.cli.{name}", return_value=adapter):
-            return CliRunner().invoke(main, ["session", "first-call", "--provider", provider])
+        name = {"claude": "ClaudeCodeProvider", "codex": "CodexProvider", "antigravity": "AntigravityProvider"}[provider]
+        others = [mock.patch(f"auditpapers.cli.{other}", side_effect=AssertionError(f"a test reached {other}"))
+                  for other in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider") if other != name]
+        with mock.patch(f"auditpapers.cli.{name}", return_value=adapter) as made, others[0], others[1]:
+            done = CliRunner().invoke(main, ["session", "first-call", "--provider", provider, *words])
+        self.made = made
+        return done
+
+    def test_the_third_family_is_asked_as_one_named_model_and_says_what_the_run_could_do(self):
+        slug = "gemini-4-hydrogen-medium"
+        adapter = mock.Mock()
+        adapter.generate.return_value = ('{"answer": "ready", "n": 7}', Usage(40, 9))
+        adapter.seen = {"model": slug, "permission_mode": "request-review", "tools": ["ask_permission", "run_command"]}
+        with mock.patch("auditpapers.cli.AntigravityProvider", return_value=adapter) as made:
+            done = CliRunner().invoke(main, ["session", "first-call", "--provider", "antigravity", "--model", slug])
+        self.assertEqual(done.exit_code, 0, done.output)
+        made.assert_called_once_with(model=slug)
+        for shown in ("as expected", "permission mode: request-review", "ask_permission, run_command", slug):
+            self.assertIn(shown, done.output)
+
+    def test_the_third_family_is_refused_without_a_model_and_a_model_goes_with_it_alone(self):
+        done = self.call('{"answer": "ready", "n": 7}', provider="antigravity")
+        self.assertNotEqual(done.exit_code, 0)
+        self.assertIn("needs --model", done.output)
+        self.made.assert_not_called()
+        for model in ("default", "claude-sonnet-5-5", "gemini-pro-orchestrator"):
+            done = self.call('{"answer": "ready", "n": 7}', provider="antigravity", words=("--model", model))
+            self.assertNotEqual(done.exit_code, 0)
+            self.assertIn("single Gemini model", done.output)
+            self.made.assert_not_called()
+        done = self.call('{"answer": "ready", "n": 7}', provider="codex", words=("--model", "gemini-4-x"))
+        self.assertNotEqual(done.exit_code, 0)
+        self.assertIn("--model goes with --provider antigravity", done.output)
+        self.made.assert_not_called()
 
     def test_the_expected_answer_is_recognized_for_both_providers(self):
         for provider in ("claude", "codex"):

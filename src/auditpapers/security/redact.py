@@ -54,6 +54,7 @@ _PATTERNS = [
     ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
     ("kaggle_token", re.compile(r"\bKGAT_[A-Za-z0-9]{16,}")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}")),
+    ("google_oauth_token", re.compile(r"\bya29\.[0-9A-Za-z._-]{20,}")),
     ("slack_token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
     ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}")),
     ("stripe_key", re.compile(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}")),

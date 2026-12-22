@@ -1,4 +1,4 @@
-"""Adapters for the two subscription CLIs and the API gateway.
+"""Adapters for the three subscription CLIs and the API gateway.
 
 STATUS: the Claude Code adapter answered one real structured question on 2026-12-05
 (Claude Code 2.1.337, Windows, subscription login). That run found one fault, since
@@ -12,15 +12,24 @@ stand-in only, and one real call per CLI under it is still to be made. Neither C
 reads from the CLI's output which model answered: a call is recorded with the model it
 asked for, "default" unless one is named.
 
+The Antigravity adapter (`agy`, the third family) was NEVER run against the real program:
+no `agy` was started, by a test or by hand. It follows the vendor's pages as read on
+2026-12-21 and 2026-12-22 and is tested with the stand-in only. What no page settles is
+listed in its docstring; the first real call is the owner's.
+
   Claude Code, non-interactive mode and CLI reference:
     https://code.claude.com/docs/en/headless
     https://code.claude.com/docs/en/cli-reference
   Codex, non-interactive mode and command reference:
     https://learn.chatgpt.com/codex/non-interactive-mode
     https://learn.chatgpt.com/codex/developer-commands?surface=cli
+  Antigravity CLI, headless mode, settings and permissions:
+    https://antigravity.google/docs/cli/headless
+    https://antigravity.google/docs/settings
+    https://antigravity.google/docs/cli/permissions
   Gateway: an OpenAI-compatible /v1/chat/completions endpoint (for example LiteLLM)
 
-Five rules hold for both CLI adapters:
+Five rules hold for the CLI adapters:
 
 1. The prompt never travels on the command line: it goes in on standard input. A
    prompt can be longer than a command line may be, and on Windows a CLI installed
@@ -57,6 +66,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess  # nosec B404 - fixed argv, no shell
 import tempfile
@@ -69,7 +79,8 @@ from ..security.redact import redact_and_cut
 from .base import Capabilities, ProviderError, ProviderTimeout, QuotaExceeded, Usage
 from .environment import agent_environment
 
-_QUOTA_HINTS = ("usage limit", "rate limit", "quota", "too many requests", "limit reached")
+_QUOTA_HINTS = ("usage limit", "rate limit", "quota", "too many requests", "limit reached",
+                "resource_exhausted")
 _BATCH_SUFFIXES = (".cmd", ".bat")
 _SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
 # Characters the Windows command interpreter gives a meaning to when it re-reads the
@@ -143,7 +154,7 @@ def _check_batch_safe(argv: list[str]) -> None:
 
 
 def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
-         stdin: str | None = None, extra_env: dict | None = None) -> str:
+         stdin: str | None = None, extra_env: dict | None = None, explain=None) -> str:
     # The process gets the allow-listed environment and what the adapter adds by name,
     # never the whole environment of this one (rule 4 above).
     try:
@@ -158,7 +169,7 @@ def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
     if done.returncode != 0:
         if any(hint in text.lower() for hint in _QUOTA_HINTS):
             raise QuotaExceeded(f"{argv[0]}: quota reached")
-        said = envelope_message(done.stdout or "") or _said(text.strip(), 300)
+        said = (explain or envelope_message)(done.stdout or "") or _said(text.strip(), 300)
         raise ProviderError(f"{argv[0]} exited with {done.returncode}: {said}")
     return done.stdout
 
@@ -415,6 +426,202 @@ def _read_codex_events(out: str) -> tuple[str | None, Usage]:
             usage = event.get("usage") or {}
             spent = Usage(int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)))
     return last, spent
+
+
+# -- the Antigravity CLI ------------------------------------------------------------------------
+
+# One rule per kind of action: `*` covers the targets of one action only, and a deny rule wins
+# over every mode. `download_url` is in the vendor's table for the app and may be ignored by the
+# CLI as a rule it cannot parse: it is kept because it costs nothing, and counted on for nothing.
+ANTIGRAVITY_DENY = ("command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+                    "download_url(*)", "mcp(*)")
+# Where the login is found on Linux when it is in the system keyring. Passed by name to `agy`
+# only, and only when this process has them: an agent session with tools does not get the bus.
+_SESSION_BUS = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+_GEMINI_MODEL = re.compile(r"gemini-[a-z0-9][a-z0-9.-]*")
+_LOGIN_HINTS = ("authentication", "keyring", "not logged in", "login required")
+
+
+def antigravity_model_problem(model) -> str | None:
+    """Why a model name is not taken, or None. The family is pinned by the name, not by the tool.
+
+    `agy` also serves models of other vendors, and its orchestrator pairs two models that may be
+    such ones: a reading recorded as "google" must be by a Gemini model and by one model.
+    """
+    name = model if isinstance(model, str) else ""
+    if not _GEMINI_MODEL.fullmatch(name) or "orchestrator" in name:
+        return (f"antigravity: the model must be named, a single Gemini model (gemini-...), not an "
+                f"orchestrator: {str(model)[:60]!r} is not taken. `agy models` lists the names")
+    return None
+
+
+def antigravity_settings() -> dict:
+    """The settings of one call, given with --settings: for that run only, never saved by the tool."""
+    return {
+        "agentMode": "",                  # the default mode; a headless run otherwise takes `auto`
+        "toolPermission": "strict",       # every tool action asks; a headless run cannot ask, so it is denied
+        "permissions": {"deny": list(ANTIGRAVITY_DENY)},
+        "allowNonWorkspaceAccess": False,
+        "modelProvider": "",              # "gemini" would bill a metered key
+        "useG1Credits": False,            # no paid credits when the quota ends
+    }
+
+
+def antigravity_tokens(usage: dict) -> tuple[int, int]:
+    """(in, out) of a call, from the five token counts the tool reports; it reports no price.
+
+    In is what the tool calls input. Out is the rest of its total, so the record adds up to the
+    tool's total; never less than the output and the thinking it names. (In the vendor's example
+    the total is input plus output. Whether input holds the cached tokens is not established.)
+    """
+    def count(name: str) -> int:
+        try:
+            return max(int(usage.get(name) or 0), 0)
+        except (TypeError, ValueError):
+            return 0
+
+    tokens_in, named = count("input_tokens"), count("output_tokens") + count("thinking_tokens")
+    rest = count("total_tokens") - tokens_in
+    return tokens_in, rest if rest > 0 and count("total_tokens") >= tokens_in + count("output_tokens") else named
+
+
+def _agy_lines(out: str) -> list[dict]:
+    found = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            found.append(event)
+    return found
+
+
+def _agy_said(stdout: str) -> str:
+    """What `agy` said went wrong when it exited with an error: its result's error, or its error line."""
+    for event in reversed(_agy_lines(stdout)):
+        result = event.get("result")
+        if event.get("event") == "result" and isinstance(result, dict) and result.get("error"):
+            return _said(str(result["error"]), 400)
+    for line in stdout.splitlines():
+        if "AGY_ERROR" in line:
+            return _said(line.strip(), 400)
+    return ""
+
+
+@dataclass
+class AntigravityProvider:
+    """The Antigravity CLI (`agy`) in headless mode, pinned to one Gemini model. Billed to the subscription.
+
+    A question, never a task: `code_agent` is False and no session runs through it. NOT ESTABLISHED
+    by any page read, and so by nothing here: whether --json-schema works with stream input and
+    whether the contracts pass it as they are (`native_schema=False` moves the schema into the
+    prompt); whether the structured answer travels through a tool that "strict" denies; whether
+    `init.model` is the name asked for or a label (a label would make every call fail here, loudly);
+    the words of a quota error in headless mode; whether a denied tool shows as a step; the two
+    names of the session bus. `--sandbox` confines terminal commands only and does nothing, with
+    no error, where the host cannot sandbox: it is passed and not counted as containment.
+    No switch keeps out the owner's global context file and his user-level MCP servers, hooks,
+    plugins and skills: they may add to what the model reads, unseen by the recorded prompt.
+    The tool keeps each run as a conversation in its own storage.
+    """
+
+    model: str = ""                     # required: there is no default model here
+    name: str = "antigravity"
+    executable: str = "agy"
+    package: str | None = None          # a compiled program, used as found on the PATH
+    launcher: Launcher | None = None
+    native_schema: bool = True          # pass the schema with --json-schema
+    extra_env: dict | None = None
+    seen: dict = field(default_factory=dict)     # what the last run's first event said of itself
+    capabilities: Capabilities = field(default_factory=lambda: Capabilities(
+        structured_output=True, code_agent=False, billing="subscription", family="google",
+        accepts_private_data=False, auth_context="antigravity account login"))
+
+    def command(self, launcher: Launcher, settings_path: str, schema_path: str | None, timeout_s: int) -> list[str]:
+        # No word of the prompt is here, and no -p: a prompt given with a flag is dropped by the tool.
+        argv = [*launcher.argv, "--input-format", "stream-json", "--output-format", "stream-json",
+                "--model", self.model, "--settings", settings_path, "--disable-slash-commands", "--sandbox",
+                "--print-timeout", f"{int(timeout_s)}s"]
+        if schema_path is not None:
+            argv += ["--json-schema", schema_path]
+        return argv
+
+    def environment(self) -> dict:
+        extra = {name: os.environ[name] for name in _SESSION_BUS if os.environ.get(name)}
+        extra["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"     # a call does not update the program under the record
+        extra.update(self.extra_env or {})
+        return extra
+
+    def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
+        problem = antigravity_model_problem(self.model)
+        if problem:
+            raise ProviderError(problem)
+        launcher = self.launcher or resolve_launcher(self.executable, self.package)
+        with tempfile.TemporaryDirectory(prefix="auditpapers-agy-") as scratch:
+            # The run's working directory holds nothing; its two files sit beside it.
+            empty = Path(scratch) / "empty"
+            empty.mkdir()
+            settings_path = Path(scratch) / "settings.json"
+            settings_path.write_text(json.dumps(antigravity_settings()), encoding="utf-8")
+            schema_path = None
+            if self.native_schema:
+                schema_path = Path(scratch) / "schema.json"
+                schema_path.write_text(json.dumps(schema), encoding="utf-8")
+            argv = self.command(launcher, str(settings_path), str(schema_path) if schema_path else None, timeout_s)
+            if launcher.batch:
+                _check_batch_safe(argv)
+            said = prompt if self.native_schema else _with_schema(prompt, schema)
+            line = json.dumps({"event": "user", "message": {"content": said}}) + "\n"
+            try:
+                out = _run(argv, timeout_s=timeout_s, cwd=str(empty), stdin=line, extra_env=self.environment(),
+                           explain=_agy_said)
+            except QuotaExceeded:
+                raise
+            except ProviderTimeout:
+                raise
+            except ProviderError as error:
+                if any(hint in str(error).lower() for hint in _LOGIN_HINTS):
+                    raise ProviderError(f"{error}. Run `agy login` in your own terminal, then try again") from error
+                raise
+        return self._read(out)
+
+    def _read(self, out: str) -> tuple[str, Usage]:
+        """The answer and the tokens from the events of one run; any sign of a tool that ran is an error."""
+        self.seen, result, ran = {}, None, []
+        for event in _agy_lines(out):
+            kind, body = event.get("event"), event.get(str(event.get("event")))
+            if not isinstance(body, dict):
+                continue
+            if kind == "init":
+                self.seen = {name: body.get(name) for name in ("model", "permission_mode", "tools")}
+            elif kind == "step_update" and body.get("step_type") == "tool":
+                info = body.get("tool_info")
+                if isinstance(info, dict) and info.get("output") is not None:
+                    ran.append(str(body.get("tool_name") or info.get("name") or "a tool")[:60])
+            elif kind == "result":
+                result = body
+        if ran:
+            raise ProviderError(f"antigravity: a tool ran in a call that allows none ({', '.join(sorted(set(ran)))}): "
+                                "the answer is discarded")
+        if result is None:
+            raise ProviderError("antigravity: the run ended without a result")
+        status = str(result.get("status") or "")
+        if status != "SUCCESS":
+            raise _fail("antigravity", f"the run ended as {status or 'no status'}: {result.get('error') or ''}")
+        answered = self.seen.get("model")
+        if answered != self.model:
+            which = f"says the model was {str(answered)[:60]!r}" if answered else "did not say which model answered"
+            raise ProviderError(f"antigravity: {self.model} was asked for and the run {which}: the answer is discarded")
+        usage = result.get("usage")
+        spent = Usage(*antigravity_tokens(usage if isinstance(usage, dict) else {}))
+        if result.get("structured_output") is not None:
+            return json.dumps(result["structured_output"]), spent
+        # No structured output: the model declined, or the schema travelled in the prompt.
+        return str(result.get("response") or ""), spent
 
 
 @dataclass

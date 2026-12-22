@@ -30,7 +30,8 @@ from . import compliance, container, files, probes, records, runner, situations,
 from .policy import PROTECTED_DIRS
 from .supervisor import Budget
 
-CLIS = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex"}
+# `agy` (the Antigravity CLI) is a compiled program: there is no npm package to go around.
+CLIS = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex", "agy": None}
 PROBE_BUDGET = Budget(wall_s=600, silence_s=300, max_calls=40)
 
 

@@ -46,7 +46,7 @@ class Rehearsal(unittest.TestCase):
         self.runner = CliRunner()
         # No test here may reach a real provider, whatever the code under test does: a command that
         # got past its refusals would build one of these adapters, and that fails the test at once.
-        for name in ("ClaudeCodeProvider", "CodexProvider"):
+        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
             real = mock.patch.object(cli, name, side_effect=AssertionError(f"a test reached {name}"))
             real.start()
             self.addCleanup(real.stop)
@@ -113,6 +113,38 @@ class Rehearsal(unittest.TestCase):
         said = self.run_ok("comments", *ON)
         self.assertIn("the internal review is closed: every required profile read a build", said)
         self.assertIn("standin-a, standin-b", said)
+
+    def test_the_third_family_reads_as_one_named_gemini_model(self):
+        from auditpapers.providers.base import Capabilities, FakeProvider
+
+        made = []
+
+        def stand_in(model):
+            made.append(model)
+            answer = {"summary": "Read from the first statement to the last.", "comments": []}
+            return FakeProvider(name="antigravity", model=model, script=[json.dumps(answer)],
+                                capabilities=Capabilities(billing="subscription", family="google", auth_context="x"))
+
+        slug = "gemini-4-hydrogen-medium"
+        with mock.patch.object(cli, "AntigravityProvider", side_effect=stand_in):
+            said = self.run_ok("review", *ON, "--profile", "board", "--provider", "antigravity", "--model", slug)
+        self.assertEqual(made, [slug])
+        self.assertIn("antigravity (family google)", said)
+        row = self.db.one("SELECT provider, model, family FROM manuscript_review")
+        self.assertEqual((row["provider"], row["model"], row["family"]), ("antigravity", slug, "google"))
+
+    def test_the_third_family_is_refused_without_a_model_or_with_one_that_is_not_a_single_gemini_model(self):
+        base = ("review", *ON, "--profile", "board", "--provider", "antigravity")
+        self.assertIn("needs --model", self.run_refused(*base))
+        for model in ("default", "claude-sonnet-5-5", "gemini-pro-orchestrator"):
+            self.assertIn("single Gemini model", self.run_refused(*base, "--model", model))
+        for other in ("claude", "codex"):
+            said = self.run_refused("review", *ON, "--profile", "board", "--provider", other, "--model", "gemini-4-x")
+            self.assertIn("--model goes with --provider antigravity", said)
+        said = self.run_refused("review", *ON, "--profile", "board", "--provider", "answers", "--answers",
+                                self.answers(), "--judge", "a", "--model", "gemini-4-x")
+        self.assertIn("--model goes with --provider antigravity", said)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM manuscript_review")["n"], 0)
 
     def test_a_judge_reads_a_build_once(self):
         self.read("statistician")

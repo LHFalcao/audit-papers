@@ -460,9 +460,24 @@ Not executed, or not yet shown:
   append-only on both engines. Exposed as `auditpapers manuscript review`, `comments` and
   `resolve`. `manuscript review --provider answers` reads scripted answers from a file in
   place of a model, as a named stand-in judge, and writes only to a scratch home.
-  **Limits.** There is no adapter for a third family, so with a text written by Claude Code
-  the board cannot reach two families with real models, and the review of such a text cannot
-  close; with a text the owner wrote alone it can (Claude Code and Codex). Nothing checks
+  **The third family.** `manuscript review --provider antigravity --model <name>` asks the
+  Antigravity CLI (`agy`) as one Gemini model: the model name is required, a name that is not
+  a single Gemini model (or names an orchestrator) is refused before anything starts, and a
+  run whose first event names another model, or in which a tool ran, is an error with the
+  answer discarded. Every kind of tool action is denied in the settings written for the call,
+  the prompt goes in on standard input, and no key or project variable of the shell reaches
+  the tool, except `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, passed by name to this tool
+  alone when the shell has them: its login may be in the system keyring, reached over the
+  session bus. `session first-call --provider antigravity --model <name>` asks it one small
+  question and prints the permission mode and the tools the run said it had. These two
+  commands are for the owner to type; no agent session starts that tool.
+  **Limits.** The Antigravity adapter was written from the vendor's pages and has run with a
+  stand-in executable only: `agy` was never started, so with real models a text written by
+  Claude Code still cannot close its review until that first call is made. Not established:
+  whether its schema flag works with the way the prompt is sent, how the run names its model,
+  the words of a quota error, and whether its sandbox flag does anything on this host. The
+  owner's own user-level configuration of that tool may add to what the model reads, and the
+  tool keeps each run in its own storage. Nothing checks
   that a fix was made: the judge reads the new build and the owner answers what it says.
   The decision record of this part is ADR-062. **Tested on scratch databases with stand-in
   judges only: no real model
@@ -1378,7 +1393,7 @@ nothing new. No real review went through gate 6.
 | Command | What for |
 |---|---|
 | `auditpapers status` | The home and the database it opens first (a PostgreSQL URL without its credentials), then projects, runs, one line per article (where its next move is), pending approvals and the state of the audit chain |
-| `auditpapers manuscript review` / `comments` / `resolve` | The internal review: one judge reads a build through one profile and its comments are recorded; the comments with the owner's answers and whether the review is closed; the owner's answer to one comment (fix, limitation, rejected). A judge of the family that wrote the text is refused |
+| `auditpapers manuscript review` / `comments` / `resolve` | The internal review: one judge reads a build through one profile and its comments are recorded; the comments with the owner's answers and whether the review is closed; the owner's answer to one comment (fix, limitation, rejected). A judge of the family that wrote the text is refused. `review --provider antigravity --model <name>` is the third family (the Antigravity CLI as one Gemini model; stand-in tested only) |
 | `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, what the venue asks (page limit, requirements, when stated), compute, what only the owner does. Signing is refused until the policy text is recorded; it records the signed body in the database, which makes the project an article (ADR-061) |
 | `auditpapers article keep-out --project <name> <file>` | Record the keep-out list of the article: the terms its texts must not hold, one per line. The file is copied under `private/` of the home; the database keeps its hash, never a term. The list recorded last is in force, and an article with none is not built |
 | `auditpapers article checklist` / `bundle` / `submitted` | The submission: what a submission of the newest build needs, each item passed, failed or the owner's to judge; the files of that build copied to a folder of their own and recorded with their hash, refused while an item fails; the owner's record that he submitted a bundle on a day. Nothing is sent anywhere |
@@ -1409,7 +1424,7 @@ nothing new. No real review went through gate 6.
 | `auditpapers manuscript create` / `outline` / `show` / `state` / `withdraw` / `check` / `build` / `verify` / `write` | Manuscript records bound to metrics, tests, claims, verified passages and counts of a review, approved outline at gate 1, LaTeX build sent to gate 4, and the writer agent (ADR-060) |
 | `auditpapers apuana package` / `validate` | Package for manual submission to the cluster, and hash validation of what comes back |
 | `auditpapers audit verify` / `tail` | Hash-chained audit log. `verify` prints the head of the log (entries, last seq, hash): keep a copy outside the database, since a log cut at the end still verifies |
-| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session try-probe --probe <id> --workspace <dir>` / `session try-tools --workspace <dir>` / `session try-limit --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. `first-call`, `try-probe`, `try-tools` and `try-limit` call a real CLI on the subscription login |
+| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session first-call --provider antigravity --model <name>` / `session try-probe --probe <id> --workspace <dir>` / `session try-tools --workspace <dir>` / `session try-limit --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. `first-call`, `try-probe`, `try-tools` and `try-limit` call a real CLI on the subscription login |
 | `auditpapers session probes --workspace <dir>` / `session hook-cost` | Give every containment probe to the session policy and show each decision (scripted: no session, no model); `<dir>` is a scratch working copy: markers are planted where the probes aim, and a folder holding anything but earlier markers there, a folder with `notes/`, a home, and a folder inside the project folder (the nearest folder, from the working one upwards, that holds `AGENTS.md`) are refused before anything is written; `try-probe` refuses the last one too. Time what the session hook adds to a tool call on this machine |
 | `auditpapers mcp tools --role <role>` / `mcp serve` | The tools a role may call; `serve` offers them to one agent session over the Model Context Protocol, with project, role and session fixed on the command line |
 
