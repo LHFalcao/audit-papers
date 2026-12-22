@@ -19,6 +19,7 @@ from . import (
     agentrun,
     approvals,
     article,
+    article_acts,
     audit,
     charter,
     conclude,
@@ -1611,6 +1612,57 @@ def article_status(project: str, as_json: bool) -> None:
     if found.at is not None:
         click.echo(f"next      {found.next}  (phase {found.at} {charter.PHASES[found.at]})")
     click.echo(found.what)
+
+
+@article_group.command("next")
+@click.option("--project", required=True, help="The article's name: the id of its charter.")
+@click.option("--review", "review_dir", default=None, help="the folder of the review, to print in the commands")
+@click.option("--study", "study_dirs", multiple=True, help="the folder of a study, to print in the commands; repeat")
+@click.option("--json", "as_json", is_flag=True, help="print the act as JSON")
+def article_next(project: str, review_dir: str | None, study_dirs: tuple, as_json: bool) -> None:
+    """The one next act of the article, and the command that does it. Nothing is run and no model is asked.
+
+    Takes the phases of the track in order and, in the first that is not closed and has an act the
+    records can name, the first such act. Its kind says who would do it: `owner` (yours), `gate` (a
+    request waits for you), `model` (a command that asks a model: you type it), `code` (a command
+    that asks no model and decides nothing), `cell` (the next step of an agents' experiment). A
+    phase that is not closed and has no act is listed as passed over. Where `article status` names
+    another phase or mover, both are printed. While a paper or a citation waits for your decision,
+    no command that shows a model's opinion is advised. Like every command, it brings the database
+    it opens up to date with the migrations before it reads.
+    """
+    db = _db()
+    try:
+        found = article_acts.next_act(db, _project(db, project), _home(),
+                                      article_acts.Given(review=review_dir, studies=tuple(study_dirs)))
+    finally:
+        db.close()
+    if found is None:
+        click.echo(f"'{project}' is not an article: no signed charter is recorded in it. "
+                   "`auditpapers charter sign` records one (ADR-061).")
+        return
+    if as_json:
+        click.echo(json.dumps(found.to_dict(), indent=2, sort_keys=True))
+        return
+    for phase in found.passed:
+        click.echo(f"passed    phase {phase['number']} {phase['name']} ({phase['state']}), no act here: {phase['what']}")
+    act = found.act
+    if act is None:
+        click.echo(found.what)
+        return
+    click.echo(f"next act  phase {act.phase} {charter.PHASES[act.phase]}  {act.kind}  {act.name}")
+    click.echo(f"what      {act.what}")
+    click.echo(f"type      {act.command}")
+    for command in act.look:
+        click.echo(f"look      {command}")
+    if act.ids:
+        click.echo(f"records   {', '.join(act.ids)}")
+    if found.position_at != act.phase or (found.position_next == article.OWNER) != (act.kind in ("owner", "gate")):
+        named = (f"phase {found.position_at} {charter.PHASES[found.position_at]}, by {found.position_next}"
+                 if found.position_at is not None else "no phase")
+        click.echo(f"status    `article status` names {named} for the next move: it reads who types a command, "
+                   "this reads what is to be done first")
+    click.echo("nothing was run: the command above is for you to type")
 
 
 @article_group.command("keep-out")

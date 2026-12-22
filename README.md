@@ -715,7 +715,31 @@ Not executed, or not yet shown:
   close the analysis (no gate by design) or the code of a study (no gate looks at it): they
   are shown open with that sentence, and the next move is looked for after them. Phases 3 to 7 are read from `flow.position` for an
   agents' experiment and from the signature, the planned runs and the gate-4 request of each
-  study. *Two refusals*, in an article only: a phase outside the track of its type (signing a
+  study. *The next act*: `auditpapers article next --project <name>` reads the same records
+  and names one act: in the first phase of the track that is not closed and has an act the
+  records can name, the first such act, with its kind and the command that does it. The kind
+  says who would do it: `owner` (a signature, a decision, a text, a record of what he did),
+  `gate` (a request waits for him), `model` (a command that asks a model), `code` (a command
+  that asks no model and decides nothing: grades, a report, a bundle), `cell` (the next step
+  of an agents' experiment). It is advice: nothing is run, no model is asked, and every
+  command it prints is typed by the owner. A phase that is not closed and has no act is
+  listed as passed over, with its sentence. The owner's decisions in a review stay blind:
+  while a paper or a citation waits for him the command advised is `literature triage` or
+  `literature next --citations`, and no command that prints a model's opinion is listed.
+  Where `article status` names another phase or another mover (it calls `study conclude`,
+  `study submit` and `article bundle` the owner's, because he types them), both are printed.
+  Three orders are chosen by `article next` and by no gate, and the owner may do otherwise: a
+  screener reads before he is asked to decide, only while no screener has read any paper of
+  the review; a second reader reads the citations before he judges, only while none has
+  read any; the readings of the internal review are asked for before he answers the
+  comments. The folders of the review and of the studies are known to him only (`--review`,
+  `--study`): without them a command is printed with a placeholder. **`article next` is
+  tested on scratch databases, on the records the tests of the position make, and each
+  command it prints is checked against the command line's own commands and options; no test
+  types a printed command and reads what it does. It was asked before every command of three
+  rehearsals in scratch homes (a survey, a new method, a reproduction; placeholder content,
+  stand-ins for every model, a stand-in owner), where the next step of an agents' experiment
+  was never the act asked for. It has read no real article.** *Two refusals*, in an article only: a phase outside the track of its type (signing a
   study or a pilot protocol, `study run`, `flow init` and `flow run` in a survey), and
   signing a protocol that names an article with no charter in force (`manuscript create` is
   refused in a project that recorded protocols name as their article and that has none). An
@@ -1409,6 +1433,7 @@ nothing new. No real review went through gate 6.
 | `auditpapers article select-idea <idea>` | Send one idea to gate 1; an idea is asked once |
 | `auditpapers article reject-idea <idea> --reason <why>` | Reject an idea that was not sent to gate 1: a decision of the owner with no request |
 | `auditpapers article status --project <name>` (`--json`) | Where an article stands: each phase of its track as closed, open, not started or not built, with the records that say so, the requests that wait, and whose move it is. Reads the database; writes nothing and calls no model |
+| `auditpapers article next --project <name>` (`--review DIR`, `--study DIR`, `--json`) | The one next act of an article: its phase, its kind (`owner`, `gate`, `model`, `code`, `cell`), one sentence, the command that does it and the read-only commands worth a look, then the phases passed over because no act can be named in them. Advice only: runs nothing, writes nothing, calls no model. Like every command, it applies pending migrations to the database it opens |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
 | `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
 | `auditpapers queue list` / `add` / `priority` | Queue of approved work, by priority |
@@ -1448,6 +1473,7 @@ src/auditpapers/
   stats/             Diebold–Mariano, Friedman + Nemenyi, design contract
   charter.py         one article: its type, venue, constraints; signed by the owner and recorded
   article.py         where an article stands: the phases of its track, read from the records
+  article_acts.py    the one next act of an article and the command that does it: advice, nothing is run
   literature.py      sources, screening, extraction and the four citation checks
   leads.py           a suggestion that a paper exists, and the issuer's answer
   documents.py       the PDF of a paper: fetched when open, registered by hand when not
