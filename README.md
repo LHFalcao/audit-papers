@@ -471,11 +471,15 @@ Not executed, or not yet shown:
   session bus. `session first-call --provider antigravity --model <name>` asks it one small
   question and prints the permission mode and the tools the run said it had. These two
   commands are for the owner to type; no agent session starts that tool.
-  **Limits.** The Antigravity adapter was written from the vendor's pages and has run with a
-  stand-in executable only: `agy` was never started, so with real models a text written by
-  Claude Code still cannot close its review until that first call is made. Not established:
-  whether its schema flag works with the way the prompt is sent, how the run names its model,
-  the words of a quota error, and whether its sandbox flag does anything on this host. The
+  **Limits.** The Antigravity adapter was written from the vendor's pages and answered one
+  real question, typed by the owner on 2026-12-23 (`session first-call`, `agy` 1.6.3, model
+  `gemini-4-neon-high`): the schema flag works with the way the prompt is sent, and the run
+  names the model asked for. That is one call: no build has been read through it, and no
+  contract of the system was sent. The run reported permission mode `strict` and still listed
+  some sixty tools; no tool was asked for, so that a denied tool is refused was not seen. A
+  question of a few words cost about 12,000 input tokens. Not established: whether each
+  contract's schema is taken as it is, the words of a quota error, and whether its sandbox
+  flag does anything on this host. The
   owner's own user-level configuration of that tool may add to what the model reads, and the
   tool keeps each run in its own storage. Nothing checks
   that a fix was made: the judge reads the new build and the owner answers what it says.

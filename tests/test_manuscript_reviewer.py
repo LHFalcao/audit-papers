@@ -13,9 +13,10 @@ from _util import HUMAN
 from test_manuscript import a_claim
 from test_manuscript_review import CODEX, Reviewing, comment, said
 
+from auditpapers import conclusions, roles, store
 from auditpapers import manuscript_review as review
-from auditpapers import roles, store
 from auditpapers.agents import manuscript_reviewer as reviewer
+from auditpapers.provenance import Provenance
 from auditpapers.providers.base import (
     Capabilities,
     FakeProvider,
@@ -31,6 +32,10 @@ def judge(*answers, name="codex", family="openai"):
     return FakeProvider(name=name, model="default", script=[item if isinstance(item, Exception) else json.dumps(item)
                                                             for item in answers],
                         capabilities=Capabilities(billing="subscription", family=family, auth_context="cli-login"))
+
+
+def conclusions_prov(actor=conclusions.ACTOR):
+    return Provenance(actor=actor, source="test", run_ref="run_judge", at="2026-01-01T00:00:00.000Z")
 
 
 class Asking(Reviewing):
@@ -69,6 +74,29 @@ class WhatItIsShown(Asking):
             self.assertIn(shown, prompt)
         for hidden in ("human:owner", "agent:writer", review.PROFILES["statistician"]):
             self.assertNotIn(hidden, prompt)
+
+    def test_a_claim_comes_with_what_the_project_s_judge_recorded_against_it(self):
+        # Tier 0, 2026-12-23: two real judges, each alone, said a claim was "refuted" on grounds they could not see.
+        reason = "the data is synthetic: the number says nothing about the paper"
+        store.insert(self.db, "observation", {"project_id": self.alpha, "observed_at": "2026-01-01T00:00:00.000Z",
+                                              "text": f"counter-arguments for {self.claim} (refuted): {reason}"},
+                     conclusions_prov())
+        provider = judge(said())
+        self.ask(provider)
+        self.assertIn(f'"against": "{reason}"', provider.calls[0])
+
+    def test_a_claim_the_judge_recorded_nothing_against_says_so_with_an_empty_text(self):
+        provider = judge(said())
+        self.ask(provider)
+        self.assertIn('"against": ""', provider.calls[0])
+
+    def test_what_another_actor_wrote_in_the_judge_s_words_is_not_shown_as_the_judge_s(self):
+        store.insert(self.db, "observation", {"project_id": self.alpha, "observed_at": "2026-01-01T00:00:00.000Z",
+                                              "text": f"counter-arguments for {self.claim} (refuted): not the judge"},
+                     conclusions_prov(actor="human:owner"))
+        provider = judge(said())
+        self.ask(provider)
+        self.assertNotIn("not the judge", provider.calls[0])
 
     def test_it_is_not_shown_what_another_reading_said(self):
         self.read("devils_advocate", answer=said(comment("statement", self.first, text="A remark of another reader.")))

@@ -19,14 +19,18 @@ runner of roles. This wrapper is the deterministic part around it:
 The call is always a new one: a reading is not answered from a stored answer.
 Nothing is approved here. The owner answers each comment.
 
-STATUS: tested with stand-in providers. No real model has read a build through this contract.
+STATUS: tested with stand-in providers. Two real models read one build of placeholder text through this
+contract on 2026-12-23 (Claude Code as the statistician, one Gemini model as the board; one call each, typed by
+the owner): both answered inside the contract at the first send, and code refused none of their 13 comments.
+Both said a claim was "refuted" on grounds they were not shown: since then a claim comes with the arguments the
+judge of gate 4 recorded against it (`against`), which no real model has read yet.
 """
 
 from __future__ import annotations
 
 import json
 
-from .. import manuscript_review, review_report, roles
+from .. import conclusions, manuscript_review, review_report, roles
 from ..db import Database
 from ..providers.base import RunContext, StructuredProvider
 from . import writer
@@ -45,7 +49,10 @@ def _record(db: Database, project_id: str, key: str, kind: str, record: str, fie
                 "what": writer.about_test(db, project_id, record, field)}
     if kind == "claim":
         row = db.one("SELECT text, assessment FROM claim WHERE project_id = ? AND id = ?", (project_id, record))
-        return {"key": key, "kind": "claim", "record": record, "judged": row["assessment"], "words": row["text"]}
+        # The grade with its grounds: "refuted" alone reads as a result contradicted, and the judge of gate 4
+        # also refutes for what the run is (synthetic data, a leak). Only the judge's own record is read.
+        return {"key": key, "kind": "claim", "record": record, "judged": row["assessment"],
+                "against": conclusions.arguments_of(db, project_id, record), "words": row["text"]}
     if kind == "count":
         return {"key": key, "kind": "count", "record": record, "value": value,
                 "what": review_report.about(db, project_id, record)}

@@ -12,10 +12,12 @@ stand-in only, and one real call per CLI under it is still to be made. Neither C
 reads from the CLI's output which model answered: a call is recorded with the model it
 asked for, "default" unless one is named.
 
-The Antigravity adapter (`agy`, the third family) was NEVER run against the real program:
-no `agy` was started, by a test or by hand. It follows the vendor's pages as read on
-2026-12-21 and 2026-12-22 and is tested with the stand-in only. What no page settles is
-listed in its docstring; the first real call is the owner's.
+The Antigravity adapter (`agy`, the third family) answered one real structured question on
+2026-12-23 (Antigravity CLI 1.6.3, Linux, the owner's subscription login, model
+`gemini-4-neon-high`, typed by the owner as `session first-call`), with no change needed. One
+call is all that was run; no contract of the system has been sent through it. It follows the
+vendor's pages as read on 2026-12-21 and 2026-12-22 and its translation is tested with the
+stand-in. What that call settled and what it did not is in the adapter's docstring.
 
   Claude Code, non-interactive mode and CLI reference:
     https://code.claude.com/docs/en/headless
@@ -516,13 +518,17 @@ def _agy_said(stdout: str) -> str:
 class AntigravityProvider:
     """The Antigravity CLI (`agy`) in headless mode, pinned to one Gemini model. Billed to the subscription.
 
-    A question, never a task: `code_agent` is False and no session runs through it. NOT ESTABLISHED
-    by any page read, and so by nothing here: whether --json-schema works with stream input and
-    whether the contracts pass it as they are (`native_schema=False` moves the schema into the
-    prompt); whether the structured answer travels through a tool that "strict" denies; whether
-    `init.model` is the name asked for or a label (a label would make every call fail here, loudly);
-    the words of a quota error in headless mode; whether a denied tool shows as a step; the two
-    names of the session bus. `--sandbox` confines terminal commands only and does nothing, with
+    A question, never a task: `code_agent` is False and no session runs through it. SEEN in the one
+    real call (2026-12-23, `agy` 1.6.3, the small schema of `session first-call`): --json-schema
+    works with stream input; the structured answer arrives under "strict" with every action denied;
+    `init.model` is the name asked for; the login is found with the session bus as the owner's shell
+    has it; the run reports permission mode `strict` and still lists some sixty tool names (browser,
+    command, file, web search, messages): listed is not allowed, and no tool was asked for in that
+    run, so that a denied tool is in fact refused was NOT seen. A question of a few words cost about
+    12,000 input tokens: the tool's own prompt. NOT ESTABLISHED: whether the contracts' schemas pass
+    as they are (`native_schema=False` moves the schema into the prompt); the words of a quota error
+    in headless mode; whether a denied tool shows as a step; whether the login is found without the
+    session bus. `--sandbox` confines terminal commands only and does nothing, with
     no error, where the host cannot sandbox: it is passed and not counted as containment.
     No switch keeps out the owner's global context file and his user-level MCP servers, hooks,
     plugins and skills: they may add to what the model reads, unseen by the recorded prompt.

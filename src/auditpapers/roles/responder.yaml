@@ -50,3 +50,4 @@ check:
 budget:
   context_tokens: 30000
   max_attempts: 2
+  wall_s: 600
