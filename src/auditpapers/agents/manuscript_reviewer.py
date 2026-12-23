@@ -40,6 +40,23 @@ from . import writer
 ROLE = manuscript_review.ROLE
 
 
+def _cites(db: Database, project_id: str, claim_id: str) -> list[dict]:
+    """The passages a statement of a review cites: the paper, the relation recorded, the words quoted and
+    the owner's own judgment of the citation. A second reader's verdict is a proposal and is not shown as his."""
+    from .. import synthesis
+
+    out = []
+    for link in db.query("SELECT claim_passage_id, paper_title, paper_year, relation, quote FROM v_claim_sources "
+                         "WHERE project_id = ? AND claim_id = ? ORDER BY claim_passage_id", (project_id, claim_id)):
+        found = synthesis.fourth_check(db, link["claim_passage_id"])
+        judged = "not yet"
+        if found and found["by"] == "owner":
+            judged = "supports" if found["outcome"] == "pass" else "does not support"
+        out.append({"paper": link["paper_title"], "year": link["paper_year"], "relation": link["relation"],
+                    "words": link["quote"], "the_owner_judged": judged})
+    return out
+
+
 def _record(db: Database, project_id: str, key: str, kind: str, record: str, field: str | None,
             value: str | None) -> dict:
     if kind == "metric":
@@ -51,6 +68,12 @@ def _record(db: Database, project_id: str, key: str, kind: str, record: str, fie
                 "what": writer.about_test(db, project_id, record, field)}
     if kind == "claim":
         row = db.one("SELECT text, assessment FROM claim WHERE project_id = ? AND id = ?", (project_id, record))
+        cites = _cites(db, project_id, record)
+        if cites:
+            # A statement of a literature review: its grounds are its citations and the owner's judgment of each.
+            # The judge of gate 4 never read it, so an empty "against" would read as "nothing supports it".
+            return {"key": key, "kind": "claim", "record": record, "judged": row["assessment"], "cites": cites,
+                    "words": row["text"]}
         # The grade with its grounds: "refuted" alone reads as a result contradicted, and the judge of gate 4
         # also refutes for what the run is (synthetic data, a leak). Only the judge's own record is read.
         return {"key": key, "kind": "claim", "record": record, "judged": row["assessment"],

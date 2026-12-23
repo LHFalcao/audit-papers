@@ -441,7 +441,10 @@ Not executed, or not yet shown:
   statements of the build with the values the build printed, the records they are bound to,
   the lens of its profile and, for the board, the appraisal questions of the review protocol
   when the article has one; it is not shown who wrote each statement, nor what another
-  reading said. Its answer is a list of comments, each on a statement, a claim, a run, a
+  reading said. A claim of an experiment comes with its grade and the reasons the project's
+  own check recorded against it; a claim that is a statement of a literature review comes
+  with the passages it cites (the paper, the relation recorded, the words quoted) and the
+  owner's own judgment of each, and with no such reasons, since that check never read it. Its answer is a list of comments, each on a statement, a claim, a run, a
   section or a citation of that build, with what would resolve it and how the text would
   mislead a reader; a comment on anything else is left out and kept with the reading as
   refused. A comment is a proposal: the owner answers each one (`fix`, `limitation` with the
@@ -482,8 +485,10 @@ Not executed, or not yet shown:
   names the model asked for. On the same day builds of placeholder text in scratch homes
   were read through it thirteen times, each answered at the first send, in 78 to 156 seconds
   and for 14,000 to 47,000 input tokens a reading; why the cost differs is not established.
-  The screener's and the challenger's contracts were never sent through it: the two literature
-  commands ran with a stand-in in its place only. The run reported permission mode `strict` and still listed
+  The screener's and the challenger's contracts were sent through it on that day too, on
+  placeholder papers in scratch homes: four papers screened and four citations read, each
+  answered at the first send in 9 to 17 seconds and about 13,000 input tokens. Not seen: a
+  batch stopped by its guard, since no call failed. The run reported permission mode `strict` and still listed
   some sixty tools; no tool was asked for, so that a denied tool is refused was not seen. A
   question of a few words cost about 12,000 input tokens. Not established: whether each
   contract's schema is taken as it is, the words of a quota error, and whether its sandbox

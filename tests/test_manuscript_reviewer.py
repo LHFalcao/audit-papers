@@ -10,10 +10,12 @@ import json
 import unittest
 
 from _util import HUMAN
+from test_literature import World as AReview
 from test_manuscript import a_claim
 from test_manuscript_review import CODEX, Reviewing, comment, said
+from test_synthesis import ZENG_MSE, build, provider, statement
 
-from auditpapers import conclusions, roles, store
+from auditpapers import conclusions, roles, store, synthesis
 from auditpapers import manuscript_review as review
 from auditpapers.agents import manuscript_reviewer as reviewer
 from auditpapers.provenance import Provenance
@@ -26,6 +28,53 @@ from auditpapers.providers.base import (
 )
 
 ROLE = "agent:manuscript-reviewer"
+
+
+class AStatementOfAReview(AReview):
+    """What a reviewer is shown of a claim that is a statement of a literature review.
+
+    Tier 3, 2026-12-23: four of five real judges read `"against": ""` on a supported statement of a review as
+    "no source passage supports it". Its grounds are its citations, and they were not shown.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.pid, _, _ = build(self.db, self.a, self.proto())
+        out = synthesis.synthesize(self.db, self.a, self.pid, run_ref="run_test", home=self.dir.parent / "var",
+                                   providers=[provider({"statements": [
+                                       statement("Zeng2023 reports an MSE of 0.375 on ETTh1.", ZENG_MSE)]})])
+        self.claim = out["recorded"][0]["claim_id"]
+        self.link = self.db.one("SELECT id FROM claim_passage WHERE claim_id = ?", (self.claim,))["id"]
+
+    def record(self):
+        return reviewer._record(self.db, self.a, "c1", "claim", self.claim, None, None)
+
+    def test_it_comes_with_the_papers_and_the_words_it_cites_and_no_reasons_of_a_judge_it_never_had(self):
+        found = self.record()
+        self.assertNotIn("against", found)
+        self.assertEqual((found["kind"], found["record"], found["judged"]), ("claim", self.claim, "proposed"))
+        self.assertEqual(len(found["cites"]), 1)
+        cited = found["cites"][0]
+        self.assertEqual((cited["paper"], cited["year"], cited["relation"], cited["words"]),
+                         ("Are Transformers Effective for Time Series Forecasting?", 2023, "supports",
+                          ZENG_MSE["quote"]))
+        self.assertEqual(cited["the_owner_judged"], "not yet")
+
+    def test_the_owner_s_judgment_of_each_citation_is_shown_as_he_gave_it(self):
+        synthesis.judge(self.db, self.a, self.link, supports=True, prov=HUMAN)
+        self.assertEqual(self.record()["cites"][0]["the_owner_judged"], "supports")
+        synthesis.judge(self.db, self.a, self.link, supports=False, prov=HUMAN)
+        self.assertEqual(self.record()["cites"][0]["the_owner_judged"], "does not support")
+
+    def test_a_second_reader_s_verdict_is_not_shown_as_the_owner_s(self):
+        synthesis.challenge(self.db, self.a, self.pid, run_ref="run_test", providers=[
+            provider({"verdict": "supports", "reason": "it says so"})])
+        self.assertEqual(self.record()["cites"][0]["the_owner_judged"], "not yet")
+
+    def test_the_contract_says_what_a_statement_of_a_review_comes_with(self):
+        said_of_records = roles.load("manuscript-reviewer").input("records").what
+        self.assertIn("'cites'", said_of_records)
+        self.assertIn("the_owner_judged", said_of_records)
 
 
 def judge(*answers, name="codex", family="openai"):
