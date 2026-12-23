@@ -370,12 +370,20 @@ def _judged(db: Database, link_id: str, challenger: str) -> bool:
         (link_id,)))
 
 
+def _stopped(link_id: str, error: Exception) -> dict:
+    return {"claim_passage_id": link_id, "stopped": True,
+            "error": f"the call gave no judgment, stopped here: {type(error).__name__}: {error}"[:300]}
+
+
 def challenge(
     db: Database, project_id: str, protocol_id: str, *, providers: list[StructuredProvider],
-    run_ref: str, limit: int | None = None,
+    run_ref: str, limit: int | None = None, stop_at_failure: bool = False,
 ) -> list[dict]:
     """A second reader's judgment for each citation it has not judged. A usage limit ends the run,
     and so does a call limit that holds the run or the day (``callguard``).
+
+    ``stop_at_failure``: the first call that gives no judgment ends the run, whatever the error
+    (a provider whose usage limit has words this code does not know; see ``screening.screen_waiting``).
 
     The judgment is recorded as the fourth check with the method ``model-judgment``: when it
     passes it shows as "proposed", never as verified.
@@ -408,9 +416,15 @@ def challenge(
                     out.append({"claim_passage_id": link["id"], "stopped": True,
                                 "error": f"a call limit was reached, stopped here: {error}"[:300]})
                     return out
+                if stop_at_failure:
+                    out.append(_stopped(link["id"], error))
+                    return out
                 out.append({"claim_passage_id": link["id"], "error": f"{type(error).__name__}: {error}"[:300]})
                 continue
             except (RuntimeError, ValueError) as error:
+                if stop_at_failure:
+                    out.append(_stopped(link["id"], error))
+                    return out
                 out.append({"claim_passage_id": link["id"], "error": f"{type(error).__name__}: {error}"[:300]})
                 continue
             verdict = generation.data["verdict"]

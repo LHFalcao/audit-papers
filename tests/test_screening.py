@@ -225,6 +225,24 @@ class TwoScreeners(World):
         self.assertIn("usage limit", found[1]["error"])
         self.assertEqual(screening.waiting(self.db, self.a, self.pid, screening.label(given)), [self.papers[1]])
 
+    def test_asked_to_stop_at_a_failure_the_run_ends_at_the_first_call_that_does_not_answer(self):
+        # A provider whose usage limit has words nobody has seen: the next paper would fail the same way.
+        given = provider(answer("include"), ProviderError("words nobody has seen"), answer("include"), answer("include"))
+        found = self.run_screener(given, stop_at_failure=True)
+        self.assertEqual([(row["verdict"], row.get("stopped")) for row in found], [("include", None), (None, True)])
+        self.assertIn("words nobody has seen", found[1]["error"])
+        self.assertIn("stopped here", found[1]["error"])
+        self.assertEqual(len(given.calls), 2)
+        self.assertEqual(len(screening.waiting(self.db, self.a, self.pid, screening.label(given))), 3)
+
+    def test_asked_to_stop_at_a_failure_a_lock_on_one_call_ends_the_run_too(self):
+        def refuse(db, project_id, protocol_id, paper_id, **rest):
+            raise callguard.CallLimitReached("refused", lock=callguard.SAME_CALL)
+
+        with mock.patch.object(screening, "propose", refuse):
+            found = self.run_screener(provider(), stop_at_failure=True)
+        self.assertEqual([(row["verdict"], row.get("stopped")) for row in found], [(None, True)])
+
     def test_an_owner_s_decision_does_not_count_as_a_screener_s_proposal(self):
         lit.screen(self.db, project_id=self.a, protocol_id=self.pid, paper_id=self.papers[0],
                    stage="title_abstract", verdict="include", prov=HUMAN)

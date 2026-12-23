@@ -16,14 +16,24 @@ from _util import HUMAN, tool
 from click.testing import CliRunner
 from test_literature import QUERY, TEXT, World, include, record
 from test_manuscript import OUTLINE
-from test_synthesis import ZENG_MSE, build, provider, statement
+from test_synthesis import NIE_MSE, ZENG_MSE, build, provider, statement
 
-from auditpapers import approvals, cli, literature_gate, manuscript, measure, store, synthesis
+from auditpapers import (
+    approvals,
+    cli,
+    literature_gate,
+    manuscript,
+    measure,
+    screening,
+    store,
+    synthesis,
+)
 from auditpapers import literature as lit
 from auditpapers.cli import main
 from auditpapers.db import connect
 
 ONE = "Zeng2023 reports an MSE of 0.375 on ETTh1."
+GEMINI = "gemini-4-hydrogen-medium"
 
 
 class CommandLine(World):
@@ -307,6 +317,90 @@ class ScriptedAnswers(CommandLine):
         self.assertEqual(asked.exit_code, 0, asked.output)       # an empty answer is refused by the checks, twice
         self.assertEqual({row["provider"] for row in self.file_db.query("SELECT provider FROM task")},
                          {"answers-screener", "answers-synthesizer", "answers-challenger", "answers-extractor"})
+
+    def third(self, *script):
+        """The Antigravity adapter replaced by a stand-in of the same name and family; the models it was built with."""
+        from auditpapers.providers.base import Capabilities, FakeProvider
+
+        made = []
+
+        def stand_in(model):
+            made.append(model)
+            return FakeProvider(name="antigravity", model=model, script=[
+                item if isinstance(item, Exception) else json.dumps(item) for item in script],
+                capabilities=Capabilities(billing="subscription", family="google", auth_context="x"))
+
+        patcher = mock.patch.object(cli, "AntigravityProvider", side_effect=stand_in)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return made
+
+    def test_the_third_family_screens_and_is_the_second_reader_as_one_named_gemini_model(self):
+        verdict = {"verdict": "include", "criterion": None, "reason": "the abstract reports MSE on ETTh1"}
+        made = self.third(verdict, verdict)
+        screened = self.literature("screen", "--provider", "antigravity", "--model", GEMINI, "--limit", "5")
+        self.assertEqual(screened.exit_code, 0, screened.output)
+        self.assertIn(f"screener:antigravity/{GEMINI}: include 2, exclude 0, unsure 0, failed 0", screened.output)
+        self.assertEqual(made, [GEMINI])
+        self.assertEqual({screening.family(row["source"]) for row in self.file_db.query(
+            "SELECT source FROM screening_decision WHERE actor LIKE 'agent:%'")}, {f"screener:antigravity/{GEMINI}"})
+        self.assertEqual(self.literature("synthesize", "--provider", "answers", "--answers", self.answers(
+            {"statements": [statement(ONE, ZENG_MSE)]})).exit_code, 0)
+        self.third({"verdict": "supports", "reason": "the passage gives 0.375"})
+        read = self.literature("challenge", "--provider", "antigravity", "--model", GEMINI, "--limit", "5")
+        self.assertEqual(read.exit_code, 0, read.output)
+        self.assertIn("1 of 1 citations: the second reader agrees", read.output)
+        details = json.loads(self.file_db.one(
+            "SELECT details_json FROM citation_check WHERE level = 4")["details_json"])
+        self.assertTrue(details["challenger"].startswith(f"challenger:antigravity/{GEMINI}@"), details)
+
+    def test_a_batch_of_the_third_family_stops_at_the_first_call_that_does_not_answer(self):
+        from auditpapers.providers.base import ProviderError
+
+        verdict = {"verdict": "include", "criterion": None, "reason": "the abstract reports MSE on ETTh1"}
+        self.third(ProviderError("words of a limit nobody has seen"), verdict)
+        screened = self.literature("screen", "--provider", "antigravity", "--model", GEMINI, "--limit", "5")
+        self.assertEqual(screened.exit_code, 0, screened.output)
+        self.assertIn("stopped ", screened.output)
+        self.assertIn("words of a limit nobody has seen", screened.output)
+        self.assertIn("include 0, exclude 0, unsure 0, failed 1", screened.output)
+        self.assertEqual(self.file_db.one("SELECT COUNT(*) AS n FROM task WHERE provider = 'antigravity'")["n"], 1)
+        self.assertEqual(self.file_db.one(
+            "SELECT COUNT(*) AS n FROM screening_decision WHERE actor LIKE 'agent:%'")["n"], 0)
+        self.assertEqual(self.literature("synthesize", "--provider", "answers", "--answers", self.answers(
+            {"statements": [statement("Zeng2023 reports an MSE of 0.375 on ETTh1, and Nie2022 reports 0.370.",
+                                      ZENG_MSE, NIE_MSE)]})).exit_code, 0)
+        self.third(ProviderError("again"), {"verdict": "supports", "reason": "it says so"})
+        read = self.literature("challenge", "--provider", "antigravity", "--model", GEMINI, "--limit", "5")
+        self.assertEqual(read.exit_code, 0, read.output)
+        self.assertIn("stopped ", read.output)
+        self.assertEqual(self.file_db.one("SELECT COUNT(*) AS n FROM citation_check WHERE level = 4")["n"], 0)
+        self.assertEqual(self.file_db.one("SELECT COUNT(*) AS n FROM task WHERE provider = 'antigravity'")["n"], 2)
+
+    def test_the_third_family_is_refused_with_no_model_no_limit_or_in_a_command_that_does_not_take_it(self):
+        made = self.third()
+        for name in ("screen", "challenge"):
+            said = self.literature(name, "--provider", "antigravity", "--limit", "1")
+            self.assertNotEqual(said.exit_code, 0)
+            self.assertIn("needs --model", said.output)
+            said = self.literature(name, "--provider", "antigravity", "--model", GEMINI)
+            self.assertNotEqual(said.exit_code, 0)
+            self.assertIn("needs --limit", said.output)
+            for model in ("default", "claude-sonnet-5-5", "gemini-pro-orchestrator"):
+                said = self.literature(name, "--provider", "antigravity", "--model", model, "--limit", "1")
+                self.assertIn("single Gemini model", said.output)
+            said = self.literature(name, "--provider", "claude", "--model", GEMINI)
+            self.assertNotEqual(said.exit_code, 0)
+            self.assertIn("--model goes with --provider antigravity", said.output)
+            said = self.literature(name, "--provider", "antigravity", "--model", GEMINI, "--limit", "1",
+                                   "--answers", self.answers({}))
+            self.assertNotEqual(said.exit_code, 0)
+            self.assertIn("--answers goes with --provider answers", said.output)
+        for name in ("extract", "synthesize"):
+            said = self.literature(name, "--provider", "antigravity")
+            self.assertEqual(said.exit_code, 2, said.output)
+        self.assertEqual(made, [])
+        self.assertEqual(self.file_db.one("SELECT COUNT(*) AS n FROM task")["n"], 0)
 
     def test_answers_are_refused_outside_a_scratch_home_and_without_their_file(self):
         path = self.answers({"statements": []})

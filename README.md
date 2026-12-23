@@ -469,13 +469,21 @@ Not executed, or not yet shown:
   the tool, except `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, passed by name to this tool
   alone when the shell has them: its login may be in the system keyring, reached over the
   session bus. `session first-call --provider antigravity --model <name>` asks it one small
-  question and prints the permission mode and the tools the run said it had. These two
+  question and prints the permission mode and the tools the run said it had. Two commands of
+  a literature review take it as well, as a second family: `literature screen` and
+  `literature challenge`, with `--provider antigravity --model <name> --limit N`. There the
+  limit is required and the run stops at the first call that gives no answer, whatever the
+  error, because the words of that tool's usage limit are not known to the code and a limit
+  would otherwise be read as one failed call after another. No other command takes it. These
   commands are for the owner to type; no agent session starts that tool.
   **Limits.** The Antigravity adapter was written from the vendor's pages and answered one
   real question, typed by the owner on 2026-12-23 (`session first-call`, `agy` 1.6.3, model
   `gemini-4-neon-high`): the schema flag works with the way the prompt is sent, and the run
-  names the model asked for. That is one call: no build has been read through it, and no
-  contract of the system was sent. The run reported permission mode `strict` and still listed
+  names the model asked for. On the same day builds of placeholder text in scratch homes
+  were read through it thirteen times, each answered at the first send, in 78 to 156 seconds
+  and for 14,000 to 47,000 input tokens a reading; why the cost differs is not established.
+  The screener's and the challenger's contracts were never sent through it: the two literature
+  commands ran with a stand-in in its place only. The run reported permission mode `strict` and still listed
   some sixty tools; no tool was asked for, so that a denied tool is refused was not seen. A
   question of a few words cost about 12,000 input tokens. Not established: whether each
   contract's schema is taken as it is, the words of a quota error, and whether its sandbox
@@ -1250,6 +1258,7 @@ auditpapers literature leads  --dir <your review>      # per channel: real, new,
 auditpapers literature resolve --dir <your review>     # ask again about leads no registry could be asked about
 auditpapers literature screen --dir <your review>                   # one model's proposals, title and abstract
 auditpapers literature screen --dir <your review> --provider codex  # a second family, apart from the first
+auditpapers literature screen --dir <your review> --provider antigravity --model <a Gemini model> --limit 20   # or this one; it stops at the first call that fails
 auditpapers literature next --dir <your review>                     # the next paper for you, no proposal shown; starts the clock
 auditpapers literature triage --dir <your review>                   # screen paper after paper at the keyboard: i, e, u or q
 auditpapers literature next --dir <your review> --citations         # the next citation for you to judge

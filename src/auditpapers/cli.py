@@ -2372,6 +2372,27 @@ def _reader(provider: str, answers_path: str | None, standin: str):
                                                   auth_context="file"))
 
 
+def _second_family_reader(provider: str, model: str | None, answers_path: str | None, standin: str,
+                          limit: int | None):
+    """The adapter of `literature screen` and `literature challenge`, and whether its batch is guarded.
+
+    These two commands also take the third family, as one named Gemini model. Its batch is
+    guarded: `--limit` is required, and the first call that gives no answer ends the run,
+    because the words of that tool's usage limit are not known to this code.
+    """
+    if provider != "antigravity":
+        _third_family(provider, model)                    # refuses a --model given to another provider
+        return _reader(provider, answers_path, standin), False
+    if answers_path:
+        raise click.ClickException("--answers goes with --provider answers")
+    if model and limit is None:                           # said before the adapter is built
+        raise click.ClickException("--provider antigravity needs --limit N: how large its quota is and what a "
+                                   "run that meets it prints are not known, so a batch says how far it may go")
+    return _third_family(provider, model), True
+
+
+_THIRD_READER_HELP = ("with --provider antigravity: the one Gemini model that reads (gemini-...); type the command "
+                      "yourself, it is not for an agent session")
 _ANSWERS_HELP = "with --provider answers: a JSON list of scripted answers, a stand-in for a model (scratch home only)"
 
 
@@ -2651,24 +2672,29 @@ def literature_add_pdf(paper_id: str, pdf: str, directory: str) -> None:
 
 @literature_group.command("screen")
 @click.option("--dir", "directory", required=True)
-@click.option("--provider", type=click.Choice(["claude", "codex", "answers"]), default="claude", show_default=True,
-              help="which family reads the papers; run once with each for two screeners")
+@click.option("--provider", type=click.Choice(["claude", "codex", "antigravity", "answers"]), default="claude",
+              show_default=True, help="which family reads the papers; run once with each for two screeners")
+@click.option("--model", default=None, help=_THIRD_READER_HELP)
 @click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
               help=_ANSWERS_HELP)
-@click.option("--limit", type=click.IntRange(1), default=None, help="at most this many papers now")
-def literature_screen(directory: str, provider: str, answers_path: str | None, limit: int | None) -> None:
+@click.option("--limit", type=click.IntRange(1), default=None,
+              help="at most this many papers now; required with --provider antigravity")
+def literature_screen(directory: str, provider: str, model: str | None, answers_path: str | None,
+                      limit: int | None) -> None:
     """Ask a model for a screening proposal on each paper it has not seen (title and abstract).
 
     One short call per paper, with no tools, on the subscription login. The answer is a
     proposal: only `literature decide` binds. The model is not shown the other screener's
-    proposals or your decisions.
+    proposals or your decisions. The review's question and criteria and each paper's title and
+    abstract are sent to the provider named. With `--provider antigravity` the run stops at the
+    first call that gives no proposal.
     """
-    adapter = _reader(provider, answers_path, "screener")
+    adapter, guarded = _second_family_reader(provider, model, answers_path, "screener", limit)
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
     found = screening.screen_waiting(db, project_id, protocol_id, providers=[adapter],
-                                     run_ref=new_id("lit"), limit=limit)
+                                     run_ref=new_id("lit"), limit=limit, stop_at_failure=guarded)
     if not found:
         click.echo(f"no paper is waiting for {screening.family(screening.label(adapter))}")
     for row in found:
@@ -2843,23 +2869,28 @@ def literature_synthesize(directory: str, provider: str, answers_path: str | Non
 
 @literature_group.command("challenge")
 @click.option("--dir", "directory", required=True)
-@click.option("--provider", type=click.Choice(["claude", "codex", "answers"]), default="claude", show_default=True,
-              help="the second reader; a different family from the synthesizer is the better test")
+@click.option("--provider", type=click.Choice(["claude", "codex", "antigravity", "answers"]), default="claude",
+              show_default=True, help="the second reader; a different family from the synthesizer is the better test")
+@click.option("--model", default=None, help=_THIRD_READER_HELP)
 @click.option("--answers", "answers_path", type=click.Path(exists=True, dir_okay=False), default=None,
               help=_ANSWERS_HELP)
-@click.option("--limit", type=click.IntRange(1), default=None, help="at most this many citations now")
-def literature_challenge(directory: str, provider: str, answers_path: str | None, limit: int | None) -> None:
+@click.option("--limit", type=click.IntRange(1), default=None,
+              help="at most this many citations now; required with --provider antigravity")
+def literature_challenge(directory: str, provider: str, model: str | None, answers_path: str | None,
+                         limit: int | None) -> None:
     """A second reader judges whether each cited passage supports its statement.
 
     One short call per citation, with no tools. The judgment is a proposal: a citation is
-    usable only after `literature judge`.
+    usable only after `literature judge`. The statement, the passage and the words quoted from
+    it are sent to the provider named. With `--provider antigravity` the run stops at the first
+    call that gives no judgment.
     """
-    adapter = _reader(provider, answers_path, "challenger")
+    adapter, guarded = _second_family_reader(provider, model, answers_path, "challenger", limit)
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
     found = synthesis.challenge(db, project_id, protocol_id, providers=[adapter], run_ref=new_id("lit"),
-                                limit=limit)
+                                limit=limit, stop_at_failure=guarded)
     if not found:
         click.echo("no citation is waiting for this second reader")
     for row in found:

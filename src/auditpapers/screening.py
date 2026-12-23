@@ -144,14 +144,22 @@ def waiting(db: Database, project_id: str, protocol_id: str, screener: str) -> l
 
 def screen_waiting(
     db: Database, project_id: str, protocol_id: str, *, providers: list[StructuredProvider],
-    run_ref: str, limit: int | None = None,
+    run_ref: str, limit: int | None = None, stop_at_failure: bool = False,
 ) -> list[dict]:
     """One proposal for each waiting paper. A paper whose call fails is reported and skipped.
 
     A usage limit ends the run at once: asking about the next paper would fail the same way.
     So does a call limit that holds the run or the day (``callguard``); the lock on one call
     that keeps failing holds that paper only.
+
+    ``stop_at_failure``: the first call that gives no proposal ends the run, whatever the
+    error. For a provider whose usage limit has words this code does not know: its limit
+    would be read as one failed call, and every paper left would be asked and fail.
     """
+    def stopped(paper_id: str, error: Exception) -> dict:
+        return {"paper_id": paper_id, "verdict": None, "stopped": True,
+                "error": f"the call gave no proposal, stopped here: {type(error).__name__}: {error}"[:300]}
+
     out = []
     for paper_id in waiting(db, project_id, protocol_id, label(providers[0]))[:limit]:
         try:
@@ -163,6 +171,9 @@ def screen_waiting(
             break
         except callguard.CallLimitReached as error:
             if not error.holds_the_run:
+                if stop_at_failure:
+                    out.append(stopped(paper_id, error))
+                    break
                 out.append({"paper_id": paper_id, "verdict": None,
                             "error": f"{type(error).__name__}: {error}"[:300]})
                 continue
@@ -170,6 +181,9 @@ def screen_waiting(
                         "error": f"a call limit was reached, stopped here: {error}"[:300]})
             break
         except (literature.LiteratureError, RuntimeError, ValueError) as error:
+            if stop_at_failure:
+                out.append(stopped(paper_id, error))
+                break
             out.append({"paper_id": paper_id, "verdict": None, "error": f"{type(error).__name__}: {error}"[:300]})
     return out
 

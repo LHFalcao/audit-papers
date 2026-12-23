@@ -471,6 +471,23 @@ class Synthesizing(World):
         self.assertEqual(len(synthesis.statements(self.db, self.a, self.pid, every_run=True)), 2)
         self.assertNotEqual(first["recorded"][0]["claim_id"], again["recorded"][0]["claim_id"])
 
+    def test_asked_to_stop_at_a_failure_the_second_reading_ends_at_the_first_call_that_does_not_answer(self):
+        from auditpapers.providers.base import ProviderError
+
+        self.synthesize(statement("Zeng2023 reports an MSE of 0.375 on ETTh1, and Nie2022 reports 0.370.",
+                                  ZENG_MSE, NIE_MSE))
+        good = {"verdict": "supports", "reason": "it says so"}
+        reader = provider(ProviderError("words nobody has seen"), good)
+        found = synthesis.challenge(self.db, self.a, self.pid, providers=[reader], run_ref="run_test",
+                                    stop_at_failure=True)
+        self.assertEqual([row.get("stopped") for row in found], [True])
+        self.assertIn("words nobody has seen", found[0]["error"])
+        self.assertIn("stopped here", found[0]["error"])
+        self.assertEqual(len(reader.calls), 1)
+        again = provider(ProviderError("once"), good)                      # not asked to stop: the rest goes on
+        found = synthesis.challenge(self.db, self.a, self.pid, providers=[again], run_ref="run_test")
+        self.assertEqual([("error" in row, row.get("stopped")) for row in found], [(True, None), (False, None)])
+
     def test_a_usage_limit_ends_the_second_reading_and_the_rest_waits(self):
         self.synthesize(statement("Zeng2023 reports an MSE of 0.375 on ETTh1, and Nie2022 reports 0.370.",
                                   ZENG_MSE, NIE_MSE))
