@@ -12,7 +12,7 @@ inputs:
     - name: sections
       what: The sections of the approved outline, in order, as JSON. The key of each, its title and what the outline says it is to say.
     - name: text
-      what: The statements of the build, in the order of the text, as JSON. Each with its id, the key of its section and its words. A value appears as \res{key}, a citation as \citep{key} or \citet{key}.
+      what: The statements of the build, in the order of the text, as JSON. Each with its id, the key of its section, its words and, in 'rests_on', the keys of the records it is bound to. A statement may rest on a record, such as a claim, that its words do not name. A value appears as \res{key}, a citation as \citep{key} or \citet{key}.
       untrusted: true
     - name: records
       what: The records the statements are bound to, as JSON, each with its key. For a metric, the value the build printed, what it measures and the id of its run. For a test, the number printed and what it is. For a count of a literature review, the number printed and what was counted. For a claim, its id, how the project's own check judged it (supported, weak or refuted), in 'against' the reasons that check recorded for doubting it, and its words. A claim may be refuted for what its run is, such as synthetic data, and not for a result that contradicts it. For a citation, the paper and the words of it that support the claim.

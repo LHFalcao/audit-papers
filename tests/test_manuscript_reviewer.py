@@ -75,6 +75,21 @@ class WhatItIsShown(Asking):
         for hidden in ("human:owner", "agent:writer", review.PROFILES["statistician"]):
             self.assertNotIn(hidden, prompt)
 
+    def test_each_statement_comes_with_the_keys_of_the_records_it_rests_on(self):
+        # Tier 1, 2026-12-23: a real judge said a sentence bound to a claim "rests on no record key". A claim has no
+        # macro in the words, so the binding could not be seen.
+        text = {item["statement"]: item for item in json.loads(reviewer.shown(self.db, self.alpha, self.build,
+                                                                              "statistician")["text"])}
+        self.assertEqual(text[self.first]["rests_on"], ["c1", "m1"])
+        self.assertEqual(text[self.second]["rests_on"], [])
+        keys = {item["key"] for item in json.loads(reviewer.shown(self.db, self.alpha, self.build,
+                                                                  "statistician")["records"])}
+        self.assertEqual(keys, {"c1", "m1"})                                # every key named is a record shown
+
+    def test_the_contract_tells_the_reviewer_what_those_keys_are(self):
+        said_of_text = roles.load("manuscript-reviewer").input("text").what
+        self.assertIn("rests_on", said_of_text)
+
     def test_a_claim_comes_with_what_the_project_s_judge_recorded_against_it(self):
         # Tier 0, 2026-12-23: two real judges, each alone, said a claim was "refuted" on grounds they could not see.
         reason = "the data is synthetic: the number says nothing about the paper"

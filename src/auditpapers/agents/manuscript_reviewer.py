@@ -23,7 +23,9 @@ STATUS: tested with stand-in providers. Two real models read one build of placeh
 contract on 2026-12-23 (Claude Code as the statistician, one Gemini model as the board; one call each, typed by
 the owner): both answered inside the contract at the first send, and code refused none of their 13 comments.
 Both said a claim was "refuted" on grounds they were not shown: since then a claim comes with the arguments the
-judge of gate 4 recorded against it (`against`), which no real model has read yet.
+judge of gate 4 recorded against it (`against`); one Gemini model read that in six readings of another build the
+same day and quoted the reasons. In those readings a judge said a sentence bound to a claim rested on no record:
+since then each statement comes with the keys of its records (`rests_on`), which no real model has read yet.
 """
 
 from __future__ import annotations
@@ -76,7 +78,9 @@ def shown(db: Database, project_id: str, build_id: str, profile: str) -> dict:
     for item in record["statements"]:
         text = db.one("SELECT text FROM statement WHERE project_id = ? AND id = ?",
                       (project_id, item["statement"]))["text"]
-        statements.append({"statement": item["statement"], "section": item["section"], "text": text})
+        # The keys of its records go with the statement: a claim prints no macro, so its binding is not in the words.
+        statements.append({"statement": item["statement"], "section": item["section"], "text": text,
+                           "rests_on": sorted(item["bindings"])})
         for key, (kind, bound, field, value) in item["bindings"].items():
             records.setdefault(key, _record(db, project_id, key, kind, bound, field, value))
     inputs = {
