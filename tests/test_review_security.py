@@ -47,9 +47,17 @@ class Checklist(unittest.TestCase):
     def test_the_static_check_of_a_chain_too_deep_to_parse_is_a_finding_and_not_a_traceback(self):
         """Review of the sweep's fixes, R-17: the checklist said TS000, and the reviewer then ended in the
         RecursionError of the static check, which read the same text."""
-        from auditpapers.security.static_checks import check_code
-        found = check_code("x = a" + ".f()" * 5000 + "\n")
+        from unittest import mock
+
+        from auditpapers.security import static_checks
+        # Whether such a chain is too deep depends on the interpreter (Python 3.10 parses it, 3.12 does
+        # not: seen in hosted CI), so the parser's refusal is stood in for; the real chain must only
+        # never raise.
+        with mock.patch.object(static_checks.ast, "parse", side_effect=RecursionError("too deep")):
+            found = static_checks.check_code("x = 1\n")
         self.assertEqual([(item.kind, item.line) for item in found], [("syntax", 0)])
+        real = static_checks.check_code("x = a" + ".f()" * 5000 + "\n")
+        self.assertIn([(item.kind, item.line) for item in real], ([], [("syntax", 0)]))
 
     def test_script_that_does_not_parse_is_critical(self):
         findings = checklist.review("def broken(:\n")
