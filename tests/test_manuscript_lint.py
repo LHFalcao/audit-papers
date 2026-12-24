@@ -165,6 +165,24 @@ FORMS = ("``@''", '"@"',
          "\\begin{displayquote}\n@\n\\end{displayquote}")
 
 
+class ATermNextToACommand(unittest.TestCase):
+    """Review of the sweep's fixes, R-07 and R-08: the search read the text as printed only, and a command
+    dropped with nothing in its place joined a term to what follows."""
+
+    def test_a_term_is_found_wherever_the_plain_search_found_it(self):
+        from auditpapers.manuscript_lint import term_hits
+        for text in (r"reported by Acme\cite{smith2020} and", r"work at Acme\footnote{a note} is",
+                     r"the \emph{Acme}s of", r"Jane Doe\\Acme University", r"Acme\textsuperscript{1}",
+                     '"measured at Acme\\n2 seeds"', r"\section{Results at Acme}\label{sec:intro}"):
+            with self.subTest(text):
+                self.assertEqual(len(term_hits(text, "Acme")), 1)
+
+    def test_the_printed_reading_still_finds_what_the_plain_search_cannot(self):
+        from auditpapers.manuscript_lint import term_hits
+        self.assertEqual(term_hits(r"\emph{Jane} Doe and Jane~Doe", "Jane Doe"), [6, 20])
+        self.assertEqual(term_hits("Acmes and MacAcme", "Acme"), [])
+
+
 class Quotations(unittest.TestCase):
     """M006 (P9): a quotation of five words or more needs a citation in its sentence, whatever its marks."""
 

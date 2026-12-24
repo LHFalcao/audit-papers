@@ -244,6 +244,16 @@ class Returned(Staged):
         with self.assertRaisesRegex(ExecutorError, "missing outputs: model.bin"):
             kaggle.validate_return(self.work / kaggle.slug("key-2"), out)
 
+    def test_a_report_that_is_not_the_report_the_job_writes_is_refused_in_words(self):
+        """Sweep S-085: a report holding a list, or outputs that are a list, ended in AttributeError."""
+        path = self.out / kaggle.RETURN_FILE
+        report = json.loads(path.read_text(encoding="utf-8"))
+        for crafted in ([], "text", {**report, "outputs": ["predictions.txt"]}):
+            with self.subTest(crafted=type(crafted).__name__):
+                path.write_text(json.dumps(crafted), encoding="utf-8")
+                with self.assertRaisesRegex(ExecutorError, "cannot be read"):
+                    kaggle.validate_return(self.base, self.out)
+
     def test_a_file_the_job_never_recorded_is_not_an_output(self):
         (self.out / "ap-log.txt").write_text("added by the platform", encoding="utf-8")
         self.assertEqual([item.name for item in kaggle.validate_return(self.base, self.out)], ["predictions.txt"])
@@ -483,6 +493,12 @@ class Program(Staged):
         for state, text in said.items():
             executor = self.executor({("kernels", "status"): (0, "some-user/x " + text)})
             self.assertEqual(executor.status("some-user/x").state, state)
+        # Sweep S-084: the state was the first known word anywhere in the text, the account's name
+        # in the kernel's slug and a warning on standard error included.
+        for slug in ("terror-lab/x", "complete-ts/x", "some-user/ap-error-run"):
+            printed = f'{slug} has status "KernelWorkerStatus.RUNNING"\nWarning: an error of the cache was ignored'
+            executor = self.executor({("kernels", "status"): (0, printed)})
+            self.assertEqual(executor.status(slug).state, "running", slug)
         for answer in ((0, "something new"), (1, "404 Not Found: no complete record")):
             with self.assertRaises(ExecutorError):
                 self.executor({("kernels", "status"): answer}).status("some-user/x")

@@ -45,7 +45,12 @@ def _set(db: Database, item_id: str, state: str, reason: str | None, prov: Prove
     db.execute("UPDATE queue_item SET state = ?, state_reason = ?, updated_at = ? WHERE id = ?",
                (state, reason, utcnow(), item_id))
     audit.append(db, actor=prov.actor, action=f"queue:{state}", subject_type="queue_item", subject_id=item_id,
-                 details={"reason": reason, "run_ref": prov.run_ref})
+                 project_id=_project_of(db, item_id), details={"reason": reason, "run_ref": prov.run_ref})
+
+
+def _project_of(db: Database, item_id: str) -> str | None:
+    row = db.one("SELECT project_id FROM queue_item WHERE id = ?", (item_id,))
+    return row["project_id"] if row else None
 
 
 def reprioritize(db: Database, item_id: str, priority: int, prov: Provenance) -> None:
@@ -56,7 +61,7 @@ def reprioritize(db: Database, item_id: str, priority: int, prov: Provenance) ->
                           (int(priority), utcnow(), item_id)):
             raise QueueError("item is not waiting in the queue")
         audit.append(db, actor=prov.actor, action="queue:reprioritized", subject_type="queue_item",
-                     subject_id=item_id, details={"priority": int(priority)})
+                     subject_id=item_id, project_id=_project_of(db, item_id), details={"priority": int(priority)})
 
 
 def waiting(db: Database) -> list[dict]:
@@ -89,6 +94,9 @@ def next_item(db: Database, prov: Provenance, *, active_projects_limit: int = 1,
                 _set(db, item["id"], "cancelled", f"approval is '{item['approval_state']}'", prov)
                 continue
             if item["project_status"] != "active":
+                audit.append(db, actor=prov.actor, action="queue:skipped", subject_type="queue_item",
+                             subject_id=item["id"], project_id=_project_of(db, item["id"]),
+                             details={"reason": f"the project is '{item['project_status']}', not active"})
                 continue                       # stays queued until the project is active again
             cost = float(item["estimated_cost_usd"] or 0.0)
             if cost > 0:
@@ -97,9 +105,11 @@ def next_item(db: Database, prov: Provenance, *, active_projects_limit: int = 1,
                     ledger.authorize(db, project_id=project_id, billing=billing, estimated_usd=cost)
                 except ledger.BudgetExceeded as error:
                     audit.append(db, actor=prov.actor, action="queue:skipped", subject_type="queue_item",
-                                 subject_id=item["id"], details={"reason": str(error)[:200]})
+                                 subject_id=item["id"], project_id=project_id,
+                                 details={"reason": audit.as_words(str(error))})
                     continue                   # stays queued; a human may raise the ceiling
             _set(db, item["id"], "started", None, prov)
+            item["state"] = "started"          # what is returned says what was just recorded
             return item
     return None
 

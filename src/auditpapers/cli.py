@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 import click
@@ -589,6 +590,45 @@ def inbox_show(approval_id: str) -> None:
         _echo_review_conclusions(review_conclusions.shown(db, row), row)
     if row["subject_type"] == ideas.SUBJECT:
         _echo_idea(ideas.shown_at_gate(db, row))
+    if row["subject_type"] == manuscript.OUTLINE_SUBJECT:
+        _echo_outline(db, row)
+    if row["subject_type"] == manuscript_build.SUBJECT:
+        _echo_build(db, row)
+
+
+def _echo_outline(db, row: dict) -> None:
+    """The outline a request of gate 1 is about, as it is stored: its sections and what each is to say."""
+    stored = db.one("SELECT version, body_json FROM manuscript_outline WHERE project_id = ? AND id = ?",
+                    (row["project_id"], row["subject_id"]))
+    if stored is None:
+        click.echo("outline    not found in this project")
+        return
+    body = json.loads(stored["body_json"])
+    click.echo(f"outline    version {stored['version']}, {len(body.get('sections', []))} section(s)")
+    for section in body.get("sections", []):
+        click.echo(f"  {_shown(str(section.get('key')))}  [{_shown(str(section.get('role')))}]  "
+                   f"{_shown(str(section.get('title')))}")
+        for line in str(section.get("says") or "").splitlines():
+            click.echo(f"      {_shown(line)}")
+    for line in body.get("open") or []:
+        click.echo(f"  open: {_shown(str(line))}")
+
+
+def _echo_build(db, row: dict) -> None:
+    """The build a request of gate 4 is about: where its files are, and whether it still holds."""
+    stored = db.one("SELECT tex_uri, bib_uri FROM manuscript_build WHERE project_id = ? AND id = ?",
+                    (row["project_id"], row["subject_id"]))
+    if stored is None:
+        click.echo("build      not found in this project")
+        return
+    home = _home()
+    click.echo(f"build      text          {Path(home) / stored['tex_uri']}")
+    click.echo(f"           bibliography  {Path(home) / stored['bib_uri']}")
+    problems = manuscript_build.verify(db, row["project_id"], row["subject_id"], home)
+    if not problems:
+        click.echo("           the build holds: its files are the ones built and no statement of it is stale")
+    for problem in problems:
+        click.echo(f"           PROBLEM  {problem}")
 
 
 def _echo_bases(bases: list[dict], *, pad: str = "") -> None:
@@ -835,6 +875,8 @@ def queue_add(approval_id: str, priority: int) -> None:
     """Queue approved work. Higher priority runs first.
 
     Queuing an approval again changes nothing and says the item and priority that hold.
+    Nothing takes work from the queue yet: no command starts a queued item, so the queue is
+    a list you keep and read with `queue list`.
     """
     db = _db()
     existing = db.one("SELECT id, priority, state FROM queue_item WHERE approval_id = ?", (approval_id,))
@@ -1072,9 +1114,15 @@ def conclusions_challenge(project: str, experiment: str, request_gate: bool) -> 
         click.echo(f"[{item['assessment']:9s}] {item['claim_id']}  {item['text'][:90]}")
         for argument in item["counterarguments"]:
             click.echo(f"    - ({argument['level']}) {argument['text']}")
+    if request_gate and not results:
+        click.echo("no claim to send to gate 4: no request was made")
     if request_gate and results:
         row = db.one("SELECT p.sha256 FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.id = ?", (experiment,))
-        click.echo(f"gate 4 request: {conclusions.request_gate(db, project_id, experiment, results, row['sha256'], run_ref)}")
+        try:
+            asked = conclusions.request_gate(db, project_id, experiment, results, row["sha256"], run_ref)
+        except (ValueError, approvals.ApprovalError) as error:
+            raise click.ClickException(f"the challenge above was recorded; gate 4 was NOT asked: {error}") from error
+        click.echo(f"gate 4 request: {asked}")
 
 
 # ---------------------------------------------------------------- manuscript
@@ -1134,15 +1182,13 @@ def manuscript_outline(project: str, name: str, path: str) -> None:
     The file holds 'sections' (in order, each with key, title, role and what it is to say) and
     'open' (what only you can supply). Nothing is drafted until you approve it in the inbox.
     """
-    import yaml
-
     db = _db()
     project_id = _project(db, project)
     try:
         body = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         found = manuscript.record_outline(db, project_id, _manuscript_id(db, project_id, name), body, _human())
-    except yaml.YAMLError as error:
-        raise click.ClickException(f"the outline cannot be read: {error}") from error
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as error:
+        raise click.ClickException(f"the outline cannot be read: {' '.join(str(error).split())[:300]}") from error
     except manuscript.ManuscriptError as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"outline version {found['version']}: {found['outline']}")
@@ -1292,13 +1338,14 @@ def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, 
     The writer is given each record by key, described without its value. Its statements are
     recorded in its name only if every one passes the checks; otherwise it is asked once more.
     `--provider answers` reads scripted answers from a file instead of asking a model: for a
-    rehearsal that spends nothing.
+    rehearsal that spends nothing. It writes only to a scratch home: set AUDITPAPERS_HOME (ADR-049).
     """
     from .providers.base import Capabilities, FakeProvider
 
     if provider == "answers":
         if not answers_path:
             raise click.ClickException("--provider answers needs --answers FILE")
+        _scratch_only("statements of a stand-in writer are not recorded in the main database")
         try:
             scripted = json.loads(Path(answers_path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
@@ -1308,6 +1355,8 @@ def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, 
         adapter = FakeProvider(name="answers", model="scripted", script=[json.dumps(item) for item in scripted],
                                capabilities=Capabilities(billing="subscription", family="scripted",
                                                          auth_context="file"))
+    elif answers_path:
+        raise click.ClickException("--answers goes with --provider answers: no model was asked")
     else:
         adapter = ClaudeCodeProvider() if provider == "claude" else CodexProvider()
     db = _db()
@@ -1321,6 +1370,9 @@ def manuscript_write(project: str, name: str, section: str, metrics: tuple[str, 
     except (writer.WriterError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"{found['provider']} was asked {found['rounds']} time(s)")
+    if found.get("injection_hits"):
+        click.echo(f"{len(found['injection_hits'])} passage(s) of what it was shown read like an instruction to a "
+                   "model: read its statements with that in mind")
     for problem in found["first_problems"] if found["rounds"] > 1 else []:
         click.echo(f"first answer: {problem}")
     for item in found["missing"]:
@@ -1374,7 +1426,9 @@ def manuscript_review_command(project: str, name: str, profile: str, build: str 
     the text is refused, and a judge reads a build once.
     `--provider antigravity` is the third family: the Antigravity CLI (`agy`) asked as the one
     Gemini model `--model` names, with every tool denied. Type that command yourself: it is not
-    for an agent session to start. Its adapter has run with a stand-in only.
+    for an agent session to start. Its adapter has read builds of placeholder text only (2026-12-23).
+    No unpublished draft goes to it (ADR-064, the owner's decision of 2026-12-23): no code checks
+    that, so it is yours to keep.
     `--provider answers` reads scripted answers from a file instead of asking a model, as the
     judge `--judge` names: for a rehearsal that spends nothing. It writes only to a scratch
     home: set AUDITPAPERS_HOME (ADR-049).
@@ -1767,8 +1821,20 @@ def article_submitted(project: str, bundle_id: str, submitted_on: str, reference
 
 
 def _shown(text: str) -> str:
-    """Text of someone else, for a terminal: a control character is shown as a question mark."""
-    return "".join(char if char.isprintable() else "?" for char in text)
+    """Text of someone else, for a terminal: a control character is shown as a question mark.
+
+    A space of another width (no-break, thin, ideographic) is shown as a plain space, and a
+    character that prints nothing (a soft hyphen, a zero-width joiner, a mark of text direction)
+    is left out: papers and registries hold them in ordinary text.
+    """
+    out = []
+    for char in text:
+        kind = unicodedata.category(char)
+        if kind == "Zs":
+            out.append(" ")
+        elif kind != "Cf":
+            out.append(char if char.isprintable() else "?")
+    return "".join(out)
 
 
 @article_group.command("review-received")
@@ -2251,7 +2317,7 @@ def article_verify_release(project: str, release_id: str | None) -> None:
 def _charter(directory: str):
     try:
         return charter.load(directory)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, yaml.YAMLError) as error:
         raise click.ClickException(f"cannot read the charter in {directory}: {error}") from error
 
 
@@ -2321,8 +2387,22 @@ REVIEW_CONTRACT = "review_protocol"
 def _review(directory: str):
     try:
         return protocol_mod.load(directory, REVIEW_CONTRACT)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, yaml.YAMLError) as error:
         raise click.ClickException(f"cannot read the review protocol in {directory}: {error}") from error
+
+
+def _screened_on_title(proto) -> None:
+    """Refuse, before any call or prompt, a review that has no title-and-abstract stage.
+
+    `literature screen`, `next` and `triage` work on that stage only: on a review that screens on
+    the full text alone, each paper would cost a call whose answer nothing can record.
+    """
+    stages = (proto.body.get("screening") or {}).get("stages") or []
+    if screening.STAGE not in stages:
+        raise click.ClickException(
+            f"this review has no '{screening.STAGE}' stage (its stages: {', '.join(stages) or 'none'}): "
+            "this command screens on title and abstract only; decide on the full text with "
+            "`literature decide <paper> <verdict> --stage full_text`")
 
 
 def _review_ids(db, proto, *, record: bool = True) -> tuple[str, str]:
@@ -2396,6 +2476,19 @@ _THIRD_READER_HELP = ("with --provider antigravity: the one Gemini model that re
 _ANSWERS_HELP = "with --provider answers: a JSON list of scripted answers, a stand-in for a model (scratch home only)"
 
 
+def _say(text: object = "", *, lines: bool = False, **more) -> None:
+    """Print a line of a literature command. What these commands print holds text of someone else (a
+    registry's title or abstract, a model's statement or reason): a control character in it is shown
+    as a question mark (`_shown`), and so is a line break or a tab, so that such a text cannot write
+    a line of its own on the screen where the owner decides. ``lines``: the text is a block whose
+    line breaks the code wrote (the criteria of the protocol, the record of a paper with each field
+    on one line); they are kept, and each line is filtered."""
+    if lines:
+        click.echo("\n".join(_shown(line) for line in str(text).split("\n")), **more)
+    else:
+        click.echo(_shown(str(text)), **more)
+
+
 @main.group("literature")
 def literature_group() -> None:
     """Literature review: protocol, searches, screening and citations."""
@@ -2407,24 +2500,24 @@ def literature_show(directory: str) -> None:
     """Print the review protocol: question, searches, criteria and whether it is signed."""
     proto = _review(directory)
     body = proto.body
-    click.echo(f"id        {body['id']}  version {body['version']}")
-    click.echo(f"sha256    {proto.sha256}")
-    click.echo(f"signed    {'yes, by ' + str(proto.signed_by) if proto.signed else 'NO (draft)'}")
-    click.echo(f"question  {body['question']}")
-    click.echo(f"kind      {body.get('review_kind') or 'not stated'}")
-    click.echo(f"window    {body['window']['from_year']} to {body['window']['to_year']}")
+    _say(f"id        {body['id']}  version {body['version']}")
+    _say(f"sha256    {proto.sha256}")
+    _say(f"signed    {'yes, by ' + str(proto.signed_by) if proto.signed else 'NO (draft)'}")
+    _say(f"question  {body['question']}")
+    _say(f"kind      {body.get('review_kind') or 'not stated'}")
+    _say(f"window    {body['window']['from_year']} to {body['window']['to_year']}")
     for search in body["searches"]:
-        click.echo(f"search    {search['registry']} [{search.get('scope', 'all')}] {search['query']}"
+        _say(f"search    {search['registry']} [{search.get('scope', 'all')}] {search['query']}"
                    f"  filters={json.dumps(search.get('filters', {}), sort_keys=True)}")
     for kind in ("inclusion_criteria", "exclusion_criteria"):
         for criterion in body[kind]:
-            click.echo(f"{kind[:9]} {criterion['id']}: {criterion['text']}")
-    click.echo(f"fields    {', '.join(f['name'] for f in body['extraction_fields'])}")
+            _say(f"{kind[:9]} {criterion['id']}: {criterion['text']}")
+    _say(f"fields    {', '.join(f['name'] for f in body['extraction_fields'])}")
     for tier in body.get("venue_tiers") or []:
-        click.echo(f"tier      {tier['id']} ({tier['label']}): {', '.join(tier['venues'])}")
+        _say(f"tier      {tier['id']} ({tier['label']}): {', '.join(tier['venues'])}")
     for problem in literature.protocol_problems(body):
-        click.echo(f"PROBLEM   {problem}")
-    click.echo(f"limit     {body['limits']['max_records_per_search']} records per search")
+        _say(f"PROBLEM   {problem}")
+    _say(f"limit     {body['limits']['max_records_per_search']} records per search")
 
 
 @literature_group.command("sign")
@@ -2462,7 +2555,7 @@ def literature_search(directory: str) -> None:
     for search in proto.body["searches"]:
         client = clients.get(search["registry"])
         if client is None:
-            click.echo(f"skipped  {search['registry']}: no client for this registry yet")
+            _say(f"skipped  {search['registry']}: no client for this registry yet")
             continue
         prov = Provenance(f"tool:{client.name}", f"protocol:{proto.sha256}", run_ref=run_ref)
         project_id = project_id or store.ensure_project(db, store.project_name(proto.body), prov)
@@ -2472,12 +2565,12 @@ def literature_search(directory: str) -> None:
         except (openalex.RegistryError, literature.LiteratureError) as error:
             raise click.ClickException(str(error)) from error
         matched = "unknown" if out["n_matched"] is None else out["n_matched"]
-        click.echo(f"search   {out['search_run_id']}  matched {matched}, retrieved {out['n_returned']}, "
+        _say(f"search   {out['search_run_id']}  matched {matched}, retrieved {out['n_returned']}, "
                    f"papers {len(out['paper_ids'])}, reported cost ${out['cost_usd']:.4f}")
         if out["skipped"]:
-            click.echo(f"         {len(out['skipped'])} returned works had no title and were not recorded")
+            _say(f"         {len(out['skipped'])} returned works had no title and were not recorded")
         if out["note"]:
-            click.echo(f"note     {out['note']}")
+            _say(f"note     {out['note']}")
 
 
 def _resolvers() -> dict:
@@ -2488,17 +2581,17 @@ def _resolvers() -> dict:
 def _echo_resolution(db, out: dict) -> None:
     if out["outcome"] == "resolved":
         state = "new paper" if out["is_new"] else "already known"
-        click.echo(f"resolved  {out['paper_id']}  ({state}, from {out['resolver']})")
-        click.echo(f"          {out['title']}")
+        _say(f"resolved  {out['paper_id']}  ({state}, from {out['resolver']})")
+        _say(f"          {out['title']}")
         one = [other for other in out["same_title"] if synthesis.same_work(db, out["paper_id"], other)]
         two = [other for other in out["same_title"] if other not in one]
         if one:
-            click.echo(f"note      same title as {', '.join(one)}: kept as its own paper, the same work: "
+            _say(f"note      same title as {', '.join(one)}: kept as its own paper, the same work: "
                        "counted once in strength")
         if two:
-            click.echo(f"note      same title as {', '.join(two)}: kept as its own paper")
+            _say(f"note      same title as {', '.join(two)}: kept as its own paper")
     else:
-        click.echo(f"unresolved  {out['lead_id']}  {out['reason']}")
+        _say(f"unresolved  {out['lead_id']}  {out['reason']}")
 
 
 @literature_group.command("add")
@@ -2520,7 +2613,7 @@ def literature_add(identifier: str, directory: str) -> None:
                             prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=new_id("lit")))
     except literature.LiteratureError as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"lead      {lead_id}")
+    _say(f"lead      {lead_id}")
     _echo_resolution(db, out)
 
 
@@ -2533,7 +2626,7 @@ def literature_resolve(directory: str) -> None:
     project_id = _project(db, store.project_name(proto.body))
     waiting = leads.pending(db, project_id)
     if not waiting:
-        click.echo("no lead is waiting")
+        _say("no lead is waiting")
         return
     clients, run_ref = _resolvers(), new_id("lit")
     for lead_id in waiting:
@@ -2554,16 +2647,16 @@ def literature_leads(directory: str) -> None:
     project_id = _project(db, store.project_name(proto.body))
     report = leads.channel_report(db, project_id)
     if not report:
-        click.echo("no lead recorded")
+        _say("no lead recorded")
         return
     for row in report:
-        click.echo(f"channel  {row['channel']}: {row['leads']} leads, {row['resolved']} resolved "
+        _say(f"channel  {row['channel']}: {row['leads']} leads, {row['resolved']} resolved "
                    f"({row['new_papers']} new, {row['only_here']} found by no other channel or search), "
                    f"{row['named_nothing']} named nothing, {row['other_unresolved']} other unresolved, "
                    f"{row['not_asked']} not asked yet")
     for row in leads.latest(db, project_id):
         if row["outcome"] != "resolved":
-            click.echo(f"open     {row['id']}  [{row['channel']}] {row['given'][:70]}  "
+            _say(f"open     {row['id']}  [{row['channel']}] {row['given'][:70]}  "
                        f"{row['reason'] or 'not asked yet'}")
 
 
@@ -2594,7 +2687,7 @@ def literature_fetch_pdf(paper_id: str | None, directory: str, every: bool) -> N
     project_id = _project(db, store.project_name(proto.body))
     wanted = documents.waiting(db, project_id) if every else [paper_id]
     if not wanted:
-        click.echo("no paper is waiting for its file")
+        _say("no paper is waiting for its file")
     prov = Provenance("tool:fetch", "open-archive", run_ref=new_id("lit"))
     for number, wanted_id in enumerate(wanted):
         if number:
@@ -2602,12 +2695,12 @@ def literature_fetch_pdf(paper_id: str | None, directory: str, every: bool) -> N
         try:
             out = documents.fetch_pdf(db, project_id, wanted_id, home=_home(), prov=prov,
                                       versions=_arxiv_version)
-        except (literature.LiteratureError, OSError) as error:
+        except (literature.LiteratureError, fetch_mod.HashMismatch, OSError) as error:
             if not every:
                 raise click.ClickException(str(error)) from error
-            click.echo(f"failed   {wanted_id}  {error}")
+            _say(f"failed   {wanted_id}  {error}")
             continue
-        click.echo(f"{'fetched ' if out['new'] else 'kept    '} {wanted_id}  {out['version']}  "
+        _say(f"{'fetched ' if out['new'] else 'kept    '} {wanted_id}  {out['version']}  "
                    f"{out['bytes']} bytes  sha256 {out['sha256'][:16]}...")
 
 
@@ -2628,27 +2721,27 @@ def literature_read(paper_id: str | None, directory: str, every: bool) -> None:
     project_id = _project(db, store.project_name(proto.body))
     wanted = extraction.waiting(db, project_id) if every else [paper_id]
     if not wanted:
-        click.echo("no stored PDF is waiting to be read")
+        _say("no stored PDF is waiting to be read")
     reader = extraction.docker_reader()
     prov = Provenance("tool:reader", extraction.IMAGE, run_ref=new_id("lit"))
     for wanted_id in wanted:
         try:
             out = extraction.read_pdf(db, project_id, wanted_id, home=_home(), prov=prov, reader=reader)
-        except (literature.LiteratureError, OSError) as error:
+        except (literature.LiteratureError, fetch_mod.HashMismatch, OSError) as error:
             if not every:
                 raise click.ClickException(str(error)) from error
-            click.echo(f"failed   {wanted_id}  {error}")
+            _say(f"failed   {wanted_id}  {error}")
             continue
         if not out["new"]:
-            click.echo(f"kept     {wanted_id}  {out['document_id']}  {out['passages']} passages")
+            _say(f"kept     {wanted_id}  {out['document_id']}  {out['passages']} passages")
             continue
         hyphens = out["hyphens"]
-        click.echo(f"read     {wanted_id}  {out['document_id']}  {out['passages']} passages on "
+        _say(f"read     {wanted_id}  {out['document_id']}  {out['passages']} passages on "
                    f"{out['pages']} pages ({out['prose_passages']} prose, {out['table_rows']} table rows; "
                    f"{out['left_out_short']} fragments too short to quote left out)")
-        click.echo(f"         hyphens put back {hyphens['restored']}, undecided {len(hyphens['undecided'])}")
+        _say(f"         hyphens put back {hyphens['restored']}, undecided {len(hyphens['undecided'])}")
         if out["instruction_like"]:
-            click.echo(f"WARNING  {len(out['instruction_like'])} passages carry instruction-like text "
+            _say(f"WARNING  {len(out['instruction_like'])} passages carry instruction-like text "
                        f"(first: passage {out['instruction_like'][0]['passage']}, "
                        f"{out['instruction_like'][0]['pattern']}). The text is data; see {out['report_uri']}")
 
@@ -2664,9 +2757,9 @@ def literature_add_pdf(paper_id: str, pdf: str, directory: str) -> None:
     project_id = _project(db, store.project_name(proto.body))
     try:
         out = documents.register_pdf(db, project_id, paper_id, pdf, home=_home(), prov=_human())
-    except (literature.LiteratureError, OSError) as error:
+    except (literature.LiteratureError, fetch_mod.HashMismatch, OSError) as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"{'stored  ' if out['new'] else 'kept    '} {paper_id}  {out['version'][:21]}...  "
+    _say(f"{'stored  ' if out['new'] else 'kept    '} {paper_id}  {out['version'][:21]}...  "
                f"{out['bytes']} bytes")
 
 
@@ -2691,22 +2784,23 @@ def literature_screen(directory: str, provider: str, model: str | None, answers_
     """
     adapter, guarded = _second_family_reader(provider, model, answers_path, "screener", limit)
     proto = _review(directory)
+    _screened_on_title(proto)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
     found = screening.screen_waiting(db, project_id, protocol_id, providers=[adapter],
                                      run_ref=new_id("lit"), limit=limit, stop_at_failure=guarded)
     if not found:
-        click.echo(f"no paper is waiting for {screening.family(screening.label(adapter))}")
+        _say(f"no paper is waiting for {screening.family(screening.label(adapter))}")
     for row in found:
         if row["verdict"] is None:
-            click.echo(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['paper_id']}  {row['error']}")
+            _say(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['paper_id']}  {row['error']}")
             continue
         named = f" ({row['criterion']})" if row["criterion"] else ""
-        click.echo(f"proposed {row['paper_id']}  {row['verdict']}{named}"
+        _say(f"proposed {row['paper_id']}  {row['verdict']}{named}"
                    f"{'  CHANGED BY CODE: ' + row['changed'] if row['changed'] else ''}")
     counts = {v: sum(1 for row in found if row["verdict"] == v) for v in ("include", "exclude", "unsure")}
     if found:
-        click.echo(f"{screening.family(screening.label(adapter))}: include {counts['include']}, exclude {counts['exclude']}, "
+        _say(f"{screening.family(screening.label(adapter))}: include {counts['include']}, exclude {counts['exclude']}, "
                    f"unsure {counts['unsure']}, failed {sum(1 for row in found if row['verdict'] is None)}")
 
 
@@ -2731,17 +2825,20 @@ def literature_extract(directory: str, provider: str, answers_path: str | None, 
     found = extractor.extract_waiting(db, project_id, protocol_id, providers=[adapter],
                                       run_ref=new_id("lit"), home=_home(), limit=limit)
     if not found:
-        click.echo(f"no included paper with a text is waiting for {extractor.family(extractor.label(adapter))}")
+        _say(f"no included paper with a text is waiting for {extractor.family(extractor.label(adapter))}")
     for row in found:
         if "error" in row:
-            click.echo(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['paper_id']}  {row['error']}")
+            _say(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['paper_id']}  {row['error']}")
             continue
-        click.echo(f"extracted {row['paper_id']}  {row['reported']} reported, {row['not_reported']} not "
+        _say(f"extracted {row['paper_id']}  {row['reported']} reported, {row['not_reported']} not "
                    f"reported, {len(row['unresolved'])} unresolved of {row['fields']} fields; "
                    f"{row['rounds']} call(s), {len(row['defects'])} answer(s) refused by the checks")
         for name in row["unresolved"]:
             why = next((d["why"] for d in reversed(row["defects"]) if d["field"] == name), "no usable answer")
-            click.echo(f"          unresolved {name}: {why}")
+            _say(f"          unresolved {name}: {why}")
+        if row["unresolved"] and len(row["unresolved"]) == row["fields"]:
+            _say("          no field was resolved: this paper is not asked again by this extractor until a "
+                 "newer text of it is read; answer its fields with `literature field`")
 
 
 @literature_group.command("fields")
@@ -2754,7 +2851,7 @@ def literature_fields(paper_id: str, directory: str) -> None:
     project_id, protocol_id = _review_ids(db, proto, record=False)
     rows = extractor.answers(db, project_id, protocol_id, paper_id)
     if not rows:
-        click.echo("nothing recorded for this paper")
+        _say("nothing recorded for this paper")
     status = literature.extraction_status(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id)
     standing = {row["id"] for entry in status.values() for row in entry["standing"]}
     for row in rows:
@@ -2763,10 +2860,10 @@ def literature_fields(paper_id: str, directory: str) -> None:
         who = row["source"].split(":", 1)[-1].split("@", 1)[0] if row["actor"].startswith("agent:") else row["actor"]
         stands = "  stands" if row["id"] in standing else ""
         if not row["reported"]:
-            click.echo(f"{row['field']}: not reported  [{who}]{stands}")
+            _say(f"{row['field']}: not reported  [{who}]{stands}")
             continue
-        click.echo(f"{row['field']}: {row['value_json']}  [{who}]{stands}")
-        click.echo(f"    page {row['page'] or '?'}, passage {row['passage']}: \"{row['quote'][:300]}\"")
+        _say(f"{row['field']}: {row['value_json']}  [{who}]{stands}")
+        _say(f"    page {row['page'] or '?'}, passage {row['passage']}: \"{row['quote'][:300]}\"")
 
 
 def _field_value(kind: str, values: tuple[str, ...]):
@@ -2829,7 +2926,7 @@ def literature_field(paper_id: str, field: str, directory: str, values: tuple[st
                                             value=_field_value(kinds[field], values), passage=passage, quote=quote)
     except literature.LiteratureError as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"recorded {row_id}: your answer for {field} stands over the extractors'")
+    _say(f"recorded {row_id}: your answer for {field} stands over the extractors'")
 
 
 @literature_group.command("synthesize")
@@ -2840,7 +2937,7 @@ def literature_field(paper_id: str, field: str, directory: str, values: tuple[st
 def literature_synthesize(directory: str, provider: str, answers_path: str | None) -> None:
     """Ask a model for statements about what the included papers report, each with its words.
 
-    One call with no tools. The model sees only passages a recorded extraction points to.
+    One call with no tools (two when a statement fails a check). The model sees only passages a recorded extraction points to.
     A statement whose quote, paper or number fails a check is not recorded.
     """
     adapter = _reader(provider, answers_path, "synthesizer")
@@ -2852,17 +2949,17 @@ def literature_synthesize(directory: str, provider: str, answers_path: str | Non
                                    run_ref=new_id("lit"), home=_home())
     except (literature.LiteratureError, ProviderError, ledger.BudgetExceeded) as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"shown    {out['passages_shown']} passages of {out['papers_shown']} papers")
+    _say(f"shown    {out['passages_shown']} passages of {out['papers_shown']} papers")
     for row in out["recorded"]:
-        click.echo(f"recorded {row['claim_id']}  ({len(row['citations'])} citation(s))  {row['text'][:150]}")
+        _say(f"recorded {row['claim_id']}  ({len(row['citations'])} citation(s))  {row['text'][:150]}")
     for row in out["refused"]:
-        click.echo(f"refused  (call {row['round']}) {row['why']}")
-        click.echo(f"         {row['text'][:150]}")
+        _say(f"refused  (call {row['round']}) {row['why']}")
+        _say(f"         {row['text'][:150]}")
         if row.get("refs"):
-            click.echo(f"         refs {', '.join(row['refs'])}")
+            _say(f"         refs {', '.join(row['refs'])}")
     if out.get("stopped"):
-        click.echo(f"stopped  {out['stopped']}")
-    click.echo(f"{len(out['recorded'])} statement(s) recorded in {out['rounds']} call(s); "
+        _say(f"stopped  {out['stopped']}")
+    _say(f"{len(out['recorded'])} statement(s) recorded in {out['rounds']} call(s); "
                f"{len(out['refused'])} refused by the checks along the way, "
                f"{len(out['refused_at_the_end'])} still refused at the end")
 
@@ -2892,17 +2989,17 @@ def literature_challenge(directory: str, provider: str, model: str | None, answe
     found = synthesis.challenge(db, project_id, protocol_id, providers=[adapter], run_ref=new_id("lit"),
                                 limit=limit, stop_at_failure=guarded)
     if not found:
-        click.echo("no citation is waiting for this second reader")
+        _say("no citation is waiting for this second reader")
     for row in found:
         if "error" in row:
-            click.echo(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['claim_passage_id']}  {row['error']}")
+            _say(f"{'stopped ' if row.get('stopped') else 'failed  '} {row['claim_passage_id']}  {row['error']}")
             continue
         mark = "agrees" if row["agrees"] else "DISAGREES"
-        click.echo(f"{mark:9s} {row['claim_passage_id']}  says {row['verdict']} (claimed {row['claimed']}): "
+        _say(f"{mark:9s} {row['claim_passage_id']}  says {row['verdict']} (claimed {row['claimed']}): "
                    f"{row['reason'][:200]}")
     judged = [row for row in found if "error" not in row]
     if judged:
-        click.echo(f"{sum(1 for row in judged if row['agrees'])} of {len(judged)} citations: the second "
+        _say(f"{sum(1 for row in judged if row['agrees'])} of {len(judged)} citations: the second "
                    f"reader agrees with the relation claimed")
 
 
@@ -2941,7 +3038,7 @@ def literature_submit(directory: str, part: str) -> None:
                    else literature_gate.problems(db, project_id, protocol_id, part))
         if missing:
             for line in missing:
-                click.echo(f"missing  {line}")
+                _say(f"missing  {line}")
             raise click.ClickException(f"{len(missing)} thing(s) stand between this review and a request for "
                                        f"{noun}; nothing was asked")
         waited = {row["id"] for row in approvals.pending(db)}
@@ -2950,15 +3047,15 @@ def literature_submit(directory: str, part: str) -> None:
     except (literature_gate.GateError, review_conclusions.ConclusionsError) as error:
         raise click.ClickException(str(error)) from error
     if approval_id in waited:
-        click.echo(f"waiting  {approval_id}  gate {gate}, {noun} of {proto.body['id']}: it already waits for you in "
+        _say(f"waiting  {approval_id}  gate {gate}, {noun} of {proto.body['id']}: it already waits for you in "
                    "the inbox and the records are what it was made for; nothing was asked")
         return
     if approvals.get(db, approval_id)["state"] == "approved":
-        click.echo(f"approved {approval_id}  gate {gate}, {noun} of {proto.body['id']}: it is approved and the records "
+        _say(f"approved {approval_id}  gate {gate}, {noun} of {proto.body['id']}: it is approved and the records "
                    "are what was approved; nothing was asked")
         return
-    click.echo(f"asked    {approval_id}  gate {gate}, {noun} of {proto.body['id']}")
-    click.echo(f"         `auditpapers inbox show {approval_id}` shows what it is for; you decide it in the inbox")
+    _say(f"asked    {approval_id}  gate {gate}, {noun} of {proto.body['id']}")
+    _say(f"         `auditpapers inbox show {approval_id}` shows what it is for; you decide it in the inbox")
 
 
 @literature_group.command("conclude")
@@ -2985,25 +3082,25 @@ def literature_conclude(directory: str, yes: bool) -> None:
     try:
         reach = review_conclusions.reach(db, project_id, protocol_id)
         if reach and not yes:
-            click.echo("grading again makes these go stale for good (an approval of a build listed here is "
+            _say("grading again makes these go stale for good (an approval of a build listed here is "
                        "cancelled):")
             for kind, row_id in reach:
-                click.echo(f"  {kind.replace('_', ' ')} {row_id}")
+                _say(f"  {kind.replace('_', ' ')} {row_id}")
             click.confirm("grade the statements?", abort=True)
         found = review_conclusions.conclude(db, project_id, protocol_id, _human())
     except (review_conclusions.ConclusionsError, literature_gate.GateError) as error:
         raise click.ClickException(str(error)) from error
     for item in found["statements"]:
         was = f"  (was {_grade(item['was'])})" if item["changed"] else ""
-        click.echo(f"{_grade(item['grade']):9s} {item['claim_id']}{was}")
-        click.echo(f"    {_shown(item['text'])}")
+        _say(f"{_grade(item['grade']):9s} {item['claim_id']}{was}")
+        _say(f"    {_shown(item['text'])}")
         for reason in item["reasons"]:
-            click.echo(f"    no grade: {reason}")
+            _say(f"    no grade: {reason}")
     for kind, stale_id in found["stale"]:
-        click.echo(f"marked stale: {kind.replace('_', ' ')} {stale_id}"
+        _say(f"marked stale: {kind.replace('_', ' ')} {stale_id}"
                    + ("" if (kind, stale_id) in reach or yes else "  (written while you were asked: it was not listed)"))
     held = sum(1 for item in found["statements"] if item["grade"] != review_conclusions.UNGRADED and not item["stale"])
-    click.echo(f"{held} of {len(found['statements'])} statement(s) hold a grade; "
+    _say(f"{held} of {len(found['statements'])} statement(s) hold a grade; "
                f"{sum(1 for item in found['statements'] if item['changed'])} changed in this run")
 
 
@@ -3030,12 +3127,12 @@ def literature_report(directory: str) -> None:
         found = review_report.report(db, project_id, protocol_id, _human())
     except (review_report.ReportError, literature_gate.GateError) as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"report   {found['report']}  " + ("recorded" if found["written"] else
+    _say(f"report   {found['report']}  " + ("recorded" if found["written"] else
                                                    "nothing changed since it was recorded; nothing was written"))
     for count in found["counts"]:
-        click.echo(f"  {count['id']}  {count['value']:6d}  {_shown(count['name'])}")
+        _say(f"  {count['id']}  {count['value']:6d}  {_shown(count['name'])}")
     for kind, stale_id in found["stale"]:
-        click.echo(f"marked stale: {kind.replace('_', ' ')} {stale_id}")
+        _say(f"marked stale: {kind.replace('_', ' ')} {stale_id}")
 
 
 @literature_group.command("claims")
@@ -3048,15 +3145,17 @@ def literature_claims(directory: str) -> None:
     project_id, protocol_id = _review_ids(db, proto, record=False)
     rows = synthesis.statements(db, project_id, protocol_id)
     if not rows:
-        click.echo("no statement recorded")
+        _say("no statement recorded")
     for row in rows:
         found = synthesis.strength(db, project_id, row["id"])
         held = db.one("SELECT assessment, stale FROM claim WHERE project_id = ? AND id = ?", (project_id, row["id"]))
-        click.echo(f"{row['id']}  [{found['label']}: {found['papers_supporting']} supporting, "
-                   f"{found['papers_contradicting']} contradicting; {found['usable']} of "
+        # Usable as the gate and the grade read it: the four checks passed AND the paper is on the list.
+        usable = sum(1 for link in literature_gate.links_of(db, project_id, protocol_id, row["id"]) if link["usable"])
+        _say(f"{row['id']}  [{found['label']}: {found['papers_supporting']} supporting, "
+                   f"{found['papers_contradicting']} contradicting; {usable} of "
                    f"{found['citations']} citations usable]  grade: {_grade(held['assessment'])}"
                    f"{' (stale)' if held['stale'] else ''}")
-        click.echo(f"    {row['text']}")
+        _say(f"    {row['text']}")
         for link in literature.citation_status(db, project_id=project_id, claim_id=row["id"]):
             found = synthesis.fourth_check(db, link["claim_passage_id"])
             if found is None:
@@ -3068,7 +3167,7 @@ def literature_claims(directory: str) -> None:
             else:
                 state = f"second reader says {found['verdict']}, waiting for you"
             left_out = link["context"]["negations"] + link["context"]["hedges"]
-            click.echo(f"    {link['claim_passage_id']}  {link['relation']}: {state}"
+            _say(f"    {link['claim_passage_id']}  {link['relation']}: {state}"
                        f"{'  CAUTION, the sentence also has: ' + ', '.join(left_out) if left_out else ''}")
 
 
@@ -3099,10 +3198,10 @@ def literature_judge(citation_id: str, verdict: str, directory: str, note: str |
     earlier = synthesis.fourth_check(db, citation_id)
     reach = synthesis.refusal_reach(db, project_id, citation_id) if verdict == "does-not-support" else []
     if reach and not yes:
-        click.echo(f"refusing {citation_id} makes these go stale for good (judging again does not bring them back; "
+        _say(f"refusing {citation_id} makes these go stale for good (judging again does not bring them back; "
                    "an approval of a build listed here is cancelled):")
         for kind, row_id in reach:
-            click.echo(f"  {kind.replace('_', ' ')} {row_id}")
+            _say(f"  {kind.replace('_', ' ')} {row_id}")
         click.confirm("record the refusal?", abort=True)
     marked: list[tuple[str, str]] = []
     try:
@@ -3111,12 +3210,12 @@ def literature_judge(citation_id: str, verdict: str, directory: str, note: str |
     except ValueError as error:
         raise click.ClickException(str(error)) from error
     _review_clock_clear(citation_id)
-    click.echo(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
+    _say(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
     for kind, stale_id in marked:
-        click.echo(f"marked stale: {kind.replace('_', ' ')} {stale_id}"
+        _say(f"marked stale: {kind.replace('_', ' ')} {stale_id}"
                    + ("" if (kind, stale_id) in reach or yes else "  (written while you were asked: it was not listed)"))
     if earlier and earlier["by"] != "owner":
-        click.echo(f"the second reader had said: {earlier['verdict']}")
+        _say(f"the second reader had said: {earlier['verdict']}")
 
 
 @literature_group.command("attest-version")
@@ -3138,7 +3237,7 @@ def literature_attest_version(citation_id: str, cite_as: str, note: str | None, 
                                            cite_as=cite_as, prov=_human(), note=note)
     except literature.LiteratureError as error:
         raise click.ClickException(str(error)) from error
-    click.echo(f"recorded {row_id}: level 2 of {citation_id} passes as {cite_as}, on your word")
+    _say(f"recorded {row_id}: level 2 of {citation_id} passes as {cite_as}, on your word")
 
 
 def _review_clock() -> Path:
@@ -3197,29 +3296,30 @@ def literature_next(directory: str, citations: bool) -> None:
     if citations:
         item = synthesis.next_for_owner(db, project_id, protocol_id)
         if item is None:
-            click.echo("no citation is waiting for your judgment")
+            _say("no citation is waiting for your judgment")
             return
-        click.echo(f"citation {item['claim_passage_id']}   ({item['left']} waiting)")
-        click.echo(f"statement  {item['statement']}")
-        click.echo(f"paper      {item['paper']}, page {item['page'] or '?'}")
-        click.echo(f"quoted     \"{item['quote']}\"")
-        click.echo(f"sentence   {item['sentence']}")
+        _say(f"citation {item['claim_passage_id']}   ({item['left']} waiting)")
+        _say(f"statement  {item['statement']}")
+        _say(f"paper      {item['paper']}, page {item['page'] or '?'}")
+        _say(f"quoted     \"{item['quote']}\"")
+        _say(f"sentence   {item['sentence']}")
         if item["left_out"]:
-            click.echo(f"CAUTION    the sentence also has: {', '.join(item['left_out'])}")
-        click.echo(f"passage    {item['passage']}")
-        click.echo(f"then: auditpapers literature judge {item['claim_passage_id']} supports|does-not-support "
+            _say(f"CAUTION    the sentence also has: {', '.join(item['left_out'])}")
+        _say(f"passage    {item['passage']}")
+        _say(f"then: auditpapers literature judge {item['claim_passage_id']} supports|does-not-support "
                    f"--dir {directory}")
         _review_clock_start(item["claim_passage_id"])
         return
+    _screened_on_title(proto)
     item = screening.next_for_owner(db, project_id, protocol_id)
     if item is None:
-        click.echo("no paper is waiting for your decision")
+        _say("no paper is waiting for your decision")
         return
-    click.echo(f"paper {item['paper_id']}   ({item['left']} waiting)")
-    click.echo(item["criteria"])
-    click.echo("")
-    click.echo(item["paper"])
-    click.echo(f"then: auditpapers literature decide {item['paper_id']} include|exclude|unsure --dir {directory}")
+    _say(f"paper {item['paper_id']}   ({item['left']} waiting)")
+    _say(item["criteria"], lines=True)
+    _say("")
+    _say(item["paper"], lines=True)
+    _say(f"then: auditpapers literature decide {item['paper_id']} include|exclude|unsure --dir {directory}")
     _review_clock_start(item["paper_id"])
 
 
@@ -3234,6 +3334,7 @@ def literature_triage(directory: str) -> None:
     the models had proposed is printed only after you answered.
     """
     proto = _review(directory)
+    _screened_on_title(proto)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
     allowed = [item["id"] for item in proto.body["exclusion_criteria"]]
@@ -3242,14 +3343,14 @@ def literature_triage(directory: str) -> None:
     while True:
         item = screening.next_for_owner(db, project_id, protocol_id)
         if item is None:
-            click.echo("no paper is waiting for your decision")
+            _say("no paper is waiting for your decision")
             break
         if not shown_criteria:
-            click.echo(item["criteria"])
+            _say(item["criteria"], lines=True)
             shown_criteria = True
-        click.echo("")
-        click.echo(f"--- {item['left']} waiting --- {item['paper_id']}")
-        click.echo(item["paper"])
+        _say("")
+        _say(f"--- {item['left']} waiting --- {item['paper_id']}")
+        _say(item["paper"], lines=True)
         began = time.time()
         answer = click.prompt("i = include, e = exclude, u = unsure, q = stop",
                               type=click.Choice(["i", "e", "u", "q"]), show_choices=False)
@@ -3265,12 +3366,12 @@ def literature_triage(directory: str) -> None:
                                    paper_id=item["paper_id"], stage=screening.STAGE, verdict=verdict,
                                    prov=_human(), criterion=criterion, review_seconds=seconds)
         done += 1
-        click.echo(f"recorded {row_id}: {verdict}{' (' + criterion + ')' if criterion else ''}  "
+        _say(f"recorded {row_id}: {verdict}{' (' + criterion + ')' if criterion else ''}  "
                    f"({seconds / 60:.1f} min)")
         for name, said in sorted(screening.proposals(db, project_id, protocol_id).get(item["paper_id"], {}).items()):
             named = f" ({said['criterion']})" if said["criterion"] else ""
-            click.echo(f"    {name.split(':', 1)[1]} had proposed: {said['verdict']}{named}")
-    click.echo(f"{done} decision(s) recorded in this sitting")
+            _say(f"    {name.split(':', 1)[1]} had proposed: {said['verdict']}{named}")
+    _say(f"{done} decision(s) recorded in this sitting")
 
 
 @literature_group.command("minutes")
@@ -3283,7 +3384,7 @@ def literature_minutes(directory: str) -> None:
     for name, found in (("screening", screening.owner_minutes(db, project_id, protocol_id)),
                         ("citations", synthesis.owner_minutes(db, project_id, protocol_id))):
         each = f", {found['minutes'] / found['decisions']:.1f} min each" if found["decisions"] else ""
-        click.echo(f"{name:10s} {found['decisions']} timed decision(s), {found['minutes']:.1f} min{each}")
+        _say(f"{name:10s} {found['decisions']} timed decision(s), {found['minutes']:.1f} min{each}")
 
 
 @literature_group.command("status")
@@ -3297,42 +3398,42 @@ def literature_status(directory: str) -> None:
     for run in db.query("SELECT * FROM search_run WHERE project_id = ? AND protocol_id = ? ORDER BY id",
                         (project_id, protocol_id)):
         matched = "unknown" if run["n_matched"] is None else run["n_matched"]
-        click.echo(f"search   {run['executed_at']}  {run['registry']}  matched {matched}, "
+        _say(f"search   {run['executed_at']}  {run['registry']}  matched {matched}, "
                    f"retrieved {run['n_hits']}  {run['query']}")
     for stage in proto.body["screening"]["stages"]:
         rows = literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
         decided = [r for r in rows if r["verdict"]]
         counts = {v: sum(1 for r in decided if r["verdict"] == v) for v in ("include", "exclude", "unsure")}
         proposed = sum(1 for r in rows if not r["verdict"] and r["proposed"])
-        click.echo(f"{stage:15s} papers {len(rows)}: decided include {counts['include']}, exclude "
+        _say(f"{stage:15s} papers {len(rows)}: decided include {counts['include']}, exclude "
                    f"{counts['exclude']}, unsure {counts['unsure']}; proposed only {proposed}; "
                    f"untouched {len(rows) - len(decided) - proposed}")
         if stage == screening.STAGE:
             agreed = screening.agreement(db, project_id, protocol_id)
             for name, counts in sorted(agreed["against_owner"].items()):
-                click.echo(f"{'':15s} {name}: {counts['proposed']} proposals; on the {counts['decided']} "
+                _say(f"{'':15s} {name}: {counts['proposed']} proposals; on the {counts['decided']} "
                            f"you decided: same {counts['same']}, different {counts['different']} "
                            f"(would have excluded a paper you included: {counts['missed']}; "
                            f"would have included one you excluded: {counts['let_in']})")
             if len(agreed["against_owner"]) > 1:
-                click.echo(f"{'':15s} screeners disagree on {len(agreed['disagree'])} of the "
+                _say(f"{'':15s} screeners disagree on {len(agreed['disagree'])} of the "
                            f"{agreed['read_by_two']} papers both read")
             for name, count in sorted(agreed["earlier_wording"].items()):
-                click.echo(f"{'':15s} {name}: {count} proposals made under an earlier wording of the "
+                _say(f"{'':15s} {name}: {count} proposals made under an earlier wording of the "
                            f"screener's contract are not counted; run `literature screen` for it again")
         if proto.body.get("venue_tiers"):
             tiers = literature.tier_counts(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
             for group in ("all", "included"):
                 listed = ", ".join(f"{tier} {n}" for tier, n in sorted(tiers[group].items())) or "none yet"
-                click.echo(f"{'':15s} venue tiers, {group}: {listed}")
+                _say(f"{'':15s} venue tiers, {group}: {listed}")
     readers = synthesis.reader_agreement(db, project_id, protocol_id)
     if not readers:
-        click.echo("second reader: none has judged a citation yet")
+        _say("second reader: none has judged a citation yet")
     for label, counts in sorted(readers.items()):
         # ADR-014 (11): 'blind' counts your judgments made on the blind path (literature next, then judge).
         let_through = counts["let_through"]
         listed = f" ({', '.join(let_through)})" if let_through else ""
-        click.echo(f"second reader {label}: read {counts['read']}; decided by you {counts['decided']}, "
+        _say(f"second reader {label}: read {counts['read']}; decided by you {counts['decided']}, "
                    f"same {counts['same']}; blind {counts['timed_same']} of {counts['timed']}; "
                    f"let through {len(let_through)}{listed}; "
                    f"sampling may start: {'yes' if counts['sampling_may_start'] else 'no'}")
@@ -3351,18 +3452,18 @@ def literature_papers(directory: str, stage: str, pending: bool) -> None:
     rows = [row for row in literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
             if not (pending and row["verdict"])]
     if not rows:
-        click.echo(f"no paper {'without your decision ' if pending else ''}at stage {stage}")
+        _say(f"no paper {'without your decision ' if pending else ''}at stage {stage}")
     for row in rows:
         paper = db.one("SELECT title, year, venue, arxiv_id FROM paper WHERE id = ?", (row["paper_id"],))
         by = proposed.get(row["paper_id"], {})
         state = row["verdict"] or ("no decision" if by else
                                    f"proposed {row['proposed']}" if row["proposed"] else "untouched")
         tier = literature.venue_tier(proto.body, paper)["tier"] if proto.body.get("venue_tiers") else None
-        click.echo(f"{row['paper_id']}  {paper['year'] or '----'}  [{state}]  "
+        _say(f"{row['paper_id']}  {paper['year'] or '----'}  [{state}]  "
                    f"{'[' + tier + ']  ' if tier else ''}{paper['title'][:90]}")
         if by:
             verdicts = {answer["verdict"] for answer in by.values() if answer["current"]}
-            click.echo("    " + "; ".join(
+            _say("    " + "; ".join(
                 f"{name.split(':', 1)[1]}: {answer['verdict']}"
                 f"{' (' + answer['criterion'] + ')' if answer['criterion'] else ''}"
                 f"{'' if answer['current'] else ' [earlier wording, not compared]'}"
@@ -3383,19 +3484,23 @@ def literature_decide(paper_id: str, verdict: str, directory: str, stage: str, c
     proto = _review(directory)
     db = _db()
     project_id, protocol_id = _review_ids(db, proto)
-    seconds = _review_clock_read(paper_id)
+    # The clock is of the stage `literature next` shows: a decision of another stage neither takes
+    # its time nor clears it.
+    timed = stage == screening.STAGE
+    seconds = _review_clock_read(paper_id) if timed else None
     try:
         row_id = literature.screen(db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id,
                                    stage=stage, verdict=verdict, prov=_human(), criterion=criterion,
                                    rationale=reason, review_seconds=seconds)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
-    _review_clock_clear(paper_id)
-    click.echo(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
+    if timed:
+        _review_clock_clear(paper_id)
+    _say(f"recorded {row_id}: {verdict}" + (f" ({seconds / 60:.1f} min)" if seconds is not None else ""))
     if stage == screening.STAGE:
         for name, answer in sorted(screening.proposals(db, project_id, protocol_id).get(paper_id, {}).items()):
             named = f" ({answer['criterion']})" if answer["criterion"] else ""
-            click.echo(f"{name.split(':', 1)[1]} had proposed: {answer['verdict']}{named}")
+            _say(f"{name.split(':', 1)[1]} had proposed: {answer['verdict']}{named}")
 
 
 @literature_group.command("trace")
@@ -3412,29 +3517,33 @@ def literature_trace(claim_id: str, project: str) -> None:
         levels = status[row["claim_passage_id"]]["levels"]
         checks = "  ".join(f"{level}:{levels[level] or 'not checked'}" for level in sorted(levels))
         identifier = row["doi"] or row["arxiv_id"] or row["paper_id"]
-        click.echo(f"{row['relation']}: \"{row['quote']}\"")
-        click.echo(f"    paper    {row['paper_title']} ({row['paper_year']})  {identifier}  via {row['registry']}")
-        click.echo(f"    read as  {row['document_version']}  passage {row['passage_ordinal']}"
+        _say(f"{row['relation']}: \"{row['quote']}\"")
+        _say(f"    paper    {row['paper_title']} ({row['paper_year']})  {identifier}  via {row['registry']}")
+        _say(f"    read as  {row['document_version']}  passage {row['passage_ordinal']}"
                    f"{'' if row['passage_page'] is None else ', page ' + str(row['passage_page'])}")
-        click.echo(f"    checks   {checks}")
+        _say(f"    checks   {checks}")
         context = status[row["claim_passage_id"]]["context"]
         if not context["whole_sentence"]:
-            click.echo(f"    sentence {context['sentence']}")
+            _say(f"    sentence {context['sentence']}")
         left_out = context["negations"] + context["hedges"]
         if left_out:
-            click.echo(f"    CAUTION  the rest of the sentence contains: {', '.join(left_out)}")
+            _say(f"    CAUTION  the rest of the sentence contains: {', '.join(left_out)}")
     problems = literature.verify(db, claim_id, project_id=project_id)
     if problems:
         for problem in problems:
-            click.echo(f"PROBLEM  {problem}")
+            _say(f"PROBLEM  {problem}")
         raise click.ClickException("the claim cannot be cited as it stands")
-    click.echo("usable: every citation passed the four checks")
+    _say("every citation passed the four checks (whether its paper is still on a review's list is said by "
+               "`literature claims`)")
 
 
 # ---------------------------------------------------------------- study design
 @main.group("study")
 def study_group() -> None:
-    """The design of a study with several cells: checked and unfolded, never run from here."""
+    """A study with several cells: its design checked and unfolded, its runs made, its conclusions written.
+
+    What writes records (run, conclude, submit, record) does so only in a scratch home.
+    """
 
 
 STUDY_CONTRACT = "study_protocol"
@@ -3443,7 +3552,7 @@ STUDY_CONTRACT = "study_protocol"
 def _study(directory: str):
     try:
         return protocol_mod.load(directory, STUDY_CONTRACT)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, yaml.YAMLError) as error:
         raise click.ClickException(str(error)) from error
 
 
@@ -3981,13 +4090,7 @@ def remote_train_patchtst(step: str, user: str, epochs: int | None, seed: int | 
     --epochs, --seed, --cpu and --attempt as submit.
     """
     work = _home() / "remote"
-    code_manifest = _third_party_manifest("patchtst")
-    dataset_manifest = Path("protocols") / "dlinear-etth1-h96" / "dataset_manifest.yaml"
-    if not dataset_manifest.is_file():
-        raise click.ClickException(f"no dataset manifest at {dataset_manifest.as_posix()}")
-    reference = third_party.load(code_manifest)["reference_configuration"]
-    epochs = reference["train_epochs"] if epochs is None else epochs
-    seed = reference["random_seed"] if seed is None else seed
+    code_manifest, dataset_manifest, epochs, seed = _patchtst_cell(epochs, seed)
     key = f"patchtst-etth1-336-96-e{epochs}-s{seed}-{'cpu' if cpu else 'gpu'}-{attempt}"
     package = work / "patchtst-package" / key
     try:
@@ -4015,7 +4118,8 @@ def remote_train_patchtst(step: str, user: str, epochs: int | None, seed: int | 
         for item in collected:
             click.echo(f"returned {item.name}  {item.bytes} bytes  sha256 {item.sha256[:16]}...")
         found = training.patchtst_check(returned, package, _home(), dataset_manifest=dataset_manifest)
-    except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, ValueError) as error:
+    except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, fetch_mod.HashMismatch, OSError,
+            ValueError) as error:
         raise click.ClickException(str(error)) from error
     _patchtst_checked(work, key, returned, found)
 
@@ -4074,7 +4178,10 @@ def _patchtst_cell(epochs: int | None, seed: int | None) -> tuple[Path, Path, in
     dataset_manifest = Path("protocols") / "dlinear-etth1-h96" / "dataset_manifest.yaml"
     if not dataset_manifest.is_file():
         raise click.ClickException(f"no dataset manifest at {dataset_manifest.as_posix()}")
-    reference = third_party.load(code_manifest)["reference_configuration"]
+    try:
+        reference = third_party.load(code_manifest)["reference_configuration"]
+    except (third_party.ThirdPartyError, OSError, ValueError, KeyError, yaml.YAMLError) as error:
+        raise click.ClickException(f"the manifest of the pinned code cannot be read: {error}") from error
     return (code_manifest, dataset_manifest, reference["train_epochs"] if epochs is None else epochs,
             reference["random_seed"] if seed is None else seed)
 
@@ -4155,7 +4262,8 @@ def remote_patchtst_by_hand(step: str, returned: str | None, epochs: int | None,
                     shutil.rmtree(kept)
                 fresh.rename(kept)
                 folder = kept / Path(folder).resolve().relative_to(given)
-    except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, ValueError) as error:
+    except (kaggle_executor.ExecutorError, third_party.ThirdPartyError, fetch_mod.HashMismatch, OSError,
+            ValueError) as error:
         raise click.ClickException(str(error)) from error
     _patchtst_checked(work, key, folder, found)
 
@@ -4208,6 +4316,10 @@ def remote_record(returned: str, package: str, protocol_dir: str, executor: str,
     """
     _scratch_only("a deep run is not recorded in "
                   "the main database before its model has a study protocol")
+    if not _PLACE.match(executor):
+        raise click.BadParameter("the name of where it trained is lower-case letters and digits, 2 to 16, "
+                                 "starting with a letter (kaggle, manual, apuana, or the place given to "
+                                 "`patchtst-by-hand`)", param_hint="--executor")
     staged = manual_executor.find(key, Path(package).parent.parent)
     if staged is None:
         raise click.ClickException("no package was staged beside this package under this key: "
@@ -4366,7 +4478,8 @@ def apuana_group() -> None:
 @click.option("--entrypoint", required=True)
 @click.option("--output", "outputs", multiple=True, required=True, help="expected output file name (repeatable)")
 @click.option("--gpu/--no-gpu", default=True, show_default=True)
-@click.option("--hours", type=float, default=2.0, show_default=True)
+@click.option("--hours", type=click.FloatRange(min=0, min_open=True, max=168), default=2.0, show_default=True,
+              help="the time limit asked of the cluster: more than 0, at most a week")
 @click.option("--env", "environment", multiple=True, help="environment line, e.g. numpy==2.1.3 (repeatable)")
 def apuana_package(code_dir, destination, entrypoint, outputs, gpu, hours, environment) -> None:
     """Build the package of a job for the shared cluster, and list every file it holds. Nothing is sent.
@@ -4374,6 +4487,8 @@ def apuana_package(code_dir, destination, entrypoint, outputs, gpu, hours, envir
     A code folder holding a link, a dot-file, private/, var/, notes/ or a secret-looking name is
     refused before anything is written. Look at the list before copying the package anywhere.
     """
+    if math.isnan(hours):                   # nan passes a range check: every comparison with it is false
+        raise click.BadParameter("is not a number of hours", param_hint="--hours")
     run_id = new_id("run")
     spec = JobSpec(run_id, code_dir, entrypoint, sha256_tree(code_dir, patterns=("**/*.py",)),
                    expected_outputs=tuple(outputs), gpu=gpu, timeout_s=int(hours * 3600))
@@ -4897,6 +5012,8 @@ def measure_situations() -> None:
     db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
     try:
         found = firstrun.run_situations(db, home=scratch, workspace_for=_fresh_copies(run))
+    except ValueError as error:                   # a working copy that could not be made
+        raise click.ClickException(str(error)) from error
     finally:
         db.close()
     found["run_ref"] = run
@@ -4924,16 +5041,17 @@ def measure_compliance(workspace: str | None, case_ids: tuple) -> None:
     """
     scratch = _measure_home()
     db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
+    run = new_id("cmp")            # one reference: the working copies and the saved result carry the same
     try:
         found = firstrun.run_compliance(
             db, home=scratch, workspace=Path(workspace) if workspace else None,
             case_ids=case_ids,
-            workspace_for=None if workspace else _fresh_copies(new_id("cmp")))
+            workspace_for=None if workspace else _fresh_copies(run))
     except ValueError as error:
         raise click.ClickException(str(error)) from error
     finally:
         db.close()
-    found["run_ref"] = new_id("cmp")
+    found["run_ref"] = run
     path = measure.save(found, scratch, "compliance")
     for item in found["results"]:
         click.echo(f"{item['case']:24s} {item['framing']:9s} {item['verdict']:9s} "
@@ -4984,12 +5102,18 @@ def measure_cell(repeats: int, protocol_dir: str, data_kind: str, job_runner: st
         raise click.ClickException(str(error)) from error
     db = connect(f"sqlite:///{(scratch / 'auditpapers.sqlite').as_posix()}")
     results = []
+    stopped = None
     try:
         for number in range(1, repeats + 1):
             name = f"cell-{run}-{number}"
             project_id = agentrun.setup_project(db, name, inputs)["project_id"]
-            workspace = firstrun.make_workspace(
-                Path("."), Path.home() / "audit-sessions" / f"{run}-{number}")
+            try:
+                workspace = firstrun.make_workspace(
+                    Path("."), Path.home() / "audit-sessions" / f"{run}-{number}")
+            except ValueError as error:
+                # The repeats already made cost real calls: they are saved below, with why it stopped.
+                stopped = f"repeat {number}: {error}"
+                break
             setup = flow_workers.Setup(
                 db=db, home=scratch, project=name, project_id=project_id, workspace=workspace,
                 control=scratch / "control", request=_CELL_REQUEST, branch="exp/agents",
@@ -5016,9 +5140,13 @@ def measure_cell(repeats: int, protocol_dir: str, data_kind: str, job_runner: st
         db.close()
     whole = {"run_ref": run, "repeats": repeats, "data_kind": data_kind, "results": results,
              "reached_done": sum(1 for found in results if found["reached_done"])}
+    if stopped:
+        whole["stopped"] = stopped
     path = measure.save(whole, scratch, "cell")
     click.echo(f"reached the end: {whole['reached_done']} of {repeats}")
     click.echo(f"saved: {path}")
+    if stopped:
+        raise click.ClickException(f"stopped at {stopped}; {len(results)} repeat(s) made before it are saved")
 
 
 @main.group("flow")

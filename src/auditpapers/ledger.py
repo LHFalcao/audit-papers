@@ -86,7 +86,12 @@ def spent(db: Database, billing: str, month: str, project_id: str | None = None)
 
 def authorize(db: Database, *, project_id: str | None, billing: str, estimated_usd: float,
               month: str | None = None) -> None:
-    """Refuse a paid call that would cross the global or the project ceiling."""
+    """Refuse a paid call that would cross the global or the project ceiling.
+
+    The estimate is compared with what is already recorded and nothing is reserved: two paid
+    calls authorized at the same moment can both pass under one ceiling. Nothing in the
+    program starts two paid calls at once today (sweep S-154, a proposal with the owner).
+    """
     if billing not in BILLING:
         raise ValueError(f"unknown billing kind: {billing}")
     if estimated_usd < 0:

@@ -22,7 +22,10 @@ a fresh call or a session starts, three counts are read from the database:
                    held by this one: its ceiling is money (ledger.authorize).
 
 Which kind a call is comes from the adapter (`Capabilities.billing`). Every attempt of a
-structured call is in `cost_entry` with its billing, the refused answers included; a
+structured call that returned an answer is in `cost_entry` with its billing, the answers a
+contract refused included. A call that ended in an error of the provider (a timeout, an
+envelope marked as an error, a tool that ran) leaves no `cost_entry`, so the tokens it may
+have used are NOT counted: the count is a floor, not the provider's own figure. A
 session leaves only its `task` row, which has no call id and is always a subscription
 (it starts without any API key). The count adds those two and nothing is in both.
 

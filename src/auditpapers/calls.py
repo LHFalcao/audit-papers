@@ -171,9 +171,10 @@ def dispatch(
     try:
         out = generate_structured(ctx, providers, prompt, contract,
                                   max_attempts=max_attempts, timeout_s=timeout_s)
-    except Exception as error:
+    except BaseException as error:
         # Every way of failing leaves its row, an unexpected one too (an adapter that breaks
-        # on an answer it did not foresee): the error is recorded and raised again unchanged.
+        # on an answer it did not foresee) and an interruption (the call was sent and may have
+        # been answered and counted by the provider): the error is recorded and raised again unchanged.
         invalid = sum(1 for event in ctx.events[seen:] if event["kind"] == "invalid_output")
         status = _status_of(error)
         # The router may have tried several providers before giving up; the row names the
@@ -212,7 +213,7 @@ def attempts_in_cycle(db: Database, project_id: str, cycle: str) -> int:
     return int(row["n"])
 
 
-def _status_of(error: Exception) -> str:
+def _status_of(error: BaseException) -> str:
     if isinstance(error, InvalidOutput):
         return "invalid"
     if isinstance(error, QuotaExceeded):

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import temp_home
+from _util import no_real_provider, temp_home
 from click.testing import CliRunner
 
 from auditpapers.cli import main
@@ -27,6 +27,7 @@ class Base(unittest.TestCase):
         self.addCleanup(patch.stop)
         os.environ.pop("AUDITPAPERS_DB_URL", None)
         os.environ.pop("AUDITPAPERS_HOME", None)
+        no_real_provider(self)
         here = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, here)
@@ -45,6 +46,12 @@ class Base(unittest.TestCase):
             # A stand-in judge of the internal review: scripted answers recorded as a reading.
             "manuscript review": ["manuscript", "review", "--project", "p", "--manuscript", "m", "--profile", "board",
                                   "--provider", "answers", "--answers", __file__, "--judge", "a"],
+            # A stand-in writer: scripted answers recorded as statements of agent:writer (sweep S-004).
+            "manuscript write": ["manuscript", "write", "--project", "p", "--manuscript", "m", "--section", "results",
+                                 "--provider", "answers", "--answers", __file__],
+            # A stand-in responder: scripted answers recorded as items of a response letter (sweep S-136).
+            "article respond": ["article", "respond", "--project", "p", "--review", "rcv_x", "--provider", "answers",
+                                "--answers", __file__],
         }
 
     def refused(self, words, says):
@@ -120,6 +127,12 @@ class Guard(Base):
         done = self.runner.invoke(main, ["study", "conclude", "study"])
         self.assertNotIn("AUDITPAPERS_DB_URL", done.output)
         self.assertNotIn("main home", done.output)
+        # Sweep S-137: the three lines above also pass on another refusal of the guard and on a crash.
+        # Past the guard, the command stops at what comes next: the empty folder holds no protocol.
+        self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+        self.assertNotIn("scratch home", done.output)
+        self.assertNotIn("symbolic link", done.output)
+        self.assertIn("Error:", done.output)
 
     def test_an_unset_home_keeps_its_refusal(self):
         for name, words in self.commands().items():

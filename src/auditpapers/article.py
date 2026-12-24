@@ -251,10 +251,12 @@ def _studies(db: Database, project_id: str) -> dict[str, dict]:
     """The studies the project has records of, by name: the decisions that signed each and the newest
     version of its protocol the database holds (a study's protocol is recorded when it first runs)."""
     found: dict[str, dict] = {}
-    for row in db.query("SELECT id, subject_id FROM decision WHERE project_id = ? AND subject_type = 'protocol' "
-                        "AND rationale = ? AND verdict = 'approved' ORDER BY created_at, id",
-                        (project_id, RATIONALE["study_protocol"])):
-        found.setdefault(row["subject_id"], {"signed": [], "protocol": None})["signed"].append(row["id"])
+    for row in db.query("SELECT id, subject_id, subject_sha256 FROM decision WHERE project_id = ? "
+                        "AND subject_type = 'protocol' AND rationale = ? AND verdict = 'approved' "
+                        "ORDER BY created_at, id", (project_id, RATIONALE["study_protocol"])):
+        study = found.setdefault(row["subject_id"], {"signed": [], "signed_sha256": set(), "protocol": None})
+        study["signed"].append(row["id"])
+        study["signed_sha256"].add(row["subject_sha256"])
     for row in db.query("SELECT id, name, sha256, signed, body_json FROM protocol WHERE project_id = ? "
                         "ORDER BY created_at, id", (project_id,)):
         try:
@@ -262,13 +264,18 @@ def _studies(db: Database, project_id: str) -> dict[str, dict]:
         except ValueError:
             continue
         if isinstance(body, dict) and "hypotheses" in body:
-            found.setdefault(row["name"], {"signed": [], "protocol": None})["protocol"] = {**row, "body": body}
+            found.setdefault(row["name"], {"signed": [], "signed_sha256": set(), "protocol": None})["protocol"] = {
+                **row, "body": body}
     return found
 
 
 def _study_line(db: Database, project_id: str, name: str, study: dict) -> dict[int, Phase]:
     recorded = study["protocol"]
-    if study["signed"]:
+    if study["signed"] and recorded is not None and recorded["sha256"] not in study["signed_sha256"]:
+        # Signed once, then changed and run: the version the runs are read from is not the one signed.
+        design_phase = _phase(3, OPEN, f"study {name}: the version of its protocol that ran is not the one signed",
+                              [recorded["id"], *study["signed"]], mover=OWNER)
+    elif study["signed"]:
         design_phase = _phase(3, CLOSED, f"study {name}: its protocol is signed", study["signed"])
     else:
         design_phase = _phase(3, OPEN, f"study {name}: its protocol was run and is not signed", [recorded["id"]],

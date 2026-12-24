@@ -121,7 +121,12 @@ def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[d
     echoed = inside(outputs_dir, "MANIFEST.returned.json")
     if not echoed.exists():
         raise ExecutorError("return has no MANIFEST.returned.json: it cannot be tied to the package that was sent")
-    returned = json.loads(echoed.read_text(encoding="utf-8"))
+    try:
+        returned = json.loads(echoed.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ExecutorError(f"MANIFEST.returned.json cannot be read: {error}") from error
+    if not isinstance(returned, dict):
+        raise ExecutorError("MANIFEST.returned.json is not the manifest that was sent")
     if returned.get("package_sha256") != manifest["package_sha256"] or returned.get("idempotency_key") != manifest["idempotency_key"]:
         raise ExecutorError("the return belongs to a different package")
     if sha256_file(package_dir / "submit.slurm") != manifest["submit_sha256"]:
@@ -138,7 +143,10 @@ def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[d
     declared = {}
     for line in sums_path.read_text(encoding="utf-8").splitlines():
         if line.strip():
-            digest, name = line.split(maxsplit=1)
+            parts = line.split(maxsplit=1)
+            if len(parts) != 2:
+                raise ExecutorError("OUTPUTS.sha256 holds a line that is not a hash and a file name")
+            digest, name = parts
             declared[name.strip().lstrip("*")] = digest
     accepted = []
     for name in manifest["expected_outputs"]:

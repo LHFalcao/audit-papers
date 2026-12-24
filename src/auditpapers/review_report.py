@@ -187,12 +187,18 @@ def report(db: Database, project_id: str, protocol_id: str, prov: Provenance) ->
             return {**former, "written": False, "stale": []}
         earlier = db.query("SELECT id, name, value FROM review_count WHERE project_id = ? AND protocol_id = ? "
                            "ORDER BY id", (project_id, protocol_id))
+        counted = counts(db, project_id, protocol_id)
+        for name, value in counted:
+            # A count is a whole number. SQLite refuses a fraction by a guard; PostgreSQL would round
+            # it on the way in and store it, so the refusal is made here, before any row.
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ReportError(f"the count '{name}' is not a whole number: {value!r}")
         report_id = new_id("rep")
         writer = Provenance(ACTOR, f"review:{protocol_id} asked by {prov.actor}", run_ref=prov.run_ref or report_id)
         written = [{"id": store.insert(db, "review_count", {
             "project_id": project_id, "protocol_id": protocol_id, "report": report_id, "name": name, "value": value,
             "state_sha256": state}, writer), "name": name, "value": value}
-            for name, value in counts(db, project_id, protocol_id)]
+            for name, value in counted]
         now = {item["name"]: item["value"] for item in written}
         stale: list[tuple[str, str]] = []
         for old in earlier:

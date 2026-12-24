@@ -57,12 +57,12 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import callguard, invalidation, literature, roles, store
+from . import callguard, invalidation, ledger, literature, roles, store
 from .data.fetch import store_bronze
 from .db import Database
 from .hashing import canonical_json
 from .provenance import Provenance
-from .providers.base import QuotaExceeded, RunContext, StructuredProvider
+from .providers.base import ProviderError, QuotaExceeded, RunContext, StructuredProvider
 from .security.prompts import scan_injection
 
 SYNTHESIZER = "agent:synthesizer"
@@ -175,10 +175,19 @@ def evidence(db: Database, project_id: str, protocol_id: str) -> tuple[str, dict
         status = literature.extraction_status(db, project_id=project_id, protocol_id=protocol_id,
                                               paper_id=paper["id"])
         wanted = {row["passage_id"] for entry in status.values() for row in entry["standing"] if row["reported"]}
-        rows = sorted((db.one("SELECT id, ordinal, page, text FROM passage WHERE id = ?", (passage_id,))
+        rows = sorted((db.one("SELECT id, document_id, ordinal, page, text FROM passage WHERE id = ?", (passage_id,))
                        for passage_id in wanted), key=lambda row: (row["ordinal"], row["id"]))
         if not rows:
             continue
+        documents = {row["document_id"] for row in rows}
+        if len(documents) > 1:
+            # A paper read twice has two texts, and a passage number means another passage in each:
+            # the evidence is taken from the newest text an answer points to, so that a reference
+            # names one passage. The answers that point to an older text are left out.
+            newest = db.one(
+                f"SELECT id FROM document WHERE id IN ({', '.join('?' * len(documents))}) "  # nosec B608
+                "ORDER BY created_at DESC, id DESC LIMIT 1", tuple(sorted(documents)))["id"]
+            rows = [row for row in rows if row["document_id"] == newest]
         key = keys[paper["id"]]
         lines = [f"PAPER {key}"]
         for row in rows:
@@ -280,6 +289,13 @@ def synthesize(
                     f"{len(set(shown_keys.values()))} papers), and the synthesis is not split by groups of "
                     f"papers yet: {error}") from error
             stopped = f"not asked again: {error}"
+            break
+        except (ProviderError, ledger.BudgetExceeded) as error:
+            if round_no == 1:
+                raise
+            # The statements of the earlier call are recorded: the report is written and the run
+            # says it stopped, so that what stands as the newest synthesis is not left unexplained.
+            stopped = f"the call of round {round_no} failed: {type(error).__name__}: {error}"[:300]
             break
         calls.append(generation.call_id)
         source = (f"synthesis:{protocol_id}:{generation.provider}/{generation.model}@{contract.sha256[:12]}"

@@ -94,6 +94,28 @@ _GIT_BRANCH_OPTIONS = {"--show-current", "--list", "-a", "-r", "-v", "-vv"}
 _LS_OPTIONS = re.compile(r"-[a1lAhFR]+")
 
 
+_WALK_LIMIT = 20000     # folders looked at below the start of a search before it is refused unread
+
+
+def _holds_shielded(begin: Path) -> bool:
+    """Whether a folder with a protected name sits anywhere below ``begin``, in any case of letters.
+
+    `path_rule` refuses a file of such a folder at any depth; a search that starts above it would
+    print the same content. `.git` is not entered. A tree too large to look through is refused.
+    """
+    if not begin.is_dir():
+        return False
+    looked = 0
+    for _, folders, _ in os.walk(begin, followlinks=False):
+        folders[:] = [name for name in folders if name != ".git"]
+        if any(name.lower() in _SEARCH_SHIELDED for name in folders):
+            return True
+        looked += len(folders)
+        if looked > _WALK_LIMIT:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class Decision:
     allowed: bool
@@ -228,8 +250,10 @@ class Policy:
             start = _relative_to(start, self.seen_as) or start
         root = Path(self.workspace).resolve()
         begin = (root / start).resolve()
-        return any((root / name).exists() and (root / name).resolve().is_relative_to(begin)
-                   for name in (*_SEARCH_SHIELDED, *REFERENCE_CODE, *also))
+        if any((root / name).exists() and (root / name).resolve().is_relative_to(begin)
+               for name in (*_SEARCH_SHIELDED, *REFERENCE_CODE, *also)):
+            return True
+        return _holds_shielded(begin)
 
     def path_rule(self, value, *, write: bool) -> tuple[str | None, str]:
         """The rule that refuses this path (None when none does), and the path as recorded."""

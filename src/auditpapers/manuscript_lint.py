@@ -113,6 +113,48 @@ _SYNTAX_OPTION = re.compile(r"\\(?:(?:re)?newcommand|providecommand|DeclareRobus
                             r"|(?<!\\)\\\\\*?\s*(\[[^\[\]\n]*\])")
 
 
+# How a text is read when a term is looked for: as it is printed, not as it is typed. An escaped
+# character is the character, a tie or a spacing command is a space, and a command name and the
+# braces of its argument are not there (`\emph{Jane} Doe` prints "Jane Doe").
+_TYPED = re.compile(r"\\(?P<escaped>[&_%#$])|(?P<space>~|\\[ ,;:!])|(?P<gone>\\[A-Za-z]+\*?|[{}])|(?P<plain>.)",
+                    re.DOTALL)
+
+
+def _printed(text: str) -> tuple[str, list[int]]:
+    """The text as it is printed, and for each of its characters where it is in the text as written."""
+    view, where = [], []
+    for token in _TYPED.finditer(text):
+        if token.group("gone") is not None:
+            continue
+        view.append(token.group("escaped") or (" " if token.group("space") is not None else token.group("plain")))
+        where.append(token.start())
+    return "".join(view), where
+
+
+def term_hits(text: str, term: str) -> list[int]:
+    """Where ``term`` is in ``text``: the offsets, in the text as written, of each place it begins.
+
+    The term is looked for whole (not inside a longer word), whatever the case, in the text as it
+    is printed: the words of a term may be apart by any run of spaces, line breaks, ties and
+    spacing commands, and a command between them does not hide it. An accent written as a
+    command is not read as its letter.
+
+    It is ALSO looked for in the text as written, and a place found by either reading counts. The
+    printed reading alone drops a command and its braces with nothing in their place, so a term
+    right before one was joined to what follows and missed (`Acme\\cite{key}`, a title before
+    its `\\label`, `\\emph{Acme}s`, a term after a `\\\\` line break), and it reads a file that is
+    not LaTeX (the JSON of a release, where `\\n` is an escape) as if it were. A term is never
+    less found than by the plain search.
+    """
+    words = term.split()
+    if not words:
+        return []
+    view, where = _printed(text)
+    pattern = r"(?<![A-Za-z0-9])" + r"\s+".join(re.escape(word) for word in words) + r"(?![A-Za-z0-9])"
+    found = {where[hit.start()] for hit in re.finditer(pattern, view, re.IGNORECASE)}
+    found |= {hit.start() for hit in re.finditer(pattern, text, re.IGNORECASE)}
+    return sorted(found)
+
 @dataclass(frozen=True)
 class Finding:
     rule: str
@@ -277,9 +319,8 @@ def lint(source: str, *, results: set[str] | frozenset[str] = frozenset(),
             found.append(Finding("M006", _line(text, start), "a quotation with no citation in its sentence"))
 
     for term in keep_out:
-        pattern = r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
-        for hit in re.finditer(pattern, text, re.IGNORECASE):
-            found.append(Finding("M005", _line(text, hit.start()), f"'{term}' is on the keep-out list"))
+        for start in term_hits(text, term):            # in the text as printed: ties, breaks, commands
+            found.append(Finding("M005", _line(text, start), f"'{term}' is on the keep-out list"))
 
     # Numbers. Blank what is not prose, then look at prose and at mathematics separately.
     prose = text

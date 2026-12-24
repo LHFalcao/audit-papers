@@ -7,7 +7,7 @@
 
 A release is what the article stands on, written out as the records hold it on one day:
 
-    charter/<version>.json        each signed charter, as it was signed
+    charter/<version>-<hash>.json each signed charter, as it was signed
     protocols/<name>-<version>.json   each signed protocol
     signatures.json               the decisions that signed them (the lock, as the database holds it)
     datasets.json                 each dataset: name, kind, hash, license, origin, split
@@ -128,7 +128,8 @@ def _collect(db: Database, project_id: str, home: Path) -> tuple[dict[str, bytes
     charters = db.query("SELECT version, sha256, body_json FROM charter WHERE project_id = ? ORDER BY created_at, id",
                         (project_id,))
     for row in charters:
-        files[f"charter/{_file_name(row['version'])}"] = _text(json.loads(row["body_json"]))
+        # The hash is in the name, as for a protocol: two charters signed under one version are two files.
+        files[f"charter/{_file_name(row['version'], row['sha256'][:12])}"] = _text(json.loads(row["body_json"]))
     protocols = db.query("SELECT name, version, sha256, body_json FROM protocol WHERE project_id = ? AND signed = 1 "
                          "ORDER BY created_at, id", (project_id,))
     for row in protocols:
@@ -211,8 +212,7 @@ def _look(db: Database, project_id: str, home: Path, files: dict[str, bytes]) ->
         found += [f"{name}, {finding}" for finding in hygiene.findings(text)]
         lines = set()
         for term in terms:
-            pattern = r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
-            lines |= {text.count("\n", 0, hit.start()) + 1 for hit in re.finditer(pattern, text, re.IGNORECASE)}
+            lines |= {text.count("\n", 0, start) + 1 for start in keepout.hits(text, term)}
         found += [f"{name}, line {line}: a term of the keep-out list" for line in sorted(lines)]
     return found
 

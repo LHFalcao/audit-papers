@@ -119,6 +119,21 @@ class Finished(WithHarness):
         self.assertEqual(argv[argv.index("--max-turns") + 1], "12")
         self.assertEqual(sorted(p.name for p in self.workspace.iterdir()), ["analyses"])
 
+    def test_a_working_copy_named_by_a_relative_path_reaches_the_hook_as_a_full_path(self):
+        """Sweep S-016: the hook runs inside the working copy, where a relative path names another folder."""
+        self.plan(stdout=envelope())
+        here = os.getcwd()
+        os.chdir(self.workspace.parent)
+        self.addCleanup(os.chdir, here)
+        result = self.run_session(workspace=Path(self.workspace.name), control=Path(self.control.name))
+        self.assertTrue(result.ok, result)
+        argv = self.seen()["argv"]
+        settings = Path(argv[argv.index("--settings") + 1])
+        self.assertTrue(settings.is_absolute(), settings)
+        args = json.loads(settings.read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]["hooks"][0]["args"]
+        self.assertEqual(args[args.index("--workspace") + 1], str(self.workspace))
+        self.assertEqual(Path(self.seen()["cwd"]), self.workspace)
+
     def test_keys_and_tokens_of_the_owner_do_not_reach_the_session(self):
         self.plan(stdout=envelope())
         self.run_session()
@@ -376,6 +391,41 @@ class NotFinished(WithHarness):
         self.assertEqual([row["decision"] for row in self.db.query(
             "SELECT decision FROM tool_call WHERE session_id = ? AND phase = 'decision'",
             (result.session_id,))], ["allowed"])
+
+    def test_an_interrupted_session_leaves_a_task_row_that_says_so(self):
+        """Sweep S-018: a session leaves only its task row for the call limits to count; an interruption left none."""
+        real = runner.supervisor.run
+
+        def run(argv, **options):
+            if "--version" in argv:
+                return real(argv, **options)
+            raise KeyboardInterrupt
+
+        self.plan(stdout=envelope())
+        with mock.patch.object(runner.supervisor, "run", run), self.assertRaises(KeyboardInterrupt):
+            self.run_session()
+        (row,) = self.db.query("SELECT status, error, attempts FROM task")
+        self.assertEqual((row["status"], row["attempts"]), ("error", 1))
+        self.assertIn("interrupted", row["error"])
+
+    def test_a_session_whose_record_breaks_after_it_ran_still_leaves_its_task_row(self):
+        """Sweep S-017: the steps between the end of the session and its task row could raise, and the tokens
+        the session used were then counted by no limit."""
+        def breaks(*args, **kwargs):
+            raise OSError("no space left on device")
+
+        self.plan(stdout=envelope(usage={"input_tokens": 100, "output_tokens": 30}))
+        with mock.patch.object(runner, "_record_harness_denials", breaks), self.assertRaises(OSError):
+            self.run_session()
+        (row,) = self.db.query("SELECT status, error, attempts, tokens_in, tokens_out FROM task")
+        self.assertEqual((row["status"], row["attempts"], row["tokens_in"], row["tokens_out"]), ("error", 1, 100, 30))
+        self.assertIn("no space left on device", row["error"])
+
+    def test_a_usage_count_that_is_not_a_number_does_not_lose_the_answer(self):
+        self.plan(stdout=envelope(usage={"input_tokens": 100, "output_tokens": None}))
+        result = self.run_session()
+        self.assertTrue(result.ok, result)
+        self.assertEqual(self.task(result.task_id)["tokens_out"], 0)
 
     def test_a_session_that_runs_past_its_limit_is_ended_and_recorded(self):
         self.plan(stdout=envelope(), sleep=60)

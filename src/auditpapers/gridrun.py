@@ -61,6 +61,7 @@ Nothing here concludes: no claim, no test of a hypothesis, no comparison of mode
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import shutil
@@ -606,7 +607,8 @@ def record(db: Database, home: str | Path, directory: str | Path, *, plan_key: s
     package folder that is no longer what was staged and sent (the run would record its job
     file and code), a return of another package. What is recorded is what `deeprun.record`
     records: the run, its prediction table, the metrics computed here, a failed run when the
-    check fails.
+    check fails. A return is recorded whether or not the study's phase is still in the article's
+    track: what was trained is evidence either way (sweep S-153, a proposal with the owner).
     """
     home, directory = Path(home), Path(directory)
     found, _ = _checked(home, directory)
@@ -633,7 +635,7 @@ def record(db: Database, home: str | Path, directory: str | Path, *, plan_key: s
             db, home, folder, work / "packages" / plan_key, dataset_manifest=_manifest_of(found, item.cell.dataset),
             protocol_dir=directory, executor=model["executor"], key=plan_key, repo_root=repo_root,
             model_name=model["name"], experiment=EXPERIMENT, plan_key=plan_key, contract=CONTRACT,
-            role=_ROLE[model["role"]])
+            role=_ROLE[model["role"]], metric_names=tuple(body["metrics"]))
     except ExecutorError as error:
         raise GridError(f"this return cannot be recorded: {error}") from error
 
@@ -726,95 +728,109 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
 
     retry = body["stopping_rule"]["on_failed_run"] == "retry_once_then_report"
     attempted, taken, probed, image = state.attempted, 0, False, None
-    for row in state.runs:
-        if row.status == "unchosen":            # recorded with no point: never made, already reported
-            result["unchosen"] += 1
-            continue
-        if row.status not in ("missing", "retry"):
-            continue
-        item, model = planned[row.key], models[row.model]
-        local = _local(model)
-        if not local and not found.signed:
-            result["remote"] += 1
-            continue
-        if not row.attempts and attempted >= state.max_runs:
-            result["stopped"] += 1
-            continue
-        if local and limit is not None and taken >= limit:
-            result["left"] += 1
-            continue
-        if model["origin"]["kind"] == design.AGENT and not probed:
-            probed = True                   # once per call, before the first job: can the runner start one?
-            said, image = _cannot_start(home / "jobs" / "study" / body["id"] / PROBE, runner)
-            if said is not None:
-                result["runner"] = said
-                log(result["runner"] + "; the runs of models written by an agent are left for another call")
-        if model["origin"]["kind"] == design.AGENT and result["runner"] is not None:
-            result["left"] += 1             # the runner cannot run it in this call: the next call takes it up
-            continue
-        # A point is chosen only when a final run is about to use it.
-        point, selection_id = getattr(item, "point", None), None
-        if row.kind == "final" and model["tuning"]["budget_runs"]:
-            picked = selection(model, item.cell)
-            if picked is None or picked["chosen"] is None:
-                result["waiting" if picked is None else "unchosen"] += 1
+
+    def findings_written() -> None:
+        # `ids` is empty when the project could not be registered: then no run was made either.
+        if result["leak_findings"] and ids:
+            store.insert(db, "observation", {
+                "project_id": ids["project_id"], "observed_at": utcnow(),
+                "text": "temporal-leakage detector fired: " + "; ".join(result["leak_findings"]),
+            }, ids["prov"])
+
+    try:
+        for row in state.runs:
+            if row.status == "unchosen":            # recorded with no point: never made, already reported
+                result["unchosen"] += 1
                 continue
-            point, selection_id = picked["chosen"]["point"], picked["id"]
-        attempted += 0 if row.attempts else 1
-        if not local:
-            result["packaged"].append(_package(home, found, row, item, model, point, selection_id, download))
-            continue
-        taken += 1
-        configuration = {**(model.get("configuration") or {}), **(point or {})}
-        shared, x_test = setting(item.cell)
-        project_id, prov = ids["project_id"], ids["prov"]
-        model_id = _get_or_create(db, "model", {"project_id": project_id, "name": model["name"]},
-                                  {"role": _ROLE[model["role"]], "config_json": model}, prov)
-        seed = 0 if item.seed is None else item.seed
-        config = {"study": body["id"], "kind": row.kind, "model": model["name"], "dataset": item.cell.dataset,
-                  "lookback": item.cell.lookback, "horizon": item.cell.horizon, "seed": item.seed,
-                  "configuration": configuration, "tuning_point": point, "selection": selection_id}
-        written = model["origin"]["kind"] == design.AGENT
-        if written:
-            config |= {"origin": design.AGENT, "code_sha256": model["origin"]["sha256"]}
-            predict = _agent_predictor(
-                home / "jobs" / "study" / body["id"] / row.key, found.directory / model["origin"]["file"],
-                model["origin"]["sha256"], shared.values, shared.split, item.cell, seed, runner)
-            if image is not None:           # the job runs in the image the probe asked: its versions too
-                shared = replace(shared, env={**shared.env, "job": image})
-        else:
-            predict = _predictor(model["name"], configuration, shared.prepared, x_test, item.cell, seed)
-        status = "failed"
-        for _ in range(2 if retry and not row.attempts else 1):
-            entry = {"key": row.key, "kind": row.kind, "model": model["name"], "cell": item.cell.id,
-                     "seed": item.seed, "run_id": None, "status": "failed", "error": None, "metrics": {}}
-            result["made"].append(entry)
-            try:
-                made = localrun.execute(
-                    db, shared, model_name=model["name"], model_id=model_id, seed=seed, config=config,
-                    predict=predict, plan_key=row.key, **({"executor": runner_name} if written else {}))
-            # The run is kept as failed by `localrun.execute`; whatever broke it, the others go on.
-            except Exception as error:  # noqa: BLE001
-                entry["error"] = f"{type(error).__name__}: {error}"
-                log(f"{row.key}  {row.kind}  {item.cell.id}  {model['name']}: failed: {entry['error']}")
-                # A job that failed outside its model says nothing of the model: no second attempt now,
-                # and no other job of a written model in this call. The attempt stays failed (P5 proposal).
-                if isinstance(error, ContainerFailed):
-                    result["runner"] = f"the job of {model['name']} failed in its container: {error}"
+            if row.status not in ("missing", "retry"):
+                continue
+            item, model = planned[row.key], models[row.model]
+            local = _local(model)
+            if not local and not found.signed:
+                result["remote"] += 1
+                continue
+            if not row.attempts and attempted >= state.max_runs:
+                result["stopped"] += 1
+                continue
+            if local and limit is not None and taken >= limit:
+                result["left"] += 1
+                continue
+            if model["origin"]["kind"] == design.AGENT and not probed:
+                probed = True                   # once per call, before the first job: can the runner start one?
+                said, image = _cannot_start(home / "jobs" / "study" / body["id"] / PROBE, runner)
+                if said is not None:
+                    result["runner"] = said
                     log(result["runner"] + "; the runs of models written by an agent are left for another call")
-                    break
+            if model["origin"]["kind"] == design.AGENT and result["runner"] is not None:
+                result["left"] += 1             # the runner cannot run it in this call: the next call takes it up
                 continue
-            status = "completed"
-            entry.update(run_id=made["run_id"], status=status, metrics=made["metrics"])
-            result["leak_findings"] += [f"{item.cell.id}, run {made['run_id']}: {finding.message}"
-                                        for finding in made["leak_findings"]]
-            log(f"{row.key}  {row.kind}  {item.cell.id}  {model['name']}: "
-                + ", ".join(f"{name}={value:.4f}" for name, value in made["metrics"].items()))
-            break
-        result[status] += 1
-    if result["leak_findings"]:
-        store.insert(db, "observation", {
-            "project_id": ids["project_id"], "observed_at": utcnow(),
-            "text": "temporal-leakage detector fired: " + "; ".join(result["leak_findings"]),
-        }, ids["prov"])
+            # A point is chosen only when a final run is about to use it.
+            point, selection_id = getattr(item, "point", None), None
+            if row.kind == "final" and model["tuning"]["budget_runs"]:
+                picked = selection(model, item.cell)
+                if picked is None or picked["chosen"] is None:
+                    result["waiting" if picked is None else "unchosen"] += 1
+                    continue
+                point, selection_id = picked["chosen"]["point"], picked["id"]
+            attempted += 0 if row.attempts else 1
+            if not local:
+                result["packaged"].append(_package(home, found, row, item, model, point, selection_id, download))
+                continue
+            taken += 1
+            configuration = {**(model.get("configuration") or {}), **(point or {})}
+            shared, x_test = setting(item.cell)
+            project_id, prov = ids["project_id"], ids["prov"]
+            model_id = _get_or_create(db, "model", {"project_id": project_id, "name": model["name"]},
+                                      {"role": _ROLE[model["role"]], "config_json": model}, prov)
+            seed = 0 if item.seed is None else item.seed
+            config = {"study": body["id"], "kind": row.kind, "model": model["name"], "dataset": item.cell.dataset,
+                      "lookback": item.cell.lookback, "horizon": item.cell.horizon, "seed": item.seed,
+                      "configuration": configuration, "tuning_point": point, "selection": selection_id}
+            written = model["origin"]["kind"] == design.AGENT
+            if written:
+                config |= {"origin": design.AGENT, "code_sha256": model["origin"]["sha256"]}
+                predict = _agent_predictor(
+                    home / "jobs" / "study" / body["id"] / row.key, found.directory / model["origin"]["file"],
+                    model["origin"]["sha256"], shared.values, shared.split, item.cell, seed, runner)
+                if image is not None:           # the job runs in the image the probe asked: its versions too
+                    shared = replace(shared, env={**shared.env, "job": image})
+            else:
+                predict = _predictor(model["name"], configuration, shared.prepared, x_test, item.cell, seed)
+            status = "failed"
+            for _ in range(2 if retry and not row.attempts else 1):
+                entry = {"key": row.key, "kind": row.kind, "model": model["name"], "cell": item.cell.id,
+                         "seed": item.seed, "run_id": None, "status": "failed", "error": None, "metrics": {}}
+                result["made"].append(entry)
+                try:
+                    made = localrun.execute(
+                        db, shared, model_name=model["name"], model_id=model_id, seed=seed, config=config,
+                        predict=predict, plan_key=row.key, **({"executor": runner_name} if written else {}))
+                # The run is kept as failed by `localrun.execute`; whatever broke it, the others go on.
+                except Exception as error:  # noqa: BLE001
+                    entry["error"] = f"{type(error).__name__}: {error}"
+                    log(f"{row.key}  {row.kind}  {item.cell.id}  {model['name']}: failed: {entry['error']}")
+                    # A job that failed outside its model says nothing of the model: no second attempt now,
+                    # and no other job of a written model in this call. The attempt stays failed (P5 proposal).
+                    if isinstance(error, ContainerFailed):
+                        result["runner"] = f"the job of {model['name']} failed in its container: {error}"
+                        log(result["runner"] + "; the runs of models written by an agent are left for another call")
+                        break
+                    continue
+                status = "completed"
+                entry.update(run_id=made["run_id"], status=status, metrics=made["metrics"])
+                result["leak_findings"] += [f"{item.cell.id}, run {made['run_id']}: {finding.message}"
+                                            for finding in made["leak_findings"]]
+                log(f"{row.key}  {row.kind}  {item.cell.id}  {model['name']}: "
+                    + ", ".join(f"{name}={value:.4f}" for name, value in made["metrics"].items()))
+                break
+            result[status] += 1
+    except BaseException:
+        # Written whatever ends the loop (a package that cannot be made, a manifest changed on disk,
+        # an interruption): the runs already made are in the database as completed and are not made
+        # again, so a finding of theirs that is not written here is written nowhere. What ended the
+        # loop is what the caller is told: an error of this write does not take its place.
+        with contextlib.suppress(Exception):
+            findings_written()
+        raise
+    findings_written()
     return result

@@ -13,7 +13,8 @@ Three layers say the same thing, on purpose. If one fails, the next one still ho
 
 STATUS: the settings keys, the hook entries, the MCP configuration and the flags follow
 Claude Code's documentation as read on 2026-12-05 (permissions, hooks, mcp, headless,
-cli-reference). Tested for their content; never yet given to a real session. Several
+cli-reference). Tested for their content. Real host sessions were started with them (see the
+STATUS of runner.py); the shapes of `ServiceLink` (a container session) never were. Several
 keys need a recent version: `onFailure` 2.1.295, `blockWritesOutsideWorkingDirectories`
 2.1.314. MIN_CLAUDE_CODE is the lowest version a session may be started with. The hook
 and the tool server are started in isolated mode (`-I`), so that nothing the agent

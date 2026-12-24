@@ -48,6 +48,31 @@ class Shapes(unittest.TestCase):
             self.assertTrue(clean.startswith("the registry said 401 for "), (kind, clean))
             self.assertTrue(clean.endswith(" (retry later)"), (kind, clean))
 
+    def test_a_value_inside_json_that_sits_in_a_json_string_is_redacted(self):
+        """Sweep S-125: after the name came a backslash, and the value stayed in the stored text."""
+        import json
+        value = made_up("", 14)
+        for name in ("pass" + "word", "api" + "_key", "to" + "ken"):
+            with self.subTest(name):
+                said = json.dumps({"error": json.dumps({name: value})})
+                cleaned, labels = redact(said)
+                self.assertNotIn(value, cleaned)
+                self.assertIn(name, cleaned)
+                self.assertEqual(labels, ["assignment"])
+
+    def test_a_value_that_holds_a_backslash_is_still_redacted_whole(self):
+        """Review of the sweep's fixes, R-12: the fix of S-125 made a backslash end the value, so a value
+        with one was left in the text, whole or by its tail."""
+        slash, value = chr(92), made_up("", 5)
+        for name in ("pass" + "word", "api" + "_key", "to" + "ken"):
+            for held in (value[:2] + slash + value + "12", value + value + slash + value):
+                with self.subTest(name=name, held=held):
+                    cleaned, labels = redact(f"{name}={held} and more")
+                    self.assertEqual((cleaned, labels), (f"{name}=[REDACTED] and more", ["assignment"]))
+        quoted = value + value + slash + value
+        cleaned, _ = redact("pass" + "word" + f'="{quoted}"')
+        self.assertNotIn(value, cleaned)
+
     def test_a_basic_authorization_keeps_its_header_and_loses_its_credential(self):
         credential = base64.b64encode(b"auditor:" + made_up("", 14).encode()).decode()
         for header in ("Authorization: Basic ", "authorization=basic ", '"Authorization": "Basic '):

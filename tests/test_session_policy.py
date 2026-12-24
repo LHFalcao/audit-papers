@@ -140,6 +140,17 @@ class Searching(WithWorkspace):
         self.assertDenied("deny:git-internals", "Glob", {"pattern": "**", "path": ".git"})
         self.assertDenied("deny:private", "Glob", {"pattern": "private/**", "path": "."})
 
+    def test_a_search_may_not_start_above_a_protected_name_at_any_depth_or_in_any_case(self):
+        """Sweep S-128: a file of docs/notes/ could not be read, and `Grep path=docs` printed it."""
+        (self.workspace / "docs" / "guide").mkdir(parents=True)
+        (self.workspace / "analyses").mkdir(exist_ok=True)
+        self.assertAllowed("Grep", {"pattern": "token", "path": "docs"})
+        (self.workspace / "docs" / "guide" / "Notes").mkdir()
+        self.assertDenied("deny:search-over-protected", "Grep", {"pattern": "token", "path": "docs"})
+        self.assertDenied("deny:search-over-protected", "Glob", {"pattern": "docs/**"})
+        self.assertDenied("deny:search-over-protected", "Grep", {"pattern": "token"})
+        self.assertAllowed("Grep", {"pattern": "token", "path": "analyses"})
+
     def test_a_search_may_not_start_above_a_protected_directory_that_exists(self):
         self.assertAllowed("Grep", {"pattern": "token"})
         (self.workspace / "var").mkdir()

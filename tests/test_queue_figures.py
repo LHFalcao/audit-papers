@@ -96,10 +96,16 @@ class Queue(unittest.TestCase):
     def test_paused_project_waits_and_too_many_active_projects_block(self):
         item = queue.enqueue(self.db, approved(self.db, self.beta, config="1"), HUMAN)
         self.assertIsNone(queue.next_item(self.db, RUNNER))
+        # Sweep S-115: the skip left no trace, so nothing said why the item did not start.
+        skipped = self.db.one("SELECT details_json, project_id FROM audit_log WHERE action = 'queue:skipped' "
+                              "AND subject_id = ?", (item,))
+        self.assertIn("paused", skipped["details_json"])
+        self.assertEqual(skipped["project_id"], self.beta)          # sweep S-094
         ledger.set_project_status(self.db, self.beta, "active", HUMAN)
         with self.assertRaises(ledger.BudgetExceeded):
             queue.next_item(self.db, RUNNER, active_projects_limit=1)
-        self.assertEqual(queue.next_item(self.db, RUNNER, active_projects_limit=2)["id"], item)
+        taken = queue.next_item(self.db, RUNNER, active_projects_limit=2)
+        self.assertEqual((taken["id"], taken["state"]), (item, "started"))
 
     def test_pausing_a_project_unblocks_the_queue_and_is_audited(self):
         # core-G5: the refusal says "pause one", and pausing used to need a raw UPDATE with no audit entry.
@@ -211,6 +217,38 @@ class Figures(unittest.TestCase):
         # Correcting one of the metrics it shows makes the figure stale.
         invalidation.correct_metric(self.db, o.project_id, out["metric_ids"][0], 9.9, "test correction", tool())
         self.assertEqual(self.db.one("SELECT stale FROM artifact WHERE id = ?", (out["artifact_id"],))["stale"], 1)
+
+    def test_a_figure_drawn_again_leaves_the_file_of_the_earlier_one_as_it_was_recorded(self):
+        """Sweep S-010: a figure had one fixed file name, so drawing it again replaced the bytes an earlier
+        artifact row had hashed."""
+        from auditpapers.hashing import sha256_file
+        o, home = self.outcome, Path(self.home)
+        first = figures.metric_by_run(self.db, o.project_id, o.experiment_id, home)
+        current = self.db.one("SELECT id FROM metric WHERE id IN ({}) AND status = 'current'".format(
+            ", ".join("?" * len(first["metric_ids"]))), tuple(first["metric_ids"]))["id"]
+        invalidation.correct_metric(self.db, o.project_id, current, 7.7, "another test correction", tool())
+        second = figures.metric_by_run(self.db, o.project_id, o.experiment_id, home)
+        self.assertNotEqual(second["path"], first["path"])
+        for found in (first, second):
+            row = self.db.one("SELECT uri, sha256 FROM artifact WHERE id = ?", (found["artifact_id"],))
+            self.assertEqual((home / row["uri"]).as_posix(), Path(found["path"]).as_posix())
+            self.assertEqual(sha256_file(found["path"]), row["sha256"])
+
+    def test_a_figure_that_cannot_be_registered_leaves_no_file(self):
+        o = self.outcome
+        # A value no figure was drawn from yet, so the file would be a new one.
+        current = self.db.one("SELECT m.id FROM metric m JOIN run r ON r.id = m.run_id WHERE r.experiment_id = ? "
+                              "AND m.status = 'current' AND m.name = 'mse' ORDER BY m.id LIMIT 1",
+                              (o.experiment_id,))["id"]
+        invalidation.correct_metric(self.db, o.project_id, current, 5.5, "a value not drawn yet", tool())
+        def files():       # files only: the folder of the experiment may be made, and is no figure
+            return sorted(path for path in (Path(self.home) / "figures").rglob("*") if path.is_file())
+
+        before = files()
+        with mock.patch.object(figures.store, "insert", side_effect=RuntimeError("the database is busy")), \
+                self.assertRaises(RuntimeError):
+            figures.metric_by_run(self.db, o.project_id, o.experiment_id, self.home)
+        self.assertEqual(files(), before)
 
     def test_forecast_figure_reads_the_saved_table_and_refuses_a_tampered_one(self):
         o = self.outcome

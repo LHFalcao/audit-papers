@@ -89,6 +89,7 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     command = [
         "docker", "run",
         *(["--interactive"] if interactive else []),
+        "--pull", "never",                  # a missing image is a failure here, never a fetch from a registry
         "--name", _name(idempotency_key),
         "--label", f"{_LABEL}={idempotency_key}",
         "--network", "none",
@@ -117,6 +118,19 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     else:
         command += [image, "python", f"/work/code/{spec.entrypoint}", *spec.args]
     return command
+
+
+DOCKER_ASK_S = 60       # how long an order or a question to docker is waited for
+
+
+def _docker(argv: list[str], *, text: bool = False):
+    """Run one docker helper command with a limit. None when docker did not answer in time: a
+    daemon that hangs must not hold the caller without end."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=text, check=False,  # nosec B603 - fixed argv
+                              timeout=DOCKER_ASK_S)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 class LocalDockerExecutor:
@@ -170,7 +184,7 @@ class LocalDockerExecutor:
             (self._dir(idempotency_key) / "stderr.txt").write_text(_bounded_stderr(_text(done.stderr)),
                                                                    encoding="utf-8")
         except subprocess.TimeoutExpired as expired:
-            subprocess.run(["docker", "kill", _name(idempotency_key)], capture_output=True, check=False)  # nosec B603 B607
+            _docker(["docker", "kill", _name(idempotency_key)])
             (self._dir(idempotency_key) / "stderr.txt").write_text(
                 _bounded_stderr(_text(expired.stderr)) + f"\n[stopped after the {spec.timeout_s} s limit]\n",
                 encoding="utf-8")
@@ -181,7 +195,7 @@ class LocalDockerExecutor:
 
     @staticmethod
     def _remove_container(key: str) -> None:
-        subprocess.run(["docker", "rm", _name(key)], capture_output=True, check=False)  # nosec B603 B607
+        _docker(["docker", "rm", _name(key)])
 
     def find(self, idempotency_key: str) -> str | None:
         return idempotency_key if self._dir(idempotency_key).is_dir() else None
@@ -193,11 +207,9 @@ class LocalDockerExecutor:
         marker = directory / "STATE"
         if marker.exists():
             return JobStatus(job_id, marker.read_text(encoding="utf-8").strip())
-        inspected = subprocess.run(  # nosec B603 B607
-            ["docker", "inspect", "--type", "container", "--format", "{{json .State}}", _name(job_id)],
-            capture_output=True, text=True, check=False,
-        )
-        if inspected.returncode:
+        inspected = _docker(
+            ["docker", "inspect", "--type", "container", "--format", "{{json .State}}", _name(job_id)], text=True)
+        if inspected is None or inspected.returncode:
             raise ExecutorError("cannot establish Docker job state; automatic resubmission is blocked")
         info = json.loads(inspected.stdout)
         if info["Status"] in {"exited", "dead"}:
@@ -208,8 +220,8 @@ class LocalDockerExecutor:
         return JobStatus(job_id, "queued" if info["Status"] == "created" else "running")
 
     def cancel(self, job_id: str) -> None:
-        stopped = subprocess.run(["docker", "kill", _name(job_id)], capture_output=True, check=False)  # nosec B603 B607
-        if stopped.returncode:
+        stopped = _docker(["docker", "kill", _name(job_id)])
+        if stopped is None or stopped.returncode:
             raise ExecutorError("could not confirm Docker cancellation")
         # The submitter may still record the exit code from the same successful kill.
         (self._dir(job_id) / "CANCELLED").touch()

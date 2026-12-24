@@ -108,6 +108,52 @@ class EveryLocalRun(Runner):
         for pair in values.values():
             self.assertEqual(pair["DLinear"], pair["Linear"])
 
+    def test_a_leak_found_before_the_call_was_cut_is_still_written(self):
+        """Sweep S-092: the observation was written after the loop only; the runs made before an interruption
+        are not made again, so their finding was written nowhere."""
+        from types import SimpleNamespace
+        real, made_before = gridrun.localrun.execute, []
+
+        def leaky_then_cut(*args, **kwargs):
+            if made_before:
+                raise KeyboardInterrupt
+            made_before.append(1)
+            made = real(*args, **kwargs)
+            made["leak_findings"] = [SimpleNamespace(message="a test row was seen in training")]
+            return made
+
+        self.study()
+        with mock.patch.object(gridrun.localrun, "execute", leaky_then_cut), self.assertRaises(KeyboardInterrupt):
+            self.run_grid()
+        (seen,) = self.db.query("SELECT text FROM observation")
+        self.assertIn("temporal-leakage detector fired", seen["text"])
+        self.assertIn("a test row was seen in training", seen["text"])
+
+    def test_a_finding_that_cannot_be_written_does_not_replace_what_ended_the_call(self):
+        """Review of the sweep's fixes, R-04: the write was in a `finally`, so its own error was what the
+        caller saw in place of the interruption."""
+        from types import SimpleNamespace
+        real, made_before = gridrun.localrun.execute, []
+        insert = gridrun.store.insert
+
+        def leaky_then_cut(*args, **kwargs):
+            if made_before:
+                raise KeyboardInterrupt
+            made_before.append(1)
+            made = real(*args, **kwargs)
+            made["leak_findings"] = [SimpleNamespace(message="a test row was seen in training")]
+            return made
+
+        def no_observation(db, table, *rest, **more):
+            if table == "observation":
+                raise RuntimeError("the database is busy")
+            return insert(db, table, *rest, **more)
+
+        self.study()
+        with mock.patch.object(gridrun.localrun, "execute", leaky_then_cut), \
+                mock.patch.object(gridrun.store, "insert", no_observation), self.assertRaises(KeyboardInterrupt):
+            self.run_grid()
+
     def test_a_second_call_makes_nothing_and_writes_nothing(self):
         self.study()
         self.run_grid()

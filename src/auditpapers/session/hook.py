@@ -22,8 +22,9 @@ runner starts a host session on no other database), and only if it exists: the h
 never makes one.
 
 STATUS: the input and output shapes follow Claude Code's hooks reference as read on
-2026-12-05 (code.claude.com/docs/en/hooks). Tested with scripted events; not yet run
-by a real session.
+2026-12-05 (code.claude.com/docs/en/hooks). Tested with scripted events. Real Claude Code
+sessions on the host have run under this hook as a command (see the STATUS of runner.py);
+the HTTP shape a container session uses was never run by a real session.
 """
 
 from __future__ import annotations

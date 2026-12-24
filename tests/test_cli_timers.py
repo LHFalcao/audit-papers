@@ -8,6 +8,7 @@ import gc
 import json
 import time
 import unittest
+from unittest import mock
 
 from _util import HUMAN
 from click.testing import CliRunner
@@ -63,6 +64,18 @@ class LiteratureClock(World):
         self.assertEqual(done.exit_code, 0, done.output)
         self.assertIn("(1.0 min)", done.output)
         self.assertFalse(self.clock.exists())
+
+    def test_a_decision_of_another_stage_neither_takes_the_time_nor_clears_the_clock(self):
+        """Sweep S-070: the clock was matched on the paper alone, so a full-text decision took it."""
+        self.shown_a_minute_ago()
+        with mock.patch("auditpapers.cli.literature.screen", return_value="scr_full") as screen:
+            other = self.run_cli("decide", self.third, "include", "--stage", "full_text")
+        self.assertEqual(other.exit_code, 0, other.output)
+        self.assertIsNone(screen.call_args.kwargs["review_seconds"])
+        self.assertNotIn("min)", other.output)
+        self.assertTrue(self.clock.exists())
+        done = self.run_cli("decide", self.third, "exclude", "--criterion", "E2")
+        self.assertIn("(1.0 min)", done.output)
 
     def test_deciding_another_item_leaves_the_clock_of_the_item_shown(self):
         self.shown_a_minute_ago()

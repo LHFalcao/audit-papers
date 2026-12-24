@@ -56,5 +56,62 @@ class ConstantDifference(unittest.TestCase):
                 self.assertNotIn("fault of the tool", answer["refusal"]["stop"])
 
 
+HERE = {"horizon": 2, "dataset_id": "dat_1"}                        # a run made here
+ELSEWHERE = {"job": {"horizon": 2, "cell": {"horizon": 2}}, "job_key": "k", "dataset_id": "dat_1"}
+
+
+class WhatIsPaired(unittest.TestCase):
+    """Sweep S-020 and S-021: the horizon is the one each run recorded, wherever its configuration keeps it,
+    and two runs of two datasets are not a pair, whatever their forecast origins."""
+
+    def setUp(self):
+        self._home = temp_home()
+        self.addCleanup(self._home.cleanup)
+        self.db = memory_db()
+        self.project = store.ensure_project(self.db, "alpha", HUMAN)
+        rng = np.random.default_rng(3)
+        self.tables = {"run_a": _table(rng.normal(size=80)), "run_b": _table(rng.normal(size=80))}
+        self.calls = 0
+
+    def ask(self, config_a: dict, config_b: dict, **arguments) -> dict:
+        configs = {"run_a": config_a, "run_b": config_b}
+
+        def predictions(session, run_id):
+            return self.tables[run_id], f"art_{run_id}", configs[run_id]
+
+        session = Session(db=self.db, home=Path(self._home.name), project_id=self.project,
+                          role="agent:programmer", session_id="ses_pairs", run_ref="run_pairs")
+        self.calls += 1
+        with mock.patch.object(experiment, "_predictions", predictions):
+            return experiment.register().call(session, "stats_dm", {"run_a": "run_a", "run_b": "run_b", **arguments},
+                                              f"call_{self.calls}")
+
+
+    def test_a_run_trained_elsewhere_is_compared_at_the_horizon_of_its_job_in_either_order(self):
+        for first, second in ((HERE, ELSEWHERE), (ELSEWHERE, HERE),
+                              (ELSEWHERE, ELSEWHERE)):
+            answer = self.ask(first, second)
+            self.assertEqual(answer["status"], "ok", answer)
+            self.assertEqual(answer["data"]["test"]["h"], 2)
+
+    def test_a_horizon_given_by_the_agent_that_is_not_the_recorded_one_is_refused(self):
+        self.assertEqual(self.ask(ELSEWHERE, ELSEWHERE, horizon=2)["status"], "ok")
+        for first, second in ((ELSEWHERE, ELSEWHERE), (HERE, ELSEWHERE), (HERE, HERE)):
+            answer = self.ask(first, second, horizon=1)
+            self.assertEqual(answer["status"], "refused", answer)
+            self.assertIn("recorded", answer["refusal"]["cause"])
+
+    def test_runs_of_two_horizons_or_of_none_are_refused(self):
+        other = {"job": {"horizon": 4, "cell": {"horizon": 4}}, "dataset_id": "dat_1"}
+        self.assertEqual(self.ask(HERE, other)["status"], "refused")
+        self.assertEqual(self.ask(other, HERE)["status"], "refused")
+        self.assertEqual(self.ask({"dataset_id": "dat_1"}, {"dataset_id": "dat_1"}, horizon=2)["status"], "refused")
+
+    def test_runs_of_two_datasets_are_not_a_pair(self):
+        answer = self.ask(HERE, {**HERE, "dataset_id": "dat_2"})
+        self.assertEqual(answer["status"], "refused", answer)
+        self.assertIn("dataset", answer["summary"])
+
+
 if __name__ == "__main__":
     unittest.main()

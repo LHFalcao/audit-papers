@@ -46,6 +46,15 @@ PLANTED = ("ANTHROPIC_API_" + "KEY", "ANTHROPIC_AUTH_" + "TOKEN", "ANTHROPIC_BAS
            "AUDITPAPERS_DB_" + "URL", "AUDITPAPERS_" + "HOME", "CLAUDE_CODE_USE_" + "BEDROCK")
 
 
+
+class CountsThatAreNotNumbers(unittest.TestCase):
+    def test_an_input_count_that_is_no_whole_number_counts_as_none(self):
+        """Review of the sweep's fixes, R-19: a count worded otherwise ended the reading of a session that ran."""
+        from auditpapers.providers.cli_adapters import claude_input_tokens
+        self.assertEqual(claude_input_tokens({"input_tokens": "many", "cache_creation_input_tokens": [3],
+                                              "cache_read_input_tokens": 7}), 7)
+        self.assertEqual(claude_input_tokens({"input_tokens": True, "cache_read_input_tokens": None}), 0)
+
 class Scripted(unittest.TestCase):
     """A directory the stand-in reads its script from and writes its record to.
 
@@ -88,6 +97,13 @@ class ClaudeCode(Scripted):
                                               "cache_creation_input_tokens": 40,
                                               "output_tokens": 9}), 542)
         self.assertEqual(claude_input_tokens({}), 0)
+
+    def test_a_token_count_given_as_null_is_zero_and_the_answer_is_kept(self):
+        """Sweep S-110: `int(None)` lost an answer already produced, and its tokens were not counted."""
+        self.script(stdout=envelope(structured_output={"answer": "yes"},
+                                    usage={"input_tokens": 11, "output_tokens": None}))
+        raw, usage = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertEqual((json.loads(raw), usage.tokens_in, usage.tokens_out), ({"answer": "yes"}, 11, 0))
 
     def test_the_prompt_goes_in_on_standard_input_and_never_on_the_command_line(self):
         self.script(stdout=envelope(structured_output={"answer": "yes"}))
@@ -175,6 +191,14 @@ class ClaudeCode(Scripted):
         self.script(stdout="", stderr="Error: rate limit exceeded", exit=1)
         with self.assertRaises(QuotaExceeded):
             self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+
+    def test_words_about_a_limit_in_what_the_model_wrote_are_not_a_limit(self):
+        """Sweep S-145: a failed run whose output quoted 'rate limit' moved the call to the next provider."""
+        self.script(stdout=envelope(is_error=True, result="Invalid API key", note="the script handles a rate limit"),
+                    exit=1)
+        with self.assertRaises(ProviderError) as caught:
+            self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertNotIsInstance(caught.exception, QuotaExceeded)
 
     def test_a_failed_process_or_an_unreadable_answer_is_an_error(self):
         self.script(stdout="", stderr="boom", exit=2)
@@ -282,6 +306,13 @@ class Codex(Scripted):
         self.assertEqual(json.loads(raw), {"answer": "yes"})
         self.assertEqual((usage.tokens_in, usage.tokens_out, usage.usd), (200, 9, 0.0))
 
+    def test_a_token_count_given_as_null_is_zero_and_the_answer_is_kept(self):
+        """Sweep S-110, the same for this CLI."""
+        done = {"type": "turn.completed", "usage": {"input_tokens": None, "output_tokens": None}}
+        self.script(stdout=events(message("{}"), done), answer='{"answer": "yes"}')
+        raw, usage = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertEqual((json.loads(raw), usage.tokens_in, usage.tokens_out), ({"answer": "yes"}, 0, 0))
+
     def test_the_prompt_is_standard_input_and_the_schema_is_a_file(self):
         self.script(stdout=events(message("{}"), DONE), answer='{"answer": "yes"}')
         self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
@@ -333,6 +364,17 @@ class Codex(Scripted):
         self.assertNotIsInstance(caught.exception, QuotaExceeded)
         self.assertIn("model refused", str(caught.exception))
         self.script(stdout=events({"type": "error", "message": "You've hit your usage limit."}))
+        with self.assertRaises(QuotaExceeded):
+            self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        # Sweep S-145: the model's own message is not what the harness said went wrong.
+        wrote = {"type": "item.completed", "item": {"type": "agent_message", "text": "retry on a rate limit"}}
+        self.script(stdout=events(wrote), stderr="thread panicked", exit=101)
+        with self.assertRaises(ProviderError) as caught:
+            self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertNotIsInstance(caught.exception, QuotaExceeded)
+        # Review of the sweep's fixes, R-16: what standard error said is in the error, not only a fixed sentence.
+        self.assertIn("thread panicked", str(caught.exception))
+        self.script(stdout=events(wrote, {"type": "error", "message": "rate limit exceeded"}), exit=1)
         with self.assertRaises(QuotaExceeded):
             self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
 

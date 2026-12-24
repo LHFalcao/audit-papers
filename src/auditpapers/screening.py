@@ -58,12 +58,19 @@ def criteria_text(body: dict) -> str:
 
 
 def paper_text(paper: dict) -> str:
-    """The registry's record of a paper as the screener reads it. No identifier, no source."""
+    """The registry's record of a paper as the screener reads it. No identifier, no source.
+
+    Each field is on one line: a line break inside a title or an abstract is read as a space, so
+    that a record cannot write a line that looks like another field, to a model or on the screen.
+    """
+    def one_line(value) -> str:
+        return " ".join(str(value).split())
+
     return "\n".join([
-        f"Title: {paper['title']}",
+        f"Title: {one_line(paper['title'])}",
         f"Year: {paper['year'] or 'not recorded'}",
-        f"Venue: {paper['venue'] or 'not recorded'}",
-        f"Abstract: {paper['abstract'] or '(the record has no abstract)'}",
+        f"Venue: {one_line(paper['venue'] or '') or 'not recorded'}",
+        f"Abstract: {one_line(paper['abstract'] or '') or '(the record has no abstract)'}",
     ])
 
 

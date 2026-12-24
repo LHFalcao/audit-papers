@@ -217,6 +217,28 @@ class Execution(unittest.TestCase):
         self.approval_id = ask(self.db, self.alpha)
         approve(self.db, self.approval_id)
 
+    def test_a_state_read_before_another_process_changed_it_is_not_written_over(self):
+        """Sweep S-054: on PostgreSQL two processes both read 'approved'; the second write went through, and one
+        approval started two executions. The stale read is stood in for here."""
+        from unittest.mock import patch
+        stale = approvals.get(self.db, self.approval_id)                       # 'approved'
+        approvals.transition(self.db, self.approval_id, "executing", EXEC)     # the other process, first
+        events = self.db.one("SELECT COUNT(*) AS n FROM approval_event")["n"]
+        with patch.object(approvals, "get", return_value=stale), self.assertRaises(approvals.InvalidTransition):
+            approvals.transition(self.db, self.approval_id, "executing", EXEC)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM approval_event")["n"], events)
+
+    def test_a_job_that_fails_after_its_approval_was_closed_is_still_recorded_as_failed(self):
+        """Review of the sweep's fixes, R-03: the submission's state and the approval's transition became one
+        transaction, and a refused transition (failed -> failed) rolled the state back at every call."""
+        executor = FakeExecutor()
+        submission = run(self.db, executor, self.approval_id)
+        approvals.transition(self.db, self.approval_id, "failed", EXEC, "closed by another path")
+        executor.finish(submission["remote_job_id"], "failed")
+        after = execution.resume(self.db, executor, submission["id"], None, EXEC)
+        self.assertEqual(after["state"], "failed")
+        self.assertEqual(approvals.get(self.db, self.approval_id)["state_reason"], "closed by another path")
+
     def test_cancel_reconciles_an_accepted_intent(self):
         executor = FakeExecutor(crash_after_submit=True)
         with self.assertRaises(ConnectionError):
@@ -272,6 +294,20 @@ class Execution(unittest.TestCase):
         self.assertEqual(executor.submit_calls, 1)                  # adopted, never sent again
         actions = [e["action"] for e in audit.tail(self.db, 50)]
         self.assertIn("submission:adopted", actions)
+
+    def test_an_intent_whose_approval_was_closed_is_not_sent(self):
+        """Sweep S-143: the job never reached the other side, the approval was closed, and a later submit
+        with the same arguments sent the job."""
+        from unittest.mock import patch
+
+        executor = FakeExecutor()
+        with patch.object(executor, "submit", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            run(self.db, executor, self.approval_id)
+        approvals.transition(self.db, self.approval_id, "cancelled", EXEC, "closed by the owner")
+        row = self.db.one("SELECT id FROM submission")
+        found = execution.resume(self.db, executor, row["id"], SPEC, EXEC)
+        self.assertEqual((found["state"], found["remote_job_id"], executor.submit_calls), ("cancelled", None, 0))
+        self.assertIn("submission:closed", [entry["action"] for entry in audit.tail(self.db, 50)])
 
     def test_missing_expected_output_fails_the_run(self):
         executor = FakeExecutor(outputs={"other.txt": b"x"})
@@ -480,6 +516,50 @@ class Lessons(unittest.TestCase):
             lessons.resolve_conflict(self.db, a, b, agent("agent:reviewer"), "a wins")
         lessons.resolve_conflict(self.db, a, b, HUMAN, "b had no evidence on hourly data")
         self.assertEqual([l["id"] for l in lessons.applicable(self.db, self.alpha, "agent:programmer")], [a])
+
+    def test_a_lesson_in_two_conflicts_is_released_only_when_both_were_decided(self):
+        """Sweep S-096, S-144: resolving A against B released A while its conflict with C stood, and any
+        two ids were accepted."""
+        a, b, c, d = (self._propose(text) for text in (
+            "prefer a long lookback window for hourly series", "a short lookback is enough when seasonality is weak",
+            "the lookback never matters for hourly series", "scale each series by its training range"))
+        for lesson_id in (a, b, c, d):
+            lessons.decide(self.db, lesson_id, "approved", HUMAN)
+        lessons.declare_conflict(self.db, a, b, PROPOSER, "contradictory advice")
+        lessons.declare_conflict(self.db, a, c, PROPOSER, "contradictory advice")
+
+        def served():
+            return [row["id"] for row in lessons.applicable(self.db, self.alpha, "agent:programmer")]
+
+        with self.assertRaisesRegex(lessons.LessonError, "not declared in conflict with each other"):
+            lessons.resolve_conflict(self.db, a, d, HUMAN, "an unrelated lesson")
+        with self.assertRaisesRegex(lessons.LessonError, "not found"):
+            lessons.resolve_conflict(self.db, "les_none", b, HUMAN, "no such lesson")
+        self.assertEqual(served(), [d])                        # the two refusals revoked and released nothing
+        lessons.resolve_conflict(self.db, a, b, HUMAN, "b had no evidence on hourly data")
+        self.assertEqual(served(), [d])                        # a is still held: c was never decided
+        lessons.resolve_conflict(self.db, a, c, HUMAN, "c contradicts the measurements")
+        self.assertEqual(served(), [a, d])
+        entries = self.db.query("SELECT details_json FROM audit_log WHERE action = 'lesson:conflict-resolved' "
+                                "ORDER BY seq")
+        self.assertEqual([('"released":true' in row["details_json"]) for row in entries], [False, True])
+
+
+    def test_a_third_lesson_is_released_when_the_one_it_was_declared_against_is_revoked(self):
+        """Review of the sweep's fixes, R-18: with A-B and A-C declared, revoking A in favour of B left C
+        withheld for ever, since A cannot be revoked a second time."""
+        a, b, c = (self._propose(text) for text in (
+            "prefer a long lookback window for hourly series", "a short lookback is enough when seasonality is weak",
+            "the lookback never matters for hourly series"))
+        for lesson_id in (a, b, c):
+            lessons.decide(self.db, lesson_id, "approved", HUMAN)
+        lessons.declare_conflict(self.db, a, b, PROPOSER, "contradictory advice")
+        lessons.declare_conflict(self.db, a, c, PROPOSER, "contradictory advice")
+        lessons.resolve_conflict(self.db, b, a, HUMAN, "a had no evidence")
+        self.assertEqual(sorted(row["id"] for row in lessons.applicable(self.db, self.alpha, "agent:programmer")),
+                         sorted([b, c]))
+        entry = self.db.one("SELECT details_json FROM audit_log WHERE action = 'lesson:conflict-resolved'")
+        self.assertIn(c, entry["details_json"])
 
 
 class Memory(unittest.TestCase):

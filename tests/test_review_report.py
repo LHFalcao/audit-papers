@@ -8,6 +8,7 @@ papers, decisions and answers are made up.
 
 import sqlite3
 import unittest
+from unittest import mock
 
 import yaml
 from _util import HUMAN, agent, tool
@@ -50,6 +51,15 @@ class Counted(Review):
 
 
 class TheCounts(Counted):
+    def test_a_count_that_is_not_a_whole_number_is_refused_before_any_row(self):
+        """Sweep S-148: PostgreSQL rounds a fraction on the way in, so the refusal is the code's."""
+        for value in (2.5, 2.0, True, "3"):
+            with self.subTest(value=value), \
+                    mock.patch.object(report, "counts", return_value=[("included", value)]), \
+                    self.assertRaisesRegex(report.ReportError, "not a whole number"):
+                self.write()
+        self.assertEqual(self.rows(), [])
+
     def test_what_each_search_returned_is_the_registry_s_number_with_the_records_kept_beside_it(self):
         self.search([record()], n_returned=40)                 # the same query again: one record of forty kept
         first, second = self.searches()

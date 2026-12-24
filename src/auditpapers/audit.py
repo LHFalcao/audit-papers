@@ -20,12 +20,30 @@ from typing import Any
 from .db import Database
 from .hashing import canonical_json, sha256_bytes
 from .ids import utcnow
-from .security.redact import redact, sensitive_field
+from .security.redact import redact, redact_and_cut, sensitive_field
 
 GENESIS = "0" * 64
 # A text of up to this many characters is kept as words (redacted); a longer one as its length
 # and hash. Code that writes a reason meant to be read here cuts it to fit (localrun).
 MAX_STRING = 160
+
+
+_MARK = "[REDACTED"                # how the mark a redaction leaves begins: [REDACTED] or [REDACTED:<rule>]
+
+
+def as_words(said: str, limit: int | None = None) -> str:
+    """``said`` as the audit log keeps it in words: redacted first, then cut to `MAX_STRING`.
+
+    In that order (security/redact.py): a secret the cut falls in is too short to be recognized once
+    cut, and its first characters would stay in the log. A cut that falls inside the mark a redaction
+    left drops the mark too: the log redacts again what it is given, and half a mark after the name
+    of a credential would be marked again, longer than the log keeps as words.
+    """
+    cut = redact_and_cut(said, MAX_STRING if limit is None else limit)
+    mark = cut.rfind("[")
+    left = cut[mark:] if mark >= 0 else ""
+    half = "]" not in left and (left.startswith(_MARK) or _MARK.startswith(left))
+    return cut[:mark].rstrip() if left and half else cut
 
 
 def _minimize(value: Any) -> Any:

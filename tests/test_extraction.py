@@ -164,6 +164,59 @@ class Reading(unittest.TestCase):
         self.assertEqual((again["document_id"], again["new"], len(calls)), (out["document_id"], False, 1))
         self.assertEqual(extraction.waiting(self.db, self.a), [])
 
+    def test_a_second_file_that_reads_to_the_same_text_is_kept_and_not_read_again(self):
+        """Sweep S-088: the second file was reported as read, got a second report, and waited for ever."""
+        first = self.read()
+        other = self.home / "by-hand.pdf"
+        other.write_bytes(PDF + b"\n% another copy\n")
+        documents.register_pdf(self.db, self.a, self.paper, other, home=self.home, prov=HUMAN)
+        self.assertEqual(extraction.waiting(self.db, self.a), [self.paper])
+        calls = []
+        second = self.read(fake_reader(calls=calls))
+        self.assertEqual((second["document_id"], second["new"]), (first["document_id"], False))
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM document")["n"], 1)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM artifact WHERE source = ?",
+                                     (f"document:{first['document_id']}",))["n"], 1)
+        self.assertEqual(extraction.waiting(self.db, self.a), [])
+        self.assertEqual((self.read(fake_reader(calls=calls))["new"], len(calls)), (False, 1))
+
+    def test_a_reading_whose_report_cannot_be_stored_leaves_no_document(self):
+        """Sweep S-090: the document stayed without its report, so the next reading said 'kept' and the
+        instruction-like passages found in it were shown nowhere."""
+        real, seen = extraction.store_bronze, []
+
+        def fails_on_the_report(home, source, *more):
+            seen.append(Path(source).name)
+            if Path(source).name.endswith(".reading.json"):
+                raise OSError("no space left on device")
+            return real(home, source, *more)
+
+        with mock.patch.object(extraction, "store_bronze", fails_on_the_report), self.assertRaises(OSError):
+            self.read()
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM document")["n"], 0)
+        self.assertEqual(extraction.waiting(self.db, self.a), [self.paper])
+        out = self.read()
+        self.assertTrue(out["new"])
+        self.assertIsNotNone(extraction.reading_report(self.db, self.a, out["document_id"], self.home))
+
+    @unittest.skipUnless(os.name == "posix", "file modes")
+    def test_the_container_s_user_can_open_the_pdf_whatever_the_umask(self):
+        """Sweep S-089: under a umask of 077 the unprivileged reader could not open /in/paper.pdf."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
+            before = os.umask(0o077)
+            try:
+                pdf_dir.mkdir()
+                out_dir.mkdir()
+                (pdf_dir / "paper.pdf").write_bytes(PDF)
+            finally:
+                os.umask(before)
+            done = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+            with mock.patch.object(extraction.subprocess, "run", return_value=done):
+                extraction.docker_reader()(pdf_dir, out_dir)
+            self.assertEqual((pdf_dir.stat().st_mode & 0o777, (pdf_dir / "paper.pdf").stat().st_mode & 0o777),
+                             (0o755, 0o644))
+
     def test_a_quote_with_a_restored_hyphen_and_a_table_row_can_be_located(self):
         out = self.read()
         rows = self.db.query("SELECT text FROM passage WHERE document_id = ? ORDER BY ordinal", (out["document_id"],))

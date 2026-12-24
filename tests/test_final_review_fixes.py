@@ -15,7 +15,7 @@ from unittest import mock
 
 import click
 from _training_world import HORIZON, LOOKBACK, TrainingWorld, github
-from _util import DRAFT_PROTOCOL_DIR, ROOT, memory_db, temp_home, tool, world
+from _util import DRAFT_PROTOCOL_DIR, ROOT, memory_db, no_real_provider, temp_home, tool, world
 from click.testing import CliRunner
 
 from auditpapers import (
@@ -274,9 +274,25 @@ class ScratchOnlyEdgeCases(unittest.TestCase):
         self.root = Path(self._tmp.name).resolve()
 
     def test_empty_home_is_refused(self):
-        with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": ""}):
+        for blank in ("", " ", "\t"):
+            with self.subTest(repr(blank)), mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": blank}):
+                os.environ.pop("AUDITPAPERS_DB_URL", None)
+                with self.assertRaisesRegex(click.ClickException, "set AUDITPAPERS_HOME"):
+                    _scratch_only("refused")
+
+    def test_a_link_to_the_main_home_is_the_main_home(self):
+        """Sweep S-138: the class named this case and no test tried it."""
+        fake_repo = self.root / "repo"
+        (fake_repo / "var").mkdir(parents=True)
+        (fake_repo / "AGENTS.md").write_text("a placeholder\n", encoding="utf-8")
+        link = self.root / "scratch-x"
+        try:
+            link.symlink_to(fake_repo / "var", target_is_directory=True)
+        except OSError:
+            self.skipTest("this machine makes no symbolic links")
+        with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(link)}):
             os.environ.pop("AUDITPAPERS_DB_URL", None)
-            with self.assertRaises(click.ClickException):
+            with self.assertRaisesRegex(click.ClickException, "main home"):
                 _scratch_only("refused")
 
     def test_symlinked_sqlite_to_main_home_is_refused(self):
@@ -303,6 +319,7 @@ class CliAndFlowSeams(unittest.TestCase):
         self.env = {"AUDITPAPERS_HOME": str(self.home), "AUDITPAPERS_DB_URL": None}
 
     def test_manuscript_write_handles_bad_json_and_budget_exceeded(self):
+        no_real_provider(self)
         from auditpapers import manuscript as ms_mod
         from auditpapers.db import connect
 

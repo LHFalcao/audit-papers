@@ -416,29 +416,33 @@ def run(argv: list[str], *, budget: Budget, cwd: str | None = None, stdin_text: 
 
     status, detail, killed = "", "", False
     pulse, last_alive, made = None, started, 0
-    while True:
-        if process.poll() is not None:
-            break
-        now = time.monotonic()
-        counted = count()
-        made = max(made, counted)
-        beat = (out.seen, err.seen, counted)
-        if beat != pulse:
-            pulse, last_alive = beat, now
-        if budget.max_calls is not None and made > budget.max_calls:
-            status, detail = "over_calls", f"{made} tool calls, limit {budget.max_calls}"
-        elif now - started > budget.wall_s:
-            status, detail = "timeout", f"ran longer than {budget.wall_s:g} s"
-        elif now - last_alive > budget.silence_s:
-            status, detail = "stalled", f"no sign of life for {budget.silence_s:g} s"
-        if status:
-            killed = True
-            break
-        time.sleep(POLL_S)
-    # Always: a session that ended by itself may have left children behind.
-    end_group(process, job=job)
-    if job is not None:
-        job.close()
+    try:
+        while True:
+            if process.poll() is not None:
+                break
+            now = time.monotonic()
+            counted = count()
+            made = max(made, counted)
+            beat = (out.seen, err.seen, counted)
+            if beat != pulse:
+                pulse, last_alive = beat, now
+            if budget.max_calls is not None and made > budget.max_calls:
+                status, detail = "over_calls", f"{made} tool calls, limit {budget.max_calls}"
+            elif now - started > budget.wall_s:
+                status, detail = "timeout", f"ran longer than {budget.wall_s:g} s"
+            elif now - last_alive > budget.silence_s:
+                status, detail = "stalled", f"no sign of life for {budget.silence_s:g} s"
+            if status:
+                killed = True
+                break
+            time.sleep(POLL_S)
+    finally:
+        # Always: a session that ended by itself may have left children behind. Also when the
+        # supervision itself is interrupted (Ctrl+C does not reach the session, which has a
+        # process group of its own): a session is never left running with no limit over it.
+        end_group(process, job=job)
+        if job is not None:
+            job.close()
     waited = time.monotonic() + GRACE_S
     for thread in (out, err):
         thread.join(timeout=max(0.0, waited - time.monotonic()))

@@ -6,6 +6,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from _util import DRAFT_PROTOCOL_DIR, HUMAN, memory_db, temp_home
@@ -105,6 +106,10 @@ class Recording(WithExecution):
             "AND m.name = ? ORDER BY r.seed", (self.project, agentrun.MODEL_NAME))
         self.assertEqual([(row["seed"], row["status"]) for row in runs],
                          [(1, "completed"), (2, "completed")])
+        # Sweep S-140: the model row is found again by its name for every later execution of the project, so it
+        # holds no hash of one execution's code; each run row says which code it ran.
+        self.assertNotIn(summary["code_sha256"], self.db.one(
+            "SELECT config_json FROM model WHERE name = ?", (agentrun.MODEL_NAME,))["config_json"])
         for row, recorded in zip(runs, summary["runs"]):
             config = json.loads(row["config_json"])
             self.assertTrue(config["assisted"] and config["exploratory"])
@@ -164,6 +169,40 @@ class Recording(WithExecution):
         self.assertEqual(again, gate)                                # nothing written twice
         self.assertEqual(len(self.db.query("SELECT id FROM claim")), len(claims))
 
+    def renamed(self, name, targets=True):
+        """The same inputs under a protocol whose model has another name (an article of a new method)."""
+        import copy
+        import dataclasses
+        body = copy.deepcopy(self.inputs.body)
+        self.assertEqual(body["model"]["name"], "DLinear")
+        body["model"]["name"] = name
+        for target in body["targets"]:
+            if target["model"] == "DLinear" and targets:
+                target["model"] = name
+        return dataclasses.replace(self.inputs, body=body)
+
+    def test_the_model_of_the_conclusions_is_the_protocol_s_own_whatever_its_name(self):
+        """Sweep S-001: the targets were matched against the name "DLinear", so a protocol of another model
+        sent gate 4 the baseline's claims alone."""
+        approval_id = self.approved()
+        self.execute(approval_id)
+        inputs = self.renamed("NewNet")
+        agentrun.conclude(self.db, self.home, self.project, approval_id, inputs)
+        claims = self.db.query("SELECT text, kind, cell_id FROM claim WHERE project_id = ?", (self.project,))
+        of_the_model = sorted(t["cell_id"] for t in inputs.body["targets"] if t["model"] == "NewNet")
+        self.assertTrue(of_the_model)
+        self.assertEqual(sorted(c["cell_id"] for c in claims if c["kind"] == "mechanism"), of_the_model)
+        self.assertEqual(sorted(c["cell_id"] for c in claims if c["kind"] == "reproduction"),
+                         sorted(t["cell_id"] for t in inputs.body["targets"]))
+        self.assertTrue(any("for the NewNet specification" in c["text"] for c in claims))
+
+    def test_a_protocol_with_no_target_of_its_own_model_is_not_concluded(self):
+        approval_id = self.approved()
+        self.execute(approval_id)
+        with self.assertRaisesRegex(agentrun.AgentRunError, "no target of the model NewNet"):
+            agentrun.conclude(self.db, self.home, self.project, approval_id, self.renamed("NewNet", targets=False))
+        self.assertEqual(self.db.query("SELECT id FROM claim WHERE project_id = ?", (self.project,)), [])
+
     def test_a_metric_of_a_run_traces_back_to_its_saved_predictions(self):
         summary = self.execute(self.approved())
         run_id = summary["runs"][0]["run_id"]
@@ -201,12 +240,44 @@ class Recording(WithExecution):
         self.assertEqual(seen, [{"code": ["helper.py", "model.py", "run_job.py"],
                                  "data": ["job.json", "values.npy"]}] * 2)
 
+    def test_a_working_copy_edited_while_the_seeds_run_does_not_reach_a_later_seed(self):
+        """Sweep S-053: each seed copied the model's files again, so an edit made while seed 1 ran was
+        run by seed 2 under the approved hash."""
+        model = self.workspace / agentrun.MODEL_DIR / agentjob.MODEL_FILE
+        approved, ran = model.read_bytes(), []
+
+        def runner(code_dir, data_dir, out_dir, talk):
+            ran.append((code_dir / agentjob.MODEL_FILE).read_bytes())
+            done = agentrun.in_process(code_dir, data_dir, out_dir, talk)
+            model.write_bytes(approved + b"\n# edited while the first seed ran\n")
+            return done
+
+        approval_id = self.approved()
+        self.execute(approval_id, runner)
+        self.assertEqual(ran, [approved, approved])
+        self.assertEqual(self.state(approval_id), "completed")
+
+    def test_a_working_copy_that_changes_while_it_is_copied_is_not_run(self):
+        model = self.workspace / agentrun.MODEL_DIR / agentjob.MODEL_FILE
+        listed = agentrun.job_files
+
+        def edited_meanwhile(workspace):
+            found = listed(workspace)
+            model.write_bytes(model.read_bytes() + b"\n# edited after the authorization\n")
+            return found
+
+        approval_id, asked = self.approved(), []
+        with mock.patch.object(agentrun, "job_files", edited_meanwhile), \
+                self.assertRaisesRegex(agentrun.AgentRunError, "changed after the execution was authorized"):
+            self.execute(approval_id, lambda *given: asked.append(given))
+        self.assertEqual((asked, self.state(approval_id)), ([], "failed"))
+
     def test_every_seed_is_a_job_of_its_own_that_holds_the_rows_before_the_test_only(self):
         approval_id = self.approved()
         self.execute(approval_id)
         jobs = self.home / "agent-jobs" / approval_id
         self.assertEqual(sorted(path.name for path in jobs.iterdir() if path.is_dir()),
-                         ["seed-1", "seed-2"])
+                         ["approved-code", "seed-1", "seed-2"])
         for seed in (1, 2):
             data = jobs / f"seed-{seed}" / "data"
             values = np.load(data / agentjob.VALUES_FILE)

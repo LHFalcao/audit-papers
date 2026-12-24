@@ -128,6 +128,42 @@ class Client(unittest.TestCase):
         self.assertNotIn(CREDENTIAL, json.dumps(found.urls) + json.dumps(found.pages))
         self.assertEqual((found.n_returned, len(found.records)), (3, 3))
         self.assertAlmostEqual(found.cost_usd, 0.002)
+        # Sweep S-117: the registry ended before the limit of 5; the note said the limit had cut the search.
+        self.assertEqual(found.note, "the registry stopped sending before the limit: 3 of 94086 retrieved; "
+                                     "run the search again")
+        self.assertEqual(base.short_note(5, 94086, 5), "cut at the protocol limit")
+
+    def test_a_registry_that_redirects_is_an_error_and_the_key_goes_nowhere_else(self):
+        """Sweep S-118: urllib followed a redirect and sent the Authorization header to the new host."""
+        import http.server
+        import threading
+
+        seen = []
+
+        class Redirecting(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/works":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Redirecting)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        request = base.urllib.request.Request(f"http://127.0.0.1:{server.server_port}/works",
+                                              headers={"Authorization": "Bearer " + CREDENTIAL})
+        with self.assertRaises(base.urllib.error.HTTPError) as raised:
+            base._open(request, timeout=5)
+        self.assertEqual(raised.exception.code, 302)
+        self.assertEqual([path for path, _ in seen], ["/works"])
 
     def test_the_limit_cuts_what_is_kept(self):
         found = self.search(FakeTransport(), limit=1)
@@ -161,7 +197,7 @@ class Client(unittest.TestCase):
                          (2, 1, ["https://openalex.org/W4387561305"]))
 
     def test_plain_http_is_refused(self):
-        with mock.patch("auditpapers.registries.base.urllib.request.urlopen",
+        with mock.patch("auditpapers.registries.base._open",
                         side_effect=AssertionError("network call attempted")), \
                 self.assertRaises(openalex.RegistryError):
             openalex._http_get("http://api.openalex.org/works", {})
@@ -189,7 +225,7 @@ class WireFailures(unittest.TestCase):
     """The one https GET: whatever goes wrong on the wire is a registry error, never a traceback."""
 
     def get(self, opened):
-        with mock.patch.object(base.urllib.request, "urlopen", opened):
+        with mock.patch.object(base, "_open", opened):
             return base.http_get("https://api.crossref.org/works/x", {}, name="Crossref", timeout=1)
 
     def test_a_good_answer_is_returned(self):
@@ -224,7 +260,7 @@ class WireFailures(unittest.TestCase):
         def stalled(request, timeout):
             return Answer(TimeoutError("The read operation timed out"))
 
-        with mock.patch.object(base.urllib.request, "urlopen", stalled):
+        with mock.patch.object(base, "_open", stalled):
             out = leads.resolve(db, project, lead_id, clients={"crossref": crossref.Crossref()},
                                 prov=tool(name="tool:resolver"))
         self.assertEqual(out["outcome"], "unresolved")
@@ -440,7 +476,14 @@ class CommandLine(unittest.TestCase):
                          method="human-judgment", prov=Provenance("human:owner", "tests"))
         usable = self.run_cli("trace", claim, "--project", REVIEW["id"])
         self.assertEqual(usable.exit_code, 0, usable.output)
-        self.assertIn("usable: every citation passed the four checks", usable.output)
+        self.assertIn("every citation passed the four checks", usable.output)
+        self.assertNotIn("usable:", usable.output)                     # sweep S-068: the list is not read here
+        # Sweep S-097: stored words that are no longer in the stored passage ended `verify` in an exception.
+        with mock.patch.object(literature, "quote_context", side_effect=literature.QuoteNotFound("gone")):
+            status = literature.citation_status(db, project_id=project_id, claim_id=claim)
+            problems = literature.verify(db, claim, project_id=project_id)
+        self.assertEqual((status[0]["verified"], status[0]["context"]["not_found"]), (False, True))
+        self.assertTrue(any("the quote is not in the passage" in problem for problem in problems), problems)
 
 
 if __name__ == "__main__":

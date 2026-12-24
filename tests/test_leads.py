@@ -200,11 +200,14 @@ class Clients(unittest.TestCase):
         self.assertEqual(wires["doi"].calls[0], "https://doi.org/api/handles/10.5281/zenodo.1")
 
     def test_registries_are_asked_over_https_only(self):
-        with mock.patch("auditpapers.registries.base.urllib.request.urlopen",
-                        side_effect=AssertionError("network call attempted")):
+        # The guard is on what `http_get` opens through (review of the sweep's fixes, R-10 and R-20: it
+        # was on urlopen, which is no longer called, so a lost check would have reached the network).
+        with mock.patch("auditpapers.registries.base._open",
+                        side_effect=AssertionError("network call attempted")) as opened:
             for module in (arxiv, crossref, doi_registry):
                 with self.assertRaises(RegistryError):
                     module._http_get("http://example.org/", {})
+        opened.assert_not_called()
 
 
 class Resolution(unittest.TestCase):

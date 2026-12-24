@@ -18,6 +18,7 @@ Nothing here concludes: no claim, no analysis, no comparison with a published va
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,7 +33,6 @@ from .hashing import sha256_file, sha256_json
 from .ids import new_id, utcnow
 from .predictions import predictions_frame
 from .provenance import Provenance
-from .security.redact import redact_and_cut
 from .tables import read_table, write_table
 
 # The audit log keeps a text of up to this many characters as words, and a longer one as its hash.
@@ -40,8 +40,6 @@ REASON_CHARS = audit.MAX_STRING
 # The scale the metrics are computed on: the table holds the series scaled with the statistics of its
 # training rows (`data.windows.prepare`). No code here turns predictions back to the original scale.
 SCALE = "standardized"
-_MARK = "[REDACTED"                # how the mark a redaction leaves begins: [REDACTED] or [REDACTED:<rule>]
-
 
 def reason(error: BaseException) -> str:
     """Why a run failed, short enough for the audit log to keep it as words."""
@@ -53,18 +51,8 @@ def reason(error: BaseException) -> str:
 
 
 def as_words(said: str) -> str:
-    """``said`` as the audit log keeps it in words: redacted first, then cut to `REASON_CHARS`.
-
-    In that order (security/redact.py): a secret the cut falls in is too short to be recognized once
-    cut, and its first characters would stay in the log. A cut that falls inside the mark a redaction
-    left drops the mark too: the log redacts again what it is given, and half a mark after the name
-    of a credential would be marked again, longer than the log keeps as words.
-    """
-    cut = redact_and_cut(said, REASON_CHARS)
-    mark = cut.rfind("[")
-    left = cut[mark:] if mark >= 0 else ""
-    half = "]" not in left and (left.startswith(_MARK) or _MARK.startswith(left))
-    return cut[:mark].rstrip() if left and half else cut
+    """``said`` as the audit log keeps it in words (audit.as_words, cut to `REASON_CHARS`)."""
+    return audit.as_words(said, REASON_CHARS)
 
 
 @dataclass(frozen=True)
@@ -93,6 +81,26 @@ class Setting:
     metric_scale: str
     leak_variant: str | None       # a leak planted on purpose, written in the run manifest
     error: type[Exception]         # what a table that cannot be trusted is raised as
+
+
+def end_run(db: Database, run_id: str, status: str, *, actor: str, project_id: str, details: dict) -> None:
+    """The end of a run and its entry in the audit log, both or neither.
+
+    The status changes in place, so the entry is the only trace of the change: a status with no
+    entry (a kill or a busy database between the two statements) is what this keeps from happening.
+    """
+    if status not in ("completed", "failed"):
+        raise ValueError(f"a run ends completed or failed, not {status}")
+    with db.tx():
+        db.execute("UPDATE run SET status = ?, finished_at = ? WHERE id = ?", (status, utcnow(), run_id))
+        audit.append(db, actor=actor, action=f"run:{status}", subject_type="run", subject_id=run_id,
+                     project_id=project_id, details=details)
+
+
+def end_failed(db: Database, run_id: str, actor: str, project_id: str, error: BaseException) -> None:
+    """Record a run as failed on the way out of an error, which stays the error that is raised."""
+    with contextlib.suppress(Exception):
+        end_run(db, run_id, "failed", actor=actor, project_id=project_id, details={"reason": reason(error)})
 
 
 def execute(db: Database, setting: Setting, *, model_name: str, model_id: str, seed: int, config: dict,
@@ -126,29 +134,18 @@ def execute(db: Database, setting: Setting, *, model_name: str, model_id: str, s
         frame = predictions_frame(run_id, model_name, s.test_origins, s.y_test, y_pred, s.channels)
         errors = contracts.prediction_errors(frame, horizon=s.horizon)
         if errors:
-            record = contracts.quarantine_payload(s.home / "quarantine", "predictions", frame, errors)
+            record = contracts.quarantine_payload(s.home / "quarantine", "predictions", frame, errors,
+                                                       home=s.home)
             store.insert(db, "quarantine_item", {"project_id": s.project_id, **record}, run_prov)
             raise s.error(f"predictions of {run_id} failed their contract and were quarantined: {errors}")
         path, fmt = write_table(frame, s.home / "runs" / run_id / "predictions")
         table_sha = sha256_file(path)
         uri = path.relative_to(s.home).as_posix()
-        artifact_id = store.insert(db, "artifact", {
-            "project_id": s.project_id, "run_id": run_id, "kind": "predictions", "uri": uri,
-            "sha256": table_sha, "format": fmt, "bytes": path.stat().st_size,
-        }, run_prov)
         # Metrics come from the file on disk, never from the arrays in memory or a training log.
         if sha256_file(path) != table_sha:
             raise s.error("prediction table changed between write and read")
         saved = read_table(path)
         computed = metrics.from_predictions(saved, names=s.metric_names)
-        metric_ids = {}
-        for name, item in computed.items():
-            metric_ids[name] = store.insert(db, "metric", {
-                "project_id": s.project_id, "run_id": run_id, "predictions_artifact_id": artifact_id,
-                "name": name, "value": item["value"], "scale": s.metric_scale,
-                "n_obs": item["n_obs"], "formula_ref": item["formula_ref"],
-                "formula_sha256": item["formula_sha256"],
-            }, run_prov)
         run_manifest = contracts.validate("run_manifest", {
             "run_id": run_id, "model": model_name, "seed": seed, "config": config,
             "config_sha256": config_sha, "dataset_sha256": s.dataset_sha256,
@@ -159,20 +156,34 @@ def execute(db: Database, setting: Setting, *, model_name: str, model_id: str, s
         })
         manifest_path = s.home / "runs" / run_id / "manifest.json"
         manifest_path.write_text(json.dumps(run_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        store.insert(db, "artifact", {
-            "project_id": s.project_id, "run_id": run_id, "kind": "log",
-            "uri": manifest_path.relative_to(s.home).as_posix(), "sha256": sha256_file(manifest_path),
-            "format": "json", "bytes": manifest_path.stat().st_size,
-        }, run_prov)
         leak_findings = leakage.check_predictions(saved, s.values, s.split, s.lookback, s.horizon, s.channels)
+        # Everything that can fail is done: the table, its metrics and the manifest are recorded
+        # together or not at all, so a run that failed leaves no metric that reads as current.
+        metric_ids = {}
+        with db.tx():
+            artifact_id = store.insert(db, "artifact", {
+                "project_id": s.project_id, "run_id": run_id, "kind": "predictions", "uri": uri,
+                "sha256": table_sha, "format": fmt, "bytes": path.stat().st_size,
+            }, run_prov)
+            for name, item in computed.items():
+                metric_ids[name] = store.insert(db, "metric", {
+                    "project_id": s.project_id, "run_id": run_id, "predictions_artifact_id": artifact_id,
+                    "name": name, "value": item["value"], "scale": s.metric_scale,
+                    "n_obs": item["n_obs"], "formula_ref": item["formula_ref"],
+                    "formula_sha256": item["formula_sha256"],
+                }, run_prov)
+            store.insert(db, "artifact", {
+                "project_id": s.project_id, "run_id": run_id, "kind": "log",
+                "uri": manifest_path.relative_to(s.home).as_posix(), "sha256": sha256_file(manifest_path),
+                "format": "json", "bytes": manifest_path.stat().st_size,
+            }, run_prov)
+            # The end of the run is written with its metrics: a run cannot keep current metrics
+            # and never have ended (a busy database between the two would have left that).
+            end_run(db, run_id, "completed", actor=s.actor, project_id=s.project_id,
+                    details={"predictions_sha256": table_sha})
     except BaseException as error:
-        db.execute("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
-        audit.append(db, actor=s.actor, action="run:failed", subject_type="run", subject_id=run_id,
-                     project_id=s.project_id, details={"reason": reason(error)})
+        end_failed(db, run_id, s.actor, s.project_id, error)
         raise
-    db.execute("UPDATE run SET status = 'completed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
-    audit.append(db, actor=s.actor, action="run:completed", subject_type="run", subject_id=run_id,
-                 project_id=s.project_id, details={"predictions_sha256": table_sha})
     return {"run_id": run_id, "model": model_name, "seed": seed, "predictions_sha256": table_sha,
             "predictions_uri": uri, "predictions_format": fmt, "config_sha256": config_sha,
             "metrics": {k: v["value"] for k, v in computed.items()}, "metric_ids": metric_ids,

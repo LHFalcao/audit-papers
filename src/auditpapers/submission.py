@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import re
 import shutil
 from pathlib import Path
 
@@ -64,8 +63,7 @@ def file_findings(texts: dict[str, str], terms: tuple[str, ...]) -> dict[str, li
         found["hygiene"] += [f"{name}, {finding}" for finding in hygiene.findings(text)]
         lines = set()
         for term in terms:
-            pattern = r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
-            lines |= {text.count("\n", 0, hit.start()) + 1 for hit in re.finditer(pattern, text, re.IGNORECASE)}
+            lines |= {text.count("\n", 0, start) + 1 for start in keepout.hits(text, term)}
         found["keep_out"] += [f"{name}, line {line}" for line in sorted(lines)]
     return found
 

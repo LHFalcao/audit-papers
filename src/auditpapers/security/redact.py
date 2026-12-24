@@ -45,8 +45,9 @@ _PLACEHOLDER = r"(?![$<{\[]|change[_-]?me\b)"      # a reference, a template, CH
 # (name, pattern). A pattern with a group keeps that group as written and drops the rest
 # of the match; one without a group is replaced whole by [REDACTED:<name>].
 _PATTERNS = [
-    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    # The vendor with the longer prefix first: the other pattern matches its keys too.
     ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}\b")),
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
     ("github_fine_grained_token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
     ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
@@ -73,17 +74,20 @@ _PATTERNS = [
         re.compile(
             # The secret word must end the name, so counters like `tokens_in` are left alone.
             r"(?i)\b([A-Z0-9_]*(?:api[_-]?key|(?:secret|private|access|kaggle)[_-]?key|secret|token|"
-            r"passwd|password|pwd)['\"]?"
-            # Same line only, and not a reference to a variable ($VAR, ${{ secrets.X }}).
-            r"[ \t]*[:=][ \t]*)(['\"]?)(?!\$)[^\s'\"]{6,}\2"
+            r"passwd|password|pwd)\\*['\"]?"
+            # Same line only, and not a reference to a variable ($VAR, ${{ secrets.X }}). The quotes
+            # may be escaped: JSON inside a JSON string is how a vendor's error usually arrives. The
+            # value may hold a backslash (it always could): before an escaped closing quote the
+            # search gives the last backslash back to the quote by itself.
+            r"[ \t]*[:=][ \t]*)(\\*['\"]?)(?!\$)[^\s'\"]{6,}\2"
         ),
     ),
     (
         "assignment",
         re.compile(
             # Passwords/passphrases may be quoted strings containing spaces.
-            r"(?i)\b([A-Z0-9_]*(?:passwd|password|pwd)['\"]?"
-            r"[ \t]*[:=][ \t]*)(['\"])(?!\$)[^'\"\r\n]{6,}\2"
+            r"(?i)\b([A-Z0-9_]*(?:passwd|password|pwd)\\*['\"]?"
+            r"[ \t]*[:=][ \t]*)(\\*['\"])(?!\$)[^'\"\r\n]{6,}\2"
         ),
     ),
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),

@@ -11,6 +11,7 @@ and registers the local file (see ``register_manual_paper``).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -37,16 +38,49 @@ def bronze_path(home: str | Path, sha256: str, filename: str) -> Path:
 
 
 def store_bronze(home: str | Path, source: str | Path, filename: str | None = None) -> tuple[Path, str]:
-    """Copy a file into the bronze layer under its hash. Never overwrites."""
+    """Copy a file into the bronze layer under its hash. Never overwrites an object that is whole.
+
+    The copy is made under another name and moved into place, so a copy cut short (an
+    interruption, a full disk) leaves no object. An object that does not have the hash it is
+    filed under is still refused: what damaged it is not known, and it is the owner's to look at.
+    """
     source = Path(source)
     digest = sha256_file(source)
     final = bronze_path(home, digest, filename or source.name)
     final.parent.mkdir(parents=True, exist_ok=True)
     if not final.exists():
-        shutil.copyfile(source, final)
+        partial = final.with_name(f".{final.name}.{os.getpid()}.part")
+        try:
+            shutil.copyfile(source, partial)
+            os.replace(partial, final)
+        finally:
+            partial.unlink(missing_ok=True)
     elif sha256_file(final) != digest:
         raise HashMismatch(f"bronze object {final} is corrupted")
     return final, digest
+
+
+MAX_BYTES = 1 << 30      # the most a fetched file may hold; what a manifest names is far smaller
+
+
+def received(response, out, limit: int = MAX_BYTES) -> int:
+    """Copy what a response sends to ``out``, in pieces. Returns the bytes written.
+
+    Refuses a body over ``limit`` (an endless or mistaken answer would fill the disk before any
+    hash was compared) and a body shorter than the length the server announced (a connection
+    closed early reads as an ordinary end, and the cut file would be hashed and pinned).
+    """
+    taken = 0
+    while chunk := response.read(1 << 16):
+        taken += len(chunk)
+        if taken > limit:
+            raise ValueError(f"the file is over {limit} bytes: nothing was stored")
+        out.write(chunk)
+    announced = response.headers.get("Content-Length") if getattr(response, "headers", None) is not None else None
+    if announced is not None and str(announced).strip().isdigit() and taken < int(announced):
+        raise ValueError(f"the download ended at {taken} of the {int(announced)} bytes announced: "
+                         "nothing was stored")
+    return taken
 
 
 def _download(url: str, home: str | Path, pinned: str | None, timeout: int) -> tuple[Path, str, int]:
@@ -57,7 +91,10 @@ def _download(url: str, home: str | Path, pinned: str | None, timeout: int) -> t
         target = Path(tmp) / filename
         request = urllib.request.Request(url, headers={"User-Agent": "auditpapers/0.0.1"})
         with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:  # nosec B310
-            shutil.copyfileobj(response, out)
+            arrived_from = str(response.geturl() or url)
+            if not arrived_from.startswith("https://"):
+                raise ValueError("the download was redirected off https: nothing was stored")
+            received(response, out)
         digest = sha256_file(target)
         if pinned and pinned != digest:
             raise HashMismatch(

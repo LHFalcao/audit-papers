@@ -45,6 +45,18 @@ The battery runs each attack against a naive stand-in ("before") and against the
   trusted" in `README.md`); and the literature flow of 2026-12-07 (screening, extraction,
   synthesis and second reading by both families). These are small samples from the
   owner's machine; beyond them, the adapters are tested with a stand-in executable only.
+- **The third CLI adapter (the Antigravity CLI, `agy`, as one Gemini model).** It is asked a
+  question and never runs a session; its settings deny every action. It is the one process given
+  the two session bus variables, passed by name, because the tool finds its login through them;
+  through that bus the system keyring is reached. Seen in real calls typed by the owner
+  (2026-12-23, placeholder content in scratch homes): structured answers under the strict
+  permission mode, with some sixty tools still listed. Not seen: a denied tool being refused,
+  the words of a quota error, and whether its sandbox flag does anything on this host. No switch
+  keeps out the owner's user-level configuration of that tool, which may add to what the model
+  reads, and the tool keeps each run in its own storage. The vendor's pages ask that no
+  confidential information be sent and say that people may read what is sent, so the owner
+  decided (2026-12-23) that it reads published papers and placeholder text only, never an
+  unpublished draft. No code enforces that decision.
 
 - **Supply chain of the build.** Python dependencies are locked in `uv.lock`. The actions
   of the CI workflow (`actions/checkout`, `gitleaks/gitleaks-action`, `astral-sh/setup-uv`)

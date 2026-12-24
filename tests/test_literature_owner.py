@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest import mock
 
-from _util import HUMAN, agent
+from _util import HUMAN, agent, no_real_provider
 from click.testing import CliRunner
 from test_literature import World
 from test_synthesis import ZENG_MSE, build, provider, statement
@@ -31,8 +31,16 @@ class Owner(World):
         self.pid, self.zeng, self.nie = build(self.file_db, self.project, self.proto())
 
     def run_cli(self, *args, claude=None):
+        no_real_provider(self)
         with mock.patch.object(cli, "ClaudeCodeProvider", lambda: claude):
             return CliRunner().invoke(main, ["literature", *args, "--dir", str(self.dir)], env=self.env)
+
+    def test_the_helper_leaves_no_real_adapter_within_reach_of_a_command(self):
+        """Sweep S-139: only the Claude adapter was replaced, so a flipped branch of the command's choice of
+        provider would have started the program of another vendor. Nothing is built here: the names are read."""
+        self.run_cli("status")
+        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
+            self.assertEqual(getattr(cli, name).__name__, "never", name)
 
     def test_the_next_paper_is_shown_without_any_proposal_and_the_decision_is_timed(self):
         third = lit.register_paper(self.file_db, self.project, {

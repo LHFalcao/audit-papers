@@ -50,6 +50,7 @@ session; its recording is tested with records made by hand.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from dataclasses import dataclass
@@ -204,27 +205,34 @@ def run_claude_session(
         return not_started("blocked", f"Claude Code '{version[:40]}' is older than {needed}, the "
                                       f"first version with every setting a session relies on")
 
+    # Full paths: the hook and the tool server are started inside the working copy, where a
+    # relative path would name another folder (and every call would be refused, unrecorded).
     spec = files.SessionSpec(project=project, role=role, session_id=session_id,
-                             workspace=Path(workspace), home=Path(home), run_ref=run_ref)
+                             workspace=Path(workspace).resolve(), home=Path(home), run_ref=run_ref)
     try:
-        written = files.write(spec, Path(control))
+        written = files.write(spec, Path(control).resolve())
         argv = [*launcher.argv, *files.claude_arguments(written, model=model, max_turns=max_turns)]
         if launcher.batch:
             _check_batch_safe(argv)
     except (ValueError, OSError, ProviderError) as error:
         return not_started("blocked", f"the session could not be prepared: {error}")
 
-    outcome = supervisor.run(
-        argv, budget=budget, cwd=str(spec.workspace), stdin_text=prompt,
-        env=environment,
-        calls=lambda: _count(db, project_id, session_id))
+    try:
+        outcome = supervisor.run(
+            argv, budget=budget, cwd=str(spec.workspace), stdin_text=prompt,
+            env=environment,
+            calls=lambda: _count(db, project_id, session_id))
+    except BaseException as stopped:
+        interrupted(db, record, stopped)
+        raise
     status, answer, usage, error = _read(outcome)
-    denied = _record_harness_denials(
-        db, outcome, written, project_id=project_id, session_id=session_id, role=role,
-        run_ref=run_ref or session_id, policy=Policy(spec.workspace, role))
+    with unfinished(db, record, outcome, usage):
+        denied = _record_harness_denials(
+            db, outcome, written, project_id=project_id, session_id=session_id, role=role,
+            run_ref=run_ref or session_id, policy=Policy(spec.workspace, role))
+        made, blocked = _count(db, project_id, session_id), _refused(db, project_id, session_id)
     if denied is None and error:
         error = f"{error}; {UNKNOWN_DENIALS}"
-    made, blocked = _count(db, project_id, session_id), _refused(db, project_id, session_id)
     output = None
     if status == "ok":
         output = {"result": answer, "tool_calls": made, "blocked_calls": blocked,
@@ -286,6 +294,31 @@ def _record_harness_denials(db: Database, outcome: Outcome, written: files.Sessi
     return recorded
 
 
+def interrupted(db: Database, record: dict, stopped: BaseException) -> None:
+    """The task row of a session whose supervision was interrupted: it was started, so it is counted."""
+    calls.record_task(db, status="error", attempts=1, **record,
+                      error=f"interrupted while it ran ({type(stopped).__name__}): the session was ended")
+
+
+@contextlib.contextmanager
+def unfinished(db: Database, record: dict, outcome: Outcome, usage: Usage):
+    """Around the steps between the end of a session and its task row: if one of them fails, the row is
+    still written, with the tokens the session used, and the failure goes on. A session leaves only its
+    task row for the call limits to count."""
+    try:
+        yield
+    except Exception as failed:
+        calls.record_task(db, status="error", usage=usage, duration_ms=int(outcome.duration_s * 1000), attempts=1,
+                          error=redact_and_cut(f"the session ran and its record could not be completed: "
+                                               f"{type(failed).__name__}: {failed}", 300), **record)
+        raise
+
+
+def _whole(value) -> int:
+    """A token count of the harness as a whole number; what is not one counts as none."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
     """Task status, final text, usage and error text for a supervised outcome."""
     if outcome.status in ("timeout", "stalled"):
@@ -309,7 +342,7 @@ def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
     if not isinstance(envelope, dict):
         return "error", None, Usage(), "the harness did not answer with its JSON envelope"
     counted = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-    usage = Usage(claude_input_tokens(counted), int(counted.get("output_tokens", 0)))
+    usage = Usage(claude_input_tokens(counted), _whole(counted.get("output_tokens")))
     answer = str(envelope.get("result", ""))
     if envelope.get("is_error"):
         return ("quota" if quota else "error"), None, usage, redact_and_cut(answer, 300) or "reported an error"

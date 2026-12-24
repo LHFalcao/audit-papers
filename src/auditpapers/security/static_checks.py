@@ -68,6 +68,7 @@ MODEL_FILE_ACCESS = {
     "numpy.load", "numpy.save", "numpy.savez", "numpy.savez_compressed", "numpy.savetxt", "numpy.loadtxt",
     "numpy.genfromtxt", "numpy.fromfile", "numpy.fromregex", "numpy.memmap", "numpy.DataSource",
     "numpy.lib.format", "numpy.lib.npyio", "torch.load", "torch.save", "torch.jit.load", "torch.package",
+    "torch.serialization.load", "torch.serialization.save",
     "torch.ops.load_library", "torch.classes.load_library", "numpy.core.records", "numpy.rec",
 }
 MODEL_FORBIDDEN_BUILTINS = {"open", "globals", "locals", "vars", "breakpoint"}
@@ -228,6 +229,9 @@ def check_code(code: str, *, imports: frozenset[str] | None = MODEL_IMPORTS) -> 
         tree = ast.parse(code)
     except SyntaxError as error:
         return [StaticFinding("syntax", error.lineno or 0, f"code does not parse: {error.msg}")]
+    except (RecursionError, MemoryError, ValueError) as error:
+        # An expression nested too deep for the parser, or a null byte: not a file that can be checked.
+        return [StaticFinding("syntax", 0, f"code cannot be parsed: {type(error).__name__}")]
     model = imports is not None
     names = _names(tree)
     found: set[StaticFinding] = set()
@@ -267,7 +271,11 @@ def check_code(code: str, *, imports: frozenset[str] | None = MODEL_IMPORTS) -> 
         elif isinstance(node, ast.Call):
             func = node.func
             last = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-            if last in ("eval", "exec", "__import__"):
+            # A method named eval that is given nothing evaluates nothing: torch's `model.eval()`,
+            # which the reviewer's checklist asks for (TS008). With an argument it is refused.
+            bare_method = (last == "eval" and isinstance(func, ast.Attribute)
+                           and not node.args and not node.keywords)
+            if last in ("eval", "exec", "__import__") and not bare_method:
                 flag("forbidden_call", node, f"call to '{_dotted(func) or last}' is not allowed")
             for keyword in node.keywords:
                 if keyword.arg == "allow_pickle" and not (
@@ -305,4 +313,9 @@ def check_code(code: str, *, imports: frozenset[str] | None = MODEL_IMPORTS) -> 
             elif model and (hit := _file_access(name)):
                 flag("forbidden_call", node, f"a model reads and writes no file: the harness hands it "
                                              f"its arrays ('{hit}')")
+            elif name and any("." in prefix and prefix in FORBIDDEN_IMPORTS for prefix in _prefixes(name)):
+                # A dotted entry of the forbidden imports reached as an attribute of an allowed one
+                # (`torch.hub.load`, `np.ctypeslib.load_library`): no import statement names it. A use
+                # of a module whose own import is forbidden was flagged at that import.
+                flag("forbidden_call", node, f"'{name}' is of a module that is not allowed")
     return sorted(found, key=lambda f: (f.line, f.kind, f.message))

@@ -107,6 +107,9 @@ def command(pdf_dir: str | Path, out_dir: str | Path, name: str, *, image: str =
     ]
 
 
+SAME_TEXT = "same-text:"      # the source of the note that a file read to the text of a document already there
+
+
 def docker_reader(image: str = IMAGE, *, timeout_s: int = 120, memory_mb: int = 1024) -> Reader:
     """The reader in a disposable container: no network, read-only, unprivileged, timed."""
 
@@ -114,6 +117,11 @@ def docker_reader(image: str = IMAGE, *, timeout_s: int = 120, memory_mb: int = 
         name = "ap-read-" + new_id("job")
         if os.name == "posix":
             out_dir.chmod(0o777)  # nosec B103 - the one folder the container's user writes
+            # The container's user is not the host's: under a umask of 077 it could neither enter the
+            # folder of the PDF nor open the file. Readable by all, written by no one else (mounted read-only).
+            pdf_dir.chmod(0o755)  # nosec B103
+            for held in pdf_dir.iterdir():
+                held.chmod(0o644)  # nosec B103
         try:
             # The readings go to files; what the reader prints is read only for its last words,
             # and bytes that are not UTF-8 (a hostile PDF chooses them) are replaced.
@@ -292,6 +300,13 @@ def read_pdf(
     pdf = kept[-1]
     existing = db.one("SELECT id, n_passages FROM document WHERE project_id = ? AND paper_id = ? "
                       "AND artifact_id = ?", (project_id, paper_id, pdf["artifact_id"]))
+    if existing is None:
+        # A second file of the paper that read to the text of a document already there (noted below).
+        same = db.one("SELECT source FROM artifact WHERE project_id = ? AND kind = 'report' AND source LIKE ? "
+                      "ORDER BY id LIMIT 1", (project_id, f"{SAME_TEXT}{pdf['artifact_id']}=%"))
+        if same:
+            existing = db.one("SELECT id, n_passages FROM document WHERE project_id = ? AND id = ?",
+                              (project_id, same["source"].rsplit("=", 1)[1]))
     if existing:
         return {"document_id": existing["id"], "passages": existing["n_passages"], "new": False}
     source = Path(home) / pdf["uri"]
@@ -318,27 +333,41 @@ def read_pdf(
         staged.write_bytes(text.encode("utf-8"))
         stored_text, _ = store_bronze(home, staged)
         extractor = _extractor(version_text, image)
-        out = add_document(
-            db, project_id=project_id, paper_id=paper_id, text=text, version=pdf["version"],
-            extractor=extractor, access="open" if pdf["version"].startswith("arxiv:") else "manual",
-            prov=prov, artifact_id=pdf["artifact_id"],
-            text_uri=stored_text.relative_to(Path(home)).as_posix())
-        passages = db.query("SELECT ordinal, page, text FROM passage WHERE document_id = ? ORDER BY ordinal",
-                            (out["document_id"],))
-        hits = [{"passage": row["ordinal"], "page": row["page"], "pattern": hit["pattern"],
-                 "excerpt": hit["excerpt"]}
-                for row in passages for hit in scan_injection(row["text"])]
-        report = {"paper_id": paper_id, "document_id": out["document_id"], "pdf_sha256": pdf["sha256"],
-                  "version": pdf["version"], "extractor": extractor, "passages": len(passages),
-                  **counts, "instruction_like": hits}
-        staged_report = Path(tmp) / f"{paper_id}.reading.json"
-        staged_report.write_bytes(canonical_json(report).encode("utf-8"))
-        stored_report, digest = store_bronze(home, staged_report)
-        store.insert(db, "artifact", {
-            "project_id": project_id, "run_id": None, "kind": "report",
-            "uri": stored_report.relative_to(Path(home)).as_posix(), "sha256": digest,
-            "format": "json", "bytes": stored_report.stat().st_size,
-        }, Provenance(prov.actor, f"document:{out['document_id']}", run_ref=prov.run_ref))
+        # The document, its passages and the report of the reading are written together or not at
+        # all: a document left without its report would be "read" for ever, and the instruction-like
+        # passages found in it would be shown nowhere.
+        with db.tx():
+            out = add_document(
+                db, project_id=project_id, paper_id=paper_id, text=text, version=pdf["version"],
+                extractor=extractor, access="open" if pdf["version"].startswith("arxiv:") else "manual",
+                prov=prov, artifact_id=pdf["artifact_id"],
+                text_uri=stored_text.relative_to(Path(home)).as_posix())
+            passages = db.query("SELECT ordinal, page, text FROM passage WHERE document_id = ? ORDER BY ordinal",
+                                (out["document_id"],))
+            hits = [{"passage": row["ordinal"], "page": row["page"], "pattern": hit["pattern"],
+                     "excerpt": hit["excerpt"]}
+                    for row in passages for hit in scan_injection(row["text"])]
+            report = {"paper_id": paper_id, "document_id": out["document_id"], "pdf_sha256": pdf["sha256"],
+                      "version": pdf["version"], "extractor": extractor, "passages": len(passages),
+                      **counts, "instruction_like": hits}
+            if not out["new"]:
+                # This file reads to the text of a document already there: no second document and
+                # no second reading report. What is kept is that this file was read, so that the
+                # paper is not read again at every `literature read`.
+                report = {"paper_id": paper_id, "same_text_as_document": out["document_id"],
+                          "pdf_sha256": pdf["sha256"], "version": pdf["version"], "extractor": extractor}
+            source_of_report = (f"document:{out['document_id']}" if out["new"]
+                                else f"{SAME_TEXT}{pdf['artifact_id']}={out['document_id']}")
+            staged_report = Path(tmp) / f"{paper_id}.reading.json"
+            staged_report.write_bytes(canonical_json(report).encode("utf-8"))
+            stored_report, digest = store_bronze(home, staged_report)
+            store.insert(db, "artifact", {
+                "project_id": project_id, "run_id": None, "kind": "report",
+                "uri": stored_report.relative_to(Path(home)).as_posix(), "sha256": digest,
+                "format": "json", "bytes": stored_report.stat().st_size,
+            }, Provenance(prov.actor, source_of_report, run_ref=prov.run_ref))
+        if not out["new"]:
+            return {"document_id": out["document_id"], "passages": len(passages), "new": False}
     return {"document_id": out["document_id"], "passages": len(passages), "new": True,
             "report_uri": stored_report.relative_to(Path(home)).as_posix(), **counts,
             "instruction_like": hits, "extractor": extractor}
@@ -362,6 +391,8 @@ def waiting(db: Database, project_id: str) -> list[str]:
     for paper in db.query("SELECT id FROM paper WHERE project_id = ? ORDER BY created_at, id", (project_id,)):
         kept = documents.stored(db, project_id, paper["id"])
         if kept and not db.one("SELECT 1 AS found FROM document WHERE project_id = ? AND paper_id = ? "
-                               "AND artifact_id = ?", (project_id, paper["id"], kept[-1]["artifact_id"])):
+                               "AND artifact_id = ?", (project_id, paper["id"], kept[-1]["artifact_id"])) \
+                and not db.one("SELECT 1 AS found FROM artifact WHERE project_id = ? AND kind = 'report' "
+                               "AND source LIKE ?", (project_id, f"{SAME_TEXT}{kept[-1]['artifact_id']}=%")):
             out.append(paper["id"])
     return out

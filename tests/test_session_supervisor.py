@@ -47,6 +47,26 @@ class Ending(Supervised):
         self.assertEqual(outcome.stderr.strip(), "note")
         self.assertFalse(outcome.truncated)
 
+    def test_a_session_whose_supervision_is_interrupted_is_ended_and_not_left_running(self):
+        """Sweep S-018: the session has a process group of its own, so the terminal's Ctrl+C never reaches it;
+        an interruption of the supervisor left a real session running with no limit over it."""
+        started = []
+        real = supervisor._start
+
+        def start(*args, **kwargs):
+            found = real(*args, **kwargs)
+            started.append(found[0])
+            return found
+
+        def interrupted():
+            raise KeyboardInterrupt
+
+        with mock.patch.object(supervisor, "_start", start), self.assertRaises(KeyboardInterrupt):
+            supervisor.run(python("import time; time.sleep(120)"), budget=ROOMY, cwd=str(self.folder),
+                           calls=interrupted)
+        (process,) = started
+        self.assertIsNotNone(process.wait(timeout=20))
+
     def test_a_session_that_exits_with_an_error_has_failed(self):
         outcome, _ = self.run_session("import sys; print('partial'); sys.exit(3)")
         self.assertEqual((outcome.status, outcome.returncode, outcome.killed, outcome.ok),

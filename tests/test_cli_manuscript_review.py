@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import HUMAN, temp_home
+from _util import HUMAN, no_real_provider, temp_home
 from click.testing import CliRunner
 from test_manuscript import OUTLINE, a_metric
 
@@ -115,6 +115,7 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("standin-a, standin-b", said)
 
     def test_the_third_family_reads_as_one_named_gemini_model(self):
+        no_real_provider(self)
         from auditpapers.providers.base import Capabilities, FakeProvider
 
         made = []

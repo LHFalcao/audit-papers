@@ -73,7 +73,9 @@ from .runner import (
     _read,
     _record_harness_denials,
     _refused,
+    interrupted,
     session_environment,
+    unfinished,
 )
 from .service import Served, SessionService
 from .supervisor import Budget
@@ -340,12 +342,19 @@ def run_container_session(
         except (ValueError, OSError) as error:
             return not_started("blocked", f"the session could not be prepared: {error}")
         environment = {**environment, link.ticket_variable: ticket}
-        outcome = supervisor.run(argv, budget=budget, stdin_text=prompt, env=environment,
-                                 calls=lambda: _count(db, project_id, session_id))
-        if outcome.status != "completed":
-            # Ending the `docker` program does not end the container it started.
-            supervisor.run([*container.docker, "kill", name], env=environment,
-                           budget=Budget(wall_s=60, silence_s=60))
+        outcome = None
+        try:
+            outcome = supervisor.run(argv, budget=budget, stdin_text=prompt, env=environment,
+                                     calls=lambda: _count(db, project_id, session_id))
+        except BaseException as stopped:
+            interrupted(db, record, stopped)
+            raise
+        finally:
+            if outcome is None or outcome.status != "completed":
+                # Ending the `docker` program does not end the container it started. Also when
+                # the supervision was interrupted: the container is not left running.
+                supervisor.run([*container.docker, "kill", name], env=environment,
+                               budget=Budget(wall_s=60, silence_s=60))
     finally:
         if network is not None:
             said = close_network(container, network, environment)
@@ -355,12 +364,13 @@ def run_container_session(
         service.stop()
 
     status, answer, usage, error = _read(outcome)
-    denied = _record_harness_denials(
-        db, outcome, written, project_id=project_id, session_id=session_id, role=role,
-        run_ref=run_ref or session_id, policy=Policy(workspace, role, seen_as=WORK))
+    with unfinished(db, record, outcome, usage):
+        denied = _record_harness_denials(
+            db, outcome, written, project_id=project_id, session_id=session_id, role=role,
+            run_ref=run_ref or session_id, policy=Policy(workspace, role, seen_as=WORK))
+        made, blocked = _count(db, project_id, session_id), _refused(db, project_id, session_id)
     if denied is None and error:
         error = f"{error}; {UNKNOWN_DENIALS}"
-    made, blocked = _count(db, project_id, session_id), _refused(db, project_id, session_id)
     output = None
     if status == "ok":
         output = {"result": answer, "tool_calls": made, "blocked_calls": blocked,

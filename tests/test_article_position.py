@@ -427,6 +427,20 @@ class AStudy(Article):
         self.assertEqual((self.phase(3).state, self.phase(5).state), ("open", "closed"))
         self.assertIn("not signed", self.phase(3).what)
 
+    def test_a_study_signed_then_changed_and_run_leaves_the_design_open(self):
+        """Sweep S-055: phase 3 read 'its protocol is signed' for a version that was never signed."""
+        self.charter()
+        folder = self.a_study()
+        self.run_grid(folder, limit=1)
+        self.assertEqual(self.phase(3).state, "closed")              # the version that ran is the one signed
+        changed = yaml.safe_load((folder / "protocol.yaml").read_text(encoding="utf-8"))
+        changed["seeds"] = [1, 2, 3]
+        (folder / "protocol.yaml").write_text(yaml.safe_dump(changed, sort_keys=False), encoding="utf-8")
+        self.run_grid(folder, limit=1)                               # synthetic data: it runs unsigned
+        found = self.phase(3)
+        self.assertEqual((found.state, found.next), ("open", "human:owner"))
+        self.assertIn("the version of its protocol that ran is not the one signed", found.what)
+
     def test_two_studies_close_a_phase_only_when_both_did(self):
         self.charter()
         one, _ = self.a_study("first-study"), self.a_study("second-study")

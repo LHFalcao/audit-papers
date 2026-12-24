@@ -26,7 +26,12 @@ from __future__ import annotations
 import json
 
 from .. import roles
-from ..providers.base import ProviderError, RunContext, StructuredProvider
+from ..providers.base import (
+    ProviderError,
+    RunContext,
+    StructuredProvider,
+    without_the_model_s_words,
+)
 from ..review import checklist
 from ..security.prompts import scan_injection
 from ..security.static_checks import check_code
@@ -80,7 +85,7 @@ def review(
                     findings.append({**item, "rule": f"LLM:{item['rule']}"})
             sources.append(f"model:{generation.provider}")
         except ProviderError as error:
-            model_error = str(error)     # the deterministic findings still stand
+            model_error = without_the_model_s_words(error)     # the deterministic findings still stand
     findings.sort(key=lambda f: (f["line"], f["rule"]))
     report = {
         "verdict": "fail" if any(f["severity"] in ("critical", "major") for f in findings) else "pass",

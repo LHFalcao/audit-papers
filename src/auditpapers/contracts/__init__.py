@@ -117,8 +117,13 @@ def validate_predictions(frame: pd.DataFrame, *, horizon: int | None = None) -> 
 
 # --- quarantine ------------------------------------------------------------
 
-def quarantine_payload(directory: str | Path, contract: str, payload: Any, errors: list[str]) -> dict:
-    """Write a rejected payload to the quarantine directory. Returns the record to store."""
+def quarantine_payload(directory: str | Path, contract: str, payload: Any, errors: list[str],
+                       *, home: str | Path | None = None) -> dict:
+    """Write a rejected payload to the quarantine directory. Returns the record to store.
+
+    With ``home``, the record names the file by its path under the home, as every other artifact
+    does: a full path would put the machine's folders, and the account's name, in the database.
+    """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     if isinstance(payload, pd.DataFrame):
@@ -134,6 +139,6 @@ def quarantine_payload(directory: str | Path, contract: str, payload: Any, error
     return {
         "contract": contract,
         "errors_json": errors,
-        "payload_uri": target.as_posix(),
+        "payload_uri": (target.relative_to(home) if home is not None else target).as_posix(),
         "payload_sha256": digest,
     }

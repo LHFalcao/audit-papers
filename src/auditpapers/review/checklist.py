@@ -15,6 +15,13 @@ It looks for the classic ways a forecasting experiment leaks the future:
   TS012 boundary_leak     a target shifted forward and a positional cut with no gap: the
                           last training labels are values of the test period
 
+Four more rules are not leaks: they are defects of the training loop and of repeatability.
+
+  TS008 train_mode_eval        (major) the model is never put in evaluation mode before it is scored
+  TS009 gradient_accumulation  (major) the gradients are never cleared between steps
+  TS010 eval_drop_last         (major) an evaluation loader drops its last, incomplete batch
+  TS011 nondeterminism         (minor) the convolution algorithm is chosen by timing at run time
+
 Every finding carries a failure scenario: the situation in which the defect gives a wrong
 result, so that the finding can be checked and is not an opinion (SCENARIOS, one per rule).
 
@@ -610,6 +617,12 @@ def scenario(rule: str, spec: dict | None = None) -> str:
     return SCENARIOS[rule].format(horizon=spec.get("horizon", "h"), lookback=spec.get("lookback", "the stated one"))
 
 
+def _too_deep() -> Finding:
+    """A script that cannot be walked is not a script that passed: critical, as one that does not parse."""
+    return Finding("TS000", "syntax", "critical", 0,
+                   "script is nested too deeply to be checked: no rule was applied to it", scenario("TS000"))
+
+
 def review(code: str, spec: dict | None = None, *, model_file: bool | None = None) -> list[Finding]:
     """Run the checklist on one script. ``spec`` may carry ``lookback`` and ``horizon``.
 
@@ -621,13 +634,18 @@ def review(code: str, spec: dict | None = None, *, model_file: bool | None = Non
     except SyntaxError as error:
         return [Finding("TS000", "syntax", "critical", error.lineno or 0, f"script does not parse: {error.msg}",
                         scenario("TS000"))]
+    except (RecursionError, MemoryError, ValueError):
+        return [_too_deep()]
     # A model written to the harness interface (ADR-028) defines make_model and reads no file.
     if model_file is None:
         model_file = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "make_model"
                          for node in tree.body)
     visitor = _Visitor(spec, model_file=model_file and not _reads_data(tree))
-    visitor.visit(tree)
-    visitor.finish()
+    try:
+        visitor.visit(tree)
+        visitor.finish()
+    except RecursionError:
+        return [_too_deep()]
     if visitor.uses_randomness and not visitor.sets_seed:
         visitor.findings.append(Finding("TS004", "no_seed", "major", 1,
                                         "randomness is used but no seed is fixed: the run is not repeatable",

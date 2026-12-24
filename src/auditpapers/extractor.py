@@ -213,7 +213,7 @@ def extract_paper(
                 db, project_id=project_id, protocol_id=protocol_id, paper_id=paper_id, field=name,
                 prov=prov, value=row["value"], passage_id=row["passage_id"], quote=row["quote"])
             recorded.append({"extraction_id": extraction_id, **row})
-    report = {"paper_id": paper_id, "document_id": document["id"], "extractor": source,
+    report = {"paper_id": paper_id, "protocol_id": protocol_id, "document_id": document["id"], "extractor": source,
               "rounds": len(calls), "calls": calls, "fields": len(kinds),
               "reported": sum(1 for row in recorded if row["reported"]),
               "not_reported": sum(1 for row in recorded if not row["reported"]),
@@ -228,7 +228,7 @@ def extract_paper(
             "project_id": project_id, "run_id": None, "kind": "report",
             "uri": stored.relative_to(Path(home)).as_posix(), "sha256": digest, "format": "json",
             "bytes": stored.stat().st_size,
-        }, Provenance("tool:extraction-check", f"extraction:{paper_id}@{source}", run_ref=run_ref))
+        }, Provenance("tool:extraction-check", _report_source(paper_id, source, protocol_id, document["id"]), run_ref=run_ref))
         report["report_uri"] = stored.relative_to(Path(home)).as_posix()
     report["recorded"] = recorded
     return report
@@ -244,8 +244,26 @@ def waiting(db: Database, project_id: str, protocol_id: str, extractor: str) -> 
     done = {row["paper_id"] for row in db.query(
         "SELECT DISTINCT paper_id FROM extraction WHERE project_id = ? AND protocol_id = ? "
         "AND actor = ? AND source = ?", (project_id, protocol_id, ROLE, extractor))}
+    # A paper this extractor was asked about and gave no usable answer for has a report and no
+    # row: it does not wait either. Asked again, the same two calls on the same text would be
+    # spent at every run; its fields are left for the owner (`literature field`). The report is
+    # of one text: once a newer text of the paper is read, the paper waits again.
+    for paper_id in included:
+        newest = None if paper_id in done else db.one(
+            "SELECT id FROM document WHERE project_id = ? AND paper_id = ? ORDER BY created_at DESC, id DESC",
+            (project_id, paper_id))
+        if newest and db.one(
+                "SELECT 1 AS found FROM artifact WHERE project_id = ? AND kind = 'report' AND source = ?",
+                (project_id, _report_source(paper_id, extractor, protocol_id, newest["id"]))):
+            done.add(paper_id)
     return [paper_id for paper_id in included if paper_id not in done and db.one(
         "SELECT 1 AS found FROM document WHERE project_id = ? AND paper_id = ?", (project_id, paper_id))]
+
+
+def _report_source(paper_id: str, extractor: str, protocol_id: str, document_id: str) -> str:
+    """The source of the report of one extraction: the paper, who extracted, for which review, and
+    which text of the paper was read."""
+    return f"extraction:{paper_id}@{extractor}#{protocol_id}/{document_id}"
 
 
 def extract_waiting(

@@ -102,6 +102,6 @@ def advance(db: Database, project_id: str, home: Path, workers: Workers) -> Step
     audit.append(db, actor=ACTOR, action="flow:step" if note is None else "flow:stalled",
                  subject_type="project", subject_id=project_id, project_id=project_id,
                  details={"worker": name, "from": [before.phase, before.next],
-                          "to": [after.phase, after.next], "note": note,
+                          "to": [after.phase, after.next], "note": audit.as_words(note) if note else note,
                           "refused_by_limit": refused})
     return Step(before, after, name, note, refused)

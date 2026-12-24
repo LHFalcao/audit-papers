@@ -122,7 +122,8 @@ def build(db: Database, home: Path, workers: Workers, *, checkpointer,
                      subject_type="project", subject_id=state["project_id"],
                      project_id=state["project_id"],
                      details={"phase": found.phase, "next": found.next, "asked": asked,
-                              "refused_by_limit": refused, "stalls": stalls, "reason": reason})
+                              "refused_by_limit": refused, "stalls": stalls,
+                              "reason": audit.as_words(reason)})
         if decision == PROCEED:
             return {"decision": decision, "note": None}
         return {"decision": decision, "note": f"the conductor stopped the flow: {reason}",

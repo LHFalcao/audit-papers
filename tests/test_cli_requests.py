@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
-from _util import HUMAN, ROOT, agent, temp_home
+from _util import HUMAN, ROOT, agent, no_real_provider, temp_home
 from click.testing import CliRunner
 from test_cli_flow import WithHome
 from test_literature import REVIEW
@@ -50,6 +50,7 @@ class Home(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def invoke(self, *words, allow_claude: bool = False):
+        no_real_provider(self)
         if allow_claude:
             with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()):
                 return CliRunner().invoke(main, list(words), env=self.env)
@@ -392,6 +393,44 @@ class ComplianceShowsWhatElseWasRefused(Home):
             self.assertIn(expected, line)
 
 
+class AWorkingCopyThatCannotBeMade(Home):
+    """Sweep S-077: `measure situations` and `measure cell` showed a traceback, and `cell` lost the repeats made."""
+
+    def test_measure_situations_says_it_in_one_line(self):
+        with mock.patch("auditpapers.cli.firstrun.run_situations", side_effect=ValueError("git clone failed")):
+            done = self.invoke("measure", "situations")
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+        self.assertIn("git clone failed", done.output)
+
+    def test_measure_cell_saves_what_was_measured_and_says_where_it_stopped(self):
+        protocol = self.root / "protocol"
+        protocol.mkdir()
+        inputs = mock.Mock(body={"targets": []})
+        with mock.patch("auditpapers.cli.agentrun.load_inputs", return_value=inputs), \
+                mock.patch("auditpapers.cli.agentrun.setup_project", return_value={"project_id": "prj_x"}), \
+                mock.patch("auditpapers.cli.firstrun.make_workspace", side_effect=ValueError("git clone failed")), \
+                mock.patch("auditpapers.cli.measure.save", return_value=self.root / "saved.json") as save:
+            done = self.invoke("measure", "cell", "--protocol-dir", str(protocol), "--repeats", "2")
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+        self.assertIn("stopped at repeat 1: git clone failed", done.output)
+        self.assertEqual((save.call_args.args[0]["stopped"], save.call_args.args[0]["results"]),
+                         ("repeat 1: git clone failed", []))
+
+
+class ComplianceKeepsOneReference(Home):
+    def test_the_saved_result_names_the_run_its_working_copies_were_made_under(self):
+        """Sweep S-075: two ids were made, so a saved measure could not be traced to its working copies."""
+        found = {"results": [], "summary": {"by_framing": {}, "rules_tried_and_held": [], "rules_broken": []}}
+        with mock.patch("auditpapers.cli.firstrun.run_compliance", return_value=found), \
+                mock.patch("auditpapers.cli._fresh_copies") as copies, \
+                mock.patch("auditpapers.cli.measure.save", return_value=self.root / "saved.json") as save:
+            done = self.invoke("measure", "compliance")
+        self.assertEqual(done.exit_code, 0, done.output)
+        self.assertEqual(save.call_args.args[0]["run_ref"], copies.call_args.args[0])
+
+
 CONCLUDED = {"study": "small-study", "signed": True, "tests": [], "tests_written": 0, "tables": {},
              "errors": {"analyses": [], "written": 0, "files": {}, "missing": []}, "claims": [],
              "claims_written": 0, "unclaimed": [],
@@ -526,6 +565,19 @@ class ApuanaPackageListsWhatItPacked(Home):
         self.assertRegex(lines[0], r"^package [0-9a-f]{64} written to .*: \d+ file\(s\)$")
         for name in ("train.py", "models/net.py", "ENVIRONMENT.txt", "EXPECTED_OUTPUTS.json"):
             self.assertIn(f"  {name}", lines)
+
+    def test_a_time_limit_that_is_not_a_time_is_refused_and_nothing_is_written(self):
+        """Sweep S-074: zero and negative hours wrote a package, and nan or inf ended in a traceback."""
+        code = self.root / "code"
+        code.mkdir()
+        (code / "train.py").write_text("print('train')\n", encoding="utf-8")
+        for hours in ("0", "-1", "nan", "inf", "1000"):
+            with self.subTest(hours):
+                done = self.invoke("apuana", "package", str(code), str(self.root / "package"), "--entrypoint",
+                                   "train.py", "--output", "predictions.csv", "--hours", hours)
+                self.assertEqual(done.exit_code, 2, done.output)
+                self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+                self.assertFalse((self.root / "package").exists())
 
     def test_a_refused_folder_is_one_line(self):
         code = self.root / "code"

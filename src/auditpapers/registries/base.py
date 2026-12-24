@@ -61,6 +61,30 @@ class Lookup:
     matches: int | None = None
 
 
+def short_note(returned: int, matched: int, limit: int) -> str:
+    """Why a search returned fewer works than the registry matched: the protocol's limit, or a
+    registry that stopped sending before it (a short or empty page). The two call for different
+    acts: raise the limit, or run the search again."""
+    if returned >= limit:
+        return "cut at the protocol limit"
+    return f"the registry stopped sending before the limit: {returned} of {matched} retrieved; run the search again"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A registry is asked at the address written here and nowhere else: a redirect would carry
+    the request's headers, a key among them, to another host, or to the same one in clear."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None                      # urllib then raises the HTTPError of the redirect's status
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _open(request, timeout):
+    return _OPENER.open(request, timeout=timeout)
+
+
 def http_get(url: str, headers: dict, *, name: str, timeout: int = 60) -> bytes:
     """One https GET. Anything but a 2xx answer raises ``RegistryError`` with the status.
 
@@ -74,7 +98,7 @@ def http_get(url: str, headers: dict, *, name: str, timeout: int = 60) -> bytes:
         raise RegistryError("registries are queried over https only")
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
+        with _open(request, timeout=timeout) as response:      # https only (checked above), no redirect
             return response.read()
     except urllib.error.HTTPError as error:
         detail = error.read(500).decode("utf-8", "replace")

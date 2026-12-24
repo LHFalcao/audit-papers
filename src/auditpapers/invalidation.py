@@ -24,7 +24,8 @@ _STALE_TABLES = {"claim": "claim", "artifact": "artifact", "statement": "stateme
                  "manuscript_build": "manuscript_build"}
 
 
-def _mark_stale(db: Database, kind: str, row_id: str, reason: str, prov: Provenance) -> bool:
+def _mark_stale(db: Database, kind: str, row_id: str, reason: str, prov: Provenance,
+                project_id: str | None = None) -> bool:
     table = _STALE_TABLES.get(kind)
     if table is None:
         return False
@@ -32,8 +33,10 @@ def _mark_stale(db: Database, kind: str, row_id: str, reason: str, prov: Provena
         f"UPDATE {table} SET stale = 1, stale_reason = ? WHERE id = ? AND stale = 0", (reason, row_id)  # nosec B608
     )
     if changed:
+        # The entry is the only record of who marked the row and when: it names the project, so
+        # that a reading of the log by project finds it.
         audit.append(db, actor=prov.actor, action="mark_stale", subject_type=kind, subject_id=row_id,
-                     details={"reason": reason, "run_ref": prov.run_ref})
+                     project_id=project_id, details={"reason": reason, "run_ref": prov.run_ref})
         if table == "manuscript_build":
             _cancel_approvals(db, kind, row_id, reason, prov)
         elif table == "claim":
@@ -75,7 +78,7 @@ def propagate(db: Database, project_id: str, root_type: str, root_id: str, reaso
     marked nor followed. Without it every dependent is reached, as a correction needs.
     """
     return [key for key in _dependents(db, project_id, root_type, root_id, only)
-            if _mark_stale(db, key[0], key[1], reason, prov)]
+            if _mark_stale(db, key[0], key[1], reason, prov, project_id)]
 
 
 def reach(db: Database, project_id: str, root_type: str, root_id: str,

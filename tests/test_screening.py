@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest import mock
 
-from _util import HUMAN, tool
+from _util import HUMAN, no_real_provider, tool
 from click.testing import CliRunner
 from test_literature import QUERY, World, record, spend_the_day
 
@@ -262,6 +262,7 @@ class CommandLine(World):
         self.proto()
 
     def run_cli(self, *args, claude=None, codex=None):
+        no_real_provider(self)
         with mock.patch.object(cli, "ClaudeCodeProvider", lambda: claude), \
                 mock.patch.object(cli, "CodexProvider", lambda: codex):
             return CliRunner().invoke(main, ["literature", *args, "--dir", str(self.dir)], env=self.env)

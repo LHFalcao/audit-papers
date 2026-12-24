@@ -82,6 +82,10 @@ def _http_download(url: str, target: Path, timeout: int = 120) -> None:
             if taken > MAX_PDF_BYTES:
                 raise LiteratureError(f"the file is over {MAX_PDF_BYTES} bytes: not stored")
             out.write(chunk)
+        announced = response.headers.get("Content-Length") if getattr(response, "headers", None) is not None else None
+        if announced is not None and str(announced).strip().isdigit() and taken < int(announced):
+            # A connection closed early reads as an ordinary end: the cut file must not be stored.
+            raise LiteratureError(f"{url} ended at {taken} of the {int(announced)} bytes announced: not stored")
 
 
 def open_pdf(paper: dict, versions: Versions | None = None) -> tuple[str, str]:

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import time
 import types
 from unittest import mock
 
@@ -407,12 +408,22 @@ class TheAgentsFlow(Next):
 
     def test_a_request_of_the_flow_that_waits_is_a_gate_by_its_own_gate_number(self):
         self.literature_closed()
+        # Sweep S-056: an OLDER request of the same gate that is not the flow's (an outline, say) was
+        # named as the experiment's. It is made first here, so that the oldest waiting request of the
+        # gate is not the flow's; the flow's own request is the one named, whatever else waits.
+        other = approvals.request(
+            self.db, project_id=self.project_id, gate=2, action="approve_code", subject_type="artifact",
+            subject_id="art_other", bundle={"code": "a" * 64, "data": "d" * 64, "config": "d" * 64},
+            estimated_cost_usd=0.0, max_budget_usd=0.0, protocol_sha256="e" * 64, prov=TOOL)
+        time.sleep(0.002)                      # the two requests are told apart by their time
         asked = approvals.request(
             self.db, project_id=self.project_id, gate=2, action="approve_code", subject_type="artifact",
             subject_id="art_code", bundle={"code": "d" * 64, "data": "d" * 64, "config": "d" * 64},
             estimated_cost_usd=0.0, max_budget_usd=0.0, protocol_sha256="e" * 64, prov=TOOL)
         act = self.at("code", flow.OWNER, {"plan": "apr_plan", "code": asked}, "Code waits for the owner at gate 2.")
         self.assertEqual((act.phase, act.name, act.kind, act.ids), (4, "flow.gate", "gate", (asked,)))
+        act = self.at("code", flow.OWNER, {"plan": "apr_plan", "code": "apr_gone"}, "Code waits for the owner.")
+        self.assertEqual((act.name, other in act.ids), ("flow.owner", False))
         # A request of another gate is not this stage's: the flow's own sentence is given instead.
         act = self.at("plan", flow.OWNER, {"plan": "apr_plan"}, "A plan waits for the owner at gate 1.")
         self.assertEqual((act.phase, act.name, act.kind), (3, "flow.owner", "owner"))
@@ -679,6 +690,12 @@ class TheArchive(Next):
             act = self.act()
         self.assertEqual(act.name, "archive.release")
         self.assertIn("is not in the release bundle", act.what)
+        # Sweep S-057: a manifest that cannot be read was taken for a bundle that holds everything.
+        with mock.patch.object(release, "not_in", return_value=None):
+            act = self.act()
+        self.assertEqual(act.name, "archive.unread")
+        self.assertIn("verify-release", act.command)
+        self.assertNotIn("archived", act.command)
 
 
 class NothingIsWritten(Next):

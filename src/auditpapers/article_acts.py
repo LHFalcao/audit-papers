@@ -265,8 +265,12 @@ def _flow_act(db: Database, project_id: str, project: str, number: int, phase: a
     if not phase.next:                              # only the stage the flow stands at names a mover
         return None
     if phase.next == flow.OWNER:
-        waiting = db.query("SELECT id FROM approval WHERE project_id = ? AND gate = ? AND state = 'waiting' "
-                           "ORDER BY created_at, id", (project_id, _FLOW_GATE[number]))
+        # The request is the flow's own: another request of the same gate may wait in the project
+        # (an outline at gate 1, a study's conclusions or a build at gate 4).
+        own = [one for one in phase.ids if isinstance(one, str)]
+        waiting = [row for row in db.query(
+            "SELECT id FROM approval WHERE project_id = ? AND gate = ? AND state = 'waiting' "
+            "ORDER BY created_at, id", (project_id, _FLOW_GATE[number])) if row["id"] in own]
         if waiting:
             return _gate(number, "flow.gate", f"a request of the agents' experiment at gate {_FLOW_GATE[number]}",
                          waiting[0]["id"])
@@ -504,7 +508,13 @@ def _archive(db: Database, project_id: str, project: str, home: Path) -> Act | N
                    _ap("lessons", "decide", proposed[0], "<approved|rejected>", "--reason", "<why>"), tuple(proposed),
                    (_ap("lessons", "list", "--status", "proposed"),))
     made = release.newest(db, project_id)
-    behind = made is not None and release.not_in(db, project_id, made, home)
+    missing = release.not_in(db, project_id, made, home) if made is not None else []
+    if made is not None and missing is None:
+        return Act(12, "archive.unread", OWNER,
+                   f"the manifest of the release bundle {made['id']} cannot be read, so nothing says what it "
+                   "holds: verify it, or make a new one",
+                   _ap("article", "verify-release", "--project", project), (made["id"],))
+    behind = bool(missing)
     if made is None or behind:
         return Act(12, "archive.release", OWNER,
                    "no release bundle was made" if made is None else

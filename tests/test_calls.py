@@ -190,6 +190,15 @@ class Dispatch(unittest.TestCase):
         self.assertEqual((row["status"], row["attempts"], row["output_json"]), ("error", 1, None))
         self.assertIn("KeyError", row["error"])
 
+    def test_an_interrupted_call_leaves_an_error_row_and_the_interruption_is_raised(self):
+        """Sweep S-058: Ctrl+C while a provider is awaited left no row for a call that was sent."""
+        with mock.patch("auditpapers.calls.generate_structured", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.call(FakeProvider(capabilities=SUBSCRIPTION, script=[spec()]))
+        row = tasks(self.db)[-1]
+        self.assertEqual((row["status"], row["output_json"]), ("error", None))
+        self.assertIn("KeyboardInterrupt", row["error"])
+
     def test_why_a_call_failed_is_raised_even_when_its_row_cannot_be_written(self):
         # The database failing too must not hide the error of the call, which the caller
         # acts on (a quota stops a batch, an invalid answer stalls a step).

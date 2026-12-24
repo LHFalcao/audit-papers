@@ -172,6 +172,17 @@ class Record(WithLoop):
                          ["loop:escalated", "loop:failed", "loop:boundary_violated"])
         self.assertEqual(ends[2]["details"]["changed"], ["tests/test_x.py"])
 
+    def test_a_long_reason_is_kept_in_words_and_not_as_a_hash(self):
+        """Sweep S-100: a reason cut to 300 characters is longer than the log keeps as words."""
+        def breaks(attempt, cycle):
+            raise RuntimeError("the step broke because " + "of a long chain of causes " * 12)
+
+        self.run_loop(breaks, lambda value: Verdict(True))
+        reason = self.log()[-1]["details"]["reason"]
+        self.assertIsInstance(reason, str)
+        self.assertIn("the step broke because", reason)
+        self.assertLessEqual(len(reason), audit.MAX_STRING)
+
 
 if __name__ == "__main__":
     unittest.main()

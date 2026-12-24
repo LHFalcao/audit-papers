@@ -13,6 +13,10 @@ after the last time they were buried (P-10); the decision that approved a lesson
 it was revoked is not one. A proposal that resembles several buried lessons (the older
 versions of a lesson it supersedes, say) names a reopening for each. Only a tool or a human declares a conflict, since a conflict
 holds two lessons back from every role.
+
+NOT REACHABLE YET: no command declares or resolves a conflict (`declare_conflict` and
+`resolve_conflict` are called by the tests and the red team only), so the rule above is
+written and never applied in use (sweep S-158, a proposal with the owner).
 """
 
 from __future__ import annotations
@@ -272,8 +276,9 @@ def declare_conflict(db: Database, lesson_a: str, lesson_b: str, prov: Provenanc
         for lesson_id in (lesson_a, lesson_b):
             if not db.execute("UPDATE lesson SET in_conflict = 1 WHERE id = ?", (lesson_id,)):
                 raise LessonError(f"lesson {lesson_id} not found")
+        first = db.one("SELECT project_id FROM lesson WHERE id = ?", (lesson_a,))
         audit.append(db, actor=prov.actor, action="lesson:conflict", subject_type="lesson", subject_id=lesson_a,
-                     details={"with": lesson_b, "note": note})
+                     project_id=first["project_id"] if first else None, details={"with": lesson_b, "note": note})
 
 
 def resolve_conflict(db: Database, keep: str, revoke_id: str, prov: Provenance, reason: str) -> None:
@@ -281,8 +286,49 @@ def resolve_conflict(db: Database, keep: str, revoke_id: str, prov: Provenance, 
     if not prov.actor.startswith("human:"):
         raise LessonError("only a human resolves a contradiction between lessons")
     with db.tx():
+        kept = db.one("SELECT project_id FROM lesson WHERE id = ?", (keep,))
+        if kept is None:
+            raise LessonError(f"lesson {keep} not found")
+        if frozenset((keep, revoke_id)) not in _declared(db):
+            raise LessonError(f"lessons {keep} and {revoke_id} were not declared in conflict with each other: "
+                              "revoking one does not release the other")
         revoke(db, revoke_id, prov, reason)
-        db.execute("UPDATE lesson SET in_conflict = 0 WHERE id IN (?, ?)", (keep, revoke_id))
+        db.execute("UPDATE lesson SET in_conflict = 0 WHERE id = ?", (revoke_id,))
+        # A lesson declared against several others is released only when none of those is still
+        # standing: a contradiction no human decided keeps it withheld.
+        others = [next(iter(pair - {keep})) for pair in _declared(db) if keep in pair and len(pair) == 2]
+        standing = [other for other in others if db.one(
+            "SELECT 1 AS found FROM lesson WHERE id = ? AND status <> 'revoked' AND in_conflict = 1", (other,))]
+        if not standing:
+            db.execute("UPDATE lesson SET in_conflict = 0 WHERE id = ?", (keep,))
+        # The same rule for every other lesson declared against the one just revoked: with no lesson
+        # still standing against it, nothing withholds it any more, and no later call could release
+        # it (the lesson it contradicted cannot be revoked twice).
+        also = []
+        for third in sorted({next(iter(pair - {revoke_id})) for pair in _declared(db)
+                             if revoke_id in pair and len(pair) == 2} - {keep}):
+            against = [next(iter(pair - {third})) for pair in _declared(db) if third in pair and len(pair) == 2]
+            if not any(db.one("SELECT 1 AS found FROM lesson WHERE id = ? AND status <> 'revoked' AND in_conflict = 1",
+                              (other,)) for other in against) \
+                    and db.execute("UPDATE lesson SET in_conflict = 0 WHERE id = ? AND in_conflict = 1", (third,)):
+                also.append(third)
+        audit.append(db, actor=prov.actor, action="lesson:conflict-resolved", subject_type="lesson", subject_id=keep,
+                     project_id=kept["project_id"],
+                     details={"revoked": revoke_id, "released": not standing, "still_against": sorted(standing),
+                              "also_released": also})
+
+
+def _declared(db: Database) -> set[frozenset]:
+    """The pairs of lessons declared in conflict, read from the audit entries of the declarations."""
+    pairs = set()
+    for row in db.query("SELECT subject_id, details_json FROM audit_log WHERE action = 'lesson:conflict'"):
+        try:
+            other = json.loads(row["details_json"] or "{}").get("with")
+        except ValueError:
+            continue
+        if isinstance(other, str):
+            pairs.add(frozenset((row["subject_id"], other)))
+    return pairs
 
 
 def applicable(db: Database, project_id: str, actor: str) -> list[dict]:

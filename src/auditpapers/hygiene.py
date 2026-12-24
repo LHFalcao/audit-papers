@@ -20,9 +20,10 @@ ALLOWED_EMAIL_DOMAINS = ("example.org", "example.com", "users.noreply.github.com
 # The last alternative is written in two pieces so that this file does not hold what it looks for.
 USER_PATH = re.compile(r"(?i)(c:\\users\\|/users/[a-z]|/home/[a-z]|/sessi" r"ons/)")
 # An actor of a person, in any quote. The whole token is read, to the next space, quote or
-# bracket, and a space after the colon is allowed. A token that does not start with a letter is a
-# pattern (a wildcard in SQL, a placeholder in a docstring), not an actor.
-PERSON_ACTOR = re.compile(r"\bhuman:\s*([A-Za-z][^\s'\"`,;)}\]>]*)")
+# bracket, and a space after the colon is allowed. A token that starts with a letter of any
+# alphabet or a digit is a name; one that starts with anything else is a pattern (a wildcard in
+# SQL, a placeholder in a docstring), not an actor.
+PERSON_ACTOR = re.compile(r"\bhuman:\s*([^\W_][^\s'\"`,;)}\]>]*)")
 OWNER = ("owner",)
 
 

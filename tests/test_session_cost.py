@@ -33,6 +33,22 @@ class HookCost(unittest.TestCase):
             self.assertLessEqual(row["median_ms"], row["p95_ms"])
             self.assertLessEqual(row["p95_ms"], row["max_ms"])
 
+    def test_with_no_environment_given_the_hook_runs_under_the_session_s_allow_list(self):
+        """Sweep S-126: a database address exported in the shell sent the hook to another database."""
+        import subprocess
+        from unittest import mock
+        given = []
+
+        def ran(argv, **kwargs):
+            given.append(kwargs["env"])
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with mock.patch.dict(os.environ, {"AUDITPAPERS_DB_URL": "sqlite:///elsewhere.sqlite"}), \
+                mock.patch.object(cost.subprocess, "run", ran):
+            cost.measure(runs=1)
+        self.assertTrue(given)
+        self.assertTrue(all(env is not None and "AUDITPAPERS_DB_URL" not in env for env in given))
+
     def test_a_hook_that_does_not_run_is_reported_and_not_timed_as_if_it_had(self):
         # tests-suite-P8: a hook that fails on purpose, whether the package is installed or not.
         broken = {"hooks": {"PreToolUse": [{"hooks": [{"command": sys.executable,

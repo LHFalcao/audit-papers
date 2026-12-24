@@ -22,6 +22,7 @@ STATUS: tested against a database and a real git working copy. No agent has call
 from __future__ import annotations
 
 import json
+import os
 import subprocess  # nosec B404 - fixed argv, no shell
 from pathlib import Path
 
@@ -86,9 +87,21 @@ def _plan_propose(session: Session, arguments: dict) -> dict:
                      "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
     spec_sha = sha256_json(spec)
     path = Path(session.home) / "specs" / f"{spec_sha}.json"
-    if not path.is_file():
+    text = json.dumps(spec, indent=2, sort_keys=True) + "\n"
+    try:
+        whole = path.is_file() and path.read_text(encoding="utf-8") == text
+    except (OSError, UnicodeDecodeError):
+        whole = False
+    if not whole:
+        # Written under another name and moved into place: a write cut short leaves no file, and
+        # one found cut (from before this) is written again, never recorded as the specification.
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(spec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        partial = path.with_name(f".{path.name}.{os.getpid()}.part")
+        try:
+            partial.write_text(text, encoding="utf-8")
+            os.replace(partial, path)
+        finally:
+            partial.unlink(missing_ok=True)
     file_sha = sha256_file(path)
     prov = _provenance(session)
     existing = db.one("SELECT id FROM artifact WHERE project_id = ? AND kind = 'spec' "

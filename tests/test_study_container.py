@@ -54,9 +54,12 @@ def fails_in_the_container(code, data, out, talk):
     return no_container(code, data, out, talk)
 
 
-def saying(words, tag=agentjob.INFO):
-    """The stream of a job that says one last word and ends."""
+def saying(words, tag=agentjob.INFO, started=False):
+    """The stream of a job that says one last word and ends. ``started``: the harness first says it is
+    loading the model's file, so that what follows is the model's side."""
     stream = io.BytesIO()
+    if started:
+        agentjob.write_frame(stream, agentjob.READY)
     agentjob.write_words(stream, tag, words)
     stream.seek(0)
     return stream
@@ -160,7 +163,7 @@ class TheContainer(World):
 
         def breaks(code, data, out, talk):
             talk(io.BytesIO(), saying({"error": "ValueError", "message": "the model broke", "where": "fit",
-                                       "interface": False}, agentjob.FAILED))
+                                       "interface": False}, agentjob.FAILED, started=True))
             return False
 
         found = self.run_grid(runner=breaks)

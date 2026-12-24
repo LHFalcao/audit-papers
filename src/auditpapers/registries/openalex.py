@@ -22,7 +22,7 @@ import re
 import urllib.parse
 
 from ..literature import LiteratureError, normalize_arxiv_id, normalize_doi
-from .base import RegistryError, SearchResult, Transport, http_get
+from .base import RegistryError, SearchResult, Transport, http_get, short_note
 
 __all__ = ["OpenAlex", "RegistryError", "SearchResult", "to_record"]
 
@@ -175,7 +175,7 @@ class OpenAlex:
         works = works[:limit]
         result.n_returned = len(works)
         if result.note is None and result.n_matched is not None and result.n_returned < result.n_matched:
-            result.note = "cut at the protocol limit"
+            result.note = short_note(result.n_returned, result.n_matched, limit)
         for work in works:
             record = to_record(work, retrieved_at)
             if record is None:

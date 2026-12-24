@@ -114,7 +114,7 @@ def run(contract: LoopContract, *, db: Database, project_id: str, root: Path,
                      subject_id=cycle, project_id=project_id,
                      details={"contract": contract.name, "contract_sha256": contract.sha256,
                               "attempts": attempts, "max_attempts": contract.max_attempts,
-                              "reason": reason[:300], "changed": list(changed)[:20],
+                              "reason": audit.as_words(reason), "changed": list(changed)[:20],
                               "boundary_files": len(before)})
         return LoopResult(cycle, status, attempts, reason, tuple(changed), tuple(results))
 

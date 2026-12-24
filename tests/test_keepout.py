@@ -43,6 +43,33 @@ class Listed(World):
         signing.sign(self.db, folder, HUMAN, shown_sha256=charter.load(folder).sha256, contract="charter")
 
 
+class WhereATermIs(unittest.TestCase):
+    """Sweep S-013: a term was searched as the literal string, so a name of two words passed with a tie, a line
+    break, two spaces or a command between its words, and a term with an escaped character never matched."""
+
+    def test_a_term_of_several_words_is_found_however_latex_spaces_them(self):
+        for text in ("by Jane Doe here", "by Jane~Doe here", "by Jane\nDoe here", "by Jane  Doe here",
+                     r"by \emph{Jane} Doe here", r"by Jane\ Doe here", r"by Jane\,Doe here", "by JANE doe here",
+                     r"by \textbf{Jane Doe} here"):
+            with self.subTest(text):
+                self.assertEqual(len(keepout.hits(text, "Jane Doe")), 1)
+        for text in ("by Janet Doe here", "by Jane Doering here", "Jane. Doe", "JaneDoe"):
+            with self.subTest(text):
+                self.assertEqual(keepout.hits(text, "Jane Doe"), [])
+
+    def test_a_term_with_a_character_latex_escapes_is_found_as_it_is_printed(self):
+        self.assertEqual(len(keepout.hits(r"funded by R\&D of Acme", "R&D")), 1)
+        self.assertEqual(len(keepout.hits(r"the file a\_b is here", "a_b")), 1)
+        self.assertEqual(len(keepout.hits("plain R&D too", "R&D")), 1)
+
+    def test_a_hit_is_where_the_term_begins_in_the_text_as_written(self):
+        text = "one\ntwo \\emph{Jane}~Doe"
+        (hit,) = keepout.hits(text, "Jane Doe")
+        self.assertEqual(text[hit:hit + 4], "Jane")
+        twice = "Kestrel and kestrel."
+        self.assertEqual([twice[at:at + 7] for at in keepout.hits(twice, "Kestrel")], ["Kestrel", "kestrel"])
+
+
 class TheRecord(Listed):
     def test_the_database_keeps_the_hash_and_where_the_file_is_and_no_term(self):
         path = self.listed("Kestrel", "Blue Lab")
@@ -57,6 +84,24 @@ class TheRecord(Listed):
         terms, listed = keepout.terms(self.db, self.alpha, self.home)
         self.assertEqual((terms, listed["id"], listed["sha256"]), (("Kestrel", "Blue Lab"), row["id"], row["sha256"]))
 
+    def test_the_copy_kept_is_the_bytes_that_were_hashed_even_if_the_file_changes_meanwhile(self):
+        """Sweep S-095: the file was read once for the hash and once more for the copy."""
+        from unittest import mock
+        path = self.listed("Kestrel")
+        real = Path.read_bytes
+
+        def read_then_changed(read):
+            raw = real(read)
+            if read == path:
+                path.write_text("Another\n", encoding="utf-8")       # an editor saves right after the read
+            return raw
+
+        with mock.patch.object(Path, "read_bytes", read_then_changed):
+            found = keepout.record(self.db, self.alpha, path, self.home, HUMAN)
+        (row,) = self.db.query("SELECT * FROM keep_out_list")
+        self.assertEqual(sha256_file(self.home / row["uri"]), found["sha256"])
+        self.assertEqual(keepout.terms(self.db, self.alpha, self.home)[0], ("Kestrel",))
+
     def test_the_same_file_again_writes_nothing_and_a_new_one_takes_its_place(self):
         first = self.record("Kestrel")
         again = self.record("Kestrel")
@@ -67,6 +112,16 @@ class TheRecord(Listed):
         self.assertEqual(keepout.in_force(self.db, self.alpha)["id"], newer["record"])
         self.assertEqual(self.count("keep_out_list"), 2)
         self.assertEqual(keepout.terms(self.db, self.beta, self.home), ((), None))
+
+    def test_a_file_saved_with_a_byte_order_mark_keeps_its_first_term_and_its_first_comment(self):
+        """Sweep S-011: the mark stayed glued to the first line, so the first term never matched any text."""
+        path = self.root / "bom.txt"
+        path.write_bytes("\ufeffKestrel\nBlue Lab\n".encode("utf-8"))
+        found = keepout.record(self.db, self.alpha, path, self.home, HUMAN)
+        self.assertEqual((found["terms"], keepout.terms(self.db, self.alpha, self.home)[0]), (2, ("Kestrel", "Blue Lab")))
+        path.write_bytes("\ufeff# a comment first\nHeron\n".encode("utf-8"))
+        found = keepout.record(self.db, self.alpha, path, self.home, HUMAN)
+        self.assertEqual((found["terms"], keepout.terms(self.db, self.alpha, self.home)[0]), (1, ("Heron",)))
 
     def test_a_list_with_no_term_is_a_list(self):
         found = self.record()

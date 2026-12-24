@@ -25,7 +25,8 @@ class World:
     recorded test of a hypothesis; by default the studied model beats its ablation in every cell it ran in.
     """
 
-    def __init__(self, runs, tests=None, targets=None):
+    def __init__(self, runs, tests=None, targets=None, stored=None):
+        self.stored = stored or {}          # the role a model's row was first recorded with, when not the study's
         self.db, self.prov = memory_db(), tool()
         self.project = store.ensure_project(self.db, "alpha", HUMAN)
         protocol = self._add("protocol", name="p", version="1", sha256="9" * 64, signed=1,
@@ -51,7 +52,8 @@ class World:
 
     def _runs(self, name, cell, kind, values):
         if name not in self.models:
-            self.models[name] = self._add("model", name=name, role=STORED[STUDY["roles"][name]], config_json={})
+            self.models[name] = self._add("model", name=name, config_json={},
+                                          role=self.stored.get(name, STORED[STUDY["roles"][name]]))
         dataset, lookback, horizon = cell.rsplit("-", 2)
         ids = []
         for seed, value in enumerate(values, start=1):
@@ -101,6 +103,20 @@ class ByTheRoleInTheStudy(unittest.TestCase):
         assessment, arguments = world.verdict(world.claim(A))
         self.assertEqual(assessment, "weak")
         self.assertIn("no naive baseline was run", arguments)
+
+    def test_a_studied_model_first_recorded_under_another_role_is_judged_as_the_studied_one(self):
+        """Sweep S-006: a model's row keeps the role of the protocol version that first ran it. The judge read
+        that row, so a model studied now and first run as an ablation was heard by no argument at all."""
+        for first_role in ("ablation", "baseline"):
+            with self.subTest(first_role):
+                world = World(cell(A, naive=(0.30,)), stored={"Studied": first_role})
+                assessment, arguments = world.verdict(world.claim(A))
+                self.assertEqual(assessment, "refuted")
+                self.assertIn("does not beat the naive baseline", arguments)
+                world = World(cell(A, studied=(0.3780, 0.3781)), stored={"Studied": first_role})
+                assessment, arguments = world.verdict(world.claim(A))
+                self.assertEqual(assessment, "weak")
+                self.assertIn("backed by 2 seed(s)", arguments)
 
     def test_the_ablation_of_another_model_says_nothing(self):
         # Read together, the two ablations would average below the studied model.

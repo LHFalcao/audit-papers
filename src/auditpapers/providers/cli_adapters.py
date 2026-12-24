@@ -4,18 +4,21 @@ STATUS: the Claude Code adapter answered one real structured question on 2026-12
 (Claude Code 2.1.337, Windows, subscription login). That run found one fault, since
 fixed: denying every tool also denied `StructuredOutput`, the tool through which
 `--json-schema` returns its answer. The Codex adapter answered the same question the
-same day (Codex CLI 0.174.0), with no change needed. One call each is all that was run.
+same day (Codex CLI 0.174.0), with no change needed. That first day was one call each.
 Both follow the vendors' documentation as read on 2026-12-05, and their translation is
 tested with scripted stand-in executables. The gateway adapter was never executed. The
 allow-listed environment of rule 4 came after those two calls: it is tested with the
-stand-in only, and one real call per CLI under it is still to be made. Neither CLI adapter
+stand-in, and the Claude Code adapter has since carried real calls under it (2026-12-23, the
+three tracks walked on placeholder content); the Codex adapter has made none under it. Neither CLI adapter
 reads from the CLI's output which model answered: a call is recorded with the model it
 asked for, "default" unless one is named.
 
 The Antigravity adapter (`agy`, the third family) answered one real structured question on
 2026-12-23 (Antigravity CLI 1.6.3, Linux, the owner's subscription login, model
-`gemini-4-neon-high`, typed by the owner as `session first-call`), with no change needed. One
-call is all that was run; no contract of the system has been sent through it. It follows the
+`gemini-4-neon-high`, typed by the owner as `session first-call`), with no change needed. On the
+same day three contracts of the system were sent through it on placeholder content in scratch
+homes (the manuscript reviewer's, the screener's and the challenger's), each call answered at the
+first send. It follows the
 vendor's pages as read on 2026-12-21 and 2026-12-22 and its translation is tested with the
 stand-in. What that call settled and what it did not is in the adapter's docstring.
 
@@ -73,6 +76,7 @@ import shutil
 import subprocess  # nosec B404 - fixed argv, no shell
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -169,9 +173,19 @@ def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
         raise ProviderError(f"could not start {argv[0]}: {error}") from error
     text = (done.stdout or "") + (done.stderr or "")
     if done.returncode != 0:
-        if any(hint in text.lower() for hint in _QUOTA_HINTS):
+        message = (explain or envelope_message)(done.stdout or "")
+        # A limit is looked for in what the harness itself said: its standard error and the message
+        # of its envelope. The rest of standard output may be words the model wrote or was shown
+        # (a script that handles rate limits, a paper about quotas), and a limit read there would
+        # move the call to the next provider and stop a batch for nothing. Output that is no
+        # envelope at all is the harness's own text, and is read whole.
+        harness = f"{done.stderr or ''}\n{message if message else done.stdout or ''}"
+        if any(hint in harness.lower() for hint in _QUOTA_HINTS):
             raise QuotaExceeded(f"{argv[0]}: quota reached")
-        said = (explain or envelope_message)(done.stdout or "") or _said(text.strip(), 300)
+        # With a message of the harness, its standard error is said too: a crash or a login error is
+        # written there, and the message alone may be only that no error was among the events.
+        on_error = _said((done.stderr or "").strip(), 300)
+        said = " | ".join(part for part in (message, on_error) if part) if message else _said(text.strip(), 300)
         raise ProviderError(f"{argv[0]} exited with {done.returncode}: {said}")
     return done.stdout
 
@@ -183,8 +197,11 @@ def claude_input_tokens(usage: dict) -> int:
     from the cache (first real programmer session, 2026-12-06: 14 uncached, 48,695 written
     to the cache, 223,098 read from it), so the three are added up here.
     """
-    return sum(int(usage.get(name) or 0) for name in
-               ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    counts = (usage.get(name) for name in
+              ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    # What is not a whole number counts as none: a harness that words a count otherwise must not end
+    # the reading of a call that did run (it left no task row).
+    return sum(count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count > 0)
 
 
 # Keywords the strict structured-output mode of the OpenAI API does not take. They are
@@ -338,7 +355,7 @@ class ClaudeCodeProvider:
         if envelope.get("is_error"):
             raise _fail("claude", str(envelope.get("result") or envelope.get("subtype") or ""))
         usage = envelope.get("usage") or {}
-        spent = Usage(claude_input_tokens(usage), int(usage.get("output_tokens", 0)))
+        spent = Usage(claude_input_tokens(usage), int(usage.get("output_tokens") or 0))
         if "structured_output" in envelope:
             return json.dumps(envelope["structured_output"]), spent
         # No structured output: the run ended without one (the model declined, for
@@ -391,7 +408,7 @@ class CodexProvider:
                 _check_batch_safe(argv)
             out = _run(argv, timeout_s=timeout_s, cwd=str(empty),
                        stdin=prompt if self.native_schema else _with_schema(prompt, schema),
-                       extra_env=self.extra_env)
+                       extra_env=self.extra_env, explain=_codex_said)
             last, spent = _read_codex_events(out)
             if answer_path.is_file():
                 last = answer_path.read_text(encoding="utf-8")
@@ -401,6 +418,29 @@ class CodexProvider:
             with contextlib.suppress(json.JSONDecodeError):   # not JSON: the router refuses it
                 last = json.dumps(drop_nulls(json.loads(last), schema))
         return last, spent
+
+
+def _codex_said(out: str) -> str:
+    """What `codex exec --json` itself said went wrong: the messages of its `error` and `turn.failed`
+    events, or the whole text when it printed no event at all. The model's own messages are events
+    of other kinds, and are not what the harness said."""
+    said, events = [], 0
+    for line in out.splitlines():
+        try:
+            event = json.loads(line) if line.strip().startswith("{") else None
+        except json.JSONDecodeError:
+            event = None
+        if not isinstance(event, dict):
+            continue
+        events += 1
+        if event.get("type") in ("turn.failed", "error"):
+            detail = event.get("error") or event.get("message") or ""
+            if isinstance(detail, dict):
+                detail = detail.get("message") or json.dumps(detail)
+            said.append(str(detail))
+    if said:
+        return _said(" ".join(said), 400)
+    return "codex printed its events and no error among them" if events else ""
 
 
 def _read_codex_events(out: str) -> tuple[str | None, Usage]:
@@ -426,7 +466,7 @@ def _read_codex_events(out: str) -> tuple[str | None, Usage]:
                 last = str(item.get("text", ""))
         elif kind == "turn.completed":
             usage = event.get("usage") or {}
-            spent = Usage(int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)))
+            spent = Usage(int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0))
     return last, spent
 
 
@@ -525,8 +565,9 @@ class AntigravityProvider:
     has it; the run reports permission mode `strict` and still lists some sixty tool names (browser,
     command, file, web search, messages): listed is not allowed, and no tool was asked for in that
     run, so that a denied tool is in fact refused was NOT seen. A question of a few words cost about
-    12,000 input tokens: the tool's own prompt. NOT ESTABLISHED: whether the contracts' schemas pass
-    as they are (`native_schema=False` moves the schema into the prompt); the words of a quota error
+    12,000 input tokens: the tool's own prompt. Three contracts' schemas have since passed as they are
+    (manuscript reviewer, screener, challenger; placeholder content). NOT ESTABLISHED: whether every
+    contract's schema does (`native_schema=False` moves the schema into the prompt); the words of a quota error
     in headless mode; whether a denied tool shows as a step; whether the login is found without the
     session bus. `--sandbox` confines terminal commands only and does nothing, with
     no error, where the host cannot sandbox: it is passed and not counted as containment.
@@ -649,7 +690,15 @@ class GatewayProvider:
         if not base or not key:
             raise ProviderError(
                 f"{self.base_url_env} and {self.api_key_env} must be set outside the repository")
-        if not base.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+        # The address is parsed: a name that only begins with "localhost" is another host, and the
+        # key would go to it in clear.
+        try:
+            where = urllib.parse.urlsplit(base)
+            host = where.hostname
+        except ValueError:
+            where, host = None, None
+        local = where is not None and where.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")
+        if where is None or not host or not (where.scheme == "https" or local):
             raise ProviderError("the gateway must be reached over https or on localhost")
         body = json.dumps({
             "model": self.model,
@@ -671,9 +720,17 @@ class GatewayProvider:
         except TimeoutError as error:
             raise ProviderTimeout(f"gateway did not answer in {timeout_s}s") from error
         except urllib.error.URLError as error:
+            if isinstance(error.reason, TimeoutError):
+                raise ProviderTimeout(f"gateway did not answer in {timeout_s}s") from error
             raise ProviderError(f"gateway unreachable: {error.reason}") from error
+        except ValueError as error:
+            raise ProviderError("gateway answered something that is not JSON") from error
+        try:
+            content = payload["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as error:
+            raise ProviderError("gateway answered without a message") from error
         usage = payload.get("usage") or {}
-        tokens_in = int(usage.get("prompt_tokens", 0))
-        tokens_out = int(usage.get("completion_tokens", 0))
+        tokens_in = int(usage.get("prompt_tokens") or 0)
+        tokens_out = int(usage.get("completion_tokens") or 0)
         cost = tokens_in / 1000 * self.usd_per_1k_in + tokens_out / 1000 * self.usd_per_1k_out
-        return payload["choices"][0]["message"]["content"], Usage(tokens_in, tokens_out, cost)
+        return content, Usage(tokens_in, tokens_out, cost)

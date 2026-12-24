@@ -55,8 +55,11 @@ class TheRelease(Releasing):
         found = self.make()
         folder = Path(found["folder"])
         charters = sorted(path.name for path in (folder / "charter").iterdir())
-        self.assertEqual(charters, ["0.1.0.json", "0.2.0.json"])
-        self.assertEqual(self.held(found, "charter/0.2.0.json"), charter.in_force(self.db, self.alpha)["body"])
+        # Sweep S-119: the hash is in the name, so two charters signed under one version are two files.
+        hashes = [row["sha256"][:12] for row in self.db.query("SELECT sha256 FROM charter ORDER BY created_at, id")]
+        self.assertEqual(charters, [f"0.1.0-{hashes[0]}.json", f"0.2.0-{hashes[1]}.json"])
+        self.assertEqual(self.held(found, f"charter/0.2.0-{hashes[1]}.json"),
+                         charter.in_force(self.db, self.alpha)["body"])
         signed = self.held(found, "signatures.json")
         self.assertEqual(sorted((row["subject_type"], row["verdict"]) for row in signed),
                          [("charter", "approved"), ("charter", "approved")])

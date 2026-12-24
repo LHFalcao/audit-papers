@@ -94,6 +94,24 @@ def _classification(outcome: PilotOutcome, leakage_passed: bool, deviations: lis
         return "not reproduced"
 
 
+def _runs_as_written(body: dict) -> None:
+    """Refuse, before any run, a protocol the pilot does not run as it is written.
+
+    The pilot runs DLinear against Repeat and nothing else: the contract of a protocol lets a
+    target, a baseline and a comparison name any model, and a protocol that names another would
+    have every run made and recorded before failing with no claim, no analysis and no report.
+    """
+    models = sorted({target["model"] for target in body.get("targets", [])} - {"DLinear", "Repeat"})
+    if models:
+        raise PilotError(f"the pilot runs DLinear and Repeat only; the protocol has a target of {', '.join(models)}")
+    baseline = (body.get("baselines") or [{}])[0].get("name")
+    if baseline != "Repeat":
+        raise PilotError(f"the pilot's baseline is Repeat; the protocol registers {baseline!r}")
+    comparison = (body.get("confirmatory_analysis") or {}).get("comparison")
+    if comparison is not None and list(comparison) != ["DLinear", "Repeat"]:
+        raise PilotError(f"the pilot compares DLinear with Repeat; the protocol registers {list(comparison)}")
+
+
 def run_pilot(
     db: Database,
     protocol_dir: str | Path,
@@ -112,6 +130,7 @@ def run_pilot(
     protocol_dir = Path(protocol_dir)
     proto = protocol_mod.load(protocol_dir)
     body = proto.body
+    _runs_as_written(body)
     paper = contracts.load_yaml(protocol_dir / body["paper"], "paper_manifest")
     manifest = contracts.load_yaml(protocol_dir / body["dataset"], "dataset_manifest")
     channels = list(body["task"]["features"])

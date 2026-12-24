@@ -368,6 +368,28 @@ class Guards(unittest.TestCase):
             with self.assertRaisesRegex(pilot.PilotError, "dataset not found"):      # past both gates
                 _run(tmp, protocol_dir=directory, data="real", overrides=None)
 
+    def test_a_protocol_the_pilot_does_not_run_as_written_is_refused_before_any_run(self):
+        """Sweep S-106: every run was made and recorded, then the pilot crashed on the target of another model."""
+        import shutil
+
+        import yaml
+        changes = {"a target of Linear": lambda body: body["targets"][0].update(model="Linear"),
+                   "registers 'Naive'": lambda body: body["baselines"][0].update(name="Naive"),
+                   "registers ['DLinear', 'Linear']":
+                       lambda body: body["confirmatory_analysis"].update(comparison=["DLinear", "Linear"])}
+        for said, change in changes.items():
+            with self.subTest(said), temp_home() as tmp:
+                directory = Path(tmp) / "protocol"
+                shutil.copytree(DRAFT_PROTOCOL_DIR, directory)
+                body = yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8"))
+                change(body)
+                (directory / "protocol.yaml").write_text(yaml.safe_dump(body), encoding="utf-8")
+                db = memory_db()
+                with self.assertRaises(pilot.PilotError) as raised:
+                    _run(tmp, db=db, protocol_dir=directory)
+                self.assertIn(said, str(raised.exception))
+                self.assertEqual(db.one("SELECT COUNT(*) AS n FROM run")["n"], 0)
+
     def test_overrides_are_refused_on_real_data_and_unknown_ones_everywhere(self):
         with temp_home() as tmp:
             with self.assertRaisesRegex(pilot.PilotError, "overrides"):

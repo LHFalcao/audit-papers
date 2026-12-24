@@ -101,6 +101,9 @@ class Built(World):
         self.assertIn(r"\expandafter\def\csname res@p1\endcsname{\ensuremath{0.030}}", tex)
         self.assertEqual(manuscript_build.printed_keys(tex), ["m1", "p1"])
         self.assertLess(body.index(r"\aiuse{"), body.index(r"\section{"))
+        # Sweep S-102: a statement may hold \ref (it is on the closed list), and no section had a label.
+        self.assertEqual(body.count(r"\label{sec:"), body.count(r"\section{"))
+        self.assertIn(r"\label{sec:results}", body)
         self.assertEqual([title for title in re.findall(r"\\section\{([^}]*)\}", body)],
                          ["Introduction", "Methods", "Results", "Discussion"])
         self.assertEqual(manuscript_lint.lint(tex, results={"m1", "p1"}, citations={"zeng2023"}), [])
@@ -186,6 +189,28 @@ class Built(World):
         with self.assertRaisesRegex(BuildError, "M005"):
             self.build()
         self.assertFalse((self.home / "manuscripts").exists())
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM manuscript_build")["n"], 0)
+
+    def test_a_term_kept_out_that_ends_a_section_title_stops_the_build(self):
+        """Review of the sweep's fixes, R-07: the label written after a title joined the title's last word
+        to the label in the reading the check makes, and a title is checked nowhere else."""
+        sections = [{"key": "intro", "title": "Results at Acme"}]
+        tex = manuscript_build.document(sections, [], {}, "none", False, "heading")
+        self.assertIn("\\section{Results at Acme}\n\\label{sec:intro}", tex)
+        found = manuscript_lint.lint(tex, keep_out=("Acme",), require_ai_statement=True)
+        self.assertEqual([finding.rule for finding in found], ["M005"])
+
+    def test_a_term_kept_out_that_only_the_reference_list_holds_stops_the_build(self):
+        """Sweep S-101: the check read main.tex only; the title of a cited paper went out in references.bib."""
+        self.draft()
+        listed = Path(self.home) / "keep-out.txt"
+        listed.write_text("2205.13504v3\n", encoding="utf-8")            # in the title of the cited paper only
+        keepout.record(self.db, self.alpha, listed, self.home, HUMAN)
+        with self.assertRaises(BuildError) as raised:
+            self.build()
+        self.assertIn("the reference list holds a term of the keep-out list in the entry of zeng2023",
+                      str(raised.exception))
+        self.assertNotIn("2205.13504v3", str(raised.exception))
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM manuscript_build")["n"], 0)
 
     def test_the_build_fails_on_any_finding_of_the_manuscript_check_on_the_whole_text(self):

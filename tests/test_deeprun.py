@@ -30,8 +30,8 @@ class Recording(TrainingWorld, unittest.TestCase):
 
     def record(self, out, **more):
         return deeprun.record(self.db, self.home, out, self.package, dataset_manifest=self.dataset_manifest,
-                              protocol_dir=DRAFT_PROTOCOL_DIR, executor="manual", key="job-1", repo_root=ROOT,
-                              **more)
+                              protocol_dir=DRAFT_PROTOCOL_DIR, key="job-1", repo_root=ROOT,
+                              **{"executor": "manual", **more})
 
     def count(self, table):
         return self.db.one(f"SELECT COUNT(*) AS n FROM {table}")["n"]
@@ -89,6 +89,12 @@ class Recording(TrainingWorld, unittest.TestCase):
         self.assertEqual(self.count("claim"), 0)
         self.assertEqual(audit.verify(self.db), (True, None))
 
+    def test_the_metrics_recorded_are_the_ones_asked_for(self):
+        """Sweep S-009: a return was always given MSE and MAE, whatever the signed study named."""
+        found = self.record(self.returned(), metric_names=("rmse", "mse"))
+        rows = {r["name"] for r in self.db.query("SELECT name FROM metric WHERE run_id = ?", (found["run_id"],))}
+        self.assertEqual((rows, set(found["metrics"])), ({"rmse", "mse"}, {"rmse", "mse"}))
+
     def test_a_claim_on_those_metrics_would_verify_like_one_of_the_pilot(self):
         found = self.record(self.returned())
         claim = store.insert(self.db, "claim", {"project_id": found["project_id"],
@@ -105,6 +111,22 @@ class Recording(TrainingWorld, unittest.TestCase):
         again = self.record(out)
         self.assertEqual((again["run_id"], again["already"], again["metrics"]), (first["run_id"], True, first["metrics"]))
         self.assertEqual({t: self.count(t) for t in before}, before)
+
+    def test_a_job_recorded_at_one_place_is_not_recorded_again_under_another_name(self):
+        """Sweep S-073: the same return under another --executor became a second run with its own metrics."""
+        out = self.returned()
+        self.record(out)
+        with self.assertRaisesRegex(ValueError, "already recorded as trained at 'manual'"):
+            self.record(out, executor="apuana")
+        self.assertEqual(self.count("run"), 1)
+
+    def test_a_home_without_the_dataset_records_no_failed_run(self):
+        """Sweep S-082: a dataset that is not here was read as a verdict on the return, and spent an attempt."""
+        out = self.returned()
+        with mock.patch.object(deeprun.training.fetch, "locate", return_value=None), \
+                self.assertRaisesRegex(deeprun.ExecutorError, "dataset not found in the bronze layer"):
+            self.record(out, plan_key="run-abc")
+        self.assertEqual((self.count("run"), self.count("audit_log")), (0, 0))
 
     def test_a_return_names_the_planned_run_it_answers_and_keeps_that_name(self):
         out = self.returned()
@@ -169,6 +191,17 @@ class Recording(TrainingWorld, unittest.TestCase):
         self.assertIn("a planted error", details["reason"])
         self.assertEqual(audit.verify(self.db), (True, None))
 
+    def test_a_return_that_breaks_at_the_leak_check_leaves_no_metric_behind(self):
+        """Sweep S-012: the leak check ran after the metrics were committed."""
+        def breaks(*args, **kwargs):
+            raise RuntimeError("the leak check broke")
+
+        with mock.patch.object(deeprun.leakage, "check_predictions", breaks), self.assertRaises(RuntimeError):
+            self.record(self.returned())
+        self.assertEqual(self.db.one("SELECT status FROM run")["status"], "failed")
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM metric")["n"], 0)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM artifact WHERE kind = 'predictions'")["n"], 0)
+
     def test_a_return_with_no_files_is_a_failed_run_too(self):
         empty = self.root / "nothing"
         empty.mkdir()
@@ -229,6 +262,20 @@ class Command(TrainingWorld, unittest.TestCase):
         self.assertIn("no claim was written", result.output)
         self.assertIn("(recorded before)", self.invoke(self.home).output)
         self.assertTrue((self.home / "auditpapers.sqlite").is_file())
+
+    def test_the_command_refuses_a_place_whose_name_is_not_a_place_name(self):
+        from click.testing import CliRunner
+
+        from auditpapers.cli import main
+        words = ["remote", "record", str(self.reported()), "--package", str(self.package), "--protocol",
+                 str(DRAFT_PROTOCOL_DIR), "--executor", "Manual", "--key", "job-1", "--dataset-manifest",
+                 str(self.dataset_manifest)]
+        with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(self.home)}):
+            os.environ.pop("AUDITPAPERS_DB_URL", None)
+            result = CliRunner().invoke(main, words)
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("--executor", result.output)
+        self.assertFalse((self.home / "auditpapers.sqlite").is_file())
 
     def test_the_command_refuses_the_main_home(self):
         result = self.invoke()

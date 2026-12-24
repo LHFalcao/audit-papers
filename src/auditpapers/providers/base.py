@@ -38,6 +38,20 @@ class InvalidOutput(ProviderError):
     """The provider answered, but not with output that satisfies the contract."""
 
 
+def without_the_model_s_words(error: Exception) -> str:
+    """What went wrong with a call, for a text another agent will read.
+
+    An answer outside its contract is described by the schema check in words that quote the
+    answer itself ("'<model text>' is not one of [...]"). Put in a step's note, those words reach
+    the conductor inside an input that is not marked as data. Here only the kind of failure is
+    said; the detail stays in the error, on the task row and in the log.
+    """
+    if isinstance(error, InvalidOutput):
+        return ("InvalidOutput: the answer did not satisfy its contract in the attempts allowed "
+                "(what it held is on the task row, not repeated here)")
+    return str(error)
+
+
 class PolicyViolation(ProviderError):
     """Sending this payload to this provider would break the data policy."""
 

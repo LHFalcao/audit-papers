@@ -15,8 +15,9 @@ It **produces** research. It is not a paper grader. Apache-2.0.
 > run with real models (Claude Code and Codex) on 2026-12-06: the cell redone by agents and
 > a first day of measures, small samples. The literature roles (screening, extraction,
 > synthesis, second reading) ran with real models once, end to end, on 2026-12-07. The
-> study planner, the manuscript writer and the manuscript reviewer have run with stand-in
-> providers only. What has
+> study planner, the manuscript writer and the manuscript reviewer have run with real models on
+> placeholder content in scratch homes only (2026-12-20 and 2026-12-23): no text of a real
+> article has passed through them. What has
 > and has not been executed is listed in
 > [Verified and not verified](#verified-and-not-verified).
 
@@ -431,8 +432,9 @@ Not executed, or not yet shown:
   statements for a methods or results section, and has them recorded in its name only if
   every one passes; otherwise it is asked once more. Exposed under `auditpapers manuscript`
   (`create`, `outline`, `show`, `state`, `withdraw`, `check`, `build`, `verify`, `write`).
-  **Tested with stand-in providers only: no real model has written a statement. No PDF is
-  made and the LaTeX was not compiled here (no LaTeX on this machine).** The PostgreSQL
+  **A real model wrote statements on placeholder content only, in scratch homes (the walks of
+  2026-12-23); no statement of a real article. No PDF is made and the LaTeX was not compiled
+  here (no LaTeX on this machine).** The PostgreSQL
   guards were written and not run.
 - **The internal review of a manuscript (ADR-062).** A build of the manuscript is read by judges, each
   through one profile: statistician, results auditor, reproducibility assessor, devil's
@@ -483,7 +485,7 @@ Not executed, or not yet shown:
   real question, typed by the owner on 2026-12-23 (`session first-call`, `agy` 1.6.3, model
   `gemini-4-neon-high`): the schema flag works with the way the prompt is sent, and the run
   names the model asked for. On the same day builds of placeholder text in scratch homes
-  were read through it thirteen times, each answered at the first send, in 78 to 156 seconds
+  were read through it nineteen times, each answered at the first send, in 40 to 158 seconds
   and for 14,000 to 47,000 input tokens a reading; why the cost differs is not established.
   The screener's and the challenger's contracts were sent through it on that day too, on
   placeholder papers in scratch homes: four papers screened and four citations read, each
@@ -497,8 +499,8 @@ Not executed, or not yet shown:
   tool keeps each run in its own storage. Nothing checks
   that a fix was made: the judge reads the new build and the owner answers what it says.
   The decision record of this part is ADR-062. **Tested on scratch databases with stand-in
-  judges only: no real model
-  has read a manuscript. Rehearsed once through the command line in a scratch home with
+  judges, and read by real judges on builds of placeholder text only (2026-12-23): no real
+  model has read a manuscript of real text. Rehearsed once through the command line in a scratch home with
   placeholder content, a stand-in writer, stand-in judges and a stand-in owner (six readings
   of a build, a comment fixed, one accepted as a limitation, one rejected, a second build
   read again, the review closed). Migration 016 ran on SQLite and on a disposable
@@ -1095,9 +1097,12 @@ forecasting. The model is a NumPy implementation that runs on CPU.
 ### Install
 
 ```
-uv sync --locked --extra dev --extra figures
+uv sync --locked --extra dev --extra figures --extra orchestration
 uv run auditpapers init
 ```
+
+`--extra orchestration` is what `auditpapers flow run` needs (it is what the hosted checks install);
+`--extra postgres` is needed only for a PostgreSQL database.
 
 ### The whole cycle in seconds, on synthetic data
 
@@ -1440,7 +1445,7 @@ nothing new. No real review went through gate 6.
 | Command | What for |
 |---|---|
 | `auditpapers status` | The home and the database it opens first (a PostgreSQL URL without its credentials), then projects, runs, one line per article (where its next move is), pending approvals and the state of the audit chain |
-| `auditpapers manuscript review` / `comments` / `resolve` | The internal review: one judge reads a build through one profile and its comments are recorded; the comments with the owner's answers and whether the review is closed; the owner's answer to one comment (fix, limitation, rejected). A judge of the family that wrote the text is refused. `review --provider antigravity --model <name>` is the third family (the Antigravity CLI as one Gemini model; stand-in tested only) |
+| `auditpapers manuscript review` / `comments` / `resolve` | The internal review: one judge reads a build through one profile and its comments are recorded; the comments with the owner's answers and whether the review is closed; the owner's answer to one comment (fix, limitation, rejected). A judge of the family that wrote the text is refused. `review --provider antigravity --model <name>` is the third family (the Antigravity CLI as one Gemini model; its real readings were of placeholder builds only) |
 | `auditpapers charter show` / `sign` | The charter of one article: type, venue and its policy on AI, what the venue asks (page limit, requirements, when stated), compute, what only the owner does. Signing is refused until the policy text is recorded; it records the signed body in the database, which makes the project an article (ADR-061) |
 | `auditpapers article keep-out --project <name> <file>` | Record the keep-out list of the article: the terms its texts must not hold, one per line. The file is copied under `private/` of the home; the database keeps its hash, never a term. The list recorded last is in force, and an article with none is not built |
 | `auditpapers article checklist` / `bundle` / `submitted` | The submission: what a submission of the newest build needs, each item passed, failed or the owner's to judge; the files of that build copied to a folder of their own and recorded with their hash, refused while an item fails; the owner's record that he submitted a bundle on a day. Nothing is sent anywhere |

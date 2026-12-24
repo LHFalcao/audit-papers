@@ -212,6 +212,15 @@ class AReturn(RemoteStudy):
         after = self.run_grid()
         self.assertEqual([item["key"] for item in after["packaged"]], self.keys()[1:])
 
+    def test_a_return_is_given_the_metrics_the_study_names(self):
+        """Sweep S-009: the runs made here get the study's metrics; a run trained elsewhere got MSE and MAE."""
+        self.study()
+        self.run_grid()
+        key = self.keys()[0]
+        with mock.patch.object(gridrun.deeprun, "record", wraps=gridrun.deeprun.record) as recorded:
+            self.record(key, self.returned(key))
+        self.assertEqual(recorded.call_args.kwargs["metric_names"], tuple(self.body["metrics"]))
+
     def test_what_cannot_be_recorded(self):
         self.study()
         self.run_grid()

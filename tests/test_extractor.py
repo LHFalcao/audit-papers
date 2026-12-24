@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 import yaml
-from _util import HUMAN, tool
+from _util import HUMAN, no_real_provider, tool
 from click.testing import CliRunner
 from test_literature import QUERY, REVIEW, TEXT, World, include, record, spend_the_day
 
@@ -247,6 +247,27 @@ class Extracting(World):
         report = self.db.one("SELECT actor, source FROM artifact WHERE kind = 'report'")
         self.assertEqual(report["actor"], "tool:extraction-check")
 
+    def test_a_paper_with_no_field_resolved_is_not_asked_again_by_the_same_extractor(self):
+        """Sweep S-091: no row was written, so every later run spent the same two calls on the same text."""
+        include(self.db, self.a, self.pid, self.paper_id)
+        bad = [dict(field, quote="words that are in no passage of the paper") for field in (DATASET, MSE, CODE)]
+        given = provider(answer(*bad), answer(*bad))
+        self.assertEqual(extractor.waiting(self.db, self.a, self.pid, extractor.label(given)), [self.paper_id])
+        out = self.run_extractor(given)
+        self.assertEqual((out["rounds"], out["recorded"], len(out["unresolved"])), (2, [], 3))
+        self.assertEqual(self.rows(), {})
+        self.assertEqual(extractor.waiting(self.db, self.a, self.pid, extractor.label(given)), [])
+        newest = self.db.one("SELECT id FROM document WHERE paper_id = ? ORDER BY created_at DESC, id DESC",
+                             (self.paper_id,))["id"]
+        # The report names the review, so the same paper in another review of the project still waits there.
+        self.assertEqual(self.db.one("SELECT source FROM artifact WHERE kind = 'report'")["source"],
+                         f"extraction:{self.paper_id}@{extractor.label(given)}#{self.pid}/{newest}")
+        # Review of the sweep's fixes, R-09: the report is of one text; a newer text reopens the paper.
+        lit.add_document(self.db, project_id=self.a, paper_id=self.paper_id, text=TEXT + " A better reading.",
+                         version="arxiv:2205.13504v4", extractor="pdftotext", access="open",
+                         prov=tool(name="tool:reader"))
+        self.assertEqual(extractor.waiting(self.db, self.a, self.pid, extractor.label(given)), [self.paper_id])
+
     def test_a_value_given_first_and_then_withdrawn_is_left_for_the_owner(self):
         wrong = dict(MSE, value=0.357)
         withdrawn = {"field": "mse", "reported": False, "value": None, "passage": None, "quote": None}
@@ -469,6 +490,7 @@ class CommandLine(World):
         self.proto()
 
     def run_cli(self, *args, claude=None):
+        no_real_provider(self)
         with mock.patch.object(cli, "ClaudeCodeProvider", lambda: claude):
             return CliRunner().invoke(main, ["literature", *args, "--dir", str(self.dir)], env=self.env)
 

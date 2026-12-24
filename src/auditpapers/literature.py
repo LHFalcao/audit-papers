@@ -682,7 +682,7 @@ def add_document(
     )
     if existing:
         rows = db.query("SELECT id FROM passage WHERE document_id = ? ORDER BY ordinal", (existing["id"],))
-        return {"document_id": existing["id"], "passage_ids": [r["id"] for r in rows]}
+        return {"document_id": existing["id"], "passage_ids": [r["id"] for r in rows], "new": False}
     with db.tx():
         document_id = store.insert(db, "document", {
             "project_id": project_id, "paper_id": paper_id, "artifact_id": artifact_id,
@@ -697,7 +697,7 @@ def add_document(
             }, prov)
             for passage in passages
         ]
-    return {"document_id": document_id, "passage_ids": passage_ids}
+    return {"document_id": document_id, "passage_ids": passage_ids, "new": True}
 
 
 # --- screening -------------------------------------------------------------
@@ -1175,11 +1175,18 @@ def citation_status(db: Database, *, project_id: str, claim_id: str) -> list[dic
             by_human = settled["method"] == "human-judgment"
             levels[4] = "proposed" if settled["outcome"] == "pass" and not by_human else settled["outcome"]
         passage = db.one("SELECT text FROM passage WHERE id = ?", (link["passage_id"],))
+        try:
+            context = quote_context(link["quote"], passage["text"])
+        except QuoteNotFound:
+            # The stored words are no longer in the stored passage (a restored or edited database):
+            # the citation is not verified, and `verify` says so in its list instead of raising here.
+            context = None
         result.append({
             "claim_passage_id": link["claim_passage_id"], "relation": link["relation"],
             "paper_id": link["paper_id"], "passage_id": link["passage_id"], "levels": levels,
-            "verified": all(state == "pass" for state in levels.values()),
-            "context": quote_context(link["quote"], passage["text"]),
+            "verified": all(state == "pass" for state in levels.values()) and context is not None,
+            "context": context or {"sentence": "", "whole_sentence": False, "negations": [], "hedges": [],
+                                   "not_found": True},
         })
     return result
 
@@ -1205,7 +1212,7 @@ def verify(db: Database, claim_id: str, *, project_id: str) -> list[str]:
         passage = _require(db, "passage", row["passage_id"], project_id)
         if sha256_bytes(passage["text"].encode("utf-8")) != row["passage_sha256"]:
             problems.append(f"{label}: the stored passage no longer matches its hash")
-        if row["quote"] not in passage["text"]:
+        if row["quote"] not in passage["text"] or status[row["claim_passage_id"]]["context"].get("not_found"):
             problems.append(f"{label}: the quote is not in the passage")
         for level, state in status[row["claim_passage_id"]]["levels"].items():
             if state != "pass":

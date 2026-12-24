@@ -16,7 +16,16 @@ from _util import DRAFT_PROTOCOL_DIR, HUMAN, ROOT, SMOKE, memory_db, temp_home, 
 
 from auditpapers import answers, approvals, lessons, pilot, store
 from auditpapers.provenance import Provenance
-from auditpapers.tools import MAX_ROWS, Refusal, Registry, Session, Tool, UnknownTool, trim
+from auditpapers.tools import (
+    MAX_ROWS,
+    Refusal,
+    Registry,
+    Session,
+    Tool,
+    UnknownTool,
+    experiment,
+    trim,
+)
 from auditpapers.tools.experiment import register
 
 PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
@@ -296,6 +305,29 @@ class Reading(WithPilot):
                                      (approval,))["state"], "waiting")
 
 
+class ALongListOfRequests(WithPilot):
+    def test_an_older_waiting_request_is_found_past_the_newest_ones_and_a_cut_list_says_so(self):
+        """Sweep S-133: the state was filtered after the list was cut to the newest rows, so an older waiting
+        request was answered as none, with no word that rows were left out."""
+        def ask(state, budget):
+            return approvals.request(
+                self.db, project_id=self.project, gate=2, action="code", subject_type="experiment",
+                subject_id=self.outcome.experiment_id, bundle={"code": state, "data": "d", "config": "g"},
+                max_budget_usd=budget, protocol_sha256=self.outcome.protocol_sha256,
+                prov=Provenance("agent:programmer", "tests", run_ref="run_test"))
+
+        old = ask("old", 0.0)
+        newer = [ask(f"new{number}", 0.0) for number in range(2)]
+        for approval in newer:
+            approvals.decide(self.db, approval, verdict="rejected", prov=HUMAN, review_seconds=1.0)
+        with mock.patch.object(experiment, "MAX_ROWS", 2):
+            waiting = self.call("approval_status", {"state": "waiting"}, role=PLANNER)
+            self.assertEqual(waiting["ids"]["approval"], [old])
+            everything = self.call("approval_status", role=PLANNER)
+        self.assertEqual((everything["status"], len(everything["ids"]["approval"])), ("warning", 2))
+        self.assertIn("left out", everything["summary"])
+
+
 class Arithmetic(WithPilot):
     def test_metrics_are_recomputed_from_the_predictions_and_match_the_stored_ones(self):
         answer = self.call("metrics_compute", {"run_id": self.dlinear})
@@ -336,6 +368,15 @@ class Arithmetic(WithPilot):
         finally:
             path.write_bytes(original)
         self.assertEqual(self.call("metrics_compute", {"run_id": self.dlinear})["status"], "ok")
+
+    def test_the_predictions_of_a_run_come_with_the_dataset_the_run_was_made_on(self):
+        """Review of the sweep's fixes, R-21: the test of S-021 stood in for this function, so nothing checked
+        that the dataset two runs are compared by is really read from the run."""
+        from auditpapers.tools import experiment
+        _, _, config = experiment._predictions(self.session(), self.dlinear)
+        recorded = self.db.one("SELECT dataset_id FROM run WHERE id = ?", (self.dlinear,))["dataset_id"]
+        self.assertTrue(recorded)
+        self.assertEqual(config["dataset_id"], recorded)
 
     def test_two_runs_are_compared_with_the_tested_test(self):
         answer = self.call("stats_dm", {"run_a": self.dlinear, "run_b": self.repeat})

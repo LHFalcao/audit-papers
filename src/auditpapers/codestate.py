@@ -34,7 +34,8 @@ def code_state(repo_root: str | Path | None = None) -> dict:
     root = Path(repo_root) if repo_root else PACKAGE_DIR.parent.parent
     commit = _git(["rev-parse", "HEAD"], root)
     status = _git(["status", "--porcelain"], root)
-    dirty = commit is None or bool(status)
+    # A status that could not be read (a timeout, a lock) is not a clean tree: the state is unknown.
+    dirty = commit is None or status is None or bool(status)
     return {"commit": commit, "dirty": bool(dirty), "tree_sha256": sha256_tree(PACKAGE_DIR)}
 
 

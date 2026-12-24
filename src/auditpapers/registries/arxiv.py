@@ -29,7 +29,7 @@ import xml.etree.ElementTree as ET  # nosec B405 - a DTD or an entity is refused
 from collections.abc import Callable
 
 from ..literature import LiteratureError, normalize_arxiv_id, normalize_doi, title_key
-from .base import USER_AGENT, Lookup, RegistryError, SearchResult, Transport, http_get
+from .base import USER_AGENT, Lookup, RegistryError, SearchResult, Transport, http_get, short_note
 
 NAME = "arxiv"
 API = "https://export.arxiv.org/api/query"
@@ -221,7 +221,7 @@ class Arxiv:
         entries = entries[:limit]
         result.n_returned = len(entries)
         if result.n_matched is not None and result.n_returned < result.n_matched:
-            result.note = "cut at the protocol limit"
+            result.note = short_note(result.n_returned, result.n_matched, limit)
         for entry in entries:
             record = to_record(entry, retrieved_at)
             if record is None:

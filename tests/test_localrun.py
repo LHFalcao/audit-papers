@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -51,6 +52,10 @@ class AFailedRun(unittest.TestCase):
         self.assertEqual(run["status"], "failed")
         self.assertIsNotNone(run["finished_at"])
         self.assertEqual((self.count("run"), self.count("quarantine_item")), (1, 1))
+        # Sweep S-079: the row named the file by its full path, the account's folders included.
+        kept = self.db.one("SELECT payload_uri FROM quarantine_item")["payload_uri"]
+        self.assertTrue(kept.startswith("quarantine/"), kept)
+        self.assertTrue((Path(self.home) / kept).is_file())
         self.assertEqual((self.count("metric"), self.count("artifact"), self.count("claim")), (0, 0, 0))
         actions = [row["action"] for row in self.db.query("SELECT action FROM audit_log ORDER BY seq")]
         self.assertEqual(actions[-3:], ["insert:run", "insert:quarantine_item", "run:failed"])
@@ -65,6 +70,35 @@ class AFailedRun(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT action FROM audit_log ORDER BY seq DESC LIMIT 1")["action"],
                          "run:failed")
         self.assertEqual(audit.verify(self.db), (True, None))
+
+    def test_a_run_that_fails_after_its_numbers_were_computed_leaves_no_metric_behind(self):
+        """Sweep S-012: the metric rows were written before the manifest and the leak check, so a run that
+        failed there kept them as current, and readers that do not ask the run's status counted them."""
+        def breaks(*args, **kwargs):
+            raise RuntimeError("the leak check broke")
+
+        with mock.patch.object(localrun.leakage, "check_predictions", breaks), \
+                self.assertRaisesRegex(RuntimeError, "the leak check broke"):
+            _pilot(self.home, self.db)
+        self.assertEqual(self.db.one("SELECT status FROM run")["status"], "failed")
+        self.assertEqual((self.count("run"), self.count("metric"), self.count("artifact")), (1, 0, 0))
+        self.assertEqual(audit.verify(self.db), (True, None))
+
+    def test_a_run_whose_end_cannot_be_written_keeps_no_metric_either(self):
+        """Review of the sweep's fixes, R-05: the metrics and the 'completed' status were two transactions,
+        so a busy database between them left a run for ever 'running' with current metrics."""
+        real = localrun.end_run
+
+        def busy_at_the_end(db, run_id, status, **more):
+            if status == "completed":
+                raise RuntimeError("the database is busy")
+            return real(db, run_id, status, **more)
+
+        with mock.patch.object(localrun, "end_run", busy_at_the_end), \
+                self.assertRaisesRegex(RuntimeError, "the database is busy"):
+            _pilot(self.home, self.db)
+        self.assertEqual(self.db.one("SELECT status FROM run")["status"], "failed")
+        self.assertEqual((self.count("run"), self.count("metric"), self.count("artifact")), (1, 0, 0))
 
     def failed_because(self):
         row = self.db.one("SELECT subject_id, details_json FROM audit_log WHERE action = 'run:failed'")
@@ -114,7 +148,7 @@ class AFailedRun(unittest.TestCase):
         self.assertTrue(said.endswith("x " + name), said[-30:])
         self.assertEqual(audit._minimize(said), said)
         whole = localrun.reason(ValueError("the model broke, key " + key))
-        self.assertEqual(whole, "ValueError: the model broke, key [REDACTED:openai_key]")
+        self.assertEqual(whole, "ValueError: the model broke, key [REDACTED:anthropic_key]")
 
     def test_the_audit_entry_of_a_failed_run_holds_no_part_of_such_a_secret(self):
         key = "sk-ant-" + "MADEUP0123456789" * 2

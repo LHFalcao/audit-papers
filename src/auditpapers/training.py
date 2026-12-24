@@ -51,6 +51,15 @@ def _dataset(home: str | Path, dataset_manifest: str | Path) -> tuple[dict, Path
     return manifest, path
 
 
+def dataset_of_job(home: str | Path, dataset_manifest: str | Path, description: dict) -> tuple[dict, Path]:
+    """The dataset a job was written for, as this home holds it. ``ExecutorError`` when it is not
+    here or is another file: an answer about this home, not about anything the job returned."""
+    dataset, path = _dataset(home, dataset_manifest)
+    if dataset["sha256"] != description["dataset"]["sha256"]:
+        raise ExecutorError("the job was written for another dataset file")
+    return dataset, path
+
+
 def _split(manifest: dict) -> Split:
     return Split.from_dict({name: manifest["split"][name] for name in ("train", "val", "test")})
 
@@ -141,9 +150,7 @@ def patchtst_return(returned_dir: str | Path, package_root: str | Path, home: st
     """
     returned_dir = Path(returned_dir)
     description = json.loads((Path(package_root) / "data" / "job.json").read_text(encoding="utf-8"))
-    dataset, dataset_path = _dataset(home, dataset_manifest)
-    if dataset["sha256"] != description["dataset"]["sha256"]:
-        raise ExecutorError("the job was written for another dataset file")
+    dataset, dataset_path = dataset_of_job(home, dataset_manifest, description)
     _, values = load_ett(dataset_path)
     prepared = prepare(values, _split(dataset), description["lookback"], description["horizon"])
     origins = prepared.origins("test")
@@ -154,6 +161,8 @@ def patchtst_return(returned_dir: str | Path, package_root: str | Path, home: st
         machine = json.loads((returned_dir / "environment.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise ExecutorError(f"the training job's outputs cannot be read: {error}") from error
+    if not isinstance(log, dict) or not isinstance(machine, dict):
+        raise ExecutorError("the training job's outputs cannot be read: its log or its environment is not an object")
     if log.get("test_inputs_sha256") != job_script.array_sha256(inputs):
         raise ExecutorError("the job's test windows are not the ones cut here from the same file")
     if returned.shape != targets.shape:

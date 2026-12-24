@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from _flow_world import FlowWorld
-from _util import DRAFT_PROTOCOL_DIR, HUMAN, temp_home
+from _util import DRAFT_PROTOCOL_DIR, HUMAN, no_real_provider, temp_home
 from click.testing import CliRunner
 
 from auditpapers import approvals, flow, store
@@ -113,6 +113,7 @@ class Status(WithHome):
 @unittest.skipUnless(HAS_LANGGRAPH, "langgraph is not installed")
 class Running(WithHome):
     def run_flow(self):
+        no_real_provider(self)
         from auditpapers.orchestration import workers
 
         with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()), \

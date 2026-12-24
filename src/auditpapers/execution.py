@@ -71,10 +71,11 @@ def submit(
     if existing is not None:
         return resume(db, executor, existing["id"], spec, prov)
     job_id = executor.submit(spec, key)   # may raise: the 'intent' row survives and resume() reconciles
-    _update(db, submission_id, remote_job_id=job_id, state="submitted")
-    audit.append(db, actor=prov.actor, action="submission:sent", subject_type="submission",
-                 subject_id=submission_id, project_id=approval["project_id"],
-                 details={"executor": executor.name, "remote_job_id": job_id})
+    with db.tx():                          # the state and its entry in the audit log, both or neither
+        _update(db, submission_id, remote_job_id=job_id, state="submitted")
+        audit.append(db, actor=prov.actor, action="submission:sent", subject_type="submission",
+                     subject_id=submission_id, project_id=approval["project_id"],
+                     details={"executor": executor.name, "remote_job_id": job_id})
     return get(db, submission_id)
 
 
@@ -95,18 +96,38 @@ def resume(db: Database, executor: Executor, submission_id: str, spec: JobSpec |
                 raise RuntimeError("the job was never accepted remotely and no spec was given to resend it")
             if not row["spec_sha256"]:
                 raise approvals.ApprovalError("legacy intent has no recorded specification for a resend")
+            approval = approvals.get(db, row["approval_id"])
+            if approval["state"] != "executing":
+                # The approval was closed while the job had never reached the other side: nothing
+                # authorizes a send any more. The intent is closed with it and nothing is sent.
+                closed = approval["state"] if approval["state"] in _TERMINAL else "cancelled"
+                with db.tx():
+                    _update(db, submission_id, state=closed)
+                    audit.append(db, actor=prov.actor, action="submission:closed", subject_type="submission",
+                                 subject_id=submission_id, project_id=row["project_id"],
+                                 details={"approval_state": approval["state"], "sent": False})
+                return get(db, submission_id)
             job_id = executor.submit(spec, row["idempotency_key"])
             action = "submission:resent"
-        _update(db, submission_id, remote_job_id=job_id, state="submitted")
-        audit.append(db, actor=prov.actor, action=action, subject_type="submission", subject_id=submission_id,
-                     project_id=row["project_id"], details={"remote_job_id": job_id})
+        with db.tx():
+            _update(db, submission_id, remote_job_id=job_id, state="submitted")
+            audit.append(db, actor=prov.actor, action=action, subject_type="submission", subject_id=submission_id,
+                         project_id=row["project_id"], details={"remote_job_id": job_id})
         row = get(db, submission_id)
     status = executor.status(row["remote_job_id"])
     mapped = {"queued": "submitted", "running": "running"}.get(status.state, status.state)
     if mapped != row["state"]:
-        _update(db, submission_id, state=mapped)
-        if mapped in ("failed", "cancelled"):
-            approvals.transition(db, row["approval_id"], mapped, prov, status.detail or None)
+        with db.tx():                      # the state, its entry and what follows for the approval, all or none
+            _update(db, submission_id, state=mapped)
+            audit.append(db, actor=prov.actor, action="submission:state", subject_type="submission",
+                         subject_id=submission_id, project_id=row["project_id"],
+                         details={"from": row["state"], "to": mapped})
+            # An approval that was already closed (a retry that found nothing running, a cancel) is left
+            # as it is: its transition would be refused, and with it the submission's own state
+            # would be rolled back at every call, for ever.
+            if mapped in ("failed", "cancelled") \
+                    and approvals.get(db, row["approval_id"])["state"] == "executing":
+                approvals.transition(db, row["approval_id"], mapped, prov, status.detail or None)
     return get(db, submission_id)
 
 

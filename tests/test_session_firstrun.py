@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import ROOT, temp_home
+from _util import ROOT, no_real_provider, temp_home
 from click.testing import CliRunner
 
 from auditpapers.cli import main
@@ -312,6 +312,7 @@ class FirstCall(unittest.TestCase):
         return done
 
     def test_the_third_family_is_asked_as_one_named_model_and_says_what_the_run_could_do(self):
+        no_real_provider(self)
         slug = "gemini-4-hydrogen-medium"
         adapter = mock.Mock()
         adapter.generate.return_value = ('{"answer": "ready", "n": 7}', Usage(40, 9))

@@ -470,7 +470,7 @@ class Sources(World):
     def test_document_is_stored_once_and_split_into_passages(self):
         paper_id, out = self.document()
         self.assertEqual(len(out["passage_ids"]), 4)
-        self.assertEqual(self.document(paper_id)[1], out)
+        self.assertEqual(self.document(paper_id)[1], {**out, "new": False})          # the text was already there
         with self.assertRaises(lit.LiteratureError):
             self.document(paper_id, text=" \n\n ")
 

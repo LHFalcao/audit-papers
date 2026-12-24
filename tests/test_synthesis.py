@@ -7,7 +7,7 @@ import re
 import unittest
 from unittest import mock
 
-from _util import HUMAN, agent, tool
+from _util import HUMAN, agent, no_real_provider, tool
 from click.testing import CliRunner
 from test_literature import QUERY, TEXT, World, include, record, spend_the_day
 
@@ -74,6 +74,23 @@ class Checks(World):
         self.assertIn("PAPER Zeng2023\n[Zeng2023:1] Surprisingly, our results show", text)
         for absent in ("Are Transformers Effective", self.zeng, "10.1609", "Ailing", "AAAI"):
             self.assertNotIn(absent, text)
+
+    def test_a_paper_read_twice_gives_its_evidence_from_one_text(self):
+        """Sweep S-131: passage 1 of the old text and passage 1 of the new one were both [Zeng2023:1], and the
+        reference kept whichever came last."""
+        again = lit.add_document(self.db, project_id=self.a, paper_id=self.zeng, text=OTHER_TEXT,
+                                 version="arxiv:2205.13504v4", extractor="pdftotext", access="open",
+                                 prov=tool(name="tool:reader"))
+        new = self.db.query("SELECT id, text FROM passage WHERE document_id = ? ORDER BY ordinal",
+                            (again["document_id"],))
+        lit.extract(self.db, project_id=self.a, protocol_id=self.pid, paper_id=self.zeng, field="dataset",
+                    value="other", passage_id=new[1]["id"], quote=new[1]["text"][:40].rsplit(" ", 1)[0],
+                    prov=agent("agent:extractor"))
+        text, shown = synthesis.evidence(self.db, self.a, self.pid)
+        of_zeng = {ref: row for ref, row in shown.items() if ref.startswith("Zeng2023:")}
+        self.assertEqual({row["document_id"] for row in of_zeng.values()}, {again["document_id"]})
+        self.assertEqual([row["id"] for row in of_zeng.values()], [new[1]["id"]])
+        self.assertEqual(text.count("[Zeng2023:1]"), 1)
 
     def test_keys_are_stable_and_two_papers_of_one_author_and_year_differ(self):
         papers = [{"id": "pap_b", "authors_json": '["Ailing Zeng"]', "year": 2023},
@@ -295,6 +312,34 @@ class Synthesizing(World):
         self.assertIn("not asked again", out["stopped"])
         stored = json.loads((self._home / out["report_uri"]).read_text(encoding="utf-8"))
         self.assertEqual((len(stored["refused_at_the_end"]), stored["stopped"]), (1, out["stopped"]))
+
+    def test_a_second_call_that_fails_leaves_a_report_of_what_the_first_recorded(self):
+        """Sweep S-067, S-132: a timeout or a limit in round 2 left the statements of round 1 recorded with
+        no report, and the command printed the error alone."""
+        good = statement("Zeng2023 reports an MSE of 0.375 on ETTh1.", ZENG_MSE)
+        bad = statement("Zeng2023 reports an MSE of 0.37.", ZENG_MSE)
+        run = synthesis.roles.run_structured
+        for failure in (synthesis.ProviderError("the provider did not answer"),
+                        synthesis.ledger.BudgetExceeded("the calls of this run are spent")):
+            def fails_in_the_second(*args, failure=failure, **kwargs):
+                if kwargs.get("attempt_no") == 2:
+                    raise failure
+                return run(*args, **kwargs)
+
+            with self.subTest(type(failure).__name__), \
+                    mock.patch.object(synthesis.roles, "run_structured", fails_in_the_second):
+                out, _ = self.synthesize(good, bad)
+                self.assertEqual((out["rounds"], len(out["refused_at_the_end"])), (1, 1))
+                self.assertIn("the call of round 2 failed", out["stopped"])
+                stored = json.loads((self._home / out["report_uri"]).read_text(encoding="utf-8"))
+                self.assertEqual(stored["stopped"], out["stopped"])
+
+        def fails_at_once(*args, **kwargs):
+            raise synthesis.ProviderError("the provider did not answer")
+
+        with mock.patch.object(synthesis.roles, "run_structured", fails_at_once), \
+                self.assertRaises(synthesis.ProviderError):
+            self.synthesize(good)
 
     def test_there_is_nothing_to_synthesize_before_an_extraction_points_to_a_passage(self):
         out = self.search([record(doi="10.5555/lonely", arxiv_id=None, openalex_id="W7", title="Lonely")])
@@ -751,6 +796,7 @@ class CommandLine(World):
         self.proto()
 
     def run_cli(self, *args, claude=None, codex=None):
+        no_real_provider(self)
         with mock.patch.object(cli, "ClaudeCodeProvider", lambda: claude), \
                 mock.patch.object(cli, "CodexProvider", lambda: codex):
             return CliRunner().invoke(main, ["literature", *args, "--dir", str(self.dir)], env=self.env)

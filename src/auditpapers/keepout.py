@@ -18,12 +18,13 @@ found to whoever asked, the writer's model included when its own text held it.
 
 from __future__ import annotations
 
-import shutil
+import os
 from pathlib import Path
 
 from . import charter, store
 from .db import Database
 from .hashing import sha256_bytes, sha256_file
+from .manuscript_lint import term_hits as hits  # noqa: F401  (where a term is in a text: the one search)
 from .provenance import Provenance
 
 TABLE = "keep_out_list"
@@ -35,8 +36,12 @@ class KeepOutError(ValueError):
 
 
 def parse(text: str) -> tuple[str, ...]:
-    """The terms of a list: one per line; a line that starts with # is a comment."""
-    return tuple(line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+    """The terms of a list: one per line; a line that starts with # is a comment.
+
+    A byte-order mark at the head of the file (some editors write one) is not part of the first line.
+    """
+    lines = text.removeprefix("\ufeff").splitlines()
+    return tuple(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
 
 
 def in_force(db: Database, project_id: str) -> dict | None:
@@ -70,8 +75,15 @@ def record(db: Database, project_id: str, path: str | Path, home: str | Path, pr
         record_id = current["id"] if already else store.insert(db, TABLE, {
             "project_id": project_id, "sha256": digest, "uri": uri, "terms": len(terms)}, prov)
         if not copy.is_file() or sha256_file(copy) != digest:
+            # The bytes that were hashed, not the file read a second time: a file that changed in
+            # between would leave a copy named by a hash it does not have. Moved into place whole.
             copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, copy)
+            partial = copy.with_name(f".{copy.name}.{os.getpid()}.part")
+            try:
+                partial.write_bytes(raw)
+                os.replace(partial, copy)
+            finally:
+                partial.unlink(missing_ok=True)
     return {"record": record_id, "sha256": digest, "terms": len(terms), "already": already}
 
 

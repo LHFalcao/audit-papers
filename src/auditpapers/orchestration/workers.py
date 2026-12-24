@@ -75,10 +75,17 @@ from .. import protocol as protocol_mod
 from ..agents import reviewer
 from ..db import Database
 from ..flow import PLANNER, PROGRAMMER, REVIEWER, Position
+
+CHECKLIST = "tool:checklist"          # who wrote a review no reviewer agent contributed to
 from ..hashing import sha256_file, sha256_tree
 from ..ids import new_id
 from ..provenance import Provenance
-from ..providers.base import ProviderError, RunContext, StructuredProvider
+from ..providers.base import (
+    ProviderError,
+    RunContext,
+    StructuredProvider,
+    without_the_model_s_words,
+)
 from ..tools import Refusal, Registry, Session
 from ..tools.experiment import register
 from ..tools.proposals import _changed_files
@@ -152,7 +159,7 @@ def _plan(setup: Setup, position: Position) -> None:
     try:
         generation, _ = roles.run_structured(ctx, setup.providers, roles.load("planner"), inputs)
     except (ProviderError, roles.ContractViolation) as error:
-        raise WorkerFailed(f"the planner did not produce a plan: {error}") from error
+        raise WorkerFailed(f"the planner did not produce a plan: {without_the_model_s_words(error)}") from error
     _call_tool(setup, PLANNER, f"flow-{setup.run_ref}", "plan_propose", {"spec": generation.data})
 
 
@@ -341,8 +348,11 @@ def _review(setup: Setup, position: Position) -> None:
         # A failing checklist is a failing review whoever else looked: recorded with the
         # mark, and the code goes back to the programmer with the findings.
         report["not_reviewed_by_agent"] = not_reviewed
+    # A report no reviewer agent contributed to is the checklist's: it is recorded in the name of
+    # the tool, so that nothing counts it as an agent's act.
+    by_agent = any(source.startswith("model:") for source in sources)
     flow.record_review(setup.db, setup.project_id, setup.home, code_sha, report,
-                       Provenance(REVIEWER, f"code:{code_sha}", run_ref=setup.run_ref))
+                       Provenance(REVIEWER if by_agent else CHECKLIST, f"code:{code_sha}", run_ref=setup.run_ref))
 
 
 def _request_execution(setup: Setup, position: Position) -> None:

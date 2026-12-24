@@ -182,7 +182,9 @@ def document(sections: list[dict], statements: list[dict], values: dict[str, str
     """The whole LaTeX text. ``statements``: the current ones, in the order of the text."""
     body = [_preamble(values), "", f"% {heading}", r"\begin{document}", "", rf"\aiuse{{{ai_use}}}"]
     for section in sections:
-        body += ["", rf"\section{{{section['title']}}}"]
+        # Each section has the label `sec:<its key>`: a statement may refer to a section (`\ref` is on the
+        # closed list of commands), and with no label every such reference would print "??".
+        body += ["", rf"\section{{{section['title']}}}", rf"\label{{sec:{section['key']}}}"]
         texts = [row["text"] for row in statements if row["section"] == section["key"]]
         if texts:
             body.append("\n".join(texts))
@@ -285,6 +287,13 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
         if findings:
             raise BuildError("the manuscript was not built: the manuscript check found "
                              + "; ".join(f"{f.rule} at line {f.line}: {f.message}" for f in findings))
+        # The reference list is part of what is built and sent: a title, a venue or an author of a
+        # cited paper may hold a term the texts must not hold. The key is named, never the term.
+        held = sorted(key for key in papers
+                      if any(manuscript_lint.term_hits(bibliography({key: papers[key]}), term) for term in keep_out))
+        if held:
+            raise BuildError("the manuscript was not built: the reference list holds a term of the keep-out "
+                             f"list in the entry of {', '.join(held)}")
         record = {"outline": {"id": outline["id"], "version": outline["version"],
                               "body_sha256": outline["body_sha256"]},
                   "statements": made_from, "keep_out_sha256": sha256_json(sorted(keep_out)),

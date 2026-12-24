@@ -24,7 +24,7 @@ from pathlib import Path
 from .. import store
 from ..db import connect
 from ..provenance import Provenance
-from . import files
+from . import files, runner
 
 # Kind of call: tool, input, and the exit code the hook must give for it.
 KINDS = {
@@ -38,6 +38,10 @@ def measure(runs: int = 20, env: dict | None = None) -> list[dict]:
     """Start the PreToolUse hook `runs` times per kind of call. Times in milliseconds."""
     if runs < 1:
         raise ValueError("at least one run")
+    if env is None:
+        # What a real session's hook runs under: the allow-list, so that a database address
+        # exported in the owner's shell does not send the hook to another database.
+        env = runner.session_environment()
     with tempfile.TemporaryDirectory(prefix="auditpapers-hook-cost-") as scratch:
         base = Path(scratch).resolve()
         home, workspace = base / "home", base / "copy"

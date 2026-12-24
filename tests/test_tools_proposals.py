@@ -77,6 +77,17 @@ class ProposingAPlan(WithProject):
         other = self.call("plan_propose", {"spec": spec(hypothesis="another")}, PLANNER)
         self.assertNotEqual(other["ids"]["approval"], first["ids"]["approval"])
 
+    def test_a_specification_file_found_cut_is_written_again_and_not_recorded(self):
+        """Sweep S-134: a write cut short left a file the next proposal hashed and recorded as the plan."""
+        from auditpapers.hashing import sha256_json
+        cut = self.home / "specs" / f"{sha256_json(spec())}.json"
+        cut.parent.mkdir(parents=True)
+        cut.write_text('{"hypothesis": "cut he', encoding="utf-8")
+        answer = self.call("plan_propose", {"spec": spec()}, PLANNER)
+        self.assertEqual(answer["status"], "ok")
+        self.assertEqual(json.loads(cut.read_text(encoding="utf-8")), spec())
+        self.assertEqual([path.name for path in cut.parent.iterdir()], [cut.name])     # no partial file left
+
     def test_a_plan_the_owner_already_decided_is_reported_not_asked_again(self):
         first = self.call("plan_propose", {"spec": spec()}, PLANNER)
         approvals.decide(self.db, first["ids"]["approval"][0], verdict="rejected", prov=HUMAN,

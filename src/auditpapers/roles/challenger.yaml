@@ -33,7 +33,7 @@ rules:
   - Your judgment is a proposal for the owner, who decides whether the citation may be used.
 output:
   contract: support_judgment
-  what: One of four verdicts and the reason.
+  what: One of five verdicts and the reason.
 check:
   by: owner
   name: the owner's own judgment of the same citation is the one that counts

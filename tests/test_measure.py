@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
-from _util import HUMAN, memory_db, temp_home, tool, world
+from _util import HUMAN, memory_db, no_real_provider, temp_home, tool, world
 from test_views_results import Records
 
 from auditpapers import approvals, callguard, calls, invalidation, measure, store, tool_log
@@ -237,6 +237,7 @@ class Limits(WithBenchmark):
 
 class Command(unittest.TestCase):
     def test_the_reviewer_command_runs_against_a_database_file_and_saves_its_result(self):
+        no_real_provider(self)
         import os
         from unittest import mock
 
@@ -259,6 +260,7 @@ class Command(unittest.TestCase):
 
     def test_the_regression_gate_fails_when_its_baseline_is_of_another_benchmark(self):
         """The stored baselines are of 9 scripts and another contract (ADR-050): the gate cannot pass on them."""
+        no_real_provider(self)
         import os
         from unittest import mock
 

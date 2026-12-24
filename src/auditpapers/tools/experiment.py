@@ -143,26 +143,33 @@ def _store_list(session: Session, arguments: dict) -> dict:
 
 
 def _approval_status(session: Session, arguments: dict) -> dict:
+    # The state is asked of the database, before the list is cut: an older request in that state is
+    # not hidden by newer ones in another. One row more than the limit says whether rows were left out.
+    wanted = arguments.get("state")
+    # One fixed statement for both cases: with no state asked, the first condition holds for every row.
+    # The parameter is compared with a text, not with NULL: PostgreSQL cannot tell the type of a
+    # parameter that is only asked whether it is null.
     rows = session.db.query(
         "SELECT id, gate, action, subject_type, subject_id, state, state_reason, requested_by, "
-        "decided_by, decided_at FROM approval WHERE project_id = ? AND subject_type <> ? ORDER BY id DESC LIMIT ?",
-        (session.project_id, _NOT_TOLD, MAX_ROWS))
-    wanted = arguments.get("state")
-    if wanted:
-        rows = [row for row in rows if row["state"] == wanted]
+        "decided_by, decided_at FROM approval WHERE project_id = ? AND subject_type <> ? "
+        "AND (? = '' OR state = ?) ORDER BY id DESC LIMIT ?",
+        (session.project_id, _NOT_TOLD, wanted or "", wanted or "", MAX_ROWS + 1))
+    cut, rows = len(rows) > MAX_ROWS, rows[:MAX_ROWS]
     steps = []
     if any(row["state"] == "waiting" for row in rows):
         steps.append("A waiting request is decided by the owner alone; nothing an agent "
                      "does approves it.")
-    return answers.ok(f"{len(rows)} approval request(s).",
-                      ids={"approval": [row["id"] for row in rows]},
-                      next_steps=steps, data={"approvals": trim(rows)})
+    ids, data = {"approval": [row["id"] for row in rows]}, {"approvals": trim(rows)}
+    if cut:
+        return answers.warning(f"{len(rows)} approval request(s), the newest. The rest was left out.", ids=ids,
+                               data=data, next_steps=[*steps, "Ask for one state to see older requests."])
+    return answers.ok(f"{len(rows)} approval request(s).", ids=ids, next_steps=steps, data=data)
 
 
 def _predictions(session: Session, run_id: str):
     """The prediction table of a completed run of this project, after checking its hash."""
     run = session.db.one(
-        "SELECT id, status, config_json FROM run WHERE id = ? AND project_id = ?",
+        "SELECT id, status, config_json, dataset_id FROM run WHERE id = ? AND project_id = ?",
         (run_id, session.project_id))
     if run is None:
         raise Refusal(f"No run {run_id} in this project.", cause="unknown run id",
@@ -187,7 +194,16 @@ def _predictions(session: Session, run_id: str):
         raise Refusal(f"The prediction table of run {run_id} is missing or was changed.",
                       cause="the file does not match the hash recorded for it",
                       stop="Stop: this is an integrity problem for the owner.")
-    return read_table(path), artifact["id"], json.loads(run["config_json"])
+    return read_table(path), artifact["id"], {**json.loads(run["config_json"]), "dataset_id": run["dataset_id"]}
+
+
+def _recorded_horizon(config: dict):
+    """The horizon a run recorded: at the top of its configuration, or in the job of a run trained elsewhere."""
+    if config.get("horizon"):
+        return config["horizon"]
+    job = config.get("job") if isinstance(config.get("job"), dict) else {}
+    cell = job.get("cell") if isinstance(job.get("cell"), dict) else {}
+    return cell.get("horizon") or job.get("horizon")
 
 
 def _metrics_compute(session: Session, arguments: dict) -> dict:
@@ -211,10 +227,21 @@ def _stats_dm(session: Session, arguments: dict) -> dict:
                       retry="Name two different runs.", stop="Stop after one more attempt.")
     frame_a, artifact_a, config_a = _predictions(session, run_a)
     frame_b, artifact_b, config_b = _predictions(session, run_b)
-    horizon = arguments.get("horizon") or config_a.get("horizon")
-    if not horizon or config_b.get("horizon", horizon) != horizon:
+    # The horizon is the one each run recorded, never the agent's own number: it sets the
+    # variance of the test. The pair is of one dataset: equal origins do not make it so.
+    horizon, other = _recorded_horizon(config_a), _recorded_horizon(config_b)
+    if not horizon or horizon != other:
         raise Refusal("The two runs do not share a forecast horizon.",
-                      cause=f"horizons {config_a.get('horizon')} and {config_b.get('horizon')}",
+                      cause=f"recorded horizons {horizon} and {other}",
+                      stop="Stop: the comparison is not defined; report it.")
+    if arguments.get("horizon") and arguments["horizon"] != horizon:
+        raise Refusal("The horizon given is not the one the runs were made with.",
+                      cause=f"horizon {arguments['horizon']} was given; the runs recorded {horizon}",
+                      retry="Leave the horizon out: it is read from the runs.",
+                      stop="Stop after one more attempt.")
+    if config_a.get("dataset_id") != config_b.get("dataset_id"):
+        raise Refusal("The two runs are of two datasets: they are not a pair.",
+                      cause="a paired test compares two forecasts of the same series",
                       stop="Stop: the comparison is not defined; report it.")
     losses_a = metrics.origin_losses(frame_a, loss)
     losses_b = metrics.origin_losses(frame_b, loss)

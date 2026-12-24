@@ -64,8 +64,11 @@ def _keep(db: Database, home: Path, project_id: str, run_id: str, path: Path, pr
 def record(db: Database, home: str | Path, returned_dir: str | Path, package_root: str | Path, *,
            dataset_manifest: str | Path, protocol_dir: str | Path, executor: str, key: str,
            repo_root: str | Path | None = None, model_name: str = MODEL, experiment: str = EXPERIMENT,
-           plan_key: str | None = None, contract: str = "protocol", role: str = "paper") -> dict:
+           plan_key: str | None = None, contract: str = "protocol", role: str = "paper",
+           metric_names: tuple[str, ...] = METRICS) -> dict:
     """Record one return of the training job. The same return is recorded once.
+
+    ``metric_names``: the metrics computed from the table; a study gives its own, as its runs made here get.
 
     Returns the run id, its status (`completed` or `failed`), whether it was `already`
     recorded, and for a completed run the metrics and what the leak check of the
@@ -84,6 +87,10 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
             raise ValueError(f"plan key {plan_key!r} does not match the package's planned run {staged_plan_key!r}")
     manifest = yaml.safe_load(Path(dataset_manifest).read_text(encoding="utf-8"))
     proto = protocol_mod.load(protocol_dir, contract)
+    # Whether the dataset is here, and is the file the job was written for, says nothing about the
+    # return: asked before the check, so that a home with no dataset records no failed run and
+    # spends no attempt of a planned run.
+    training.dataset_of_job(home, dataset_manifest, description)
     try:
         checked, reason = training.patchtst_return(returned_dir, package_root, home,
                                                    dataset_manifest=dataset_manifest), None
@@ -110,6 +117,12 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
                 raise ValueError(f"this return is already recorded as run {before['id']}, which answers "
                                  f"{before['plan_key'] or 'no planned run'}: a run's plan key never changes")
             return _recorded(db, project_id, before, reason)
+        elsewhere = db.one("SELECT id, executor FROM run WHERE project_id = ? AND config_sha256 = ? "
+                           "AND executor <> ? AND source LIKE ? LIMIT 1",
+                           (project_id, config_sha, executor, "return:%"))   # the pattern as a parameter: PostgreSQL
+        if elsewhere:
+            raise ValueError(f"this job is already recorded as trained at {elsewhere['executor']!r} "
+                             f"(run {elsewhere['id']}): a job has one place, and {executor!r} is another name")
         dataset_id = _get_or_create(
             db, "dataset", {"project_id": project_id, "sha256": manifest["sha256"]},
             {"name": manifest["name"], "kind": "real", "license": manifest.get("license", "not stated"),
@@ -150,22 +163,19 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
                     "leak_findings": []}
     try:
         found = _score(db, home, project_id, run_id, model_name, checked, description, manifest, proto, config,
-                       config_sha, {**code, "tree_sha256": trained_by}, env, prov)
+                       config_sha, {**code, "tree_sha256": trained_by}, env, prov, tuple(metric_names))
     except BaseException as error:
-        db.execute("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
-        audit.append(db, actor=ACTOR, action="run:failed", subject_type="run", subject_id=run_id,
-                     project_id=project_id, details={"reason": localrun.reason(error)})
+        localrun.end_failed(db, run_id, ACTOR, project_id, error)
         raise
-    db.execute("UPDATE run SET status = 'completed', finished_at = ? WHERE id = ?", (utcnow(), run_id))
-    audit.append(db, actor=ACTOR, action="run:completed", subject_type="run", subject_id=run_id,
-                 project_id=project_id, details={"predictions_sha256": found["predictions_sha256"]})
+    localrun.end_run(db, run_id, "completed", actor=ACTOR, project_id=project_id,
+                     details={"predictions_sha256": found["predictions_sha256"]})
     return {"run_id": run_id, "status": "completed", "already": False, "reason": None,
             "project_id": project_id, "experiment_id": experiment_id, **found}
 
 
 def _score(db: Database, home: Path, project_id: str, run_id: str, model_name: str, checked: dict,
            description: dict, manifest: dict, proto, config: dict, config_sha: str, code: dict, env: dict,
-           prov: Provenance) -> dict:
+           prov: Provenance, metric_names: tuple[str, ...] = METRICS) -> dict:
     """The prediction table, the metrics computed from the file, the manifest, the leak check."""
     horizon, lookback = description["horizon"], description["lookback"]
     channels = list(ETT_COLUMNS)
@@ -177,21 +187,24 @@ def _score(db: Database, home: Path, project_id: str, run_id: str, model_name: s
     path, fmt = write_table(frame, home / "runs" / run_id / "predictions")
     table_sha = sha256_file(path)
     uri = path.relative_to(home).as_posix()
+    # Metrics come from the file on disk, never from the arrays in memory or the job's log.
+    saved = read_table(path)
+    computed = metrics.from_predictions(saved, names=metric_names)
+    prepared = checked["prepared"]
+    # The leak check comes before any row: a return that breaks here leaves no metric that reads as current.
+    findings = leakage.check_predictions(saved, checked["values"], prepared.split, lookback, horizon, channels)
     with db.tx():
         artifact_id = store.insert(db, "artifact", {
             "project_id": project_id, "run_id": run_id, "kind": "predictions", "uri": uri, "sha256": table_sha,
             "format": fmt, "bytes": path.stat().st_size,
         }, prov)
-        # Metrics come from the file on disk, never from the arrays in memory or the job's log.
-        saved = read_table(path)
-        computed = metrics.from_predictions(saved, names=METRICS)
         metric_ids = {
             name: store.insert(db, "metric", {
                 "project_id": project_id, "run_id": run_id, "predictions_artifact_id": artifact_id, "name": name,
                 "value": item["value"], "scale": "standardized", "n_obs": item["n_obs"],
                 "formula_ref": item["formula_ref"], "formula_sha256": item["formula_sha256"],
             }, prov) for name, item in computed.items()}
-        prepared, summary = checked["prepared"], checked["summary"]
+        summary = checked["summary"]
         run_manifest = contracts.validate("run_manifest", {
             "run_id": run_id, "model": model_name, "seed": description["seed"], "config": config,
             "config_sha256": config_sha, "dataset_sha256": manifest["sha256"], "protocol_sha256": proto.sha256,
@@ -206,7 +219,6 @@ def _score(db: Database, home: Path, project_id: str, run_id: str, model_name: s
         manifest_path = home / "runs" / run_id / "manifest.json"
         manifest_path.write_text(json.dumps(run_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _keep(db, home, project_id, run_id, manifest_path, prov)
-    findings = leakage.check_predictions(saved, checked["values"], prepared.split, lookback, horizon, channels)
     return {"metrics": {name: item["value"] for name, item in computed.items()}, "metric_ids": metric_ids,
             "predictions_sha256": table_sha, "predictions_uri": uri, "leak_findings": list(findings)}
 

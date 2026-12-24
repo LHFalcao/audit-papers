@@ -323,6 +323,10 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
             head = rows[0]
             values = [r["metric_value"] for r in rows]
             seeds = sorted({r["seed"] for r in rows})
+            # Whether the claim is about the model under study. A study says so itself: the model's
+            # row keeps the role of the protocol version that first ran it, which may be another.
+            said_role = ((study or {}).get("roles") or {}).get(head["model_name"])
+            studied = said_role == "studied" if said_role else head["model_role"] == "paper"
             if head["dataset_kind"] != "real":
                 add("refutes", "the data is synthetic: the number says nothing about the paper")
                 refuted = True
@@ -358,18 +362,18 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
                         add("refutes", f"outside the registered tolerance: {value:.4f} against {target['published']}, "
                                        f"{metrics.describe_tolerance(target['published'], target['tolerance'])}")
                         refuted = True
-                if head["model_role"] == "paper":
+                if studied:
                     for text in missed_here:
                         add("refutes", text)
                         refuted = True
                     for text in unchecked:
                         add("weakens", text)
-            if head["model_role"] == "paper":
+            if studied:
                 if len(seeds) < 3:
                     add("weakens", f"backed by {len(seeds)} seed(s); fewer than three do not show variability")
                 elif np.mean(values) and np.std(values) / abs(np.mean(values)) > 0.02:
                     add("weakens", f"spread across seeds is {100 * np.std(values) / abs(np.mean(values)):.1f}% of the mean")
-            if head["model_role"] == "paper" and mechanism_arguments:
+            if studied and mechanism_arguments:
                 baseline = _others(db, project_id, experiment_id, head["metric_name"], "baseline",
                                    study=study, cell=claim["cell_id"], claimed=head["model_name"], planned=planned)
                 if not baseline:

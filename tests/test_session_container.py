@@ -370,6 +370,26 @@ class NotStarted(WithDocker):
 
 
 class Ended(WithDocker):
+    def test_an_interrupted_session_has_its_container_ended_and_leaves_a_task_row(self):
+        """Sweep S-018: an interruption left the container running and no task row for the limits to count."""
+        real = container.supervisor.run
+
+        def run(argv, **options):
+            if "--interactive" in argv:
+                raise KeyboardInterrupt
+            return real(argv, **options)
+
+        self.plan(stdout=envelope())
+        with mock.patch.object(container.supervisor, "run", run), self.assertRaises(KeyboardInterrupt):
+            self.run_session()
+        kills = [call["argv"] for call in self.docker_calls()
+                 if call["argv"][0] == "kill" and "proxy" not in call["argv"][-1]]
+        self.assertEqual(len(kills), 1, self.docker_calls())
+        self.assertTrue(kills[0][-1].startswith("auditpapers-ses"), kills)
+        (row,) = self.db.query("SELECT status, error FROM task")
+        self.assertEqual(row["status"], "error")
+        self.assertIn("interrupted", row["error"])
+
     def test_a_session_over_its_time_has_its_container_ended_by_name(self):
         self.plan(stdout=envelope(), sleep="60")
         result = self.run_session(budget=Budget(wall_s=3, silence_s=60))

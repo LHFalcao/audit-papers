@@ -54,9 +54,11 @@ class Written(unittest.TestCase):
                                                                            self.paper)], [self.statement])
         self.assertEqual((self.row("claim", self.claim)["stale"], self.row("claim", self.claim)["assessment"]),
                          (0, "refuted"))
-        marked = self.world.db.query("SELECT actor FROM audit_log WHERE action = 'mark_stale' AND subject_id = ?",
-                                     (self.statement,))
+        marked = self.world.db.query("SELECT actor, project_id FROM audit_log WHERE action = 'mark_stale' "
+                                     "AND subject_id = ?", (self.statement,))
         self.assertEqual([row["actor"] for row in marked], ["tool:advocate"])
+        # Sweep S-094: the entry named no project, so a reading of the log by project missed it.
+        self.assertEqual([row["project_id"] for row in marked], [self.world.project])
 
     def test_a_build_that_holds_the_statement_goes_stale_with_it_and_its_approval_is_cancelled(self):
         # The change of grade is followed from the statement to what was built from it.

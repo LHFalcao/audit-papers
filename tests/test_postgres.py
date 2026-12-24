@@ -60,7 +60,8 @@ class QueriesBothEnginesTake(unittest.TestCase):
 
     The PostgreSQL driver reads `%` in a query as the start of a placeholder, so a literal pattern
     (`LIKE 'human:%'`) fails there: the pattern goes as a parameter. `IS ?` compares with a
-    parameter only on SQLite.
+    parameter only on SQLite, and a parameter that is only asked whether it is null (`? IS NULL`)
+    has no type PostgreSQL can tell.
     """
 
     def test_no_query_holds_a_literal_percent_or_compares_with_is_and_a_parameter(self):
@@ -70,7 +71,7 @@ class QueriesBothEnginesTake(unittest.TestCase):
         found = []
         for path in sorted(Path(auditpapers.__file__).parent.rglob("*.py")):
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if re.search(r"LIKE '[^']*%|\bIS \?", line):
+                if re.search(r"LIKE '[^']*%|\bIS \?|\? IS (NOT )?NULL", line):
                     found.append(f"{path.name}:{number}")
         self.assertEqual(found, [])
 

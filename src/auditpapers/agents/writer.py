@@ -95,7 +95,8 @@ def about_metric(db: Database, project_id: str, metric_id: str) -> str:
 
 
 def about_test(db: Database, project_id: str, analysis_id: str, field: str) -> str:
-    row = db.one("SELECT test, design_json FROM analysis WHERE project_id = ? AND id = ?", (project_id, analysis_id))
+    row = db.one("SELECT test, kind, deviation, design_json FROM analysis WHERE project_id = ? AND id = ?",
+                 (project_id, analysis_id))
     said = json.loads(row["design_json"] or "{}")
     models = said.get("models") or []
     what = f"{FIELD_WORDS[field]} of the {row['test'].replace('_', ' ')}"
@@ -107,6 +108,11 @@ def about_test(db: Database, project_id: str, analysis_id: str, field: str) -> s
         what += f" on {said['metric']}"
     if said.get("dataset"):
         what += f", {said['dataset']}" + (f", horizon {said['horizon']}" if said.get("horizon") else "")
+    if row["kind"] != "confirmatory":
+        # Whoever writes or reads a sentence on this number is told what kind of test it is of:
+        # a deviation from the protocol does not reach the article as a confirmatory result.
+        what += f" ({row['kind'].upper()}, not a confirmatory test"
+        what += f": {' '.join(row['deviation'].split())[:200]})" if row["deviation"] else ")"
     return what
 
 
@@ -203,7 +209,8 @@ def _inputs(db: Database, project_id: str, manuscript_id: str, section: dict, ou
     inputs = {
         "section": json.dumps({"key": section["key"], "title": section["title"], "role": section["role"],
                                "says": section["says"],
-                               "other_sections": [entry["title"] for entry in outline["sections"]
+                               "other_sections": [{"key": entry["key"], "title": entry["title"]}
+                                                  for entry in outline["sections"]
                                                   if entry["key"] != section["key"]]}, indent=2),
         "records": json.dumps([{"key": key, "kind": item["kind"] if item["kind"] != "analysis" else "test",
                                 "what": item["about"]}

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
+from _util import no_real_provider
 from click.testing import CliRunner
 from test_agents import SUBSCRIPTION
 from test_studydraft import parts
@@ -163,6 +164,7 @@ class Adopted(Folder):
 
 class TheCommands(Folder):
     def run_cli(self, *args, script=()):
+        no_real_provider(self)
         provider = FakeProvider(capabilities=SUBSCRIPTION, script=[json.dumps(item) for item in script])
         with mock.patch.object(cli_mod, "ClaudeCodeProvider", lambda: provider), \
                 mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(self.root / "home")}):

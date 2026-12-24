@@ -329,11 +329,15 @@ def host_note(out_dir: Path) -> dict | None:
     return found if isinstance(found, dict) else None
 
 
+DOCKER_ASK_S = 60       # how long a question or an order to docker is waited for (kill, rm, inspect)
+
+
 def job_failure(out_dir: Path, feed: agentjob.Feed | None = None) -> AgentRunError:
     """Why a job failed, as the error to raise.
 
-    What the job said on the stream comes first: it is the job's own account, and always the
-    model's side (`ModelFailed`). Then the host's note: the model's side when it says so
+    What the job said on the stream comes first: it is the job's own account, and the model's
+    side (`ModelFailed`) when the harness had said it was loading the model's file
+    (``feed.started``); said before that, it is the harness's own failure (`AgentRunError`). Then the host's note: the model's side when it says so
     (`where` is not "container"), and when it says the process ended by itself (`cause` is
     "exit": no limit, no stop signal, no error of docker's own, a process that did start)
     after the harness had said on the stream that it was loading the model's file
@@ -357,6 +361,11 @@ def job_failure(out_dir: Path, feed: agentjob.Feed | None = None) -> AgentRunErr
     # What a model raised or printed may quote a credential. It is redacted before it is shortened,
     # so that no cut leaves the beginning of one in the reason (security/redact.py).
     text = _shortened(redact_and_cut(f"{error} at {where}: {message}", _FAILURE_READ))
+    if from_job and feed is not None and not feed.started:
+        # A failure said before the harness's READY came from the harness itself (the split leaves
+        # no training window, a job file that cannot be read): no model code had run, so it is
+        # not the programmer's to repair.
+        return AgentRunError(text)
     return ModelFailed(text) if from_job or where != "container" else AgentRunError(text)
 
 
@@ -404,8 +413,8 @@ def _converse(argv: list[str], talk: Talk, *, limit_s: float, stop: Callable[[],
     Returns the exit code, the end of what the job wrote to standard error (undecodable
     bytes replaced), how the stream broke (or None), and whether the limit ended it. Standard
     error is read as it comes and only its end is kept, so a talkative model neither blocks
-    on a full pipe nor fills this process's memory. At the limit, ``stop`` is called and
-    the process started here is killed.
+    on a full pipe nor fills this process's memory. At the limit, the process started here
+    is killed first and ``stop`` is called after it, with a limit of its own.
     """
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,  # nosec B603
                                stderr=subprocess.PIPE, env=env, cwd=cwd)
@@ -422,10 +431,12 @@ def _converse(argv: list[str], talk: Talk, *, limit_s: float, stop: Callable[[],
 
     def at_the_limit():
         late.set()
-        with contextlib.suppress(OSError):
-            stop()
+        # The local process first: this limit is for a docker that no longer answers, and a
+        # `docker kill` that waited on it would leave the client alive and the wait without end.
         with contextlib.suppress(OSError):
             process.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            stop()
 
     timer = threading.Timer(limit_s, at_the_limit)
     timer.daemon = True
@@ -564,6 +575,27 @@ def _build_job(job_dir: Path, workspace: Path, inputs: Inputs, seed: int) -> tup
     return code, data, out
 
 
+def _approved_copy(workspace: Path, kept: Path, approved_sha256: str) -> Path:
+    """The model's files, copied once for every seed of an execution, as a working copy of their own.
+
+    The seeds run one after another, each up to the whole time limit after the one before: copied
+    from the working copy each time, a file changed in between (an edit, another flow run on the
+    same copy) would run for the later seeds under the approved hash. Here they are copied once,
+    and the working copy is hashed again AFTER the copy: if it is still the approved code, what
+    was copied is the approved code.
+    """
+    if kept.exists():
+        shutil.rmtree(kept)
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    (kept / MODEL_DIR).mkdir(parents=True, mode=0o700)
+    for path in job_files(workspace):
+        shutil.copyfile(path, kept / MODEL_DIR / path.name)
+    if sha256_tree(workspace, patterns=("**/*.py",)) != approved_sha256:
+        raise AgentRunError("the working copy changed after the execution was authorized: "
+                            "the files copied for the job are not known to be the approved code")
+    return kept
+
+
 def _run_seed(runner: Runner, job_dir: Path, workspace: Path, inputs: Inputs, seed: int,
               x_test: np.ndarray) -> tuple[np.ndarray, object]:
     """The job of one seed, run and read back: its predictions and what its training said."""
@@ -637,7 +669,8 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
     # test windows of one seed cannot reach the next.
     # The seeds share the runner's time limit.
     shared = _sharing(runner)
-    answers = {seed: _run_seed(shared, job_dir / f"seed-{seed}", workspace, inputs, seed, x_test)
+    approved = _approved_copy(workspace, job_dir / "approved-code", approval["bundle"]["code"])
+    answers = {seed: _run_seed(shared, job_dir / f"seed-{seed}", approved, inputs, seed, x_test)
                for seed in inputs.seeds}
     channels = list(inputs.channels)
     leak_report = leakage.run_all(inputs.values, prepare_fn, inputs.split, channels)
@@ -652,8 +685,9 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
         model_ids = {
             MODEL_NAME: _get_or_create(
                 db, "model", {"project_id": project_id, "name": MODEL_NAME},
-                {"role": "paper", "config_json": {"written_by": "agent:programmer",
-                                                  "code_sha256": approval["bundle"]["code"]}},
+                # No hash of the code here: this row is found again by its name for every later
+                # execution of the project, and each run says in its own row which code it ran.
+                {"role": "paper", "config_json": {"written_by": "agent:programmer"}},
                 prov),
             BASELINE_NAME: _get_or_create(
                 db, "model", {"project_id": project_id, "name": BASELINE_NAME},
@@ -685,17 +719,10 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
                                     channels, code, {**env, "executor": where}, leak_report,
                                     frames, run_prov)
         except BaseException as error:
-            db.execute("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?",
-                       (utcnow(), run_id))
-            audit.append(db, actor=ACTOR, action="run:failed", subject_type="run",
-                         subject_id=run_id, project_id=project_id,
-                         details={"reason": localrun.reason(error)})
+            localrun.end_failed(db, run_id, ACTOR, project_id, error)
             raise
-        db.execute("UPDATE run SET status = 'completed', finished_at = ? WHERE id = ?",
-                   (utcnow(), run_id))
-        audit.append(db, actor=ACTOR, action="run:completed", subject_type="run",
-                     subject_id=run_id, project_id=project_id,
-                     details={"predictions_sha256": recorded["predictions_sha256"]})
+        localrun.end_run(db, run_id, "completed", actor=ACTOR, project_id=project_id,
+                         details={"predictions_sha256": recorded["predictions_sha256"]})
         return recorded
 
     runs = [one_run(MODEL_NAME, seed, lambda seed=seed: answers[seed][0], answers[seed][1],
@@ -765,7 +792,7 @@ def _record_seed(db, home, project_id, run_id, model_name, seed, config, y_pred,
     frame = predictions_frame(run_id, model_name, origins, y_test, y_pred, channels)
     errors = contracts.prediction_errors(frame, horizon=inputs.horizon)
     if errors:
-        record = contracts.quarantine_payload(home / "quarantine", "predictions", frame, errors)
+        record = contracts.quarantine_payload(home / "quarantine", "predictions", frame, errors, home=home)
         store.insert(db, "quarantine_item", {"project_id": project_id, **record}, run_prov)
         raise AgentRunError(f"predictions of {run_id} failed their contract: {errors}")
     path, fmt = write_table(frame, home / "runs" / run_id / "predictions")
@@ -892,7 +919,7 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
                                   deadline_s=deadline, interactive=True, out_tmpfs_mb=JOB_OUT_MB),
                     talk, limit_s=deadline + 60,
                     stop=lambda: subprocess.run(["docker", "kill", _name(key)],  # nosec B603 B607
-                                                capture_output=True, check=False))
+                                                capture_output=True, check=False, timeout=DOCKER_ASK_S))
                 took = time.monotonic() - started
                 if late:
                     kind, cause = "time_limit", f"stopped after {the_limit}"
@@ -927,9 +954,9 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
             except OSError as failure:
                 kind, cause = "start", f"docker could not be started: {failure}"
             finally:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     subprocess.run(["docker", "rm", "--force", _name(key)],  # nosec B603 B607
-                                   capture_output=True, check=False)
+                                   capture_output=True, check=False, timeout=DOCKER_ASK_S)
             return _ended(out_dir, code, said, broken, cause=cause, kind=kind, error=error,
                           where=where)
 
@@ -995,8 +1022,17 @@ def reference_value(db: Database, project: str, model: str, metric: str) -> dict
 
 
 def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, inputs: Inputs,
-             *, reference_project: str | None = None, model: str = "DLinear") -> str:
-    """Claims for a completed execution, challenged, and sent to gate 4. Returns its id."""
+             *, reference_project: str | None = None, model: str | None = None) -> str:
+    """Claims for a completed execution, challenged, and sent to gate 4. Returns its id.
+
+    ``model`` is the name the protocol's targets give the model the agent wrote: the protocol's
+    own (``model.name``) unless another is given. A protocol with no target of that model is not
+    concluded: gate 4 would be asked on the baseline's claims alone.
+    """
+    model = model or inputs.body["model"]["name"]
+    if not any(target["model"] == model for target in inputs.body["targets"]):
+        raise AgentRunError(f"the protocol has no target of the model {model}: no conclusion about the "
+                            "model that was run could be proposed")
     approval = approvals.get(db, approval_id)
     if approval["project_id"] != project_id or approval["gate"] != 3 \
             or approval["state"] != "completed":

@@ -41,7 +41,38 @@ def _pyplot():
     return plt
 
 
+def _save(plt, fig, folder: Path, stem: str) -> tuple[Path, bool]:
+    """Write the figure under a name that holds the hash of its bytes; says whether the file is new.
+
+    A figure drawn again from other records is another file: the file of an earlier figure, whose
+    hash an artifact row keeps, is never written over.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    drawn = folder / f".{stem}.drawing.png"
+    try:
+        fig.savefig(drawn, bbox_inches="tight", metadata={"Software": "auditpapers"})
+    finally:
+        plt.close(fig)
+    path = folder / f"{stem}-{sha256_file(drawn)[:16]}.png"
+    new = not path.is_file()
+    if new:
+        drawn.replace(path)
+    else:
+        drawn.unlink()
+    return path, new
+
+
 def _register(db: Database, project_id: str, home: Path, path: Path, depends_on: list[tuple[str, str]],
+              prov: Provenance, *, new: bool = False) -> str:
+    try:
+        return _recorded(db, project_id, home, path, depends_on, prov)
+    except BaseException:
+        if new:
+            path.unlink(missing_ok=True)        # no record names it: it is not left behind
+        raise
+
+
+def _recorded(db: Database, project_id: str, home: Path, path: Path, depends_on: list[tuple[str, str]],
               prov: Provenance) -> str:
     with db.tx():
         artifact_id = store.insert(db, "artifact", {
@@ -79,12 +110,9 @@ def metric_by_run(db: Database, project_id: str, experiment_id: str, home: str |
     ax.set_ylabel(metric.upper())
     ax.set_title(f"{metric.upper()} per run (line: mean) - {experiment_id}", fontsize=9)
     ax.grid(axis="y", linewidth=0.4)
-    path = home / "figures" / experiment_id / f"{metric}_by_run.png"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, bbox_inches="tight", metadata={"Software": "auditpapers"})
-    plt.close(fig)
+    path, new = _save(plt, fig, home / "figures" / experiment_id, f"{metric}_by_run")
     prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=experiment_id)
-    artifact_id = _register(db, project_id, home, path, [("metric", r["metric_id"]) for r in rows], prov)
+    artifact_id = _register(db, project_id, home, path, [("metric", r["metric_id"]) for r in rows], prov, new=new)
     return {"artifact_id": artifact_id, "path": path.as_posix(), "metric_ids": [r["metric_id"] for r in rows]}
 
 
@@ -114,10 +142,7 @@ def forecast_example(db: Database, project_id: str, run_id: str, home: str | Pat
     ax.set_title(f"{run_id} - origin {origin}", fontsize=9)
     ax.legend(frameon=False, fontsize=8)
     ax.grid(linewidth=0.4)
-    path = home / "figures" / run_id / f"forecast_{channel}_{origin}.png"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, bbox_inches="tight", metadata={"Software": "auditpapers"})
-    plt.close(fig)
+    path, new = _save(plt, fig, home / "figures" / run_id, f"forecast_{channel}_{origin}")
     prov = Provenance(ACTOR, f"run:{run_id}", run_ref=run_id)
-    artifact_id = _register(db, project_id, home, path, [("artifact", row["id"])], prov)
+    artifact_id = _register(db, project_id, home, path, [("artifact", row["id"])], prov, new=new)
     return {"artifact_id": artifact_id, "path": path.as_posix(), "predictions_artifact_id": row["id"]}

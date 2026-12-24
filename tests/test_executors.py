@@ -42,6 +42,11 @@ class DockerCommand(unittest.TestCase):
     def _value(self, flag):
         return [self.command[i + 1] for i, part in enumerate(self.command) if part == flag]
 
+    def test_a_missing_image_is_never_fetched(self):
+        """Sweep S-087: with Docker's default a missing image is pulled from a registry and run."""
+        self.assertEqual(self._value("--pull"), ["never"])
+        self.assertLess(self.command.index("--pull"), self.command.index("--network"))
+
     def test_no_network_no_privileges_non_root_read_only(self):
         self.assertEqual(self._value("--network"), ["none"])
         self.assertEqual(self._value("--cap-drop"), ["ALL"])
@@ -305,6 +310,19 @@ class ApuanaPackage(unittest.TestCase):
         with self.assertRaisesRegex(ExecutorError, "not listed"):
             apuana.validate_return(self.package, returned)
 
+    def test_a_returned_manifest_or_a_list_of_hashes_that_is_not_one_is_refused_in_words(self):
+        """Sweep S-085: a manifest holding a list, or a one-word line of hashes, ended in a Python error."""
+        returned = self._return()
+        (returned / "OUTPUTS.sha256").write_text("onlyoneword\n", encoding="utf-8")
+        with self.assertRaisesRegex(ExecutorError, "not a hash and a file name"):
+            apuana.validate_return(self.package, returned)
+        for text in ("[]", "{not json"):
+            with self.subTest(text):
+                returned = self._return()
+                (returned / "outputs" / "MANIFEST.returned.json").write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(ExecutorError, "MANIFEST.returned.json"):
+                    apuana.validate_return(self.package, returned)
+
     def test_an_output_or_its_folder_that_is_a_link_is_refused(self):
         outside = self.tmp / "outside"
         outside.mkdir()
@@ -513,6 +531,34 @@ class Papers(unittest.TestCase):
         with temp_home() as tmp, self.assertRaises(ValueError):
             fetch._download("http://example.org/ETTh1.csv", tmp, None, 5)
 
+    def test_a_download_cut_short_too_long_or_redirected_off_https_stores_nothing(self):
+        """Sweep S-081, S-142: a cut file was hashed and pinned; an endless body filled the disk."""
+        import io
+
+        class Answer(io.BytesIO):
+            def __init__(self, body, length=None, arrived="https://example.org/ETTh1.csv"):
+                super().__init__(body)
+                self.headers = {} if length is None else {"Content-Length": str(length)}
+                self._arrived = arrived
+
+            def geturl(self):
+                return self._arrived
+
+        cases = {"ended at 4 of the 9 bytes": Answer(b"date", 9),
+                 "is over 3 bytes": Answer(b"date,HUFL"),
+                 "redirected off https": Answer(b"date", 4, arrived="http://example.org/ETTh1.csv")}
+        for said, answer in cases.items():
+            with self.subTest(said), temp_home() as tmp, \
+                    mock.patch.object(fetch.urllib.request, "urlopen", return_value=answer), \
+                    mock.patch.object(fetch.received, "__defaults__", (3 if "over" in said else fetch.MAX_BYTES,)):
+                with self.assertRaises(ValueError) as raised:
+                    fetch._download("https://example.org/ETTh1.csv", tmp, None, 5)
+                self.assertIn(said, str(raised.exception))
+                self.assertFalse((Path(tmp) / "bronze").exists())
+        with temp_home() as tmp, mock.patch.object(fetch.urllib.request, "urlopen", return_value=Answer(b"date", 4)):
+            _, _, size = fetch._download("https://example.org/ETTh1.csv", tmp, None, 5)
+        self.assertEqual(size, 4)
+
     def test_bronze_layer_is_content_addressed_and_never_overwritten(self):
         with temp_home() as tmp:
             source = Path(tmp) / "ETTh1.csv"
@@ -524,6 +570,22 @@ class Papers(unittest.TestCase):
             first.write_text("corrupted", encoding="utf-8")
             with self.assertRaises(fetch.HashMismatch):
                 fetch.store_bronze(tmp, source)
+
+    def test_a_copy_cut_short_leaves_no_object_and_the_next_one_stores_it(self):
+        """Sweep S-080: a truncated file stayed under the hash and every later store was refused."""
+        with temp_home() as tmp:
+            source = Path(tmp) / "ETTh1.csv"
+            source.write_text("date,OT\n" * 50, encoding="utf-8")
+
+            def cut_short(origin, target):
+                Path(target).write_text("date,", encoding="utf-8")
+                raise KeyboardInterrupt
+
+            with mock.patch.object(fetch.shutil, "copyfile", cut_short), self.assertRaises(KeyboardInterrupt):
+                fetch.store_bronze(tmp, source)
+            self.assertEqual([path for path in (Path(tmp) / "bronze").rglob("*") if path.is_file()], [])
+            stored, digest = fetch.store_bronze(tmp, source)
+            self.assertEqual(sha256_file(stored), digest)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from unittest import mock
 
-from _util import HUMAN, tool
+from _util import HUMAN, no_real_provider, tool
 from click.testing import CliRunner
 from test_literature import QUERY, TEXT, World, include, record
 from test_manuscript import OUTLINE
@@ -320,6 +320,7 @@ class ScriptedAnswers(CommandLine):
 
     def third(self, *script):
         """The Antigravity adapter replaced by a stand-in of the same name and family; the models it was built with."""
+        no_real_provider(self)
         from auditpapers.providers.base import Capabilities, FakeProvider
 
         made = []

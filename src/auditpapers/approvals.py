@@ -200,7 +200,13 @@ def transition(db: Database, approval_id: str, to_state: str, prov: Provenance, 
         row = get(db, approval_id)
         if to_state not in _TRANSITIONS[row["state"]]:
             raise InvalidTransition(f"{row['state']} -> {to_state} is not allowed")
-        db.execute("UPDATE approval SET state = ?, state_reason = ? WHERE id = ?", (to_state, reason, approval_id))
+        # Written only if the state is still the one that was read: on PostgreSQL two processes can
+        # both read 'approved' before either writes, and one approval would start two executions.
+        changed = db.execute("UPDATE approval SET state = ?, state_reason = ? WHERE id = ? AND state = ?",
+                             (to_state, reason, approval_id, row["state"]))
+        if not changed:
+            raise InvalidTransition(f"the approval left '{row['state']}' while this was being written: "
+                                    f"{row['state']} -> {to_state} was not made")
         _event(db, approval_id, row["state"], to_state, reason, prov)
 
 
@@ -284,12 +290,15 @@ def decide(
                 "subject_id": row["subject_id"], "subject_sha256": row["bundle_sha256"],
                 "verdict": verdict, "rationale": rationale, "approval_id": approval_id,
             }, prov)
-            db.execute(
+            changed = db.execute(
                 "UPDATE approval SET state = ?, decided_by = ?, decided_at = ?, review_seconds = ?, "
-                "state_reason = ? WHERE id = ?",
+                "state_reason = ? WHERE id = ? AND state = 'waiting'",
                 (verdict, prov.actor, utcnow(), None if review_seconds is None else float(review_seconds), rationale,
                  approval_id),
             )
+            if not changed:                       # decided by another process between the read and this write
+                raise InvalidTransition("the request was decided while this decision was being written: "
+                                        "nothing was recorded")
             _event(db, approval_id, "waiting", verdict, rationale, prov)
             return decision_id
         gate_prov = Provenance("tool:gates", f"actor:{prov.actor}", run_ref=prov.run_ref or approval_id)
