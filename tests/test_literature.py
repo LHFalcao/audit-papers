@@ -553,17 +553,6 @@ class Screening(World):
             store.select(self.db, "screening_decision", project_id=self.a, actor="agent:librarian")
         self.assertEqual(len(store.select(self.db, "paper", project_id=self.a, actor="agent:librarian")), 2)
 
-    def test_the_digest_moves_with_every_decision(self):
-        def digest():
-            return lit.screening_digest(self.db, project_id=self.a, protocol_id=self.pid, stage="title_abstract")
-
-        before = digest()
-        self.assertEqual(before, digest())
-        self.screen(self.found[0], "include", agent("agent:librarian"))
-        proposed = digest()
-        self.screen(self.found[0], "include", human())
-        self.assertEqual(len({before, proposed, digest()}), 3)
-
     def test_decisions_are_append_only(self):
         row = self.screen(self.found[0], "unsure", agent("agent:librarian"))
         with self.assertRaises(sqlite3.DatabaseError):

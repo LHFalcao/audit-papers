@@ -33,7 +33,9 @@ the reviewer gets the specification and the files, and its contract has no input
 for anything else. The deterministic checklist also gets the window of the cell (none
 without a cell): the lookback and the horizon for a file the job runs, and it is told that
 the harness runs that file; the horizon alone for any other changed file (`_window`). The
-programmer gets the reviewer's findings as they were recorded with the review.
+programmer gets the reviewer's findings as they were recorded with the review and, when the
+owner rejected the code at gate 2, his reason as one more finding (rule OWNER); when the
+model failed in the harness, one finding (rule RUN) with what the job said.
 
 A proposal goes through the same tool an agent session would call (the registry), so it
 is checked by the same code and leaves the same `tool_call` record.
@@ -75,8 +77,6 @@ from .. import protocol as protocol_mod
 from ..agents import reviewer
 from ..db import Database
 from ..flow import PLANNER, PROGRAMMER, REVIEWER, Position
-
-CHECKLIST = "tool:checklist"          # who wrote a review no reviewer agent contributed to
 from ..hashing import sha256_file, sha256_tree
 from ..ids import new_id
 from ..provenance import Provenance
@@ -86,11 +86,13 @@ from ..providers.base import (
     StructuredProvider,
     without_the_model_s_words,
 )
+from ..review import checklist
 from ..tools import Refusal, Registry, Session
 from ..tools.experiment import register
 from ..tools.proposals import _changed_files
 from . import ACTOR, WorkerFailed, Workers
 
+CHECKLIST = "tool:checklist"                  # who wrote a review no reviewer agent contributed to
 NOT_REVIEWED = "not reviewed by an agent"     # ADR-046's mark, as the recorded review keeps it
 
 
@@ -186,8 +188,18 @@ def _program(setup: Setup, position: Position) -> None:
     elif "code" in position.ids:
         code = approvals.get(setup.db, position.ids["code"])
         review = flow.latest_review(setup.db, setup.project_id, setup.home, code["bundle"]["code"])
+        findings = []
         if review and review["verdict"] != "pass":
-            inputs["findings"] = json.dumps(review["report"]["findings"], indent=2)
+            findings.extend(review["report"]["findings"])
+        if code["state"] == "rejected" and code.get("state_reason"):
+            # The owner may reject before or after a review passed: his reason is handed as
+            # one more finding. A cancelled request's reason is written by code and is not his.
+            findings.append({
+                "rule": "OWNER", "severity": "critical", "line": 0,
+                "message": f"The owner rejected this code at gate 2: {code['state_reason']}",
+                "failure_scenario": "the owner read this code at gate 2 and did not approve it"})
+        if findings:
+            inputs["findings"] = json.dumps(findings, indent=2)
     try:
         result = setup.session(
             setup.db, roles.load("programmer"), inputs, home=setup.home, project=setup.project,
@@ -335,7 +347,7 @@ def _review(setup: Setup, position: Position) -> None:
         findings += [{"file": name, **item} for item in found["report"]["findings"]]
         sources.update(found["sources"])
         hits += [{"file": name, **hit} for hit in found["injection_hits"]]
-    failed = any(item["severity"] in ("critical", "major") for item in findings)
+    failed = checklist.fails(item["severity"] for item in findings)
     report = {"verdict": "fail" if failed else "pass", "findings": findings,
               "files": names, "sources": sorted(sources), "injection_hits": hits}
     if not_reviewed and not failed:

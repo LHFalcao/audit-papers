@@ -38,9 +38,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
-from .contracts import validate
+from .contracts import load_yaml
 from .db import Database
 from .ids import utcnow
 from .protocol import body_hash
@@ -109,7 +107,7 @@ def missing_for_signature(body: dict) -> list[str]:
 def load(directory: str | Path) -> Charter:
     """Read and validate charter.yaml and read its lock; `CharterError` on an inconsistency."""
     directory = Path(directory)
-    body = validate("charter", yaml.safe_load((directory / FILE_NAME).read_text(encoding="utf-8")))
+    body = load_yaml(directory / FILE_NAME, "charter")
     problems = _consistency(body)
     if problems:
         raise CharterError("; ".join(problems))

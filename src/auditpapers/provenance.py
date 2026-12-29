@@ -198,11 +198,15 @@ def check_artifact_kind(actor: str, kind: object) -> None:
                                "and evidence is written by tools")
 
 
-# Rows of a readable table that an agent still does not see. A lesson reaches an agent only
-# once a human approved it and while no contradiction holds it back (lessons.applicable): a
-# proposed lesson waits for the owner, and a rejected or revoked one is what the owner turned
-# away. The store adds the condition to every read an agent makes of the table.
-_AGENT_ROWS = {"lesson": "status = 'approved' AND in_conflict = 0"}
+# The lessons an agent may see, as a SQL condition on the table lesson: a lesson reaches an
+# agent only once a human approved it and while no contradiction holds it back. A proposed
+# lesson waits for the owner, and a rejected or revoked one is what the owner turned away.
+# lessons.applicable, the way lessons are given to an agent, puts this same text in its query.
+LESSON_VISIBLE = "status = 'approved' AND in_conflict = 0"
+
+# Rows of a readable table that an agent still does not see. The store adds the condition to
+# every read an agent makes of the table.
+_AGENT_ROWS = {"lesson": LESSON_VISIBLE}
 
 
 def agent_rows(actor: str, table: str) -> str | None:

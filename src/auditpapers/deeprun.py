@@ -33,7 +33,7 @@ import json
 import shutil
 from pathlib import Path
 
-from . import audit, contracts, leakage, localrun, metrics, store, training
+from . import audit, contracts, localrun, store, training
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data.ett import ETT_COLUMNS
@@ -43,18 +43,11 @@ from .hashing import sha256_file, sha256_json, sha256_tree
 from .ids import new_id, utcnow
 from .predictions import predictions_frame
 from .provenance import Provenance
-from .tables import read_table, write_table
 
 ACTOR = "tool:deeprun"
 MODEL = "PatchTST"
 EXPERIMENT = "deep-runs"
 METRICS = ("mse", "mae")
-
-
-def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Provenance) -> str:
-    clauses = " AND ".join(f"{k} = ?" for k in match)
-    found = db.one(f"SELECT id FROM {table} WHERE {clauses}", list(match.values()))  # nosec B608
-    return found["id"] if found else store.insert(db, table, {**match, **row}, prov)
 
 
 def _keep(db: Database, home: Path, project_id: str, run_id: str, path: Path, prov: Provenance) -> None:
@@ -144,18 +137,18 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
         if elsewhere:
             raise ValueError(f"this job is already recorded as trained at {elsewhere['executor']!r} "
                              f"(run {elsewhere['id']}): a job has one place, and {executor!r} is another name")
-        dataset_id = _get_or_create(
+        dataset_id = store.get_or_create(
             db, "dataset", {"project_id": project_id, "sha256": manifest["sha256"]},
             {"name": manifest["name"], "kind": "real", "license": manifest.get("license", "not stated"),
              "origin": manifest["origin"]["url"], "split_json": description["split"]}, prov)
-        protocol_id = _get_or_create(
+        protocol_id = store.get_or_create(
             db, "protocol", {"project_id": project_id, "sha256": proto.sha256},
             {"name": proto.body["id"], "version": proto.body["version"], "signed": proto.signed,
              "body_json": proto.body}, prov)
-        experiment_id = _get_or_create(
+        experiment_id = store.get_or_create(
             db, "experiment", {"project_id": project_id, "name": experiment, "protocol_id": protocol_id},
             {"protocol_signed": proto.signed, "branch": None}, prov)
-        model_id = _get_or_create(
+        model_id = store.get_or_create(
             db, "model", {"project_id": project_id, "name": model_name},
             {"role": role, "config_json": {"third_party": description["third_party"],
                                               "model": description["model"]}}, prov)
@@ -183,8 +176,9 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
                     "project_id": project_id, "experiment_id": experiment_id, "metrics": {}, "metric_ids": {},
                     "leak_findings": []}
     try:
-        found = _score(db, home, project_id, run_id, model_name, checked, description, manifest, proto, config,
-                       config_sha, {**code, "tree_sha256": trained_by}, env, prov, tuple(metric_names))
+        found = _score(db, home, project_id, experiment_id, dataset_id, run_id, model_name, checked, description,
+                       manifest, proto, config, config_sha, {**code, "tree_sha256": trained_by}, env, prov,
+                       tuple(metric_names))
     except BaseException as error:
         localrun.end_failed(db, run_id, ACTOR, project_id, error)
         raise
@@ -192,60 +186,37 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
             "project_id": project_id, "experiment_id": experiment_id, **found}
 
 
-def _score(db: Database, home: Path, project_id: str, run_id: str, model_name: str, checked: dict,
-           description: dict, manifest: dict, proto, config: dict, config_sha: str, code: dict, env: dict,
-           prov: Provenance, metric_names: tuple[str, ...] = METRICS) -> dict:
-    """The prediction table, the metrics computed from the file, the manifest, the leak check, the end.
+def _score(db: Database, home: Path, project_id: str, experiment_id: str, dataset_id: str, run_id: str,
+           model_name: str, checked: dict, description: dict, manifest: dict, proto, config: dict, config_sha: str,
+           code: dict, env: dict, prov: Provenance, metric_names: tuple[str, ...]) -> dict:
+    """Check the returned predictions against their contract and record them as a local run's are.
 
-    The run is ended "completed" in the transaction of its metrics: a run cannot keep current
-    metrics and never have ended (a busy database between two commits would leave that).
+    A table that fails its contract is refused, not quarantined: the files it was made from are
+    already kept as artifacts of the run (`runs/<id>/returned`). Everything after that is
+    `localrun.record`: the table, the metrics computed from the file, the manifest, the leak
+    check, and the end of the run in the transaction of its metrics.
     """
-    horizon, lookback = description["horizon"], description["lookback"]
-    channels = list(ETT_COLUMNS)
+    horizon, channels, prepared = description["horizon"], list(ETT_COLUMNS), checked["prepared"]
     frame = predictions_frame(run_id, model_name, checked["origins"], checked["targets"], checked["predictions"],
                               channels)
     errors = contracts.prediction_errors(frame, horizon=horizon)
     if errors:
         raise ExecutorError(f"the predictions of {run_id} failed their contract: {errors}")
-    path, fmt = write_table(frame, home / "runs" / run_id / "predictions")
-    table_sha = sha256_file(path)
-    uri = path.relative_to(home).as_posix()
-    # Metrics come from the file on disk, never from the arrays in memory or the job's log.
-    saved = read_table(path)
-    computed = metrics.from_predictions(saved, names=metric_names)
-    prepared = checked["prepared"]
-    # The leak check comes before any row: a return that breaks here leaves no metric that reads as current.
-    findings = leakage.check_predictions(saved, checked["values"], prepared.split, lookback, horizon, channels)
-    with db.tx():
-        artifact_id = store.insert(db, "artifact", {
-            "project_id": project_id, "run_id": run_id, "kind": "predictions", "uri": uri, "sha256": table_sha,
-            "format": fmt, "bytes": path.stat().st_size,
-        }, prov)
-        metric_ids = {
-            name: store.insert(db, "metric", {
-                "project_id": project_id, "run_id": run_id, "predictions_artifact_id": artifact_id, "name": name,
-                "value": item["value"], "scale": "standardized", "n_obs": item["n_obs"],
-                "formula_ref": item["formula_ref"], "formula_sha256": item["formula_sha256"],
-            }, prov) for name, item in computed.items()}
-        summary = checked["summary"]
-        run_manifest = contracts.validate("run_manifest", {
-            "run_id": run_id, "model": model_name, "seed": description["seed"], "config": config,
-            "config_sha256": config_sha, "dataset_sha256": manifest["sha256"], "protocol_sha256": proto.sha256,
-            "code": code, "environment": env, "scaler": prepared.scaler.to_dict(),
-            "split": prepared.split.to_dict(),
-            "predictions": {"uri": uri, "sha256": table_sha, "format": fmt, "rows": len(saved)},
-            "training": {name: summary[name] for name in (
-                "epochs_asked", "epochs_run", "best_epoch", "best_val_loss", "stopped_early", "seconds",
-                "parameters", "predictions_sha256")},
-            "leak_variant": None,
-        })
-        manifest_path = home / "runs" / run_id / "manifest.json"
-        manifest_path.write_text(json.dumps(run_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        _keep(db, home, project_id, run_id, manifest_path, prov)
-        localrun.end_run(db, run_id, "completed", actor=ACTOR, project_id=project_id,
-                         details={"predictions_sha256": table_sha})
-    return {"metrics": {name: item["value"] for name, item in computed.items()}, "metric_ids": metric_ids,
-            "predictions_sha256": table_sha, "predictions_uri": uri, "leak_findings": list(findings)}
+    setting = localrun.Setting(
+        home=home, actor=ACTOR, source=prov.source, project_id=project_id, experiment_id=experiment_id,
+        dataset_id=dataset_id, dataset_sha256=manifest["sha256"], protocol_sha256=proto.sha256, code=code, env=env,
+        values=checked["values"], split=prepared.split, prepared=prepared, test_origins=checked["origins"],
+        y_test=checked["targets"], channels=channels, lookback=description["lookback"], horizon=horizon,
+        metric_names=metric_names, metric_scale=localrun.SCALE, leak_variant=None, error=ExecutorError)
+    summary = checked["summary"]
+    done = localrun.record(
+        db, setting, run_id=run_id, frame=frame, model_name=model_name, seed=description["seed"], config=config,
+        config_sha=config_sha, train_info={name: summary[name] for name in (
+            "epochs_asked", "epochs_run", "best_epoch", "best_val_loss", "stopped_early", "seconds",
+            "parameters", "predictions_sha256")})
+    return {"metrics": done["metrics"], "metric_ids": done["metric_ids"],
+            "predictions_sha256": done["predictions_sha256"], "predictions_uri": done["predictions_uri"],
+            "leak_findings": list(done["leak_findings"])}
 
 
 def _recorded(db: Database, project_id: str, run: dict, reason: str | None) -> dict:

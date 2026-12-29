@@ -76,7 +76,9 @@ class TheCopyIsTheTest(unittest.TestCase):
 
 class TheTail(unittest.TestCase):
     def test_at_h_96_p_below_1e_3_turns_up_several_times_too_often(self):
-        # The docstring says 3.9 times (400,000 replicates). On 6,000 replicates that is about 23
+        # At 400,000 replicates the table this file prints when run as a script gave about 3.9 times
+        # the nominal count (the docstring of stats/dm.py gives the ratios at p < 1e-4 only).
+        # On 6,000 replicates that is about 23
         # null rejections at 1e-3 where 6 are due (this seed gives 23); the band is about three
         # standard errors of the count, and its floor is above what a calibrated test would give.
         p = two_sided_p_values(96, 6_000, seed=96)

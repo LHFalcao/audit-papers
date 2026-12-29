@@ -13,7 +13,7 @@ from unittest import mock
 
 import yaml
 from _runs import a_run
-from _util import DRAFT_PROTOCOL_DIR, agent
+from _util import agent
 from click.testing import CliRunner
 from test_cli_flow import WithHome
 from test_cli_requests import CONCLUDED, Home
@@ -72,19 +72,6 @@ class TheOwnerReopensALesson(WithHome):
 class TheFlowKeepsToAProjectOfItsOwn(WithHome):
     """W25 (security-P4): the agents' flow never starts in a project that already holds runs,
     nor in the pilot's project, where the programmer could read test metrics it must not load."""
-
-    def init(self, project):
-        return self.runner.invoke(main, ["flow", "init", "--project", project, "--protocol-dir",
-                                         str(DRAFT_PROTOCOL_DIR), "--data", "synthetic"])
-
-    def run_flow(self, project):
-        from auditpapers.orchestration import workers
-        with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()), \
-                mock.patch("auditpapers.cli.CodexProvider", return_value=object()), \
-                mock.patch.object(workers, "build", lambda setup: self.world.workers()):
-            return self.runner.invoke(main, ["flow", "run", "--project", project, "--workspace", str(self.workspace),
-                                             "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--data", "synthetic",
-                                             "--request", "reproduce the cell"])
 
     def test_init_refuses_a_project_that_holds_runs(self):
         a_run(self.db, self.project)

@@ -19,7 +19,8 @@ words again. An idea is never edited: other words are another idea.
 The idea of the article is the one whose request was approved last (`approved`). A study may
 name it (`study_problem`): it is signed only while that idea is approved in its article.
 
-STATUS: tested with stand-in providers. No real model has proposed an idea through this module.
+STATUS: tested with stand-in providers. A real model proposed ideas through this module in the walk of the
+new-method track on 2026-12-23 (placeholder text only, typed by the owner); no real article's statements were read.
 """
 
 from __future__ import annotations
@@ -109,7 +110,7 @@ def _sentence_faults(contribution: str, refuted_if: str) -> list[str]:
 def _kind(db: Database, project_id: str, record_id: str) -> str:
     """``statement`` or ``paper`` for a record an idea of this article may rest on, or the refusal."""
     if db.one("SELECT 1 FROM claim WHERE id = ? AND project_id = ? AND experiment_id IS NULL AND stale = 0 "
-              "AND actor = ? AND source LIKE ?", (record_id, project_id, synthesis.SYNTHESIZER, "synthesis:%")):
+              "AND actor = ? AND source LIKE ?", (record_id, project_id, synthesis.SYNTHESIZER, f"{synthesis.SOURCE_PREFIX}%")):
         return "statement"
     if db.one("SELECT 1 FROM paper WHERE id = ? AND project_id = ?", (record_id, project_id)):
         return "paper"

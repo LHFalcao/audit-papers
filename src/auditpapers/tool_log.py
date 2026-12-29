@@ -11,7 +11,7 @@ The input is kept as a short redacted summary and a hash, never whole. Each valu
 redacted before it is cut to its 80 characters: cut first, a key that straddles the cut is
 too short for the redactor to know, and its start would stay in a table nobody can change.
 A value that was shortened ends in three dots, redacted or not: the session judges read
-them as "the record ends here, the call went on" (session/compliance.py).
+them as "the record ends here, the call went on" (session/shell.py).
 
 Reading a long value past its cut is what costs time, and the session hook waits for it
 on every call. Two bounds keep it small: values past the summary's 400 characters are not
@@ -45,7 +45,7 @@ HOOKS = "tool:hooks"
 _SUMMARY_LIMIT = 400
 _VALUE_LIMIT = 80
 _LONG_VALUES = 5            # how many values of one input are read past their cut
-_CUT = "..."                # how a shortened value ends
+CUT = "..."                 # how a shortened value ends; session/shell.py reads it back
 _SEPARATOR = "; "          # between the parts of a summary
 
 
@@ -78,14 +78,14 @@ def summarize_input(tool_input) -> tuple[str, str]:
             # makes short do not fill the summary, so their number is bounded as well: a
             # long value after the bound is not read, and shows as cut from its start.
             not_read = len(text) > _VALUE_LIMIT and long_values > _LONG_VALUES
-            shown = _CUT if not_read else _cut(text, _VALUE_LIMIT)
+            shown = CUT if not_read else _cut(text, _VALUE_LIMIT)
         parts.append(f"{name}={shown}")
         size += len(parts[-1]) + len(_SEPARATOR)
     summary = _clean(_SEPARATOR.join(parts), _SUMMARY_LIMIT)
     # Both endings are the same three dots on purpose: a last value that was cut and fields that
     # were left out both mean "the record ends here", and the judges read them alike.
-    if left_out and not summary.endswith(_CUT):
-        summary = summary[: _SUMMARY_LIMIT - len(_CUT)] + _CUT
+    if left_out and not summary.endswith(CUT):
+        summary = summary[: _SUMMARY_LIMIT - len(CUT)] + CUT
     return summary, digest
 
 
@@ -152,9 +152,9 @@ def _cut(text: str, limit: int) -> str:
     shown = redact(read)[0]
     if len(read) == len(text) and len(shown) <= limit:
         return shown
-    return shown[: limit - len(_CUT)] + _CUT
+    return shown[: limit - len(CUT)] + CUT
 
 
 def _clean(text: str, limit: int) -> str:
     text = redact(" ".join(str(text).split()))[0]
-    return text if len(text) <= limit else text[: limit - len(_CUT)] + _CUT
+    return text if len(text) <= limit else text[: limit - len(CUT)] + CUT

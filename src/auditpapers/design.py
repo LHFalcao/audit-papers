@@ -38,13 +38,20 @@ from .hashing import sha256_file, sha256_json
 from .security.static_checks import check_code
 
 TRAINED = ("studied", "baseline", "ablation")
-# The scale every metric is computed on: the series scaled with the statistics of its training rows.
-# No code turns predictions back to the original scale, so `original` is refused rather than written
-# as the label of standardized numbers.
-SCALE = "standardized"
+# The scale every metric is computed on (`metrics.SCALE`): the series scaled with the statistics of its
+# training rows. No code turns predictions back to the original scale, so `original` is refused rather
+# than written as the label of standardized numbers.
+SCALE = metrics.SCALE
+# The start of the plan key of a tuning run (`tuning`); `results.is_tuning` reads it.
+TUNING_PREFIX = "tune-"
 # The kinds of origin.kind (the schema's enum) that this code treats apart from the others.
 AGENT = "agent"                 # a model whose file an agent wrote (ADR-058)
 THIRD_PARTY = "third_party"     # code of others, pinned by a manifest of its commit
+
+
+def id_of_cell(dataset, lookback, horizon) -> str:
+    """The id of a cell: the text that ties a claim, a run and a registered target to one cell."""
+    return f"{dataset}-{lookback}-{horizon}"
 
 
 @dataclass(frozen=True)
@@ -55,7 +62,7 @@ class Cell:
 
     @property
     def id(self) -> str:
-        return f"{self.dataset}-{self.lookback}-{self.horizon}"
+        return id_of_cell(self.dataset, self.lookback, self.horizon)
 
 
 @dataclass(frozen=True)
@@ -195,7 +202,7 @@ def tuning(body: dict) -> list[TuningRun]:
         identity = {name: value for name, value in model.items() if name != "tuning"}
         for unit, cell in _tuning_units(body, model["tuning"].get("per", "cell")):
             for index, point in enumerate(kept, start=1):
-                key = "tune-" + sha256_json({
+                key = TUNING_PREFIX + sha256_json({
                     "study": body["id"], "unit": unit, "dataset": cell.dataset, "lookback": cell.lookback,
                     "horizon": cell.horizon, "model": identity, "point": point, "seed": body["seeds"][0]})[:24]
                 found.append(TuningRun(key, unit, cell, model["name"], index, dict(point), body["seeds"][0],
@@ -346,12 +353,12 @@ def agent_file_problems(body: dict, directory: str | Path) -> list[str]:
 
 def file_problems(body: dict, directory: str | Path) -> list[str]:
     """What `preflight` adds to `problems` for a study in its folder ``directory``: the files of the
-    agent-written models (`agent_file_problems`), the tests this code can make (`hypotheses.refused`),
+    agent-written models (`agent_file_problems`), the tests this code can make (`hypotheses.problems`),
     and the models this code runs or packages with the manifests of the folder
     (`gridrun.static_problems`). Its name is older than what it holds.
     """
     from . import gridrun, hypotheses  # both import this module
-    return [*agent_file_problems(body, directory), *hypotheses.refused(body),
+    return [*agent_file_problems(body, directory), *hypotheses.problems(body),
             *gridrun.static_problems(body, directory)]
 
 
@@ -480,7 +487,7 @@ def preflight(body: dict, directory: str | Path | None = None) -> list[str]:
     """Every problem of a study that can be known before any run and on any machine, so that what a
     later step would refuse is said before the protocol is signed.
 
-    The design (`problems`); the tests this code can make (`hypotheses.refused`, which `study
+    The design (`problems`); the tests this code can make (`hypotheses.problems`, which `study
     conclude` applies); the models this code runs or packages and what each takes
     (`gridrun.static_problems`). With the folder of the study (``directory``) its files too: the
     file of a model written by an agent (there, the one pinned, and clean under the static check
@@ -496,4 +503,4 @@ def preflight(body: dict, directory: str | Path | None = None) -> list[str]:
     if directory is not None:
         return [*problems(body), *file_problems(body, directory)]
     from . import gridrun, hypotheses  # both import this module
-    return [*problems(body), *hypotheses.refused(body), *gridrun.static_problems(body)]
+    return [*problems(body), *hypotheses.problems(body), *gridrun.static_problems(body)]

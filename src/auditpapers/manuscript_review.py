@@ -103,6 +103,11 @@ def _made(row_id: str) -> str:
     return row_id.split("_", 1)[-1]
 
 
+def made_after(row_id: str, other_id: str) -> bool:
+    """Whether one row was made after another, read from their ids, whatever their tables."""
+    return _made(row_id) > _made(other_id)
+
+
 def _build(db: Database, project_id: str, build_id: str) -> dict:
     row = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, build_id))
     if row is None:
@@ -332,7 +337,7 @@ def state(db: Database, project_id: str, manuscript_id: str) -> dict:
         judge = (item["profile"], item["family"])
         if item["resolution"] != "fix" or readings[judge] >= MAX_READINGS:
             continue
-        if not any(_made(row["build_id"]) > _made(item["resolution_id"]) for row in fresh
+        if not any(made_after(row["build_id"], item["resolution_id"]) for row in fresh
                    if (row["profile"], row["family"]) == judge):
             rereads.append({"profile": item["profile"], "family": item["family"], "comment": item["id"]})
     unanswered = [item["id"] for item in said if item["resolution"] is None]

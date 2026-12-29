@@ -64,7 +64,7 @@ from .data.fetch import store_bronze
 from .db import Database
 from .hashing import canonical_json
 from .provenance import Provenance
-from .providers.base import ProviderError, QuotaExceeded, RunContext, StructuredProvider
+from .providers.base import ProviderError, RunContext, StructuredProvider
 from .security.prompts import scan_injection
 
 SYNTHESIZER = "agent:synthesizer"
@@ -89,6 +89,34 @@ _AGAIN = ("Statements of your first answer failed a check and were not recorded.
 # are read back under it: a new rule never renames the paper an earlier statement names.
 KEY_RULE = literature.KEY_RULE
 _RULE_MARK = re.compile(r"@[0-9a-f]{12}k(\d+)$")
+# The source of a statement says which review it is of, who wrote it and under which key rule:
+# ``synthesis:<protocol>:<provider>/<model>@<contract>k<rule>``. It is written by ``source_of`` and
+# read back by ``review_in`` and ``rule_in``; no other place knows its shape. (The report of a
+# synthesis has another source, ``synthesis:<protocol>``, which these do not read.)
+SOURCE_PREFIX = "synthesis:"
+
+
+def source_of(protocol_id: str, provider: str, model: str, contract_sha: str) -> str:
+    """The source of a statement the synthesizer writes now, under the key rule in force."""
+    return f"{SOURCE_PREFIX}{protocol_id}:{provider}/{model}@{contract_sha[:12]}k{KEY_RULE}"
+
+
+def review_in(source: str | None) -> str | None:
+    """The review (its recorded protocol version) a statement's source names; None for any other source."""
+    if not source or not source.startswith(SOURCE_PREFIX):
+        return None
+    return source.split(":")[1]
+
+
+def rule_in(source: str | None) -> int:
+    """The key rule a statement's source names at its end; the first rule when it names none."""
+    found = _RULE_MARK.search(source or "")
+    return int(found.group(1)) if found else 1
+
+
+def _sources_of(protocol_id: str) -> str:
+    """The LIKE pattern of the sources of the statements of one review."""
+    return f"{SOURCE_PREFIX}{protocol_id}:%"
 # A word that reads as the key of a paper: a name, a year and up to two letters (Wang2024,
 # Zeng2023b). One the synthesizer was not given names a paper that is not in the evidence: a
 # paper remembered, not shown (AGENTS.md rule 12). So does "Wu et al.". The words are not sent
@@ -154,8 +182,7 @@ def keys_of(db: Database, project_id: str, protocol_id: str, claim_id: str) -> d
     statement only while the keys are still the ones it showed.
     """
     row = db.one("SELECT source FROM claim WHERE id = ? AND project_id = ?", (claim_id, project_id))
-    found = _RULE_MARK.search(row["source"] or "") if row else None
-    rule = int(found.group(1)) if found else 1
+    rule = rule_in(row["source"] if row else None)
     return cite_keys(_included(db, project_id, protocol_id, before=claim_id, rule=rule), rule=rule)
 
 
@@ -302,8 +329,7 @@ def synthesize(
             stopped = f"the call of round {round_no} failed: {type(error).__name__}: {error}"[:300]
             break
         calls.append(generation.call_id)
-        source = (f"synthesis:{protocol_id}:{generation.provider}/{generation.model}@{contract.sha256[:12]}"
-                  f"k{KEY_RULE}")
+        source = source_of(protocol_id, generation.provider, generation.model, contract.sha256)
         failed = []
         for statement in generation.data["statements"]:
             why = check_statement(statement, shown)
@@ -370,7 +396,7 @@ def statements(db: Database, project_id: str, protocol_id: str, *, every_run: bo
     """
     rows = db.query("SELECT id, text, source, run_ref, created_at FROM claim WHERE project_id = ? "
                     "AND actor = ? AND source LIKE ? ORDER BY id",
-                    (project_id, SYNTHESIZER, f"synthesis:{protocol_id}:%"))
+                    (project_id, SYNTHESIZER, _sources_of(protocol_id)))
     if every_run or not rows:
         return rows
     return [row for row in rows if row["run_ref"] == rows[-1]["run_ref"]]
@@ -397,11 +423,6 @@ def _judged(db: Database, link_id: str, challenger: str) -> bool:
     return any(json.loads(row["details_json"]).get("challenger") == challenger for row in db.query(
         "SELECT details_json FROM citation_check WHERE claim_passage_id = ? AND method = 'model-judgment'",
         (link_id,)))
-
-
-def _stopped(link_id: str, error: Exception) -> dict:
-    return {"claim_passage_id": link_id, "stopped": True,
-            "error": f"the call gave no judgment, stopped here: {type(error).__name__}: {error}"[:300]}
 
 
 def challenge(
@@ -436,25 +457,11 @@ def challenge(
             try:
                 generation, hits = roles.run_structured(ctx, providers, contract, {
                     "statement": claim["text"], "passage": passage, "paper": which})
-            except QuotaExceeded as error:
-                out.append({"claim_passage_id": link["id"], "stopped": True,
-                            "error": f"usage limit reached, stopped here: {error}"[:300]})
-                return out
-            except callguard.CallLimitReached as error:
-                if error.holds_the_run:
-                    out.append({"claim_passage_id": link["id"], "stopped": True,
-                                "error": f"a call limit was reached, stopped here: {error}"[:300]})
-                    return out
-                if stop_at_failure:
-                    out.append(_stopped(link["id"], error))
-                    return out
-                out.append({"claim_passage_id": link["id"], "error": f"{type(error).__name__}: {error}"[:300]})
-                continue
             except (RuntimeError, ValueError) as error:
-                if stop_at_failure:
-                    out.append(_stopped(link["id"], error))
+                stop, said = callguard.after_failure(error, gave_no="judgment", stop_at_failure=stop_at_failure)
+                out.append({"claim_passage_id": link["id"], "error": said} | ({"stopped": True} if stop else {}))
+                if stop:
                     return out
-                out.append({"claim_passage_id": link["id"], "error": f"{type(error).__name__}: {error}"[:300]})
                 continue
             verdict = generation.data["verdict"]
             # Only the claimed relation passes level 4: supports_part, does_not_support and unclear
@@ -474,10 +481,6 @@ def challenge(
 
 
 # --- the owner's judgment and what he has left -----------------------------
-
-# What a refused citation reaches: the text written on it and the builds made from that text.
-_REFUSAL_REACHES = frozenset({"statement", "manuscript_build"})
-
 
 def judge(db: Database, project_id: str, claim_passage_id: str, *, supports: bool, prov: Provenance,
           note: str | None = None, review_seconds: float | None = None,
@@ -507,7 +510,7 @@ def judge(db: Database, project_id: str, claim_passage_id: str, *, supports: boo
             went = invalidation.propagate(
                 db, project_id, "claim_passage", claim_passage_id,
                 f"the owner judged that the citation {claim_passage_id} does not support its statement", prov,
-                only=_REFUSAL_REACHES)
+                only=invalidation.MANUSCRIPT_TEXT)  # a refused citation reaches the text written on it
             from . import review_conclusions  # review_conclusions imports this module
             link = db.one("SELECT claim_id FROM claim_passage WHERE id = ?", (claim_passage_id,))
             went += review_conclusions.regrade(db, project_id, link["claim_id"], prov,
@@ -522,7 +525,7 @@ def refusal_reach(db: Database, project_id: str, claim_passage_id: str) -> list[
     a manuscript that cite it, of those bound to its statement when that statement holds a grade
     (the grade falls), and of the builds made from either; those not stale already. Reads only."""
     from . import review_conclusions  # review_conclusions imports this module
-    found = invalidation.reach(db, project_id, "claim_passage", claim_passage_id, only=_REFUSAL_REACHES)
+    found = invalidation.reach(db, project_id, "claim_passage", claim_passage_id, only=invalidation.MANUSCRIPT_TEXT)
     return found + [key for key in review_conclusions.refusal_reach(db, project_id, claim_passage_id)
                     if key not in found]
 

@@ -62,7 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import callguard, calls, tool_log
-from ..db import Database
+from ..db import Database, home_file
 from ..hashing import sha256_text_normalized
 from ..ids import new_id
 from ..providers.base import ProviderError, Usage
@@ -144,7 +144,7 @@ def _elsewhere(db: Database, home: Path) -> str | None:
     never passed to them (it would be written into the settings file), so a session on
     another database runs in a container, whose service is given the URL in memory.
     """
-    expected = home / "auditpapers.sqlite"
+    expected = home_file(home)
     path = db.url[len("sqlite:///"):] if db.url.startswith("sqlite:///") else None
     if path and path != ":memory:":
         try:

@@ -48,6 +48,25 @@ class WrongIds(Refusal):
         done = self.refused(["metrics", "recompute", run, "--project", "alpha"], run)
         self.assertIn("no longer matches its recorded hash", done.output)
 
+    def test_a_metric_whose_formula_is_gone_is_refused_in_one_line_by_metrics_recompute(self):
+        """Final review R-0645: `metrics recompute` ended in a traceback (KeyError) for a metric row whose
+        name has no formula in the code now."""
+        from auditpapers.hashing import sha256_file
+        run = self.world_run()
+        table = self.home / "runs" / "predictions.csv"
+        table.parent.mkdir(parents=True)
+        table.write_text("y_true,y_pred\n1,1\n", encoding="utf-8")       # intact: only the formula is missing
+        artifact = store.insert(self.db, "artifact", {
+            "project_id": self.project, "run_id": run, "kind": "predictions", "uri": "runs/predictions.csv",
+            "sha256": sha256_file(table), "format": "csv", "bytes": table.stat().st_size}, tool())
+        store.insert(self.db, "metric", {
+            "project_id": self.project, "run_id": run, "predictions_artifact_id": artifact, "name": "mape",
+            "value": 0.0, "scale": "normalized", "n_obs": 1, "formula_ref": "metrics.mape",
+            "formula_sha256": "a" * 64}, tool(name="tool:metrics"))
+        done = self.refused(["metrics", "recompute", run, "--project", "alpha"], run)
+        self.assertIn("metric mape", done.output)
+        self.assertIn("has no formula in this code now: nothing was recomputed", done.output)
+
     def world_run(self):
         from _runs import a_run
         return a_run(self.db, self.project)

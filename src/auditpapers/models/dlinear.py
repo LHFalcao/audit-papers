@@ -40,6 +40,11 @@ class TrainHistory:
     best_val_loss: float = float("inf")
     stopped_early: bool = False
 
+    def summary(self) -> dict:
+        """What the manifest of a run keeps of its training (`training`)."""
+        return {"best_epoch": self.best_epoch, "best_val_loss": self.best_val_loss,
+                "epochs_run": len(self.epochs), "stopped_early": self.stopped_early}
+
 
 class DLinear:
     """DLinear for inputs of shape [batch, lookback, channels].

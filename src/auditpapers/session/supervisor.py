@@ -56,6 +56,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 GRACE_S = 5.0
 POLL_S = 0.1
@@ -64,98 +65,9 @@ WINDOWS = sys.platform == "win32"
 UNDER_KEEPER = sys.platform.startswith("linux")
 START_S = 30.0                          # how long the keeper may take to start the session
 
-# The keeper: started in isolated mode (the session's folder is not on its import path)
-# with the grace, a pipe to report the start and the session's command. It asks the
-# kernel to make it the subreaper of everything below it (PR_SET_CHILD_SUBREAPER), so a
-# process the session leaves behind in a session of its own comes back to it and not to
-# init. It gives the session's standard streams away and waits for the session. Asked to
-# stop (the session, in the same group, is asked too), it gives the session part of the
-# grace and kills it before the supervisor's own grace runs out. Then it asks whatever is
-# left below it to stop, kills it, and leaves as the session left: by the same exit code
-# or the same signal.
-_KEEPER = r"""
-import os, signal, subprocess, sys, time
-
-def below():
-    me, found = str(os.getpid()).encode(), []
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        try:
-            with open(f"/proc/{name}/stat", "rb") as handle:
-                parent = handle.read().rsplit(b")", 1)[1].split()[1]
-        except (OSError, IndexError):
-            continue
-        if parent == me:
-            found.append(int(name))
-    return found
-
-def reap():
-    while True:
-        try:
-            if os.waitpid(-1, os.WNOHANG)[0] == 0:
-                return
-        except ChildProcessError:
-            return
-
-def sweep(pause, deadline):
-    sign = signal.SIGTERM
-    while time.monotonic() < deadline:
-        left = below()
-        if not left:
-            return
-        for pid in left:
-            try:
-                os.kill(pid, sign)
-            except OSError:
-                pass
-        until = time.monotonic() + (pause if sign == signal.SIGTERM else 0.05)
-        while time.monotonic() < until and below():
-            reap()
-            time.sleep(0.02)
-        reap()
-        sign = signal.SIGKILL
-
-grace, report, argv = float(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
-asked = []
-signal.signal(signal.SIGTERM, lambda *_: asked.append(time.monotonic()))
-try:
-    import ctypes
-    ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
-except (ImportError, OSError, AttributeError):
-    pass
-try:
-    child = subprocess.Popen(argv)
-except Exception as error:
-    os.write(report, b"-" + str(error).encode("utf-8", "replace"))
-    os._exit(127)
-os.write(report, b"+")
-os.close(report)
-empty = os.open(os.devnull, os.O_RDWR)
-for stream in (0, 1, 2):
-    os.dup2(empty, stream)
-while child.poll() is None:
-    if asked and time.monotonic() - asked[0] > grace * 0.6:
-        child.kill()
-    time.sleep(0.05)
-try:
-    left_s = grace * 0.9 - (time.monotonic() - asked[0]) if asked else grace
-    sweep(min(grace / 4, 1.0), time.monotonic() + max(left_s, 0.2))
-except Exception:
-    pass
-code = child.returncode
-if code < 0:
-    # SIGKILL and SIGSTOP cannot be caught, so their handler cannot be set back either.
-    if -code not in (signal.SIGKILL, signal.SIGSTOP):
-        try:
-            signal.signal(-code, signal.SIG_DFL)
-        except (OSError, ValueError):
-            pass
-    os.kill(os.getpid(), -code)
-    time.sleep(1)
-    code = 128 - code
-os._exit(code)
-"""
+# The keeper is a program of its own, keeper.py beside this file; it is run as a script
+# and imports nothing of the project. Its docstring says what it does.
+KEEPER = Path(__file__).with_name("keeper.py")
 
 
 @dataclass(frozen=True)
@@ -380,7 +292,7 @@ def _start(argv: list[str], **options) -> tuple[subprocess.Popen | None, str]:
     read, write = os.pipe()
     try:
         process = subprocess.Popen(  # nosec B603 - fixed argv, no shell
-            [sys.executable, "-I", "-c", _KEEPER, repr(float(GRACE_S)), str(write), *argv],
+            [sys.executable, "-I", str(KEEPER), repr(float(GRACE_S)), str(write), *argv],
             pass_fds=(write,), **options)
     except OSError:
         os.close(read)

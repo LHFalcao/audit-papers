@@ -385,7 +385,9 @@ def _why(approval: dict, chars: int = 120) -> str:
 def measures(db: Database, project_id: str, home: Path, reference: str | None = None) -> dict:
     """What a cycle cost and gave, counted from the records: nothing here is estimated.
 
-    Agent calls and tokens per role, tool calls allowed and blocked (a call the harness refused
+    Agent calls and tokens per role (the tokens are read where `callguard.counts` reads them:
+    the ledger, which has one entry per attempt of a structured call, answered or refused, plus
+    the task rows without a call id, which are sessions), tool calls allowed and blocked (a call the harness refused
     after the hook allowed it is a blocked one, under `harness:permission`), the gates with who
     asked and how long the owner's review took as recorded, the rounds of write and
     review, and the mean of each metric per model (beside a reference project's, when one
@@ -394,11 +396,25 @@ def measures(db: Database, project_id: str, home: Path, reference: str | None = 
     metric of a tuning run are not averaged in. A value the records do not hold is reported
     as absent, never as zero.
     """
+    # A task row with a call id carries the tokens of the attempt that answered only, and none
+    # when no attempt did: of the task rows, only the sessions (no call id) are summed here.
     calls = db.query(
         "SELECT role, COUNT(*) AS calls, SUM(CASE WHEN mode = 'fresh' THEN 1 ELSE 0 END) AS fresh, "
-        "SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, "
+        "SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok, "
+        "SUM(CASE WHEN call_id IS NULL THEN tokens_in ELSE 0 END) AS tokens_in, "
+        "SUM(CASE WHEN call_id IS NULL THEN tokens_out ELSE 0 END) AS tokens_out, "
         "SUM(duration_ms) AS duration_ms FROM task WHERE project_id = ? GROUP BY role "
         "ORDER BY role", (project_id,))
+    # The ledger also holds entries of agents that are no role of a call (the executor's):
+    # they are read by role, and add no row.
+    attempts = {row["agent"]: row for row in db.query(
+        "SELECT agent, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out FROM cost_entry "
+        "WHERE project_id = ? GROUP BY agent", (project_id,))}
+    for row in calls:
+        sent = attempts.get(row["role"])
+        if sent:
+            row["tokens_in"] += sent["tokens_in"]
+            row["tokens_out"] += sent["tokens_out"]
     # A call the hook allowed and the harness then refused did not run: it is counted as blocked,
     # as the session's runner and its judges count it (session.records).
     decided: dict[tuple[str, str], int] = {}

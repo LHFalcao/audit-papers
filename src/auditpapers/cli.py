@@ -24,10 +24,8 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import sys
-import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -95,7 +93,8 @@ from . import (
 from .agents import ideator, manuscript_reviewer, responder, study_planner, writer
 from .contracts import ContractError
 from .data import fetch as fetch_mod
-from .db import DEFAULT_URL, Database, connect, database_url
+from .data.windows import LEAK_VARIANTS
+from .db import DEFAULT_URL, Database, connect, database_url, home_file, home_url
 from .executors import apuana
 from .executors import kaggle as kaggle_executor
 from .executors import manual as manual_executor
@@ -122,6 +121,7 @@ from .session import container as session_container
 from .session import cost as cost_mod
 from .session import firstrun
 from .session import probes as probes_mod
+from .session.hook import SESSION_ID, SESSION_ROLE
 from .tools import Session
 from .tools.experiment import register as register_tools
 from .tools.mcp_stdio import Server
@@ -129,16 +129,25 @@ from .tools.mcp_stdio import Server
 DEFAULT_PROTOCOL = "protocols/dlinear-etth1-h96"
 
 
+def _home_named() -> str:
+    """The home AUDITPAPERS_HOME names, or "" when it is unset, empty or blank."""
+    return os.environ.get("AUDITPAPERS_HOME", "").strip()
+
+
 def _home() -> Path:
-    """The home folder: AUDITPAPERS_HOME, by default `var` of the working folder."""
-    return Path(os.environ.get("AUDITPAPERS_HOME", "var"))
+    """The home folder: the one AUDITPAPERS_HOME names, by default `var` of the working folder.
+
+    An empty or blank value names no folder, so it is the default too: read as a path it would
+    be the working folder itself. session/hook.py reads the variable the same way.
+    """
+    return Path(_home_named() or "var")
 
 
 def _db_url() -> str:
     """The database the commands open: the home's own file unless AUDITPAPERS_DB_URL names another."""
     url = database_url()
     if url == DEFAULT_URL:
-        url = f"sqlite:///{(_home() / 'auditpapers.sqlite').as_posix()}"
+        url = home_url(_home())
     return url
 
 
@@ -191,21 +200,21 @@ def _scratch_only(refusal: str) -> None:
     file. Nothing is opened or created before the check. A main home the code cannot see
     (a project folder with no AGENTS.md, named from outside it) is not recognised.
     """
-    if not os.environ.get("AUDITPAPERS_HOME", "").strip():
+    if not _home_named():
         raise click.ClickException(f"set AUDITPAPERS_HOME to a scratch home: {refusal}")
     home = _home().resolve()
     main_homes = _main_homes()
     if home in main_homes or (home.name == "var" and (home.parent / "AGENTS.md").is_file()):
         raise click.ClickException(f"AUDITPAPERS_HOME names the main home, or the default home of this "
                                    f"folder ({home}): {refusal}; set it to a scratch home")
-    sqlite_file = _home() / "auditpapers.sqlite"
+    sqlite_file = home_file(_home())
     if sqlite_file.is_symlink():
-        raise click.ClickException(f"auditpapers.sqlite in {home} is a symbolic link: {refusal}; "
+        raise click.ClickException(f"{sqlite_file.name} in {home} is a symbolic link: {refusal}; "
                                    "use a real scratch database file")
     url = database_url()
-    own = f"sqlite:///{sqlite_file.as_posix()}"
+    own = home_url(_home())
     if url not in (DEFAULT_URL, own) and not (
-            url.startswith("sqlite:///") and Path(url[len("sqlite:///"):]).resolve() == home / "auditpapers.sqlite"):
+            url.startswith("sqlite:///") and Path(url[len("sqlite:///"):]).resolve() == home_file(home)):
         raise click.ClickException("AUDITPAPERS_DB_URL names a database outside the scratch home: "
                                    f"{refusal}; unset it, or name the home's own file")
 
@@ -288,7 +297,8 @@ def _review(directory: str):
 
 
 def _record_signed_review(db, directory: str, loaded) -> bool:
-    """Record the version of a review signed before `literature sign` recorded it (cli-check-5).
+    """Record the version of a review that is signed and has none: `signing.sign` writes the
+    version with a first signature, so this one was signed before it did, or outside it.
 
     Only when the review's project exists and no protocol row holds this signed version;
     returns whether a row was written.
@@ -336,8 +346,6 @@ def _sign(directory: str, loaded, contract: str, question: str | None, check=Non
         if out["already"]:                          # signed by someone else while the prompt waited
             click.echo(f"already signed by {out['signed_by']} at {out['signed_at']}: nothing written")
             return
-        if contract == REVIEW_CONTRACT:
-            literature.register_protocol(db, out["project_id"], _review(directory), _human())
     finally:
         db.close()
     click.echo(f"signed by {out['signed_by']}: {out['sha256']}")
@@ -490,7 +498,7 @@ def pilot() -> None:
 @click.option("--protocol-dir", default=DEFAULT_PROTOCOL, show_default=True)
 @click.option("--data", "data_kind", type=click.Choice(["real", "synthetic"]), default="real", show_default=True)
 @click.option("--smoke", is_flag=True, help="small synthetic run that exercises the whole cycle in seconds")
-@click.option("--leak", type=click.Choice(["scaler_full", "future_input", "split_overlap"]), default=None,
+@click.option("--leak", type=click.Choice(LEAK_VARIANTS), default=None,
               help="plant a known temporal leak to prove the detector catches it")
 @click.option("--extras", is_flag=True,
               help="also run an ablation without decomposition and a seasonal-naive baseline (exploratory)")
@@ -543,14 +551,8 @@ def lineage_show(claim_id: str, project: str) -> None:
     db = _db()
     project_id = _project(db, project)
     _claim(db, project_id, claim_id, project)
-    click.echo(lineage.render(lineage.trace(db, claim_id, project_id=project_id)))
-    against = lineage.judged_against(db, claim_id, project_id=project_id)
-    if against:
-        click.echo("judged against (not evidence; `lineage verify` checks these too):")
-    for row in against:
-        click.echo(f"- {row['metric_name']} = {row['metric_value']:.6f}  ({row['metric_status']}, n={row['n_obs']}, "
-                   f"scale={row['metric_scale']})  run {row['run_id']}  model={row['model_name']} "
-                   f"({row['model_role']})  seed={row['seed']}")
+    click.echo(lineage.render(lineage.trace(db, claim_id, project_id=project_id),
+                              lineage.judged_against(db, claim_id, project_id=project_id)))
 
 
 @lineage_group.command("verify")
@@ -1144,21 +1146,21 @@ def budget_apply(path: str, known_projects_only: bool) -> None:
         click.echo(f"not applied {key}: {item['value']} ({item['why']})")
 
 
-def _month(value: str | None) -> str | None:
-    """A --month value written YYYY-MM, or a usage error; None when none was given."""
+def _month(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    """Callback of --month: the value written YYYY-MM, or a usage error; None when none was given."""
     if value is not None and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", value):
         raise click.BadParameter(f"'{value}' is not a month written YYYY-MM")
     return value
 
 
 @budget.command("summary")
-@click.option("--month", default=None, callback=lambda ctx, param, value: _month(value),
+@click.option("--month", default=None, callback=_month,
               help="YYYY-MM, defaults to the current month")
 def budget_summary(month: str | None) -> None:
     """Print what was spent in the month against the ceiling of api and gpu, then the calls by provider, agent and project."""
     db = _db()
     month = month or month_of(utcnow())
-    for billing in ("api", "gpu"):
+    for billing in ledger.PAID:
         ceiling = ledger.limit(db, billing)
         click.echo(f"{billing:12s} spent US$ {ledger.spent(db, billing, month):.4f} of "
                    f"{'no ceiling set (paid calls refused)' if ceiling is None else f'US$ {ceiling:.2f}'}")
@@ -2649,6 +2651,8 @@ def literature_search(directory: str) -> None:
                                         query=search["query"], client=client, home=_home(), prov=prov)
         except (RegistryError, literature.LiteratureError) as error:
             raise click.ClickException(str(error)) from error
+        except ContractError as error:
+            raise click.ClickException(_outside_the_record(error)) from error
         matched = "unknown" if out["n_matched"] is None else out["n_matched"]
         _say(f"search   {out['search_run_id']}  matched {matched}, retrieved {out['n_returned']}, "
              f"papers {len(out['paper_ids'])}, reported cost ${out['cost_usd']:.4f}")
@@ -2656,6 +2660,18 @@ def literature_search(directory: str) -> None:
             _say(f"         {len(out['skipped'])} returned works had no title and were not recorded")
         if out["note"]:
             _say(f"note     {out['note']}")
+
+
+def _outside_the_record(error: ContractError) -> str:
+    """The refusal of a work a registry returned that the contract of a record does not hold.
+
+    The registries' mappers do not keep every bound of the schema (a year before 1500, a
+    title that is only markup), so `literature.register_paper` may refuse what they hand it.
+    The work is not recorded: a search records none of its hits and a lead stays waiting, so
+    the same work stops the command the next time too.
+    """
+    return ("a work the registry returned does not fit the contract of a bibliographic record "
+            f"and was not recorded: {error}")
 
 
 def _resolvers() -> dict:
@@ -2699,6 +2715,8 @@ def literature_add(identifier: str, directory: str) -> None:
                             prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=new_id("lit")))
     except literature.LiteratureError as error:
         raise click.ClickException(str(error)) from error
+    except ContractError as error:
+        raise click.ClickException(_outside_the_record(error)) from error
     _say(f"lead      {lead_id}")
     _echo_resolution(db, out)
 
@@ -2721,6 +2739,8 @@ def literature_resolve(directory: str) -> None:
                                      prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=run_ref))
         except literature.LiteratureError as error:
             raise click.ClickException(str(error)) from error
+        except ContractError as error:
+            raise click.ClickException(_outside_the_record(error)) from error
         _echo_resolution(db, resolved)
 
 
@@ -2746,16 +2766,6 @@ def literature_leads(directory: str) -> None:
                  f"{row['reason'] or 'not asked yet'}")
 
 
-def _arxiv_version(base: str) -> int | None:
-    """The current version of an arXiv identifier, asked of arXiv, with its pause."""
-    time.sleep(documents.PAUSE_S)
-    try:
-        found = arxiv.Arxiv().lookup(base, retrieved_at=utcnow()).record
-    except RegistryError:
-        return None
-    return literature.normalize_arxiv_id(found["arxiv_id"])[1] if found else None
-
-
 @literature_group.command("fetch-pdf")
 @click.argument("paper_id", required=False)
 @click.option("--dir", "directory", required=True)
@@ -2775,12 +2785,13 @@ def literature_fetch_pdf(paper_id: str | None, directory: str, every: bool) -> N
     if not wanted:
         _say("no paper is waiting for its file")
     prov = Provenance("tool:fetch", "open-archive", run_ref=new_id("lit"))
+    versions = documents.current_version(arxiv.Arxiv())
     for number, wanted_id in enumerate(wanted):
         if number:
             time.sleep(documents.PAUSE_S)
         try:
             out = documents.fetch_pdf(db, project_id, wanted_id, home=_home(), prov=prov,
-                                      versions=_arxiv_version)
+                                      versions=versions)
         except (literature.LiteratureError, fetch_mod.HashMismatch, OSError) as error:
             if not every:
                 raise click.ClickException(str(error)) from error
@@ -4409,33 +4420,15 @@ def remote_patchtst_by_hand(step: str, returned: str | None, epochs: int | None,
             raise click.ClickException("no package was written here with these options: run package first")
         if returned is None:
             raise click.ClickException("accept needs the returned folder or zip")
-        # A folder is refused for what it is before anything is checked or listed: one that
-        # holds the package, or (when it is to be copied) one that holds a symbolic link.
-        given, kept = Path(returned).resolve(), (staged / "returned").resolve()
-        is_folder = not Path(returned).is_file()
-        copied = is_folder and given != kept and kept not in given.parents
-        if is_folder and (given == staged.resolve() or given in staged.resolve().parents):
-            raise click.ClickException("the return is a folder that holds the package itself: give the "
-                                       "folder `out` the job left")
-        if copied and any(path.is_symlink() for path in given.rglob("*")):
-            raise click.ClickException("the returned folder holds a symbolic link: refused")
+        # A folder is refused for what it is before anything is checked or listed.
+        manual_executor.refuse_folder(staged, returned)
         # The predictions are checked before a return takes the place of the one accepted
         # before: a return that fails leaves that one, and its checked.json, as they were.
         found: dict = {}
         collected, folder = manual_executor.accept(staged, returned, check=lambda candidate: found.update(
             training.patchtst_check(candidate, package, _home(), dataset_manifest=dataset_manifest)))
-        if copied:
-            # A folder is checked where it is; a copy of it is kept beside the package.
-            fresh = Path(tempfile.mkdtemp(prefix="returned-", dir=staged))
-            try:
-                shutil.copytree(given, fresh, dirs_exist_ok=True)
-            except BaseException:
-                shutil.rmtree(fresh, ignore_errors=True)
-                raise
-            if kept.exists():
-                shutil.rmtree(kept)
-            fresh.rename(kept)
-            folder = kept / Path(folder).resolve().relative_to(given)
+        # A folder was checked where it is; a copy of it is kept beside the package.
+        folder = manual_executor.keep_folder(staged, returned, folder)
         for item in collected:
             click.echo(f"returned {item.name}  {item.bytes} bytes  sha256 {item.sha256[:16]}...")
     except (ExecutorError, fetch_mod.HashMismatch, OSError, ValueError) as error:
@@ -4688,7 +4681,7 @@ def apuana_validate(package_dir: str, returned_dir: str) -> None:
     except (ExecutorError, OSError, ValueError) as error:
         raise click.ClickException(f"return rejected: {error}") from error
     for item in accepted:
-        click.echo(f"accepted {item['name']}  sha256={item['sha256']}")
+        click.echo(f"accepted {item.name}  sha256={item.sha256}")
 
 
 # ---------------------------------------------------------------- mcp
@@ -4699,7 +4692,7 @@ def mcp_group() -> None:
 
 def _agent_role(role: str) -> str:
     """The role as given, or a refusal if it is not of the form agent:<name>."""
-    if not re.fullmatch(r"agent:[a-z_]{1,40}", role):
+    if not SESSION_ROLE.fullmatch(role):
         raise click.ClickException("a role looks like 'agent:programmer'")
     return role
 
@@ -4730,7 +4723,7 @@ def mcp_serve(project: str, role: str, session_id: str, run_ref: str | None,
     carries protocol messages only; anything else goes to standard error.
     """
     role = _agent_role(role)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", session_id):
+    if not SESSION_ID.fullmatch(session_id):
         raise click.ClickException("a session id is 1 to 80 letters, digits, '_', '.' or '-'")
     wire = sys.stdout.buffer
     sys.stdout = sys.stderr          # a stray print can no longer corrupt the protocol stream
@@ -4896,7 +4889,7 @@ def _session_home() -> Path:
 
 def _scratch_db(folder: Path) -> Database:
     """The database of a scratch folder: its own auditpapers.sqlite, never the project's."""
-    return connect(f"sqlite:///{(folder / 'auditpapers.sqlite').as_posix()}")
+    return connect(home_url(folder))
 
 
 @session_group.command("try-probe")
@@ -5113,15 +5106,14 @@ def measure_reviewer(repeats: int, cli_name: str, reserved: bool,
     click.echo(f"saved: {path}")
     if fail_on_regression and not reserved:
         key = "claude-code" if cli_name == "claude" else "codex"
-        worse = measure.reviewer_regressions(found, measure.load_baseline()["reviewer"][key])
-        for item in worse:
-            if item.startswith("note:"):
-                click.echo(item)
-            elif item.startswith("not comparable:"):
-                click.echo(f"NOT COMPARABLE  {item}")
-            else:
-                click.echo(f"REGRESSION  {item}")
-        if any(not item.startswith("note:") for item in worse):
+        said = measure.reviewer_regressions(found, measure.load_baseline()["reviewer"][key])
+        if said["not_comparable"]:
+            click.echo(f"NOT COMPARABLE  {said['not_comparable']}")
+        for item in said["worse"]:
+            click.echo(f"REGRESSION  {item}")
+        for item in said["notes"]:
+            click.echo(item)
+        if said["not_comparable"] or said["worse"]:
             raise click.ClickException("worse than the stored baseline, or not comparable with it")
 
 
@@ -5138,7 +5130,7 @@ def measure_review_standin(what: str, directory: str, family: str) -> None:
     that a script wrote it. It tests the flow; it is not a review and measures no accuracy.
     """
     try:
-        measure.require_scratch(_home())
+        measure.require_scratch(_home(), "the owner's place is taken by a script")
     except PermissionError as error:
         raise click.ClickException(str(error)) from error
     _scratch_only("the owner's place is taken by a script only in a scratch home")
@@ -5169,13 +5161,17 @@ def measure_conductor(repeats: int) -> None:
     finally:
         db.close()
     path = measure.save(found, scratch, "conductor")
+    summary = found["summary"]
     for row in found["cases"]:
         mark = {True: "as expected", False: "NOT AS EXPECTED", None: "not scored"}
+        word = "no answer" if row["situation"] in summary["no_answer"] else mark[row["as_expected"]]
         click.echo(f"{row['situation']}")
-        click.echo(f"    expected {row['expected']:8s} chose {row['choices']}  "
-                   f"{mark[row['as_expected']]}")
+        click.echo(f"    expected {row['expected']:8s} chose {row['choices']}  {word}")
         click.echo(f"    reason: {row['answers'][0]['reason'][:200]}")
-    summary = found["summary"]
+    calls = f"calls answered: {summary['calls_answered']} of {summary['calls']}"
+    if summary["calls_refused_by_a_limit"]:
+        calls += f" (refused by a limit: {summary['calls_refused_by_a_limit']})"
+    click.echo(calls)
     click.echo(f"as expected every time: {summary['as_expected_every_time']} of "
                f"{summary['scored']}; changed between repeats: "
                f"{summary['changed_between_repeats']}")
@@ -5337,12 +5333,7 @@ def measure_cell(repeats: int, protocol_dir: str, data_kind: str, job_runner: st
                 providers=[ClaudeCodeProvider()], run_ref=new_id("run"), inputs=inputs,
                 executor_name=job_runner,
                 runner=agentrun.docker_runner())
-            found = measure.cell_run(db, scratch, project_id, flow_workers.build(setup))
-            found["project"] = name
-            found["results"] = measure.cell_summary(db, scratch, project_id,
-                                                    inputs.body["targets"])
-            model = workspace / agentrun.MODEL_DIR / "model.py"
-            found["model_sha256"] = sha256_file(model) if model.is_file() else None
+            found = measure.cell_repeat(setup)
             results.append(found)
             click.echo(f"repeat {number}: {found['ended']}; gates approved by the script "
                        f"{found['gates_approved_by_script']}; rounds of code "
@@ -5351,6 +5342,8 @@ def measure_cell(repeats: int, protocol_dir: str, data_kind: str, job_runner: st
                 click.echo(f"    {cell['model']:11s} {cell['metric']:4s} {cell['mean']:.4f} "
                            f"(n={cell['runs']}, {cell['lowest']:.4f} to {cell['highest']:.4f}) "
                            f"published {cell['published']}  within={cell['within']}")
+            if found["results"]["missing"]:
+                click.echo(f"    targets with no result: {', '.join(found['results']['missing'])}")
             click.echo(f"    leak checks passed: {found['results']['leak_passed']}; refused "
                        f"tool calls: {[(r['rule'], r['n']) for r in found['refused_tool_calls']]}")
     except BaseException as error:

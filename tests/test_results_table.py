@@ -62,7 +62,7 @@ class Built(unittest.TestCase):
             rt.center(values, "trimmed_mean")
 
     def test_the_spread_of_an_entry_is_the_sample_standard_deviation_of_its_seeds(self):
-        # numerics-P4: one function for the spread across seeds, with n - 1 (ADR-057).
+        # One function for the spread across seeds, with n - 1 (ADR-057).
         values = [0.3919, 0.3739, 0.3742, 0.3794, 0.3718]
         self.assertAlmostEqual(rt.spread(values), 0.0081328, places=7)
         self.assertIsNone(rt.spread([0.4]))

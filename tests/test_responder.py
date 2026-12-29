@@ -15,7 +15,7 @@ from auditpapers import response, roles, store
 from auditpapers.agents import responder
 from auditpapers.providers.base import FakeProvider, RunContext
 from auditpapers.response import ResponseError
-from auditpapers.security.prompts import SYSTEM_RULE
+from auditpapers.security.prompts import UNTRUSTED_DATA_RULE
 
 
 class TheResponder(Answering):
@@ -78,7 +78,7 @@ class TheResponder(Answering):
         prompt = self.model.calls[-1]
         opened = prompt.index("<<<UNTRUSTED-DATA label=review")
         self.assertTrue(opened < prompt.index(ORDER) < prompt.index("<<<END-UNTRUSTED-DATA", opened))
-        self.assertIn(SYSTEM_RULE, prompt)
+        self.assertIn(UNTRUSTED_DATA_RULE, prompt)
 
     def test_only_the_responder_runs_it(self):
         with self.assertRaises(PermissionError):

@@ -9,7 +9,16 @@ import yaml
 from _ett import etth_split
 from _util import DRAFT_PROTOCOL_DIR, PROTOCOL_DIR, ROOT, temp_home
 
-from auditpapers import contracts, protocol, tables
+from auditpapers import (
+    answers,
+    contracts,
+    literature,
+    manuscript_review,
+    protocol,
+    response,
+    studydraft,
+    tables,
+)
 from auditpapers.data.ett import ETT_COLUMNS
 from auditpapers.predictions import predictions_frame
 
@@ -28,7 +37,8 @@ class RepositoryFiles(unittest.TestCase):
     def test_protocol_matches_the_dataset_manifest_and_the_ett_split(self):
         proto = protocol.load(PROTOCOL_DIR)
         manifest = yaml.safe_load((PROTOCOL_DIR / "dataset_manifest.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(proto.body["split"]["train"], manifest["split"]["train"])
+        for part in ("train", "val", "test"):
+            self.assertEqual(proto.body["split"][part], manifest["split"][part], part)
         self.assertEqual(proto.split, etth_split())
         self.assertEqual(proto.body["task"]["features"], manifest["columns"])
         self.assertEqual(proto.body["normalization"]["fit_on"], "train")
@@ -68,6 +78,136 @@ class SchemaValidation(unittest.TestCase):
     def test_unknown_contract(self):
         with self.assertRaises(KeyError):
             contracts.schema("does_not_exist")
+
+
+class LimitsWrittenTwice(unittest.TestCase):
+    def test_a_limit_the_code_holds_as_a_constant_is_the_one_its_schema_states(self):
+        """A limit or a list of values typed in a schema and again in Python is the same in both."""
+        items = contracts.schema("response_items")["properties"]["items"]["items"]["properties"]
+        self.assertEqual(items["quoted_point"]["minLength"], response.MIN_QUOTE)
+        self.assertEqual(tuple(items["action"]["enum"]), response.ACTIONS)
+        self.assertEqual(tuple(items["targets"]["items"]["properties"]["kind"]["enum"]), manuscript_review.TARGETS)
+        comment = contracts.schema("review_comments")["properties"]["comments"]["items"]["properties"]
+        self.assertEqual(tuple(comment["target_kind"]["enum"]), manuscript_review.TARGETS)
+        self.assertEqual(contracts.schema("tool_answer")["properties"]["summary"]["maxLength"], answers._SUMMARY_LIMIT)
+        statement = contracts.schema("synthesis_proposal")["properties"]["statements"]["items"]["properties"]
+        self.assertEqual(statement["evidence"]["items"]["properties"]["quote"]["minLength"],
+                         literature.MIN_QUOTE_CHARS)
+        screening = contracts.schema("review_protocol")["properties"]["screening"]["properties"]
+        self.assertEqual(tuple(screening["stages"]["items"]["enum"]), literature.STAGES)
+        self.assertEqual(tuple(contracts.schema("screening_decision")["properties"]["stage"]["enum"]),
+                         literature.STAGES)
+
+
+def _at(schema: dict, path: str) -> dict:
+    """The part of a schema a dotted path names, with every `description` taken out."""
+    node = schema
+    for key in path.split("."):
+        node = node[key]
+    return _undescribed(node)
+
+
+def _undescribed(node):
+    if isinstance(node, dict):
+        return {key: _undescribed(value) for key, value in node.items() if key != "description"}
+    if isinstance(node, list):
+        return [_undescribed(value) for value in node]
+    return node
+
+
+_MODEL = "properties.models.items.properties."
+_HYPOTHESIS = "properties.hypotheses.items.properties."
+# (first schema, path in it, second schema, path in it)
+_COPIES = (
+    ("study_request", _MODEL + "origin", "study_protocol", _MODEL + "origin"),
+    ("study_request", _HYPOTHESIS + "cells", "study_protocol", _HYPOTHESIS + "cells"),
+    ("study_proposal", "properties.task.properties.exclude",
+     "study_protocol", "properties.task.properties.exclude"),
+    ("study_proposal", _MODEL + "tuning", "study_protocol", _MODEL + "tuning"),
+    ("study_proposal", "properties.analysis", "study_protocol", "properties.analysis"),
+    ("study_proposal", "properties.stopping_rule", "study_protocol", "properties.stopping_rule"),
+)
+_ENUMS = (
+    ("study_proposal", _MODEL + "role", "study_protocol", _MODEL + "role"),
+    ("study_proposal", _MODEL + "executor", "study_protocol", _MODEL + "executor"),
+    ("study_request", _MODEL + "executors.items", "study_protocol", _MODEL + "executor"),
+    ("study_proposal", "properties.tests.items.properties.statistic",
+     "study_protocol", _HYPOTHESIS + "test.properties.statistic"),
+    ("study_proposal", "properties.tests.items.properties.unit_of_analysis",
+     "study_protocol", _HYPOTHESIS + "test.properties.unit_of_analysis"),
+    ("study_request", _HYPOTHESIS + "direction", "study_protocol", _HYPOTHESIS + "test.properties.direction"),
+    ("study_request", "properties.task_kind", "study_protocol", "properties.task.properties.kind"),
+    ("study_request", "properties.metric_scale", "study_protocol", "properties.metric_scale"),
+    ("study_request", "properties.evaluation_mode", "study_protocol", "properties.evaluation_mode"),
+    ("study_proposal", "properties.analysis.properties.aggregate",
+     "study_protocol", "properties.analysis.properties.aggregate"),
+    ("study_proposal", "properties.analysis.properties.multiple_comparisons.properties.correction",
+     "study_protocol", "properties.analysis.properties.multiple_comparisons.properties.correction"),
+    ("study_proposal", "properties.stopping_rule.properties.on_failed_run",
+     "study_protocol", "properties.stopping_rule.properties.on_failed_run"),
+)
+# Where each schema holds a name of the study: a hypothesis, a dataset, a model or a metric.
+# The other patterns of these files (a sha256, an actor, the id of the study) are not names.
+_NAMES = {
+    "study_request": (
+        _HYPOTHESIS + "id",
+        _HYPOTHESIS + "cells.properties.datasets.items",
+        _HYPOTHESIS + "comparison.items",
+        _HYPOTHESIS + "metric",
+        "properties.datasets.items.properties.name",
+        _MODEL + "name",
+        _MODEL + "ablation_of",
+    ),
+    "study_proposal": (
+        "properties.datasets.items",
+        "properties.task.properties.exclude.items.properties.dataset",
+        _MODEL + "name",
+        "properties.metrics.items",
+        "properties.tests.items.properties.hypothesis",
+    ),
+    "study_protocol": (
+        _HYPOTHESIS + "id",
+        _HYPOTHESIS + "cells.properties.datasets.items",
+        _HYPOTHESIS + "test.properties.comparison.items",
+        _HYPOTHESIS + "test.properties.metric",
+        "properties.datasets.items.properties.name",
+        "properties.task.properties.exclude.items.properties.dataset",
+        _MODEL + "name",
+        _MODEL + "ablation_of",
+        "properties.metrics.items",
+        "properties.targets.items.properties.metric",
+    ),
+}
+
+
+class StudySchemasCopiedBlocks(unittest.TestCase):
+    """The request, the proposal and the protocol of a study hold copies of the same blocks.
+
+    The loader of the schemas follows no reference from one file to another, so the copies are
+    typed in each file and these tests are what keeps them equal: a proposal that passes its own
+    schema must not fail the protocol's on a block they are meant to share.
+    """
+
+    def test_a_block_two_study_schemas_hold_is_the_same_in_both(self):
+        """Final review R-0512: nothing kept the blocks copied between the study schemas equal."""
+        for first, first_path, second, second_path in _COPIES:
+            with self.subTest(first=first, path=first_path):
+                self.assertEqual(_at(contracts.schema(first), first_path),
+                                 _at(contracts.schema(second), second_path))
+
+    def test_a_list_of_values_two_study_schemas_hold_is_the_same_in_both(self):
+        """Final review R-0512: nothing kept the lists of values of the study schemas equal."""
+        for first, first_path, second, second_path in _ENUMS:
+            with self.subTest(first=first, path=first_path):
+                self.assertEqual(_at(contracts.schema(first), first_path)["enum"],
+                                 _at(contracts.schema(second), second_path)["enum"])
+
+    def test_a_name_in_a_study_schema_has_the_pattern_the_draft_is_checked_with(self):
+        """Final review R-0512: the pattern of a name was typed in each schema and again in the code."""
+        for name, paths in _NAMES.items():
+            for path in paths:
+                with self.subTest(schema=name, path=path):
+                    self.assertEqual(_at(contracts.schema(name), path)["pattern"], studydraft._NAME.pattern)
 
 
 class PredictionContract(unittest.TestCase):

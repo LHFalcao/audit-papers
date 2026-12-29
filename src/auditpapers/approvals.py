@@ -234,39 +234,20 @@ def transition(db: Database, approval_id: str, to_state: str, prov: Provenance, 
         _event(db, approval_id, row["state"], to_state, reason, prov)
 
 
-def _changed_conclusions(db: Database, row: dict) -> str | None:
-    """What changed under a request on an experiment's conclusions (gate 4) since it was made, or None.
-
-    `conclusions.shown` is the one reader of the three hashes the request keeps (the claims that
-    stand and their texts, the judge's verdicts and arguments, the metrics behind them): what it
-    calls changed is what the approval is refused for, in its words, so the inbox and the refusal
-    cannot name different parts. Every request made by ``conclusions.request_gate`` hashes the
-    arguments as the text the judge recorded, so a verdict that changed alone is caught here for
-    both shapes a caller holds them in. A request of an earlier release that hashed the judge's
-    list with its levels cannot be hashed again (the database keeps no levels): for it only a
-    newer request catches a verdict that changed alone.
-    """
-    if (row["gate"], row["action"], row["subject_type"]) != _CONCLUSIONS:
-        return None
-    from . import conclusions  # conclusions imports this module
-    changed = conclusions.shown(db, row)["changed"]
-    if not changed:
-        return None
-    return f"the conclusions changed after the request ({' and '.join(changed)}); ask again"
-
-
 def _changed(db: Database, row: dict) -> str | None:
-    """What changed under a request of a kind of ``_BOUND`` since it was made, or None."""
+    """What changed under a request of a kind of ``_BOUND`` since it was made, or None.
+
+    The sentence is the one of the module that makes the request: each says what changed under
+    its own kind.
+    """
     kind = (row["gate"], row["action"], row["subject_type"])
-    if kind == _CONCLUSIONS:
-        return _changed_conclusions(db, row)
-    if kind == _SYNTHESIS:
-        from . import review_conclusions  # review_conclusions imports this module
-        return review_conclusions.refusal(db, row)
-    if kind in _BOUND:
-        from . import literature_gate  # literature_gate imports this module
-        return literature_gate.refusal(db, row)
-    return None
+    if kind not in _BOUND:
+        return None
+    # Imported here: the modules that make these requests import this one.
+    from . import conclusions, literature_gate, review_conclusions
+    refusal = {_CONCLUSIONS: conclusions.refusal, _SYNTHESIS: review_conclusions.refusal,
+               _INCLUSION: literature_gate.refusal, _CITATIONS: literature_gate.refusal}[kind]
+    return refusal(db, row)
 
 
 def latest_conclusions(db: Database, project_id: str, experiment_id: str) -> dict | None:

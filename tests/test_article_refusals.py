@@ -15,7 +15,6 @@ import _study
 import yaml
 from test_charter import complete
 from test_cli_flow import WithHome
-from test_cli_requests_late import TheFlowKeepsToAProjectOfItsOwn
 from test_gridrun import Runner
 from test_literature import REVIEW
 
@@ -125,9 +124,6 @@ class NoCharterInForce(InAnArticle):
 
 
 class TheAgentsFlowInASurvey(WithHome):
-    init = TheFlowKeepsToAProjectOfItsOwn.init
-    run_flow = TheFlowKeepsToAProjectOfItsOwn.run_flow
-
     def setUp(self):
         super().setUp()
         sign_charter(self.db, self.home.parent, article_type="survey")

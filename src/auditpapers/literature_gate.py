@@ -203,7 +203,6 @@ def submit(db: Database, project_id: str, protocol_id: str, part: str, prov: Pro
         raise GateError(f"'{part}' is not a part of gate 6 ({', '.join(PARTS)})")
     if not prov.actor.startswith("human:"):
         raise GateError("the owner asks for gate 6: a request is not made by an agent or a tool")
-    action, subject = PARTS[part]
     # problems, bundle and changed each read the records again; inside this one transaction the
     # three readings are one state, so what is checked is what is hashed.
     with db.tx():
@@ -212,25 +211,46 @@ def submit(db: Database, project_id: str, protocol_id: str, part: str, prov: Pro
             raise GateError(f"the request for {NOUN[part]} cannot be made: " + "; ".join(stopped), stopped)
         row = _review(db, project_id, protocol_id)
         kept = bundle(db, project_id, protocol_id, part)
-        newest = _newest(db, project_id, protocol_id, part)
-        if newest is not None and newest["state"] in ("waiting", "approved") and not changed(db, newest):
-            return newest["id"]
-        key = None if newest is None else sha256_json(
-            [part, protocol_id, approvals.bundle_sha256(kept), "after", newest["id"]])
-        requester = Provenance(ACTOR, f"review:{protocol_id}:{part} asked by {prov.actor}",
-                               run_ref=prov.run_ref or protocol_id)
-        asked = approvals.request(
-            db, project_id=project_id, gate=GATE, action=action, subject_type=subject, subject_id=protocol_id,
-            bundle=kept, max_budget_usd=0.0, protocol_sha256=row["sha256"], prov=requester, idempotency_key=key)
-        # A request of this part still waiting on an earlier version of the review could only be refused.
-        canceller = Provenance("tool:gates", f"approval:{asked}", run_ref=prov.run_ref or asked)
-        for old in db.query(
-                "SELECT a.id FROM approval a JOIN protocol p ON p.id = a.subject_id WHERE a.project_id = ? AND a.gate = ? "
-                "AND a.action = ? AND a.subject_type = ? AND a.state = 'waiting' AND p.name = ? AND p.id <> ? "
-                "ORDER BY a.id", (project_id, GATE, action, subject, row["name"], protocol_id)):
-            approvals.invalidate(db, old["id"], f"a newer signed version of the review {row['name']} was asked for: "
-                                                f"{asked}", canceller)
-        return asked
+        return ask(db, project_id, protocol_id, prov, kind=(GATE, *PARTS[part]), part=part, review=row, kept=kept,
+                   changed=changed)
+
+
+def ask(db: Database, project_id: str, protocol_id: str, prov: Provenance, *, kind: tuple[int, str, str], part: str,
+        review: dict, kept: dict, changed) -> str:
+    """Hand back the newest request of one kind on a review, or write a new one. Returns the approval id.
+
+    The step the three requests on a review share (the two parts of gate 6 here, the conclusions
+    of gate 4 in `review_conclusions`), once the caller has checked that the request can be made.
+    ``kind`` is (gate, action, subject type), ``part`` the name the owner asks it by, ``review``
+    the protocol row, ``kept`` the bundle of what the request is on, and ``changed(db, request)``
+    says what of an earlier request no longer holds. Called inside the caller's transaction, so
+    that what was checked is what is hashed.
+
+    The newest request is handed back while it waits or is approved and nothing changed under it.
+    A new one is written in the name of ``ACTOR``, its source naming who ordered it; its key names
+    the request it comes after, so that the same records can be asked for again after a rejection.
+    Requests of the kind still waiting on another version of the same review are then cancelled:
+    they could only be refused.
+    """
+    gate, action, subject = kind
+    newest = newest_request(db, project_id, protocol_id, kind)
+    if newest is not None and newest["state"] in ("waiting", "approved") and not changed(db, newest):
+        return newest["id"]
+    key = None if newest is None else sha256_json(
+        [part, protocol_id, approvals.bundle_sha256(kept), "after", newest["id"]])
+    requester = Provenance(ACTOR, f"review:{protocol_id}:{part} asked by {prov.actor}",
+                           run_ref=prov.run_ref or protocol_id)
+    asked = approvals.request(
+        db, project_id=project_id, gate=gate, action=action, subject_type=subject, subject_id=protocol_id,
+        bundle=kept, max_budget_usd=0.0, protocol_sha256=review["sha256"], prov=requester, idempotency_key=key)
+    canceller = Provenance("tool:gates", f"approval:{asked}", run_ref=prov.run_ref or asked)
+    for old in db.query(
+            "SELECT a.id FROM approval a JOIN protocol p ON p.id = a.subject_id WHERE a.project_id = ? AND a.gate = ? "
+            "AND a.action = ? AND a.subject_type = ? AND a.state = 'waiting' AND p.name = ? AND p.id <> ? "
+            "ORDER BY a.id", (project_id, gate, action, subject, review["name"], protocol_id)):
+        approvals.invalidate(db, old["id"], f"a newer signed version of the review {review['name']} was asked for: "
+                                            f"{asked}", canceller)
+    return asked
 
 
 def changed(db: Database, row: dict) -> list[str]:
@@ -240,7 +260,7 @@ def changed(db: Database, row: dict) -> list[str]:
         return []
     # the row comes with its bundle parsed (``approvals.get``: ``approvals.decide`` through
     # ``refusal``, and ``shown`` from the command line) or with ``bundle_json`` only (``db.one``
-    # in ``_newest``: ``submit`` and ``_part``)
+    # in ``newest_request``: ``submit`` and ``_part``)
     kept = row["bundle"] if "bundle" in row else json.loads(row["bundle_json"])
     now = bundle(db, row["project_id"], row["subject_id"], part)
     return [name for key, name in _HASHED[part].items() if kept.get(key) != now[key]]
@@ -317,16 +337,15 @@ def reviews(db: Database, project_id: str) -> list[dict]:
     return [newest[name] for name in sorted(newest)]
 
 
-def _newest(db: Database, project_id: str, protocol_id: str, part: str) -> dict | None:
-    """The newest request of one part of one review, whatever its state."""
-    action, subject = PARTS[part]
+def newest_request(db: Database, project_id: str, protocol_id: str, kind: tuple[int, str, str]) -> dict | None:
+    """The newest request of one kind (gate, action, subject type) on one review, whatever its state."""
     return db.one("SELECT * FROM approval WHERE project_id = ? AND gate = ? AND action = ? AND subject_type = ? "
                   "AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                  (project_id, GATE, action, subject, protocol_id))
+                  (project_id, *kind, protocol_id))
 
 
 def _part(db: Database, project_id: str, protocol_id: str, part: str) -> dict:
-    row = _newest(db, project_id, protocol_id, part)
+    row = newest_request(db, project_id, protocol_id, (GATE, *PARTS[part]))
     if row is None:
         return {"approval": None, "state": NOT_ASKED, "current": None}
     return {"approval": row["id"], "state": row["state"], "current": not changed(db, row)}

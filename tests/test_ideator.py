@@ -15,7 +15,7 @@ from auditpapers import approvals, ideas, roles
 from auditpapers import literature as lit
 from auditpapers.agents import ideator
 from auditpapers.providers.base import FakeProvider, InvalidOutput, RunContext
-from auditpapers.security.prompts import SYSTEM_RULE
+from auditpapers.security.prompts import UNTRUSTED_DATA_RULE
 
 OTHER = "Channel mixing gives no gain on long horizons"
 WHY = "it reports the error the idea would lower"
@@ -70,7 +70,7 @@ class WhatItIsShown(Asking):
         prompt = self.model.calls[-1]
         opened = prompt.index("<<<UNTRUSTED-DATA label=statements")
         self.assertTrue(opened < prompt.index(ZENG) < prompt.index("<<<END-UNTRUSTED-DATA", opened))
-        self.assertIn(SYSTEM_RULE, prompt)
+        self.assertIn(UNTRUSTED_DATA_RULE, prompt)
         self.assertNotIn("UNTRUSTED-DATA label=limits", prompt)
 
     def test_an_instruction_in_a_statement_is_reported(self):

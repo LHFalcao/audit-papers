@@ -15,6 +15,7 @@ from _util import temp_home
 from click.testing import CliRunner
 
 from auditpapers.cli import main
+from auditpapers.session import hook
 
 
 class Base(unittest.TestCase):
@@ -139,12 +140,32 @@ class Guard(Base):
                 self.refused(words, "set AUDITPAPERS_HOME to a scratch home")
                 self.assertFalse((self.root / "var").exists())
 
+    def test_an_empty_home_is_the_default_home_and_not_the_working_folder(self):
+        """Final review R-0370: an empty AUDITPAPERS_HOME made the working folder the home, though the guard read it as unset."""
+        for value in ("", "  "):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": value}):
+                done = self.runner.invoke(main, ["init"])
+                self.assertEqual(done.exit_code, 0, done.output)
+                self.assertIn(f"home: {self.root / 'var'}", done.output)
+                self.assertTrue((self.root / "var" / "auditpapers.sqlite").is_file())
+                self.assertFalse((self.root / "auditpapers.sqlite").exists())
+                self.assertEqual(hook._arguments(["pre", "--project", "p", "--role", "agent:writer", "--session", "ses_1",
+                                                  "--workspace", str(self.root)]).home, "var")
+
 
 class ReviewStandin(Base):
     def test_a_home_that_is_not_scratch_is_refused_before_anything_is_opened(self):
         os.environ["AUDITPAPERS_HOME"] = str(self.root / "rehearsal")
         self.refused(["measure", "review-standin", "screening", "--dir", "review"], "scratch-")
         self.assertFalse((self.root / "rehearsal").exists())
+
+    def test_the_refusal_speaks_of_the_owners_place_not_of_gates(self):
+        """Final review R-0471: review-standin was refused with a sentence about gates approved by a script."""
+        os.environ["AUDITPAPERS_HOME"] = str(self.root / "rehearsal")
+        done = self.runner.invoke(main, ["measure", "review-standin", "screening", "--dir", "review"])
+        self.assertNotEqual(done.exit_code, 0)
+        self.assertIn("the owner's place is taken by a script only in a scratch home", done.output)
+        self.assertNotIn("gates are approved", done.output)
 
     def test_a_scratch_home_with_another_database_is_refused(self):
         os.environ["AUDITPAPERS_HOME"] = str(self.root / "scratch-a")

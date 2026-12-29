@@ -14,7 +14,9 @@ roles. This wrapper is the deterministic part around it:
 
 The call is always a new one. Nothing is decided here: the owner decides each item.
 
-STATUS: tested with stand-in providers. No real model has read a review through this contract.
+STATUS: tested with stand-in providers. A real model answered through this contract in the walks of the
+three tracks and in tier 0 of the live rehearsals on 2026-12-23 (placeholder text only, typed by the owner);
+no real article's review was read.
 """
 
 from __future__ import annotations

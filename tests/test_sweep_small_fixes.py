@@ -2,6 +2,7 @@
 
 Each test names the item of notes/SWEEP-2026-12-23.md it reproduces; each failed before its fix.
 """
+import http.server
 import json
 import os
 import subprocess
@@ -24,7 +25,7 @@ from auditpapers.executors import local_docker
 from auditpapers.executors.base import ExecutorError, JobSpec
 from auditpapers.provenance import Provenance, ProvenanceError
 from auditpapers.providers.base import ProviderError
-from auditpapers.providers.cli_adapters import GatewayProvider
+from auditpapers.providers.gateway import GatewayProvider
 from auditpapers.security import redact
 
 
@@ -192,7 +193,7 @@ class TheGatewayAddress(unittest.TestCase):
         sent.__enter__.return_value.read.return_value = answer or b"{}"
         gateway = GatewayProvider(model="m")
         with mock.patch.dict(os.environ, {gateway.base_url_env: base, gateway.api_key_env: "made-up"}), \
-                mock.patch("auditpapers.providers.cli_adapters.urllib.request.urlopen", return_value=sent) as opened:
+                mock.patch("auditpapers.providers.gateway.open_without_redirect", return_value=sent) as opened:
             try:
                 return gateway.generate("p", {"title": "t"}, timeout_s=5), opened
             except ProviderError as error:
@@ -218,6 +219,37 @@ class TheGatewayAddress(unittest.TestCase):
             with self.subTest(answer):
                 out, _ = self.ask("https://example.org", answer)
                 self.assertIsInstance(out, ProviderError)
+
+    def test_a_gateway_that_answers_with_a_redirect_is_refused_and_its_key_goes_nowhere_else(self):
+        """Final review R-0798: a redirect was followed, and the bearer key went with it to the new address."""
+        asked = []
+
+        class Redirecting(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                asked.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Redirecting)
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        self.addCleanup(serving.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        gateway = GatewayProvider(model="m")
+        with mock.patch.dict(os.environ, {gateway.base_url_env: f"http://127.0.0.1:{server.server_port}",
+                                          gateway.api_key_env: "made-up"}), \
+                self.assertRaises(ProviderError) as refused:
+            gateway.generate("p", {"title": "t"}, timeout_s=5)
+        self.assertIn("gateway answered 302", str(refused.exception))
+        self.assertEqual([(verb, path) for verb, path, _ in asked], [("POST", "/v1/chat/completions")])
 
 
 class OneLineAndNoTraceback(WithHome):

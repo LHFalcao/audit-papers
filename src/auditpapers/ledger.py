@@ -41,6 +41,8 @@ from .ids import month_of, utcnow
 from .provenance import Provenance
 
 BILLING = ("subscription", "api", "gpu")
+# The kinds a ceiling in dollars caps. A subscription is a flat fee: its use is counted in tokens.
+PAID = tuple(kind for kind in BILLING if kind != "subscription")
 PROJECT_STATUS = ("active", "paused", "archived")
 BUDGET_KEYS = ("period", "currency", "global", "per_project", "active_projects_limit", "decided_by")
 _FLAT_FEE = ("a flat fee is not a ceiling: subscription use is recorded in tokens, not capped in dollars "
@@ -58,6 +60,12 @@ class BudgetFileError(ValueError):
 
 def set_budget(db: Database, *, scope: str, billing: str, limit_usd: float, prov: Provenance,
                project_id: str | None = None) -> str:
+    """Write one ceiling row and return its id; the latest row of a scope and kind is the one in force.
+
+    The scope, the kind and the amount are checked by the table, and that only a human sets a
+    ceiling by `store.insert`. A row of kind 'subscription' would be stored and never read:
+    `authorize` lets a subscription call through before it reads any ceiling.
+    """
     if scope == "project" and not project_id:
         raise ValueError("a project budget needs a project id")
     return store.insert(db, "budget", {"scope": scope, "project_id": project_id if scope == "project" else None,
@@ -237,7 +245,7 @@ def load_budget_file(db: Database, path: str | Path, prov: Provenance, *, known_
     ceilings = config.get("global") or {}
     applied: dict = {"global": {}, "per_project": {}, "created_projects": unknown, "not_applied": {}}
     with db.tx():
-        for billing in ("api", "gpu"):
+        for billing in PAID:
             value = ceilings.get(billing)
             if value is not None:
                 set_budget(db, scope="global", billing=billing, limit_usd=value, prov=prov)

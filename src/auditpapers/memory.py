@@ -7,9 +7,9 @@
 Reads are always scoped to one project. Agent context is assembled from
 approved material only and holds as many approved lessons as fit a token budget.
 
-Status: the program calls two of these functions, `agent_context` (the planner's worker,
-orchestration/workers.py) and `estimate_tokens` (the size of a prompt, roles). `observe`,
-`consolidate`, `link` and `timeline` are called by tests only: the modules that write
+Status: the program calls one of these functions, `agent_context` (the planner's worker,
+orchestration/workers.py). `observe`, `consolidate`, `link` and `timeline` are called by
+tests only: the modules that write
 observations (conclusions, gridrun, pilot, review_conclusions) use `store.insert` directly.
 """
 
@@ -21,6 +21,7 @@ from . import lessons, store
 from . import protocol as protocol_mod
 from .db import Database
 from .provenance import Provenance, check_read
+from .security.prompts import estimate_tokens
 
 PREDICATES = ("generated", "uses", "supports", "contradicts")
 
@@ -65,11 +66,6 @@ def timeline(db: Database, project_id: str, actor: str = "human:owner", limit: i
         "UNION ALL SELECT 'run', id, started_at, actor, status FROM run WHERE project_id = ? "
         "ORDER BY at DESC LIMIT ?", (project_id, project_id, project_id, limit),
     )
-
-
-def estimate_tokens(text: str) -> int:
-    """Rough token count (about four characters per token)."""
-    return (len(text) + 3) // 4
 
 
 def agent_context(db: Database, project_id: str, actor: str, token_limit: int = 1500) -> dict:

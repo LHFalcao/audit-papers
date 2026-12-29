@@ -1,6 +1,7 @@
 """Pinning tests (review of 2026-12-14, mut-today-P3, P4, P5): what studydraft does that no test pinned. Each names the mutant it kills."""
 import copy
 import unittest
+from unittest import mock
 
 from test_studydraft import parts, said
 from test_studydraft_write import CODE, Folder
@@ -119,6 +120,12 @@ class Adopt(Folder):
     def test_a_file_that_is_not_text_is_refused_by_name(self):  # SD41
         # UnicodeDecodeError is a ValueError: dropping it from the except clause changes nothing; the message is pinned.
         self.refused_file(b"\xff\xfe\x00 not utf-8\n", "is not Python the harness can read (UnicodeDecodeError)")
+
+    def test_a_file_nested_too_deep_to_parse_is_refused_by_name(self):
+        """Final review R-0120: a file the parser gave up on for its depth ended the adoption in a traceback."""
+        # The parser's refusal is stood in for: the depth it gives up at differs between Python versions.
+        with mock.patch.object(studydraft.ast, "parse", side_effect=RecursionError("too deep")):
+            self.refused_file(CODE, "is not Python the harness can read (RecursionError)")
 
     def test_a_name_never_leaves_the_models_folder(self):  # SD43
         for name in ("a/../../../Written", "models/Written", "Written/x"):

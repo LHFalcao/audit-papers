@@ -527,6 +527,28 @@ class Refusing(WithExecution):
             agentrun.load_inputs(DRAFT_PROTOCOL_DIR, self.home, data="synthetic",
                                  overrides={"max_epochs": 1})
 
+    def test_real_data_needs_the_features_to_be_the_columns_of_the_file_in_their_order(self):
+        """Final review R-0189: on real data the channels were named by the protocol and valued by the
+        file's seven columns, never compared, so other names or another order mislabelled the predictions."""
+        import shutil
+
+        import yaml
+
+        from auditpapers import protocol as protocol_mod
+        changes = {"one column": lambda names: names[-1:],
+                   "two columns swapped": lambda names: [names[1], names[0], *names[2:]]}
+        for said, change in changes.items():
+            with self.subTest(said), temp_home() as tmp:
+                directory = Path(tmp) / "protocol"
+                shutil.copytree(DRAFT_PROTOCOL_DIR, directory)
+                body = yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8"))
+                body["task"]["features"] = change(body["task"]["features"])
+                (directory / "protocol.yaml").write_text(yaml.safe_dump(body), encoding="utf-8")
+                protocol_mod.sign(directory, "human:owner")
+                with self.assertRaisesRegex(agentrun.AgentRunError,
+                                            "features of the protocol are not the columns"):
+                    agentrun.load_inputs(directory, tmp, data="real")
+
 
 class Trial(unittest.TestCase):
     def setUp(self):

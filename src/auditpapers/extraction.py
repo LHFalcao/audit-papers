@@ -49,7 +49,7 @@ from pathlib import Path
 from . import documents, store
 from .data.fetch import HashMismatch, store_bronze
 from .db import Database
-from .executors.local_docker import DOCKER_ASK_S
+from .executors.local_docker import DOCKER_ASK_S, ISOLATION
 from .hashing import canonical_json, sha256_file
 from .ids import new_id
 from .literature import MIN_QUOTE_CHARS, LiteratureError, add_document, matching_form
@@ -92,11 +92,7 @@ def command(pdf_dir: str | Path, out_dir: str | Path, name: str, *, image: str =
     """The exact `docker run` argv. Pure, so the isolation flags can be tested."""
     return [
         "docker", "run", "--rm", "--name", name,
-        "--network", "none",
-        "--read-only",
-        "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges",
-        "--user", "65534:65534",
+        *ISOLATION,
         "--pids-limit", "64",
         "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m",
         "--cpus", "1",

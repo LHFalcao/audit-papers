@@ -100,6 +100,15 @@ def _check_born(table: str, row: dict, prov: Provenance) -> None:
         raise PermissionDenied(f"a claim written by an agent is born proposed; the judge assesses it ({prov.actor})")
 
 
+def new_row_id(table: str) -> str:
+    """A new id for a row of ``table``, for a caller that names a file or a folder by it before the insert.
+
+    The caller passes it to ``insert`` as the row's ``id``; ``insert`` mints one the same way when none is given.
+    """
+    _known(table)
+    return new_id(_PREFIX[table])
+
+
 def insert(db: Database, table: str, row: dict, prov: Provenance, *, audit_action: str | None = None) -> str:
     """Insert one row with provenance. Returns the row id.
 
@@ -115,7 +124,7 @@ def insert(db: Database, table: str, row: dict, prov: Provenance, *, audit_actio
     _check_born(table, row, prov)
     data = dict(row)
     if table not in _KEYED_BY_PAIR:
-        data.setdefault("id", new_id(_PREFIX[table]))
+        data.setdefault("id", new_row_id(table))
     data.update(prov.columns())
     for key, value in list(data.items()):
         if isinstance(value, (dict, list)):
@@ -203,3 +212,17 @@ def ensure_project(db: Database, name: str, prov: Provenance) -> str:
     if existing:
         return existing["id"]
     return insert(db, "project", {"name": name}, prov)
+
+
+def get_or_create(db: Database, table: str, match: dict, row: dict, prov: Provenance) -> str:
+    """The id of the row whose ``match`` columns hold these values, made now if there is none.
+
+    A new row is ``match`` and ``row`` together, written through ``insert``. The look and the
+    insert are two steps: the caller's transaction, not this function, is what keeps two
+    writers from making the row twice.
+    """
+    _known(table)
+    _columns(match)
+    clauses = " AND ".join(f"{name} = ?" for name in match)
+    found = db.one(f"SELECT id FROM {table} WHERE {clauses}", list(match.values()))  # nosec B608 - checked names
+    return found["id"] if found else insert(db, table, {**match, **row}, prov)

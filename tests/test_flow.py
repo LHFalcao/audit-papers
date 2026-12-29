@@ -8,9 +8,20 @@ from _runs import a_run
 from _util import BUNDLE, HUMAN, PROTOCOL_SHA, agent, temp_home, tool, world
 from test_views_results import FINAL, STUDY_BODY, Records
 
-from auditpapers import approvals, conclusions, flow, invalidation, manuscript, store, tool_log
+from auditpapers import (
+    approvals,
+    calls,
+    conclusions,
+    flow,
+    invalidation,
+    ledger,
+    manuscript,
+    store,
+    tool_log,
+)
 from auditpapers.orchestration import worker_for
 from auditpapers.provenance import Provenance
+from auditpapers.providers.base import Capabilities, FakeProvider, InvalidOutput, RunContext, Usage
 from auditpapers.session import records
 
 _n = itertools.count(1)
@@ -200,6 +211,44 @@ class Measuring(WithProject):
         self.assertAlmostEqual(found["review_minutes"], 0.2)             # ten seconds
         self.assertEqual((found["agent_calls"], found["tool_calls"], found["results"],
                           found["reference"]), ([], [], [], None))
+
+    def test_the_tokens_of_a_role_are_those_of_every_attempt_and_of_its_sessions(self):
+        """Final review R-0193: the tokens of a role were summed from the task rows, which carry the
+        last attempt of a call only and nothing for a call that ended refused."""
+        subscription = Capabilities(billing="subscription", family="anthropic", auth_context="cli-login")
+        answer = ('{"title": "DLinear on ETTh1", "protocol_sha256": "' + "9" * 64 + '", "hypothesis": "h", '
+                  '"steps": ["train", "evaluate"], "expected_outputs": ["predictions.parquet"], '
+                  '"estimated_cost_usd": 0.0}')
+
+        def ask(role, prompt, script):
+            ctx = RunContext(db=self.db, run_id="run_test", project_id=self.alpha, agent=role)
+            return calls.dispatch(ctx, [FakeProvider(capabilities=subscription, script=script)], prompt,
+                                  "experiment_spec", prompt_sha256="1" * 64)
+
+        def spent(role):
+            row = self.db.one("SELECT SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out FROM cost_entry "
+                              "WHERE project_id = ? AND agent = ?", (self.alpha, role))
+            return row["tokens_in"], row["tokens_out"]
+
+        ask("agent:planner", "answered at the second attempt", ["not json at all", answer])
+        with self.assertRaises(InvalidOutput):
+            ask("agent:reviewer", "never answered within the contract", ["not json", "{}"])
+        # A session is one task row without a call id and no entry of the ledger.
+        calls.record_task(self.db, project_id=self.alpha, role="agent:planner", provider="claude", model="m",
+                          contract="session", prompt_sha256="2" * 64, input_sha256="3" * 64, status="ok", output={},
+                          run_ref="ses_1", session_id="ses_1", usage=Usage(tokens_in=700, tokens_out=50))
+        # An entry of another agent of the project (the executor's) belongs to no role and adds no row.
+        ledger.record(self.db, agent="tool:executor", provider="local", model=None, billing="subscription",
+                      call_id="call_x", prov=tool("executor"), project_id=self.alpha, run_id="run_test",
+                      tokens_in=9, tokens_out=9)
+        planner, reviewer = flow.measures(self.db, self.alpha, self.home)["agent_calls"]
+        self.assertEqual((planner["role"], planner["calls"], reviewer["role"], reviewer["ok"]),
+                         ("agent:planner", 2, "agent:reviewer", 0))
+        both_attempts = spent("agent:planner")
+        self.assertEqual((planner["tokens_in"], planner["tokens_out"]),
+                         (both_attempts[0] + 700, both_attempts[1] + 50))
+        self.assertEqual((reviewer["tokens_in"], reviewer["tokens_out"]), spent("agent:reviewer"))
+        self.assertGreater(reviewer["tokens_in"], 0)
 
     def test_a_call_the_hook_allowed_and_the_harness_refused_is_counted_as_blocked(self):
         # session-P9: such a call did not run. The session's runner and its judges count it as refused

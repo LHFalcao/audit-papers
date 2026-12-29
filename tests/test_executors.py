@@ -277,6 +277,22 @@ class ApuanaPackage(unittest.TestCase):
         with self.assertRaises(ExecutorError):
             apuana.build_package(self.tmp / "p2", _spec(empty), idempotency_key="k", environment=[])
 
+    def test_a_code_folder_holding_a_name_the_package_writes_is_refused_before_anything_is_written(self):
+        """Final review R-0165: the code's own README.txt was hashed and then overwritten, so every return was refused."""
+        code = self.tmp / "code"
+        for name in ("README.txt", "submit.slurm", "MANIFEST.json", "ENVIRONMENT.txt", "EXPECTED_OUTPUTS.json"):
+            (code / name).write_text("the code's own file\n", encoding="utf-8")
+            destination = self.tmp / "refused"
+            with self.assertRaisesRegex(ExecutorError, name.replace(".", "[.]")):
+                apuana.build_package(destination, _spec(code), idempotency_key="k", environment=[])
+            self.assertFalse(destination.exists())
+            (code / name).unlink()
+        sub = code / "docs"
+        sub.mkdir()
+        (sub / "README.txt").write_text("a file of that name deeper in the code is the code's own\n", encoding="utf-8")
+        manifest = apuana.build_package(self.tmp / "deeper", _spec(code), idempotency_key="k", environment=[])
+        self.assertIn("docs/README.txt", manifest["files"])
+
     def test_generated_shell_preserves_arguments_with_spaces(self):
         dest = self.tmp / "quoted"
         apuana.build_package(dest, _spec(self.tmp / "code", args=("two words",)),
@@ -290,7 +306,7 @@ class ApuanaPackage(unittest.TestCase):
 
     def test_valid_return_is_accepted(self):
         accepted = apuana.validate_return(self.package, self._return())
-        self.assertEqual([a["name"] for a in accepted], ["predictions.parquet"])
+        self.assertEqual([a.name for a in accepted], ["predictions.parquet"])
 
     def test_return_from_another_package_is_refused(self):
         returned = self._return(manifest={"package_sha256": "0" * 64, "idempotency_key": "key-1"})
@@ -308,6 +324,29 @@ class ApuanaPackage(unittest.TestCase):
         (returned / "OUTPUTS.sha256").write_text("", encoding="utf-8")
         with self.assertRaisesRegex(ExecutorError, "not listed"):
             apuana.validate_return(self.package, returned)
+
+    def test_an_output_in_a_sub_folder_is_hashed_by_the_script_and_accepted(self):
+        """Final review R-0558: the script hashed only the top of outputs/ and stopped at the first folder there."""
+        package = self.tmp / "nested"
+        manifest = apuana.build_package(
+            package, JobSpec(run_id="run_0123456789", code_dir=str(self.tmp / "code"), entrypoint="train.py",
+                             code_sha256="c" * 64, expected_outputs=("plots/a.png",)),
+            idempotency_key="key-2", environment=[])
+        script = (package / "submit.slurm").read_text(encoding="utf-8")
+        (hashing,) = [line for line in script.splitlines() if "OUTPUTS.sha256" in line]
+        returned = self.tmp / "back"
+        (returned / "outputs" / "plots").mkdir(parents=True)
+        (returned / "outputs" / "plots" / "a.png").write_bytes(b"a plot")
+        (returned / "outputs" / "top.txt").write_bytes(b"a table")
+        done = subprocess.run(["bash", "-euo", "pipefail", "-c", hashing], cwd=returned, capture_output=True, text=True,
+                              check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        names = [line.split(maxsplit=1)[1] for line in (returned / "OUTPUTS.sha256").read_text().splitlines()]
+        self.assertEqual(names, ["plots/a.png", "top.txt"])
+        (returned / "outputs" / "MANIFEST.returned.json").write_text(
+            json.dumps({"package_sha256": manifest["package_sha256"], "idempotency_key": "key-2"}), encoding="utf-8")
+        (accepted,) = apuana.validate_return(package, returned)
+        self.assertEqual(accepted.sha256, sha256_file(returned / "outputs" / "plots" / "a.png"))
 
     def test_a_returned_manifest_or_a_list_of_hashes_that_is_not_one_is_refused_in_words(self):
         """Sweep S-085: a manifest holding a list, or a one-word line of hashes, ended in a Python error."""

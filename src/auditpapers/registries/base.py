@@ -8,6 +8,8 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ..http_open import open_without_redirect
+
 Transport = Callable[[str, dict], bytes]
 USER_AGENT = "auditpapers/0.0.1"
 
@@ -81,19 +83,9 @@ def short_note(returned: int, matched: int, limit: int) -> str:
     return f"the registry stopped sending before the limit: {returned} of {matched} retrieved; run the search again"
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A registry is asked at the address written here and nowhere else: a redirect would carry
-    the request's headers, a key among them, to another host, or to the same one in clear."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None                      # urllib then raises the HTTPError of the redirect's status
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
-
-
 def _open(request, timeout):
-    return _OPENER.open(request, timeout=timeout)
+    """The request opened without following a redirect; the tests of the registries stand in here."""
+    return open_without_redirect(request, timeout)
 
 
 def http_get(url: str, headers: dict, *, name: str, timeout: int = 60) -> bytes:

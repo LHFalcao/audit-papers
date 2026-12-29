@@ -196,7 +196,7 @@ class Recording(TrainingWorld, unittest.TestCase):
         def breaks(*args, **kwargs):
             raise RuntimeError("the leak check broke")
 
-        with mock.patch.object(deeprun.leakage, "check_predictions", breaks), self.assertRaises(RuntimeError):
+        with mock.patch.object(deeprun.localrun.leakage, "check_predictions", breaks), self.assertRaises(RuntimeError):
             self.record(self.returned())
         self.assertEqual(self.db.one("SELECT status FROM run")["status"], "failed")
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM metric")["n"], 0)

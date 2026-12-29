@@ -22,6 +22,10 @@ from .tables import read_table
 
 # The kinds whose table has a stale column; the kind is the name of the table.
 _STALE_KINDS = frozenset({"claim", "artifact", "statement", "manuscript_build"})
+# The kinds a change reaches when it touches only what a manuscript says: the manuscript text
+# written on the changed row and the builds made from that text. Passed as ``only`` to
+# ``propagate`` and ``reach`` by a change that leaves reports and other dependents as they are.
+MANUSCRIPT_TEXT = frozenset({"statement", "manuscript_build"})
 
 
 def _mark_stale(db: Database, kind: str, row_id: str, reason: str, prov: Provenance,
@@ -162,7 +166,11 @@ def correct_metric(
 def recompute_run(db: Database, project_id: str, run_id: str, home: str | Path, prov: Provenance) -> list[dict]:
     """Recompute a run's metrics from its saved predictions with the current formulas.
 
-    A metric whose value or formula changed is superseded and its dependents invalidated.
+    A metric whose value or formula changed is superseded and its dependents invalidated. A metric
+    whose name has no formula in this code now stops the call before anything is recomputed. Each
+    prediction table is hashed and read once. Each correction is its own transaction: a table that
+    no longer matches its recorded hash stops the call there, and the corrections made before it
+    in the same call stay on record.
     """
     corrections = []
     rows = db.query(
@@ -170,14 +178,20 @@ def recompute_run(db: Database, project_id: str, run_id: str, home: str | Path, 
         "WHERE m.project_id = ? AND m.run_id = ? AND m.status = 'current'",
         (project_id, run_id),
     )
-    frames: dict[str, object] = {}
+    unknown = sorted({row["name"] for row in rows} - set(metrics.METRICS))
+    if unknown:
+        raise RuntimeError(f"metric {', '.join(unknown)} of run {run_id} has no formula in this code now: "
+                           "nothing was recomputed and no file was read")
+    # Two artifact rows may name one file with different recorded hashes: each pair is checked.
+    frames: dict[tuple[str, str], object] = {}
     for row in rows:
-        path = Path(home) / row["uri"]
-        if sha256_file(path) != row["table_sha256"]:
-            raise RuntimeError(f"prediction table of run {run_id} no longer matches its recorded hash")
-        if row["uri"] not in frames:
-            frames[row["uri"]] = read_table(path)
-        fresh = metrics.from_predictions(frames[row["uri"]], names=(row["name"],))[row["name"]]
+        key = (row["uri"], row["table_sha256"])
+        if key not in frames:
+            path = Path(home) / row["uri"]
+            if sha256_file(path) != row["table_sha256"]:
+                raise RuntimeError(f"prediction table of run {run_id} no longer matches its recorded hash")
+            frames[key] = read_table(path)
+        fresh = metrics.from_predictions(frames[key], names=(row["name"],))[row["name"]]
         same_value = fresh["value"] == row["value"]
         if same_value and fresh["formula_sha256"] == row["formula_sha256"]:
             continue

@@ -6,7 +6,7 @@ Two layers, read from the text of a file:
   process spawning, dynamic code execution, deserialization of arbitrary objects, destructive
   file operations, the environment). Names are resolved through `import ... as`,
   `from ... import` and plain assignment, so that `from os import system` is read as
-  `os.system`. They also flag code that re-implements a deterministic tool (metrics, hashing)
+  `os.system`; a name given several meanings in the file is refused if any of them is. They also flag code that re-implements a deterministic tool (metrics, hashing)
   instead of leaving it to the project.
 - what a model file may use (the default, `imports=MODEL_IMPORTS`). A model is handed its
   arrays by the harness (ADR-028, agentjob.py): it needs numpy or torch, a few modules of plain
@@ -128,37 +128,54 @@ def _dotted(node: ast.AST) -> str:
     return ".".join(reversed(parts))
 
 
-def _resolve(node: ast.AST, names: dict[str, str]) -> str:
-    """The dotted name, with its first part read through the file's imports and assignments."""
+# How many times the assignments of a file are read to follow its aliases. One reading follows a
+# chain written in order (`a = os.system`, then `b = a`); the later ones serve an alias read on an
+# earlier line than the one that assigns it. The readings are counted, not repeated until nothing
+# changes, because `x = x.T` gives the name a longer meaning at each one.
+_ALIAS_PASSES = 3
+# How many meanings one name may have. `h = h.a`, `h = h.b`, ... doubles them at each line, so
+# without a ceiling a file of a few dozen such lines would never finish being read. Past the
+# ceiling the later meanings of that name are not followed.
+_ALIAS_MEANINGS = 64
+
+
+def _resolve(node: ast.AST, names: dict[str, set[str]]) -> set[str]:
+    """Every dotted name the chain may stand for: its first part read through each meaning the file
+    gives it by import or assignment. Empty for anything that is not a chain of names."""
     dotted = _dotted(node)
     if not dotted:
-        return ""
+        return set()
     head, _, rest = dotted.partition(".")
-    base = names.get(head, head)
-    return f"{base}.{rest}" if rest else base
+    return {f"{base}.{rest}" if rest else base for base in names.get(head, (head,))}
 
 
-def _names(tree: ast.AST) -> dict[str, str]:
-    """What each imported or assigned name of the file stands for: `o` -> `os`, `f` -> `os.system`."""
-    names: dict[str, str] = {}
+def _names(tree: ast.AST) -> dict[str, set[str]]:
+    """What each imported or assigned name of the file may stand for: `o` -> `os`, `f` -> `os.system`.
+
+    Every meaning is kept, wherever in the file it is given: the table has no scopes and no
+    order, so a second assignment (`np = len`, after the use or in a function never called)
+    adds a meaning and hides none. A check refuses a name when any of its meanings is refused.
+    """
+    names: dict[str, set[str]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
-                names[alias.asname or top] = alias.name if alias.asname else top
+                names.setdefault(alias.asname or top, set()).add(alias.name if alias.asname else top)
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             for alias in node.names:
                 if alias.name != "*":
-                    names[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                    names.setdefault(alias.asname or alias.name, set()).add(f"{node.module}.{alias.name}")
     assigned = sorted((node for node in ast.walk(tree) if isinstance(node, ast.Assign)),
                       key=lambda node: (node.lineno, node.col_offset))
-    for _ in range(3):                         # `a = os.system; b = a` needs a second pass
+    for _ in range(_ALIAS_PASSES):
         for node in assigned:
-            value = _resolve(node.value, names)
-            if value:
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id != value:
-                        names[target.id] = value
+            values = sorted(_resolve(node.value, names))          # sorted: the ceiling cuts the same ones
+            for target in (target for target in node.targets if values and isinstance(target, ast.Name)):
+                meanings = names.setdefault(target.id, set())
+                for value in values:
+                    if value != target.id and len(meanings) < _ALIAS_MEANINGS:
+                        meanings.add(value)
     return names
 
 
@@ -237,13 +254,13 @@ def _model_import(name: str, allowed: frozenset[str]) -> str | None:
 class _Walk:
     """What every check of one file reads, and the set its findings go into.
 
-    ``names`` resolves aliases (`_names`), ``imports`` is what a model may import (None: the
+    ``names`` holds every meaning of each alias (`_names`), ``imports`` is what a model may import (None: the
     lists alone), ``inner`` holds the ids of the nodes that are the head of an attribute chain,
     which the mention check reads once, as the whole chain, and ``called`` the ids of the nodes that
     are the callee of a call, which the message tells from a name that is only mentioned.
     """
 
-    names: dict[str, str]
+    names: dict[str, set[str]]
     imports: frozenset[str] | None
     inner: frozenset[int]
     called: frozenset[int]
@@ -300,8 +317,8 @@ def _check_call(walk: _Walk, node: ast.Call) -> None:
     bare_method = (last == "eval" and isinstance(func, ast.Attribute)
                    and not node.args and not node.keywords)
     # A plain `eval(...)` is also reported by the mention check, on purpose: this test reads the
-    # callee as written, the mention check reads it through the aliases, where an `eval = len`
-    # anywhere in the file would hide it. The set of findings keeps one of the two.
+    # callee as written, whatever the file assigns to that name; the mention check reads it
+    # through the aliases. The set of findings keeps one of the two.
     if last in ("eval", "exec", "__import__") and not bare_method:
         walk.flag("forbidden_call", node, f"call to '{_dotted(func) or last}' is not allowed")
     for keyword in node.keywords:
@@ -318,8 +335,8 @@ def _check_call(walk: _Walk, node: ast.Call) -> None:
         if not (isinstance(attribute, ast.Constant) and isinstance(attribute.value, str)):
             walk.flag("forbidden_call", node, f"{func.id}() with a computed name hides what it "
                                               f"reaches: a model names its attributes")
-        elif why := _reaches(attribute.value, _resolve(node.args[0], walk.names), walk.imports):
-            walk.flag("forbidden_call", node, why)
+        else:
+            _check_reach(walk, node, attribute.value, node.args[0])
 
 
 def _check_definition(walk: _Walk, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -334,18 +351,44 @@ def _check_definition(walk: _Walk, node: ast.FunctionDef | ast.AsyncFunctionDef)
 
 
 def _check_mention(walk: _Walk, node: ast.Attribute | ast.Name) -> None:
-    """A name or an attribute read: what it resolves to through the aliases, and what it reaches."""
+    """A name or an attribute read: what it may stand for through the aliases, and what it reaches."""
     if not isinstance(node.ctx, ast.Load):
         return
-    if walk.model and isinstance(node, ast.Attribute) and (
-            why := _reaches(node.attr, _resolve(node.value, walk.names), walk.imports)):
-        walk.flag("forbidden_call", node, why)
-    if walk.model and isinstance(node, ast.Name) and node.id in MODEL_FORBIDDEN_NAMES:
-        walk.flag("forbidden_call", node, f"'{node.id}' reaches into the process: a model has no "
-                                          f"use for it")
+    if walk.model and isinstance(node, ast.Attribute):
+        _check_reach(walk, node, node.attr, node.value)
+    if walk.model and isinstance(node, ast.Name):
+        _check_model_name(walk, node)
     if id(node) in walk.inner:
         return                                 # read once, as the whole chain
-    name = _resolve(node, walk.names)
+    for name in _resolve(node, walk.names):
+        _check_resolved(walk, node, name)
+
+
+def _check_reach(walk: _Walk, node: ast.AST, attribute: str, owner: ast.AST) -> None:
+    """``attribute`` read from ``owner`` in a model file, by a dot or by `getattr` and its kin."""
+    for meaning in _resolve(owner, walk.names) or {""}:
+        if why := _reaches(attribute, meaning, walk.imports):
+            walk.flag("forbidden_call", node, why)
+
+
+def _check_model_name(walk: _Walk, node: ast.Name) -> None:
+    """A bare name read in a model file: the process's own names, and a builtin that is not called.
+
+    A builtin a model may not call (`open`), or may call only with a written attribute
+    (`getattr`), is judged at its call (`_check_call`). Anywhere else the name is on its way to
+    being called under another name (`f = open`) or by something else (`map(open, paths)`),
+    where no check would read it: the mention itself is refused.
+    """
+    if node.id in MODEL_FORBIDDEN_NAMES:
+        walk.flag("forbidden_call", node, f"'{node.id}' reaches into the process: a model has no "
+                                          f"use for it")
+    if id(node) not in walk.called and (node.id in MODEL_FORBIDDEN_BUILTINS or node.id in _ATTRIBUTE_FUNCTIONS):
+        walk.flag("forbidden_call", node, f"a model has no use for the name '{node.id}' other than a "
+                                          f"direct call, which is judged by itself")
+
+
+def _check_resolved(walk: _Walk, node: ast.Attribute | ast.Name, name: str) -> None:
+    """One meaning of a whole chain of names: a forbidden call, a file, a forbidden module."""
     if hit := _forbidden_name(name):
         if hit == "os.environ":
             why = "reading os.environ is not allowed"
@@ -355,7 +398,7 @@ def _check_mention(walk: _Walk, node: ast.Attribute | ast.Name) -> None:
     elif walk.model and (hit := _file_access(name)):
         walk.flag("forbidden_call", node, f"a model reads and writes no file: the harness hands it "
                                           f"its arrays ('{hit}')")
-    elif name and any("." in prefix and prefix in FORBIDDEN_IMPORTS for prefix in _prefixes(name)):
+    elif any("." in prefix and prefix in FORBIDDEN_IMPORTS for prefix in _prefixes(name)):
         # A dotted entry of the forbidden imports reached as an attribute of an allowed one
         # (`torch.hub.load`, `np.ctypeslib.load_library`): no import statement names it. A use
         # of a module whose own import is forbidden was flagged at that import.

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import http.client
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -28,8 +29,10 @@ from . import store
 from .data.fetch import HashMismatch, store_bronze
 from .db import Database
 from .hashing import sha256_file
+from .ids import utcnow
 from .literature import LiteratureError, _require, normalize_arxiv_id
 from .provenance import Provenance
+from .registries.base import RegistryError
 
 OPEN_HOSTS = ("arxiv.org",)
 PDF_MAGIC = b"%PDF-"
@@ -87,6 +90,23 @@ def _http_download(url: str, target: Path, timeout: int = 120) -> None:
         if announced is not None and str(announced).strip().isdigit() and taken < int(announced):
             # A connection closed early reads as an ordinary end: the cut file must not be stored.
             raise LiteratureError(f"{url} ended at {taken} of the {int(announced)} bytes announced: not stored")
+
+
+def current_version(client) -> Versions:
+    """The question `open_pdf` asks, put to a registry client of arXiv (``registries.arxiv.Arxiv``,
+    built by the caller: nothing here builds one).
+
+    Each question waits ``PAUSE_S`` first, as a fetch does, since it is one more request to
+    the archive. An archive that cannot be reached, or that has no such work, gives ``None``.
+    """
+    def ask(base: str) -> int | None:
+        time.sleep(PAUSE_S)
+        try:
+            found = client.lookup(base, retrieved_at=utcnow()).record
+        except RegistryError:
+            return None
+        return normalize_arxiv_id(found["arxiv_id"])[1] if found else None
+    return ask
 
 
 def open_pdf(paper: dict, versions: Versions | None = None) -> tuple[str, str]:

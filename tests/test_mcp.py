@@ -11,6 +11,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _util import HUMAN, ROOT, temp_home, world
 from click.testing import CliRunner
@@ -18,7 +19,7 @@ from click.testing import CliRunner
 from auditpapers import answers, store
 from auditpapers.cli import main
 from auditpapers.db import connect
-from auditpapers.tools import Registry, Session, Tool
+from auditpapers.tools import Registry, Session, Tool, mcp_stdio
 from auditpapers.tools.experiment import register
 from auditpapers.tools.mcp_stdio import LEGACY_VERSIONS, MODERN_VERSIONS, Server
 
@@ -187,6 +188,14 @@ class Calls(WithServer):
         refs = {row["call_ref"] for row in self.rows()}
         self.assertEqual((len(self.rows()), len(refs)), (4, 2))
 
+    def test_a_number_and_a_text_with_the_same_digits_are_two_request_ids(self):
+        """Final review R-1032: the ids 1 and "1" made one call reference, so the second call was not run."""
+        server = self.server()
+        for request_id in (1, "1"):
+            reply = server.handle(modern("tools/call", request_id, name="project_status"))
+            self.assertFalse(reply["result"]["isError"], request_id)
+        self.assertEqual(len({row["call_ref"] for row in self.rows()}), 2)
+
     def test_a_fault_inside_the_server_is_an_error_without_details_and_it_keeps_serving(self):
         def explode(session, name, arguments, call_ref):
             raise RuntimeError("database password is hunter2-hunter2")
@@ -216,6 +225,15 @@ class Wire(WithServer):
                        '{"jsonrpc": "2.0", "method": "tools/list"}',
                        '{"jsonrpc": "2.0", "id": 1, "result": {}}'):
             self.assertIsNone(server.handle_line(silent), silent)
+
+    def test_a_line_nested_too_deep_to_parse_is_a_parse_error_and_the_server_keeps_serving(self):
+        """Final review R-0120: a line the JSON parser gave up on for its depth ended the tool server."""
+        server = self.server()
+        # The parser's refusal is stood in for: the depth it gives up at differs between Python versions.
+        with mock.patch.object(mcp_stdio.json, "loads", side_effect=RecursionError("too deep")):
+            reply = server.handle_line("[" * 8)
+        self.assertEqual((json.loads(reply)["error"]["code"], json.loads(reply)["id"]), (-32700, None))
+        self.assertIn("result", json.loads(server.handle_line(json.dumps(modern("tools/list")))))
 
     def test_every_message_is_one_line_of_plain_ascii(self):
         registry = Registry()

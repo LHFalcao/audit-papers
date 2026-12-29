@@ -28,11 +28,29 @@ from .hashing import sha256_text_normalized
 from .ids import utcnow
 
 SQL_DIR = Path(__file__).parent / "sql"
-DEFAULT_URL = "sqlite:///var/auditpapers.sqlite"
+HOME_FILE = "auditpapers.sqlite"
+# What `database_url` gives when AUDITPAPERS_DB_URL names no database. The commands and the
+# session hook read it as "none was named" and open the file of their home (`home_url`);
+# only a `Database()` built with no address, outside them, opens this path as written.
+DEFAULT_URL = f"sqlite:///var/{HOME_FILE}"
 
 
 def database_url() -> str:
     return os.environ.get("AUDITPAPERS_DB_URL", DEFAULT_URL)
+
+
+def home_file(home: str | Path) -> Path:
+    """The SQLite file of a home (AUDITPAPERS_HOME, by default `var`): `<home>/auditpapers.sqlite`.
+
+    Which database a command opens: this file of its home, unless AUDITPAPERS_DB_URL names
+    another (`cli._db_url`; the session hook follows the same rule for a hook started by hand).
+    """
+    return Path(home) / HOME_FILE
+
+
+def home_url(home: str | Path) -> str:
+    """The address of a home's own database (`home_file`), as `connect` takes it."""
+    return f"sqlite:///{home_file(home).as_posix()}"
 
 
 class Database:

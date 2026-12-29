@@ -354,6 +354,25 @@ class Correction(unittest.TestCase):
             db, o = _run(tmp)
             self.assertEqual(invalidation.recompute_run(db, o.project_id, o.runs[1]["run_id"], tmp, tool()), [])
 
+    def test_a_metric_whose_formula_is_gone_stops_the_recomputation_before_any_correction(self):
+        """Final review R-0645: a metric row whose name has no formula now ended `recompute_run` in a
+        KeyError, after the corrections of the run's other metrics were already on record."""
+        from auditpapers import store
+        with temp_home() as tmp:
+            db, outcome = _run(tmp)
+            run = outcome.runs[0]
+            kept = db.one("SELECT * FROM metric WHERE id = ?", (run["metric_ids"]["mse"],))
+            invalidation.correct_metric(db, outcome.project_id, kept["id"], kept["value"] + 1.0, "to be undone", tool())
+            store.insert(db, "metric", {
+                "project_id": outcome.project_id, "run_id": run["run_id"],
+                "predictions_artifact_id": kept["predictions_artifact_id"], "name": "mape", "value": 0.0,
+                "scale": kept["scale"], "n_obs": kept["n_obs"], "formula_ref": "metrics.mape",
+                "formula_sha256": "a" * 64}, tool(name="tool:metrics"))
+            rows = db.one("SELECT COUNT(*) AS n FROM metric")["n"]
+            with self.assertRaisesRegex(RuntimeError, "metric mape of run .* has no formula in this code now"):
+                invalidation.recompute_run(db, outcome.project_id, run["run_id"], tmp, tool())
+            self.assertEqual(db.one("SELECT COUNT(*) AS n FROM metric")["n"], rows)
+
 
 class Guards(unittest.TestCase):
     def test_real_data_needs_a_signed_protocol(self):
@@ -378,6 +397,27 @@ class Guards(unittest.TestCase):
             manifest.write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
             with self.assertRaisesRegex(pilot.PilotError, "dataset not found"):      # past both gates
                 _run(tmp, protocol_dir=directory, data="real", overrides=None)
+
+    def test_real_data_needs_the_features_to_be_the_columns_of_the_file_in_their_order(self):
+        """Final review R-0189: on real data the channels were named by the protocol and valued by the
+        file's seven columns, never compared, so other names or another order mislabelled the predictions."""
+        import shutil
+
+        import yaml
+        changes = {"one column": lambda names: names[-1:],
+                   "two columns swapped": lambda names: [names[1], names[0], *names[2:]]}
+        for said, change in changes.items():
+            with self.subTest(said), temp_home() as tmp:
+                directory = Path(tmp) / "protocol"
+                shutil.copytree(DRAFT_PROTOCOL_DIR, directory)
+                body = yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8"))
+                body["task"]["features"] = change(body["task"]["features"])
+                (directory / "protocol.yaml").write_text(yaml.safe_dump(body), encoding="utf-8")
+                pilot.protocol_mod.sign(directory, "human:owner")
+                db = memory_db()
+                with self.assertRaisesRegex(pilot.PilotError, "features of the protocol are not the columns"):
+                    _run(tmp, db=db, protocol_dir=directory, data="real", overrides=None)
+                self.assertEqual(db.one("SELECT COUNT(*) AS n FROM run")["n"], 0)
 
     def _refused_before_any_run(self, changes: dict) -> None:
         """Each change made to a copy of the draft protocol is refused, in the words given, with no run made."""

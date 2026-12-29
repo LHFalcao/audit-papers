@@ -42,6 +42,10 @@ import re
 
 _PLACEHOLDER = r"(?![$<{\[]|change[_-]?me\b)"      # a reference, a template, [REDACTED], CHANGE_ME
 
+# An e-mail address. Named because hygiene.py judges addresses with this same pattern (it allows
+# some domains) and then sets aside the label "email" of `redact`: the two must be one pattern.
+EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
 # (name, pattern). A pattern with a group keeps that group as written and drops the rest
 # of the match; one without a group is replaced whole by [REDACTED:<name>].
 _PATTERNS = [
@@ -91,7 +95,7 @@ _PATTERNS = [
             r"[ \t]*[:=][ \t]*)(\\*['\"])(?!\$)[^'\"\r\n]{6,}\2"
         ),
     ),
-    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("email", EMAIL),
 ]
 
 # The end of a field's name that makes its value a credential. A closed list (see above).

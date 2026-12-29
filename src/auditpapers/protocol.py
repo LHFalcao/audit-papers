@@ -24,9 +24,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
-from .contracts import validate
+from .contracts import load_yaml
 from .data.windows import Split
 from .hashing import sha256_json
 from .ids import utcnow
@@ -75,7 +73,7 @@ def body_hash(body: dict) -> str:
 def load(directory: str | Path, contract: str = "protocol") -> Protocol:
     """Read ``protocol.yaml`` against its contract (``review_protocol`` for a literature review)."""
     directory = Path(directory)
-    body = validate(contract, yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8")))
+    body = load_yaml(directory / "protocol.yaml", contract)
     digest = body_hash(body)
     lock_path = directory / LOCK_NAME
     signed, signed_by, signed_at = False, None, None

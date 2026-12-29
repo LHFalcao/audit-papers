@@ -189,6 +189,15 @@ class Client(unittest.TestCase):
         with self.assertRaises(base.RegistryError):
             client.search("term " * 1000, limit=2, retrieved_at=NOW)
 
+    def test_a_page_whose_results_or_meta_are_of_another_kind_is_not_a_result_page(self):
+        """Final review R-0012: `"results": null` or a `meta` that is a string ended in a
+        TypeError or AttributeError past the check of the page."""
+        for change in ({"results": None}, {"results": {"a": 1}}, {"meta": "busy"}, {"meta": [1]}):
+            with self.subTest(change), self.assertRaisesRegex(base.RegistryError, "not a result page"):
+                self.search(FakeTransport(dict(copy.deepcopy(PAGE), **change)))
+        found = self.search(FakeTransport({"results": [], "meta": None}))      # an empty last page
+        self.assertEqual((found.n_returned, found.records), (0, []))
+
     def test_untitled_works_are_counted_not_hidden(self):
         page = copy.deepcopy(PAGE)
         page["results"][1]["title"] = page["results"][1]["display_name"] = None
@@ -399,6 +408,18 @@ class CommandLine(unittest.TestCase):
         db = connect(f"sqlite:///{(self.home / 'auditpapers.sqlite').as_posix()}")
         self.addCleanup(db.close)
         return db
+
+    def test_a_returned_work_outside_the_record_s_contract_stops_the_search_in_one_line(self):
+        """Final review R-0012: a work whose year the contract of a record refuses ended
+        `literature search` in a traceback."""
+        directory = str(self.dir)
+        self.assertEqual(self.run_cli("sign", "--dir", directory, "--yes").exit_code, 0)
+        page = copy.deepcopy(PAGE)
+        page["results"][0]["publication_year"] = 1400
+        searched = self.run_cli("search", "--dir", directory, transport=FakeTransport(page))
+        self.assertIsInstance(searched.exception, SystemExit, repr(searched.exception))
+        self.assertIn("does not fit the contract of a bibliographic record", searched.output)
+        self.assertEqual(self.database().query("SELECT id FROM paper"), [])
 
     def test_from_protocol_to_decision(self):
         directory = str(self.dir)

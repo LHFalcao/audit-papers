@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import json
 
-from . import approvals, audit, invalidation, literature_gate, review_report, store, synthesis
+from . import audit, invalidation, literature_gate, review_report, store, synthesis
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
@@ -68,7 +68,7 @@ _HASHED = {"code": "the statements and their grades",
            "data": "the citations (a judgment, a check, or whether a cited paper is on the inclusion list)",
            "config": "the counts of the review"}
 # What a grade that changed reaches: the text written on it and the builds made from that text.
-_REACHES = frozenset({"statement", "manuscript_build"})
+_REACHES = invalidation.MANUSCRIPT_TEXT
 NOT_ASKED = literature_gate.NOT_ASKED
 
 
@@ -132,9 +132,9 @@ def grade(citations: list[dict]) -> dict:
 def review_of(db: Database, project_id: str, claim_id: str) -> str | None:
     """The review (its recorded protocol version) a claim is a statement of, or None for any other claim."""
     row = db.one("SELECT actor, source FROM claim WHERE project_id = ? AND id = ?", (project_id, claim_id))
-    if row is None or row["actor"] != synthesis.SYNTHESIZER or not row["source"].startswith("synthesis:"):
+    if row is None or row["actor"] != synthesis.SYNTHESIZER:
         return None
-    return row["source"].split(":")[1]
+    return synthesis.review_in(row["source"])
 
 
 def _stored(db: Database, project_id: str, claim_id: str) -> dict:
@@ -321,9 +321,8 @@ def problems(db: Database, project_id: str, protocol_id: str) -> list[str]:
 
 
 def _newest(db: Database, project_id: str, protocol_id: str) -> dict | None:
-    return db.one("SELECT * FROM approval WHERE project_id = ? AND gate = ? AND action = ? AND subject_type = ? "
-                  "AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                  (project_id, GATE, ACTION, SUBJECT, protocol_id))
+    """The newest request of gate 4 on the conclusions of one review, whatever its state."""
+    return literature_gate.newest_request(db, project_id, protocol_id, (GATE, ACTION, SUBJECT))
 
 
 def submit(db: Database, project_id: str, protocol_id: str, prov: Provenance) -> str:
@@ -343,25 +342,8 @@ def submit(db: Database, project_id: str, protocol_id: str, prov: Provenance) ->
             raise ConclusionsError(f"the request for {NOUN} cannot be made: " + "; ".join(stopped), stopped)
         row = _review(db, project_id, protocol_id)
         kept = bundle(db, project_id, protocol_id)
-        newest = _newest(db, project_id, protocol_id)
-        if newest is not None and newest["state"] in ("waiting", "approved") and not changed(db, newest):
-            return newest["id"]
-        key = None if newest is None else sha256_json(
-            [PART, protocol_id, approvals.bundle_sha256(kept), "after", newest["id"]])
-        requester = Provenance(ACTOR, f"review:{protocol_id}:{PART} asked by {prov.actor}",
-                               run_ref=prov.run_ref or protocol_id)
-        asked = approvals.request(
-            db, project_id=project_id, gate=GATE, action=ACTION, subject_type=SUBJECT, subject_id=protocol_id,
-            bundle=kept, max_budget_usd=0.0, protocol_sha256=row["sha256"], prov=requester, idempotency_key=key)
-        # A request still waiting on an earlier version of the review could only be refused.
-        canceller = Provenance("tool:gates", f"approval:{asked}", run_ref=prov.run_ref or asked)
-        for old in db.query(
-                "SELECT a.id FROM approval a JOIN protocol p ON p.id = a.subject_id WHERE a.project_id = ? AND a.gate = ? "
-                "AND a.action = ? AND a.subject_type = ? AND a.state = 'waiting' AND p.name = ? AND p.id <> ? "
-                "ORDER BY a.id", (project_id, GATE, ACTION, SUBJECT, row["name"], protocol_id)):
-            approvals.invalidate(db, old["id"], f"a newer signed version of the review {row['name']} was asked for: "
-                                                f"{asked}", canceller)
-        return asked
+        return literature_gate.ask(db, project_id, protocol_id, prov, kind=(GATE, ACTION, SUBJECT), part=PART,
+                                   review=row, kept=kept, changed=changed)
 
 
 def changed(db: Database, row: dict) -> list[str]:

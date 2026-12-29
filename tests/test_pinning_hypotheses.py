@@ -25,7 +25,7 @@ class TheMetric(unittest.TestCase):
         for metric in ("rmse", "smape"):
             body["hypotheses"][0]["test"]["metric"] = metric
             self.assertIn(f"H1 is on the metric '{metric}': a loss per forecast origin is written for mse, mae",
-                          hypotheses.refused(body))
+                          hypotheses.problems(body))
 
 
 if __name__ == "__main__":

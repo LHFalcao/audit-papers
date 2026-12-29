@@ -642,7 +642,7 @@ def _finder_removed_before() -> bool:
         for part in (code, data, out):
             part.mkdir()
         (code / agentjob.MODEL_FILE).write_text(_UNHOOKS_THE_FINDER, encoding="utf-8")
-        (code / "run_job.py").write_text(agentjob.ENTRY, encoding="utf-8")
+        (code / agentrun.ENTRY_FILE).write_text(agentjob.ENTRY, encoding="utf-8")
         agentjob.write_data(data, values, split, lookback, horizon, 1)
         feed = agentjob.Feed(prepared.inputs(prepared.origins("test")), horizon)
         agentrun.process_runner(timeout_s=120)(code, data, out, feed)

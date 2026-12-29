@@ -118,6 +118,11 @@ class Together(unittest.TestCase):
         self.assertNotIn("--privileged", argv)
         self.assertEqual(sum(part.startswith("--volume") for part in argv), 2)
 
+    def test_the_reader_container_never_fetches_its_image(self):
+        """Final review R-0574: the PDF reader's `docker run` lacked `--pull never`, so a missing image was fetched."""
+        argv = extraction.command("/tmp/in", "/tmp/out", "ap-read-x", deadline_s=90)
+        self.assertEqual(argv[argv.index("--pull") + 1], "never")
+
     def test_no_file_the_reader_writes_on_the_host_grows_past_the_reading_limit(self):
         # security-G7: /out is a folder of the host. A PDF whose text never ends (a compressed
         # stream that unfolds to gigabytes) would fill its disk within the time limit; every file

@@ -90,6 +90,8 @@ import re
 from dataclasses import asdict, dataclass
 
 SEVERITIES = ("critical", "major", "minor")
+# The severities that fail a review: one finding of either is enough (`fails`).
+SERIOUS = ("critical", "major")
 
 _LOOKBACK_NAMES = {"seq_len", "lookback", "look_back", "input_len", "input_length", "context_length", "window_size"}
 # Of the lookback names, those that a model more often gives to something else: a kernel.
@@ -737,4 +739,13 @@ def review(code: str, spec: dict | None = None, *, model_file: bool | None = Non
 
 def verdict(findings: list[Finding]) -> str:
     """'fail' when anything critical or major was found."""
-    return "fail" if any(f.severity in ("critical", "major") for f in findings) else "pass"
+    return "fail" if fails(f.severity for f in findings) else "pass"
+
+
+def fails(severities) -> bool:
+    """Whether findings of these severities fail a review: any critical or major one does.
+
+    The one statement of the rule. It takes the severities alone, so that each caller reads
+    them from the findings as it holds them (objects here, dictionaries of a report elsewhere).
+    """
+    return any(severity in SERIOUS for severity in severities)

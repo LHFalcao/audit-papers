@@ -60,7 +60,7 @@ class Brackets(World):
                 self.refused(rf"\{command} is not one of the citation commands",
                              rf"Linear models win \{command}{{madeup2024}}.")
 
-    def test_a_statement_recorded_before_the_fix_stops_the_build(self):
+    def test_a_statement_recorded_without_the_check_stops_the_build(self):
         with mock.patch.object(manuscript_lint, "lint", return_value=[]):
             self.state(INTERVALS[0], [self.bound()])
         folder = temp_home()
@@ -103,7 +103,7 @@ class Quotations(Built):
                 self.state(text.replace(" here.", r" \citep{zeng2023}."), [self.bound("zeng2023", link, "citation")])
         self.assertIn("“LTSF-Linear", self.built())
 
-    def test_a_quotation_recorded_before_the_fix_stops_the_build(self):
+    def test_a_quotation_recorded_without_the_check_stops_the_build(self):
         with mock.patch.object(manuscript_lint, "lint", return_value=[]):
             self.state(QUOTATIONS[0])
         self.build_fails("M006")
@@ -121,7 +121,7 @@ class DecimalsInMathematics(Built):
             with self.subTest(text=text):
                 self.refused("M001", text)
 
-    def test_one_recorded_before_the_fix_stops_the_build(self):
+    def test_one_recorded_without_the_check_stops_the_build(self):
         with mock.patch.object(manuscript_lint, "lint", return_value=[]):
             self.state(SPACED[1])
         self.build_fails("M001")

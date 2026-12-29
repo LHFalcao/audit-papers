@@ -65,6 +65,7 @@ from datetime import datetime, timedelta, timezone
 
 from .db import Database
 from .ledger import BILLING, BudgetExceeded
+from .providers.base import QuotaExceeded
 
 FAILED = ("invalid", "timeout", "error", "quota")   # 'blocked' is a refusal, not an attempt
 # ADR-040. Raising one needs a recorded decision of the owner.
@@ -186,6 +187,33 @@ def check(db: Database, *, project_id: str, role: str, contract: str, prompt_sha
             f"{hours} hours (limit {limits.tokens_per_day}): nothing more is asked until the window "
             "passes or the owner records a higher limit", lock=DAY)
     return found
+
+
+def ends_a_batch(error: Exception) -> bool:
+    """Whether a failed call ends a loop over many items, because the next call would fail the same way:
+    a usage limit of the provider, or a call limit that holds the run or the day."""
+    return isinstance(error, QuotaExceeded) or (isinstance(error, CallLimitReached) and error.holds_the_run)
+
+
+def after_failure(error: Exception, *, gave_no: str, stop_at_failure: bool = False) -> tuple[bool, str]:
+    """What a loop over many items does after the call of one item failed: (stop here?, what to report).
+
+    The one rule of the batch loops of the literature track. A failure that ends a batch
+    (``ends_a_batch``) stops the loop. Any other failure, the lock on one call that keeps
+    failing included, skips that item and the loop goes on, unless the caller asked to stop at
+    the first failure (``stop_at_failure``): then it stops too, and the message names what the
+    call did not give (``gave_no``: "proposal", "judgment"). That is for a provider whose usage
+    limit has words this code does not know: its limit would be read as one failed call, and
+    every item left would be asked and fail. The message is cut to 300 characters.
+    """
+    plain = f"{type(error).__name__}: {error}"
+    if isinstance(error, QuotaExceeded):
+        return True, f"usage limit reached, stopped here: {error}"[:300]
+    if ends_a_batch(error):
+        return True, f"a call limit was reached, stopped here: {error}"[:300]
+    if stop_at_failure:
+        return True, f"the call gave no {gave_no}, stopped here: {plain}"[:300]
+    return False, plain[:300]
 
 
 def recorded_refusal(text: str | None) -> CallLimitReached | None:

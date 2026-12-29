@@ -155,6 +155,8 @@ class OpenAlex:
             try:
                 page = json.loads(self._transport(url, self._headers()))
                 found, meta = page["results"], page.get("meta") or {}
+                if not isinstance(found, list) or not isinstance(meta, dict):
+                    raise TypeError("results is not a list or meta is not an object")
             except (ValueError, KeyError, TypeError) as error:
                 raise RegistryError("OpenAlex answered something that is not a result page") from error
             result.urls.append(url)

@@ -117,7 +117,7 @@ from . import (
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data import fetch
-from .data.ett import load_ett
+from .data.ett import ETT_COLUMNS, load_ett
 from .data.synthetic import make_series
 from .data.windows import Split, prepare, proportional_split
 from .db import Database
@@ -134,6 +134,7 @@ from .stats.contract import run as run_stat
 
 ACTOR = "tool:agentrun"
 MODEL_DIR = "analyses/agents"
+ENTRY_FILE = "run_job.py"              # the file a job starts by, in its code folder; it holds agentjob.ENTRY
 MODEL_NAME = "AgentModel"
 BASELINE_NAME = "Repeat"
 JOB_IMAGE = "auditpapers-cpu:1"       # built from the Dockerfile at the root of the repository
@@ -219,6 +220,11 @@ def load_inputs(protocol_dir: str | Path, home: str | Path, *, data: str = "real
             raise AgentRunError("overrides are not accepted on real data")
         if not proto.signed:
             raise AgentRunError("the protocol is not signed")
+        if list(channels) != ETT_COLUMNS:
+            # The names label the predictions and the loader gives the values: they must be the same list.
+            raise AgentRunError(
+                f"the features of the protocol are not the columns the loader of the dataset returns, in "
+                f"its order: {list(channels)} is written, {ETT_COLUMNS} is read")
         manifest = contracts.load_yaml(Path(protocol_dir) / body["dataset"], "dataset_manifest")
         path = fetch.locate(home, manifest)
         if path is None:
@@ -256,22 +262,15 @@ def load_inputs(protocol_dir: str | Path, home: str | Path, *, data: str = "real
         deviations=tuple(deviations))
 
 
-def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Provenance) -> str:
-    clauses = " AND ".join(f"{key} = ?" for key in match)
-    found = db.one(f"SELECT id FROM {table} WHERE {clauses}",  # nosec B608 - fixed names
-                   list(match.values()))
-    return found["id"] if found else store.insert(db, table, {**match, **row}, prov)
-
-
 def setup_project(db: Database, name: str, inputs: Inputs) -> dict:
     """The project of the agents' experiment, with its protocol and dataset. Repeat-safe."""
     prov = Provenance(ACTOR, f"protocol:{inputs.protocol_sha256}", run_ref=new_id("pip"))
     with db.tx():
         project_id = store.ensure_project(db, name, prov)
-        dataset_id = _get_or_create(
+        dataset_id = store.get_or_create(
             db, "dataset", {"project_id": project_id, "sha256": inputs.dataset_sha256},
             inputs.dataset_row, prov)
-        protocol_id = _get_or_create(
+        protocol_id = store.get_or_create(
             db, "protocol", {"project_id": project_id, "sha256": inputs.protocol_sha256},
             {"name": inputs.body["id"], "version": inputs.body["version"],
              "signed": inputs.protocol_signed, "body_json": inputs.body}, prov)
@@ -491,7 +490,7 @@ def process_runner(*, timeout_s: int = 600) -> Runner:
         def run(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> bool:
             env = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT") if name in os.environ}
             env.update(PYTHONPATH=source, PYTHONDONTWRITEBYTECODE="1")
-            argv = [sys.executable, str(Path(code_dir) / "run_job.py"), str(code_dir),
+            argv = [sys.executable, str(Path(code_dir) / ENTRY_FILE), str(code_dir),
                     str(data_dir), str(out_dir)]
             try:
                 code, said, broken, late = _converse(argv, talk, limit_s=limit, stop=lambda: None,
@@ -585,7 +584,7 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
 
         def run(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> bool:
             key = new_id("job")
-            spec = JobSpec(run_id=key, code_dir=str(code_dir), entrypoint="run_job.py",
+            spec = JobSpec(run_id=key, code_dir=str(code_dir), entrypoint=ENTRY_FILE,
                            code_sha256=sha256_tree(code_dir, patterns=("*.py",)),
                            data_dir=str(data_dir), cpus=cpus, memory_mb=memory_mb,
                            timeout_s=deadline)
@@ -715,12 +714,10 @@ def job_files(workspace: str | Path) -> list[Path]:
     return [path for path in sorted(source.glob("*.py")) if path.is_file() and not path.is_symlink()]
 
 
-def _build_job(job_dir: Path, workspace: Path, inputs: Inputs, seed: int) -> tuple[Path, Path, Path]:
-    """The folders of the job of one seed: the model's files, the rows before the test, out.
+def job_folders(job_dir: Path) -> tuple[Path, Path, Path]:
+    """A job's folder made new, the owner's alone (0700), with its three empty folders: code, data, out.
 
-    The job's folder is the owner's alone (0700): the rows and the model's code are read by
-    no other user of the machine. The container reaches the code and the data through its
-    read-only mounts, not through this folder.
+    Whatever a job of the same name left there is removed first.
     """
     if job_dir.exists():
         shutil.rmtree(job_dir)
@@ -729,9 +726,20 @@ def _build_job(job_dir: Path, workspace: Path, inputs: Inputs, seed: int) -> tup
     code, data, out = job_dir / "code", job_dir / "data", job_dir / "out"
     for folder in (code, data, out):
         folder.mkdir()
+    return code, data, out
+
+
+def _build_job(job_dir: Path, workspace: Path, inputs: Inputs, seed: int) -> tuple[Path, Path, Path]:
+    """The folders of the job of one seed: the model's files, the rows before the test, out.
+
+    The job's folder is the owner's alone (0700): the rows and the model's code are read by
+    no other user of the machine. The container reaches the code and the data through its
+    read-only mounts, not through this folder.
+    """
+    code, data, out = job_folders(job_dir)
     for path in job_files(workspace):
         shutil.copyfile(path, code / path.name)
-    (code / "run_job.py").write_text(agentjob.ENTRY, encoding="utf-8")
+    (code / ENTRY_FILE).write_text(agentjob.ENTRY, encoding="utf-8")
     agentjob.write_data(data, inputs.values, inputs.split, inputs.lookback, inputs.horizon, seed)
     return code, data, out
 
@@ -888,10 +896,7 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
             model_id=model_ids[model_name], seed=seed, config=config, predict=checked,
             executor=where)
         frames[recorded["run_id"]] = recorded["frame"]
-        leak_report.findings += [found for found in recorded["leak_findings"]
-                                 if found not in leak_report.findings]
-        if "predictions" not in leak_report.checks_run:
-            leak_report.checks_run.append("predictions")
+        leak_report.add("predictions", recorded["leak_findings"])
         # What summary.json keeps of a run: `conclude` and `_compare` read it.
         return {key: recorded[key]
                 for key in ("run_id", "seed", "predictions_sha256", "metrics", "training")}
@@ -925,13 +930,13 @@ def _experiment_rows(db, project_id, approval, inputs, prov) -> tuple[dict, str,
             "protocol_id": ids["protocol_id"], "protocol_signed": inputs.protocol_signed,
             "branch": approval["subject_id"]}, prov)
         model_ids = {
-            MODEL_NAME: _get_or_create(
+            MODEL_NAME: store.get_or_create(
                 db, "model", {"project_id": project_id, "name": MODEL_NAME},
                 # No hash of the code here: this row is found again by its name for every later
                 # execution of the project, and each run says in its own row which code it ran.
                 {"role": "paper", "config_json": {"written_by": "agent:programmer"}},
                 prov),
-            BASELINE_NAME: _get_or_create(
+            BASELINE_NAME: store.get_or_create(
                 db, "model", {"project_id": project_id, "name": BASELINE_NAME},
                 {"role": "baseline", "config_json": {"name": BASELINE_NAME,
                                                      "written_by": "the project's code"}},

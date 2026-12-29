@@ -29,14 +29,45 @@ from __future__ import annotations
 
 import numpy as np
 
+from . import design
 from .db import Database
 
-TUNING = "tune-"          # the prefix of the plan key of a tuning run (design.tuning)
+TUNING = design.TUNING_PREFIX     # the prefix of the plan key of a tuning run (design.tuning)
 
 
 def is_tuning(plan_key: str | None) -> bool:
     """Whether a run with this plan key is a tuning run of a study."""
     return (plan_key or "").startswith(TUNING)
+
+
+# The run that answers a planned run is the first completed run of its plan key, by the time it
+# was made and then by id. The two readers below are the only statement of that rule: one key,
+# or every key at once. Both can be narrowed to the runs of one experiment.
+
+def first_completed(db: Database, project_id: str, plan_key: str, experiment_id: str | None = None) -> dict | None:
+    """The run that answers this plan key (``id`` and ``experiment_id``), or None when none completed."""
+    within, values = _within(experiment_id)
+    return db.one("SELECT id, experiment_id FROM run WHERE project_id = ? AND plan_key = ? AND status = 'completed'"  # nosec B608 - constant clause
+                  + within + " ORDER BY created_at, id LIMIT 1", (project_id, plan_key, *values))
+
+
+def first_completed_by_key(db: Database, project_id: str, experiment_id: str | None = None) -> dict[str, str]:
+    """The id of the run that answers each plan key that has a completed run."""
+    within, values = _within(experiment_id)
+    first: dict[str, str] = {}
+    for run in db.query("SELECT id, plan_key FROM run WHERE project_id = ? AND status = 'completed' "  # nosec B608 - constant clause
+                        "AND plan_key IS NOT NULL" + within + " ORDER BY created_at, id", (project_id, *values)):
+        first.setdefault(run["plan_key"], run["id"])
+    return first
+
+
+def _within(experiment_id: str | None) -> tuple[str, tuple]:
+    """The clause that keeps the runs of one experiment, with its value; nothing for every experiment.
+
+    The clause is added to the text: a parameter that is only asked whether it is null has no
+    type PostgreSQL can tell.
+    """
+    return (" AND experiment_id = ?", (experiment_id,)) if experiment_id is not None else ("", ())
 
 
 def final_metrics(db: Database, project_id: str, *, experiment_id: str | None = None, metric: str | None = None,
@@ -47,10 +78,7 @@ def final_metrics(db: Database, project_id: str, *, experiment_id: str | None = 
     dataset_kind. ``experiment_id`` and ``metric`` narrow it; ``real_only`` keeps the runs on
     real data.
     """
-    first: dict[str, str] = {}
-    for run in db.query("SELECT id, plan_key FROM run WHERE project_id = ? AND status = 'completed' "
-                        "AND plan_key IS NOT NULL ORDER BY created_at, id", (project_id,)):
-        first.setdefault(run["plan_key"], run["id"])
+    first = first_completed_by_key(db, project_id)
     sql = ("SELECT m.id AS metric_id, m.name AS metric, m.value, m.scale, r.id AS run_id, r.seed, r.plan_key, "
            "r.experiment_id, mo.name AS model, s.kind AS dataset_kind FROM metric m "
            "JOIN run r ON r.id = m.run_id JOIN model mo ON mo.id = r.model_id "

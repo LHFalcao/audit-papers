@@ -46,7 +46,7 @@ from .data.fetch import store_bronze
 from .db import Database
 from .hashing import canonical_json
 from .provenance import Provenance
-from .providers.base import ProviderError, QuotaExceeded, RunContext, StructuredProvider
+from .providers.base import ProviderError, RunContext, StructuredProvider
 from .security.prompts import scan_injection
 
 ROLE = "agent:extractor"
@@ -167,7 +167,7 @@ def extract_paper(
     some answers, those answers are recorded and the report says why under ``stopped``. The paper
     then no longer waits for this extractor, and its other fields are left for the owner
     (`literature field`), so that the same first call is not paid again. The error is raised
-    again after the report when it ends the run (``_ends_the_run``), so that ``extract_waiting``
+    again after the report when it ends the run (``callguard.ends_a_batch``), so that ``extract_waiting``
     stops there.
     """
     _, body = literature._review_protocol(db, project_id, protocol_id)
@@ -256,16 +256,9 @@ def extract_paper(
         }, Provenance("tool:extraction-check", _report_source(paper_id, source, protocol_id, document["id"]), run_ref=run_ref))
         report["report_uri"] = stored.relative_to(Path(home)).as_posix()
     report["recorded"] = recorded
-    if kept is not None and _ends_the_run(kept):
+    if kept is not None and callguard.ends_a_batch(kept):
         raise kept
     return report
-
-
-def _ends_the_run(error: Exception) -> bool:
-    """Whether an error of a call ends a run over many papers: a usage limit, or a call limit that
-    holds every call that would follow (``callguard``). Read by ``extract_paper`` and ``extract_waiting``."""
-    return isinstance(error, QuotaExceeded) or (
-        isinstance(error, callguard.CallLimitReached) and error.holds_the_run)
 
 
 def waiting(db: Database, project_id: str, protocol_id: str, extractor: str) -> list[str]:
@@ -314,15 +307,11 @@ def extract_waiting(
         try:
             out.append(extract_paper(db, project_id, protocol_id, paper_id, providers=providers,
                                      run_ref=run_ref, home=home))
-        except (QuotaExceeded, callguard.CallLimitReached) as error:
-            if not _ends_the_run(error):
-                out.append({"paper_id": paper_id, "error": f"{type(error).__name__}: {error}"[:300]})
-                continue
-            what = "usage limit reached" if isinstance(error, QuotaExceeded) else "a call limit was reached"
-            out.append({"paper_id": paper_id, "error": f"{what}, stopped here: {error}"[:300], "stopped": True})
-            break
-        except (literature.LiteratureError, RuntimeError, ValueError) as error:
-            out.append({"paper_id": paper_id, "error": f"{type(error).__name__}: {error}"[:300]})
+        except (RuntimeError, ValueError) as error:
+            stop, said = callguard.after_failure(error, gave_no="extraction")
+            out.append({"paper_id": paper_id, "error": said} | ({"stopped": True} if stop else {}))
+            if stop:
+                break
     return out
 
 

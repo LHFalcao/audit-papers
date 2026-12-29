@@ -122,6 +122,15 @@ class Measurements(RecordedRuns, unittest.TestCase):
         rows[1] = checked(self.folder("k2d"), "kaggle-gpu-2", 2021, 0.3770, 0.3990, torch="2.14")
         self.assertFalse(training.measurements(rows)["same_executor_twice"][0]["same_device"])
 
+    def test_a_repeat_whose_release_of_pytorch_was_not_recorded_is_not_said_to_be_on_the_same_device(self):
+        """Final review R-1044: two returns that recorded no release of PyTorch compared as the same device and release."""
+        rows = self.runs()
+        for index in (0, 1):
+            rows[index]["machine"] = {"device": "Tesla T4"}
+        found = training.measurements(rows)
+        self.assertFalse(found["same_executor_twice"][0]["same_device"])
+        self.assertIn("kaggle-gpu was not run twice", found["agreement"][0]["reason"])
+
     def test_the_devices_of_the_seeds_are_named(self):
         rows = self.runs()
         rows[-1] = checked(self.folder("s2025b", 4), "kaggle-gpu-1", 2025, 0.3810, 0.4010, device="Tesla P100")

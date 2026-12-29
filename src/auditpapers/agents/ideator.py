@@ -14,7 +14,8 @@ roles. This wrapper is the deterministic part around it:
 One call, always a new one, and no second round: why a proposal was refused is said to the owner
 and to nobody else. Nothing is decided here and nothing says whether an idea is new.
 
-STATUS: tested with stand-in providers. No real model has proposed an idea through this contract.
+STATUS: tested with stand-in providers. A real model answered through this contract in the walk of the
+new-method track on 2026-12-23 (placeholder text only, typed by the owner); no real article's statements were read.
 """
 
 from __future__ import annotations

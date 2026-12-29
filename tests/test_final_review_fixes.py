@@ -97,7 +97,7 @@ class StaticChecksImportFrom(unittest.TestCase):
                 self.assertTrue(found, f"expected finding for {code!r}")
 
 
-class RemoteRecordPlanKeyAndSeams(TrainingWorld, unittest.TestCase):
+class ARemoteRecordAndItsPlanKey(TrainingWorld, unittest.TestCase):
     """SEC-04, SEAM-01, SEAM-05: remote record checks --plan-key, study_protocol, LeakFinding, ExecutorError."""
 
     def setUp(self):
@@ -175,7 +175,7 @@ class RemoteRecordPlanKeyAndSeams(TrainingWorld, unittest.TestCase):
         self.assertIn("bad predictions", done.output)
 
 
-class SymlinkValidationHardening(unittest.TestCase):
+class ALinkWhereAFileIsExpected(unittest.TestCase):
     """SEC-05: reject symlinks on AP_RETURN.json, Apuana metadata, and gridrun._package_changes."""
 
     def setUp(self):
@@ -244,7 +244,8 @@ class SymlinkValidationHardening(unittest.TestCase):
 
 
 class RedactBeforeCutAndQuotedSpaces(unittest.TestCase):
-    """SEC-06 and SEC-08."""
+    """SEC-06 and SEC-08: what the session runner prints is redacted before it is cut, and a quoted path with
+    spaces is read as one word."""
 
     def test_session_runner_redacts_before_truncating_stderr(self):
         sample_val = "sk-ant-" + "1234567890abcdefghij"
@@ -308,8 +309,9 @@ class ScratchOnlyEdgeCases(unittest.TestCase):
                 _scratch_only("refused")
 
 
-class CliAndFlowSeams(unittest.TestCase):
-    """SEAM-03, SEAM-04, SEAM-07."""
+class TheManuscriptWriteTheFlowMeasuresAndTheLiteratureTimer(unittest.TestCase):
+    """SEAM-03, SEAM-04, SEAM-07: a manuscript write refuses a bad JSON or an overspent budget; the flow counts its
+    measures the same way in both databases; a corrupt literature timer is refused, not a traceback."""
 
     def setUp(self):
         self._tmp = temp_home()
@@ -379,8 +381,9 @@ class CliAndFlowSeams(unittest.TestCase):
             _review_clock_clear("pap_1")
 
 
-class Migration014GuardsHardening(unittest.TestCase):
-    """MIG-001, MIG-002, MIG-003, MIG-004."""
+class TheGuardsOfMigration014(unittest.TestCase):
+    """MIG-001 to MIG-004: the guards of migration 014 on lessons and approvals: decision fields frozen, no
+    scope crossing, and the truncate guards of Postgres."""
 
     def setUp(self):
         self.db, self.project, _ = world()

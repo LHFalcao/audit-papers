@@ -20,7 +20,7 @@ from pathlib import Path
 
 import yaml
 
-from ..contracts import validate
+from ..contracts import load_yaml
 from ..hashing import sha256_file
 from ..ids import utcnow
 
@@ -147,7 +147,7 @@ def locate(home: str | Path, manifest: dict) -> Path | None:
 
 def fetch(manifest_path: str | Path, home: str | Path, *, timeout: int = 120) -> Path:
     manifest_path = Path(manifest_path)
-    manifest = validate("dataset_manifest", yaml.safe_load(manifest_path.read_text(encoding="utf-8")))
+    manifest = load_yaml(manifest_path, "dataset_manifest")
     final, digest, size = _download(manifest["origin"]["url"], home, manifest.get("sha256"), timeout)
     if not manifest.get("sha256"):
         values = {"sha256": digest, "bytes": size, "fetched_at": utcnow()}
@@ -160,7 +160,7 @@ def fetch(manifest_path: str | Path, home: str | Path, *, timeout: int = 120) ->
 
 def fetch_paper(manifest_path: str | Path, home: str | Path, *, timeout: int = 120) -> Path:
     manifest_path = Path(manifest_path)
-    manifest = validate("paper_manifest", yaml.safe_load(manifest_path.read_text(encoding="utf-8")))
+    manifest = load_yaml(manifest_path, "paper_manifest")
     if not manifest["pdf"]["open_access"]:
         raise NotOpenAccess(
             "this paper is not open access. Download it by hand and run "
@@ -180,7 +180,7 @@ def register_manual_paper(manifest_path: str | Path, pdf_path: str | Path, home:
     nothing in the bronze layer.
     """
     manifest_path = Path(manifest_path)
-    manifest = validate("paper_manifest", yaml.safe_load(manifest_path.read_text(encoding="utf-8")))
+    manifest = load_yaml(manifest_path, "paper_manifest")
     digest = sha256_file(pdf_path)
     pinned = manifest["pdf"].get("sha256")
     if pinned and pinned != digest:

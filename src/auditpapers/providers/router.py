@@ -40,6 +40,7 @@ from .base import (
     QuotaExceeded,
     RunContext,
     StructuredProvider,
+    Usage,
 )
 
 
@@ -83,7 +84,9 @@ def generate_structured(
     the prompt, the budget (`ledger.authorize`), the fallback audit entry when it is not the
     first, then up to `max_attempts` sends, each audited, generated, costed in the ledger and
     validated; an invalid answer is tried again. Only a QuotaExceeded moves on to the next
-    provider. Raises ProviderError (no provider, or a prompt over the limit), PolicyViolation,
+    provider. The usage of the Generation is that of the attempt that answered, as the ledger
+    holds it under the same call id; the attempts before it are in the ledger only.
+    Raises ProviderError (no provider, or a prompt over the limit), PolicyViolation,
     BudgetExceeded, InvalidOutput (the attempts ran out) or, when every provider hit its limit,
     the last QuotaExceeded.
     """
@@ -132,10 +135,13 @@ def generate_structured(
                 # Stamped now, when the answer came back: the entry is dated, and counted in the
                 # month, of its own attempt, not of the first send of the call.
                 prov = Provenance(ctx.agent, f"prompt:{contract}", run_ref=ctx.run_id)
+                # A call on a subscription has tokens and no dollars, whatever its adapter reports:
+                # the rule is applied here once, for the ledger and for the caller alike.
+                usage = usage if caps.billing == "api" else Usage(usage.tokens_in, usage.tokens_out)
                 ledger.record(ctx.db, agent=ctx.agent, provider=provider.name, model=provider.model,
                               billing=caps.billing, call_id=call_id, prov=prov, project_id=ctx.project_id,
                               run_id=ctx.run_id, tokens_in=usage.tokens_in, tokens_out=usage.tokens_out,
-                              usd=usage.usd if caps.billing == "api" else 0.0)
+                              usd=usage.usd)
                 try:
                     data = contracts.validate(contract, _extract_json(raw))
                 except (ValueError, contracts.ContractError) as error:

@@ -195,6 +195,33 @@ class Files(unittest.TestCase):
             self.db.execute("UPDATE artifact SET sha256 = 'x'")
 
 
+class TheCurrentVersion(unittest.TestCase):
+    def test_the_archive_is_asked_after_a_pause_and_no_answer_is_no_version(self):
+        """Final review R-0059: the question of an identifier's current version, with its pause, was built
+        inside the command and run by no test."""
+        from types import SimpleNamespace
+
+        from auditpapers.registries.base import RegistryError
+        events = []
+
+        class Client:
+            def __init__(self, answer):
+                self.answer = answer
+
+            def lookup(self, base, *, retrieved_at):
+                events.append(("asked", base))
+                if isinstance(self.answer, Exception):
+                    raise self.answer
+                return SimpleNamespace(record=self.answer)
+
+        with mock.patch.object(documents, "PAUSE_S", 0.25), \
+                mock.patch.object(documents.time, "sleep", side_effect=lambda s: events.append(("pause", s))):
+            self.assertEqual(documents.current_version(Client({"arxiv_id": "2310.06625v4"}))("2310.06625"), 4)
+            self.assertEqual(events, [("pause", 0.25), ("asked", "2310.06625")])
+            self.assertIsNone(documents.current_version(Client(None))("2310.06625"))
+            self.assertIsNone(documents.current_version(Client(RegistryError("not reachable")))("2310.06625"))
+
+
 class CommandLine(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

@@ -37,6 +37,18 @@ DEFAULT_IMAGE = "python:3.12-slim"
 _LABEL = "auditpapers.key"
 _USER = _GROUP = 65534                # nobody: the user every container runs as
 
+# The isolation every container of a job or a reading gets: no fetch of an image (a missing
+# image is a failure, never a pull from a registry), no network, a read-only root, no
+# capabilities, no privilege gain, the user `nobody`.
+ISOLATION = [
+    "--pull", "never",
+    "--network", "none",
+    "--read-only",
+    "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges",
+    "--user", f"{_USER}:{_GROUP}",
+]
+
 
 def _bounded_stderr(text: str) -> str:
     if len(text) <= 20000:
@@ -77,7 +89,8 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     puts /work/out in memory, at most that many megabytes, instead of mounting
     ``output_dir``: what the job writes there cannot fill the host's disk, and nothing the
     job leaves (a link, a FIFO, a file of its choice) is ever in a folder the host reads.
-    This is the one place where the command of every container is built.
+    The isolation flags are ``ISOLATION``, shared with the PDF reader (`extraction.command`);
+    the session container (`session/container.py`) builds its own.
     """
     if out_tmpfs_mb:
         # Owned by the container's user: a folder that is not in the image is made root's, 0755.
@@ -89,14 +102,9 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     command = [
         "docker", "run",
         *(["--interactive"] if interactive else []),
-        "--pull", "never",                  # a missing image is a failure here, never a fetch from a registry
         "--name", _name(idempotency_key),
         "--label", f"{_LABEL}={idempotency_key}",
-        "--network", "none",
-        "--read-only",
-        "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges",
-        "--user", f"{_USER}:{_GROUP}",
+        *ISOLATION,
         "--pids-limit", "256",
         "--memory", f"{spec.memory_mb}m",
         "--memory-swap", f"{spec.memory_mb}m",

@@ -52,6 +52,7 @@ from ..tools.mcp_stdio import (
     METHOD_NOT_FOUND,
     MODERN_VERSIONS,
     UNSUPPORTED_VERSION,
+    VERSION_KEY,
     Server,
 )
 from .hook import ALLOW_REASON, allowed_at, elapsed_ms, refusal_words
@@ -61,7 +62,6 @@ MAX_BODY = 1_000_000
 # The most of an unread body taken off the wire before answering (see `_drain`).
 MAX_DRAIN = 16 * MAX_BODY
 HEADER_MISMATCH = -32020
-_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 _BASE64 = ("=?base64?", "?=")
 
 
@@ -312,7 +312,7 @@ def _header_fault(request: BaseHTTPRequestHandler, message: dict) -> tuple[int, 
     """
     params = message.get("params") if isinstance(message.get("params"), dict) else {}
     meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-    version = meta.get(_VERSION_KEY)
+    version = meta.get(VERSION_KEY)
     header = request.headers.get("MCP-Protocol-Version")
     if version is None:
         if header is not None and header not in LEGACY_VERSIONS and header not in MODERN_VERSIONS:

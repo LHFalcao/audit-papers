@@ -275,6 +275,10 @@ Executed, and where:
 | Independent review of the scientific core | A second model, on a branch, merged before the first run on real data |
 | Planner, programmer and reviewer with real models, under the gates | Windows 11, 2026-12-06: one cycle on synthetic data, one on real ETTh1 (see above). Once each |
 | Agent-written model in the job container | Windows 11 with Docker Desktop, the same two cycles |
+| The job image `auditpapers-cpu:1` built, and the example model run through it | Linux, the owner's machine, 2026-12-20 |
+| The session image built and its network tried (`session try-network`) | Docker for Linux, the owner's machine, 2026-12-20; no session has run inside the container |
+| 417 forbidden writes on 30 tables, compared between SQLite and PostgreSQL 17 | Linux, a disposable PostgreSQL 17, 2026-12-20; no difference |
+| A rehearsal manuscript compiled to a PDF | `pdflatex` in a container, Linux, 2026-12-20; the code makes no PDF |
 
 The SQLite guards rely on two settings of the connection. Every `Database` sets both; a raw
 `sqlite3` connection to the same file must set them too: `PRAGMA foreign_keys = ON` and
@@ -378,8 +382,9 @@ Not executed, or not yet shown:
   its network was tried with real containers; no agent session has run inside it yet.
   On Docker Engine for Linux the containers are given
   `--add-host=host.docker.internal:host-gateway`, the session service listens on the
-  `docker0` address, and the session runs as the owner's uid:gid with `HOME=/tmp`. That
-  is written from Docker's documentation and has not run on any Docker: run
+  `docker0` address, and the session runs as the owner's uid:gid with `HOME=/tmp`. The
+  network was tried on Docker for Linux on 2026-12-20 (`session try-network`) and no session
+  has run inside the container: run
   `auditpapers session try-network` and one
   `auditpapers session try-tools --workspace <dir> --container`
   on the machine before relying on it. A session on the host runs only on its home's own
@@ -486,9 +491,9 @@ Not executed, or not yet shown:
   every one passes; otherwise it is asked once more. Exposed under `auditpapers manuscript`
   (`create`, `outline`, `show`, `state`, `withdraw`, `check`, `build`, `verify`, `write`).
   **A real model wrote statements on placeholder content only, in scratch homes (the walks of
-  2026-12-23, see "Words"); no statement of a real article. No PDF is made and the LaTeX was not compiled
-  here (no LaTeX on this machine).** The PostgreSQL
-  guards were written and not run.
+  2026-12-23, see "Words"); no statement of a real article. The code makes no PDF; a rehearsal manuscript was
+  compiled to one in a container on 2026-12-20 (Linux, the owner's machine), and the
+  manuscript rehearsal was walked on a disposable PostgreSQL 17 the same day.**
 - **The internal review of a manuscript (ADR-062).** A build of the manuscript is read by judges, each
   through one profile: statistician, results auditor, reproducibility assessor, devil's
   advocate, board, and (optional) language editor (`manuscript_review.py`,
@@ -705,12 +710,13 @@ Not executed, or not yet shown:
   refused with a sentence. The release
   holds the points the items quote from a review, and the review itself by its hash only.
   The decision record of this part is ADR-062.
-  **Tested on scratch databases with made-up reviews and a stand-in responder: no real model
-  has read a review, and no review of a real article was registered. Rehearsed through
+  **Tested on scratch databases with made-up reviews and a stand-in responder; a real model
+  read placeholder reviews in the walks of 2026-12-23 (see "Words"), and no review of a real
+  article was registered. Rehearsed through
   the command line in a scratch home with placeholder content (a review with an order in
   it, items proposed and written, a revised build, a letter, a resubmission). Migration 018
-  ran on SQLite and on a disposable PostgreSQL 17, where its guards were tried, and is
-  applied to no real database.**
+  ran on SQLite and on a disposable PostgreSQL 17, where its guards were tried, and was
+  applied to the real database by the owner on 2026-12-23 with the others of 013 to 020.**
 - **Ideation: phase 2 of an article of a new method.** Two append-only tables (migration 020,
   both engines) and one module (`ideas.py`). An idea is one sentence saying the contribution
   and one saying the result that would refute it; it may rest on statements of the review and
@@ -740,8 +746,9 @@ Not executed, or not yet shown:
   names no idea is signed as before. **Limits.** Nothing judges novelty, feasibility or
   worth: the gate is the owner reading two sentences and their bases. The ideator sees no
   full text and no paper outside the reviews. An approval of an idea does not end when a
-  citation under it is later refused; the request shows the count as it stands. No real
-  model has run the role: scripted answers stand in (`--provider answers`, scratch home
+  citation under it is later refused; the request shows the count as it stands. A real
+  model ran the role once, in the walk of the new-method track on 2026-12-23, on placeholder
+  statements; scripted answers stand in elsewhere (`--provider answers`, scratch home
   only), so what a model proposes from real statements is not measured.
 - **An article is a project with a signed charter (ADR-061).** Three things, and no runner.
   *Identity*: a protocol (`protocol`, `review_protocol`, `study_protocol`) and a
@@ -1632,6 +1639,7 @@ src/auditpapers/
   manuscript_review.py the internal review: readings of a build, comments, the owner's answers
   keepout.py         the keep-out list of an article: a file under private/, its hash on record
   hygiene.py         what a text that leaves this machine must not hold: address, path, person, secret
+  http_open.py       a request that carries a key, opened at the address written and never redirected
   submission.py      the submission checklist, the bundle of a build, the owner's record
   release.py         the release bundle of an article: a folder, a manifest, a hash for every item
   response.py        the answer to reviewers: the review received, the items, the diff, the resubmission
@@ -1669,7 +1677,8 @@ tests/
 ```
 
 Instructions for coding agents are in [AGENTS.md](AGENTS.md). The security policy, the
-defenses and their known limits are in [SECURITY.md](SECURITY.md).
+defenses and their known limits are in [SECURITY.md](SECURITY.md). Words with more than one
+meaning are listed in [GLOSSARY.md](GLOSSARY.md).
 
 ## Credits
 

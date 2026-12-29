@@ -67,6 +67,7 @@ from . import (
     grid,
     hypotheses,
     metrics,
+    results,
     results_table,
     store,
 )
@@ -106,7 +107,7 @@ def other_versions(db: Database, found: protocol_mod.Protocol) -> tuple[list[str
     `hypotheses` says why. `study status` reads it too, to say before it is asked what
     `study conclude` refuses."""
     body = found.body
-    if design.problems(body) or hypotheses.refused(body):
+    if design.problems(body) or hypotheses.problems(body):
         return [], 0
     final = [item for item in grid.state(db, body).runs if item.kind == "final"]
     project_id, experiment_id = _experiment(db, body, found.sha256)
@@ -114,9 +115,8 @@ def other_versions(db: Database, found: protocol_mod.Protocol) -> tuple[list[str
         return [], len(final)
     keys = []
     for item in final:
-        # The run that answers a planned run, as `grid` and `hypotheses` read it: the first completed.
-        answer = db.one("SELECT experiment_id FROM run WHERE project_id = ? AND plan_key = ? "
-                        "AND status = 'completed' ORDER BY created_at, id LIMIT 1", (project_id, item.key))
+        # The run that answers a planned run, whichever experiment it was recorded under.
+        answer = results.first_completed(db, project_id, item.key)
         if answer is not None and answer["experiment_id"] != experiment_id:
             keys.append(item.key)
     return keys, len(final)
@@ -143,8 +143,7 @@ def _rows(db: Database, project_id: str, experiment_id: str, final: list[grid.Pl
     for item in final:
         if item.status != "completed":
             continue
-        run = db.one("SELECT id FROM run WHERE project_id = ? AND experiment_id = ? AND plan_key = ? "
-                     "AND status = 'completed' ORDER BY created_at, id LIMIT 1", (project_id, experiment_id, item.key))
+        run = results.first_completed(db, project_id, item.key, experiment_id)
         if run is None:
             continue
         made = hypotheses.source(db, project_id, run["id"])

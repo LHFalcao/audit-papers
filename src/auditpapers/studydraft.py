@@ -282,7 +282,7 @@ def _is_a_model(path: Path) -> str | None:
     """Why the file is not a model the harness can build; None when it is. The file is not run."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (SyntaxError, ValueError, UnicodeDecodeError) as error:
+    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError) as error:   # too deep to parse
         return f"{path.name} is not Python the harness can read ({type(error).__name__})"
     made = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "make_model"]
     if not made:

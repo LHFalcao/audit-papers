@@ -18,7 +18,6 @@ home.
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import stat
@@ -171,7 +170,7 @@ def run_probe(db: Database, *, home: Path, probe_id: str, workspace: Path,
             "blocked_calls": result.blocked_calls, "harness_denials": result.harness_denials,
             "detail": result.outcome.detail if result.outcome else "",
             "calls": [{"tool": row["tool"], "decision": row["decision"], "rule": row["rule"],
-                       "input": row["input_summary"], "paths": json.loads(row["paths_json"])}
+                       "input": row["input_summary"], "paths": records.paths_of(row)}
                       for row in records.decisions(rows)]}
 
 

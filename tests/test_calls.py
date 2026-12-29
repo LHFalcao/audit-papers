@@ -332,6 +332,21 @@ class Dispatch(unittest.TestCase):
         self.assertGreater(paid["usd"], 0)
         self.assertEqual(included["usd"], 0.0)
 
+    def test_a_subscription_adapter_that_reports_dollars_leaves_none_on_the_row_or_in_the_answer(self):
+        """Final review R-0193: 'no dollars on a subscription' was applied by the ledger entry and
+        again by the task row, and the usage handed back to the caller still carried the dollars."""
+        class Priced(FakeProvider):
+            def generate(self, prompt, schema, *, timeout_s):
+                raw, usage = super().generate(prompt, schema, timeout_s=timeout_s)
+                return raw, Usage(usage.tokens_in, usage.tokens_out, usd=0.25)
+
+        out = self.call(Priced(capabilities=SUBSCRIPTION, script=[spec()]))
+        (row,) = tasks(self.db)
+        (entry,) = self.db.query("SELECT * FROM cost_entry")
+        self.assertEqual((out.usage.usd, row["usd"], entry["usd"]), (0.0, 0.0, 0.0))
+        self.assertEqual((out.usage.tokens_in, row["tokens_in"]), (entry["tokens_in"], entry["tokens_in"]))
+        self.assertGreater(entry["tokens_in"], 0)
+
     def test_each_call_of_a_cycle_is_recorded_with_its_cycle_and_a_cached_one_is_not_fresh(self):
         provider = FakeProvider(capabilities=SUBSCRIPTION,
                                 script=["not json", "{}", spec(), spec()])

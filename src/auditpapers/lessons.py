@@ -32,7 +32,7 @@ from . import audit, store
 from .db import Database
 from .hashing import sha256_bytes
 from .ids import utcnow
-from .provenance import Provenance, check_read, check_write
+from .provenance import LESSON_VISIBLE, Provenance, check_read, check_write
 
 # The letters and the stop words are those of Portuguese and of English: a lesson written in either is
 # cut into whole words. A change to either set changes `fingerprint` and the tokens of every lesson
@@ -351,6 +351,6 @@ def applicable(db: Database, project_id: str, actor: str) -> list[dict]:
     """The only way lessons reach an agent: approved, not in conflict, global or of this project."""
     check_read(actor, "lesson")
     return db.query(
-        "SELECT id, scope, text, conditions, version FROM lesson WHERE status = 'approved' AND in_conflict = 0 "
+        f"SELECT id, scope, text, conditions, version FROM lesson WHERE {LESSON_VISIBLE} "  # nosec B608 - only the constant LESSON_VISIBLE is inserted
         "AND (scope = 'global' OR project_id = ?) ORDER BY created_at, id", (project_id,),
     )

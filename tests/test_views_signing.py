@@ -177,6 +177,31 @@ class TheOwnersAct(Folder):
         self.assertFalse(self.load("protocol").signed)
         self.assertEqual((self.decisions(), self.projects()), ([], []))
 
+    def test_a_signed_review_has_its_version_on_record_with_its_decision(self):
+        """Final review R-0046: the row of a signed review was written by the command after the signature,
+        so signing.sign alone left a signed review with no recorded version."""
+        shown = self.load("review_protocol")
+        out = signing().sign(self.db, self.folders["review_protocol"], OWNER, shown_sha256=shown.sha256,
+                             contract="review_protocol")
+        rows = self.db.query("SELECT project_id, name, sha256, signed FROM protocol")
+        self.assertEqual([(row["project_id"], row["name"], row["sha256"], bool(row["signed"])) for row in rows],
+                         [(out["project_id"], shown.body["id"], shown.sha256, True)])
+
+    def test_a_review_whose_version_cannot_be_recorded_is_not_signed(self):
+        """Final review R-0046: a failure between the signature of a review and the write of its version
+        left a lock and a decision with no version; the three now stand or fall together."""
+        from auditpapers import literature
+        folder = self.folders["review_protocol"]
+        protocol.sign(folder, "human:owner", "review_protocol")
+        earlier = self.lock("review_protocol").read_bytes()
+        self.edit("review_protocol")                            # the earlier signature is of another body
+        shown = self.load("review_protocol").sha256
+        with mock.patch.object(literature, "register_protocol", side_effect=RuntimeError("the write failed")), \
+                self.assertRaisesRegex(RuntimeError, "the write failed"):
+            signing().sign(self.db, folder, SOMEONE, shown_sha256=shown, contract="review_protocol")
+        self.assertEqual(self.lock("review_protocol").read_bytes(), earlier)
+        self.assertEqual((self.decisions(), self.projects(), self.db.query("SELECT id FROM protocol")), ([], [], []))
+
     def test_a_charter_body_on_record_is_not_signed_again_whatever_its_lock_says(self):
         """Final review R-0028: a charter whose body the database holds as signed, its lock gone or holding another body, ended in sqlite3.IntegrityError."""
         folder, path = self.folders["charter"], self.folders["charter"] / charter.FILE_NAME

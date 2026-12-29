@@ -42,7 +42,7 @@ from . import Registry, Session, UnknownTool
 MODERN_VERSIONS = ("2026-07-28",)
 LEGACY_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _STRUCTURED_SINCE = "2025-06-18"       # tool results gained `structuredContent` then
-_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 _SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND = -32700, -32600, -32601
@@ -128,7 +128,7 @@ class Server:
     def _version_of(self, method: str, params: dict) -> str:
         """The protocol version a request is served under, or a refusal to serve it."""
         meta = params.get("_meta")
-        requested = meta.get(_VERSION_KEY) if isinstance(meta, dict) else None
+        requested = meta.get(VERSION_KEY) if isinstance(meta, dict) else None
         if requested is not None:
             if requested in MODERN_VERSIONS:
                 return requested
@@ -158,8 +158,9 @@ class Server:
             raise _Reply(INVALID_PARAMS, "tools/call needs the name of a tool")
         if arguments is not None and not isinstance(arguments, dict):
             raise _Reply(INVALID_PARAMS, "the arguments of a tool are one JSON object")
+        # The id is written as JSON, so that the number 1 and the text "1" name two calls.
         answer = self.registry.call(self.session, name, arguments or {},
-                                    f"mcp:{self._process}:{request_id}")
+                                    f"mcp:{self._process}:{json.dumps(request_id)}")
         result = {"content": [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}],
                   "isError": answer["status"] == "refused"}
         if version >= _STRUCTURED_SINCE:              # ISO dates compare as text
@@ -178,7 +179,7 @@ class Server:
             return None
         try:
             message = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):    # not JSON, or nested too deep to parse
             return _encode(_error(None, PARSE_ERROR, "the message is not JSON"))
         reply = self.handle(message)
         return None if reply is None else _encode(reply)

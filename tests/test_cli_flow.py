@@ -42,6 +42,22 @@ class WithHome(unittest.TestCase):
         self.assertEqual(done.exit_code, 0, done.output)
         return done.output
 
+    def init(self, project):
+        return self.runner.invoke(main, ["flow", "init", "--project", project, "--protocol-dir",
+                                         str(DRAFT_PROTOCOL_DIR), "--data", "synthetic"])
+
+    def run_flow(self, project="alpha"):
+        """`flow run` on the scripted workers of the world, with no adapter of a provider built."""
+        # Imported here: this class is also used where the orchestration extra is not installed.
+        from auditpapers.orchestration import workers
+
+        with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()), \
+                mock.patch("auditpapers.cli.CodexProvider", return_value=object()), \
+                mock.patch.object(workers, "build", lambda setup: self.world.workers()):
+            return self.runner.invoke(main, ["flow", "run", "--project", project, "--workspace", str(self.workspace),
+                                             "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--data", "synthetic",
+                                             "--request", "reproduce the cell"])
+
 
 class Status(WithHome):
     def test_a_cold_start_reads_the_phase_whose_move_and_what_waits(self):
@@ -120,17 +136,6 @@ class Status(WithHome):
 
 @unittest.skipUnless(HAS_LANGGRAPH, "langgraph is not installed")
 class Running(WithHome):
-    def run_flow(self):
-        from auditpapers.orchestration import workers
-
-        with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()), \
-                mock.patch("auditpapers.cli.CodexProvider", return_value=object()), \
-                mock.patch.object(workers, "build", lambda setup: self.world.workers()):
-            return self.runner.invoke(main, [
-                "flow", "run", "--project", "alpha", "--workspace", str(self.workspace),
-                "--protocol-dir", str(DRAFT_PROTOCOL_DIR), "--data", "synthetic",
-                "--request", "reproduce the cell"])
-
     def test_each_run_goes_to_the_next_gate_and_the_last_one_says_done(self):
         phases = []
         for _ in range(4):

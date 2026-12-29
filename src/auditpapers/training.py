@@ -237,10 +237,21 @@ def _distance(first: dict, second: dict) -> dict:
             "mse_difference": abs(first["mse"] - second["mse"]), "mae_difference": abs(first["mae"] - second["mae"])}
 
 
-def _device(row: dict) -> tuple[str, str]:
-    """The device a run trained on and its release of PyTorch: what "the same executor" has to share."""
+def _device(row: dict) -> tuple[str, str | None]:
+    """The device a run trained on and its release of PyTorch: what "the same executor" has to share.
+
+    A return with no device trained on the CPU (the job writes none there). A return with no
+    release is one whose release is not known: None.
+    """
     machine = row.get("machine") or {}
-    return str(machine.get("device") or "cpu"), str(machine.get("torch"))
+    release = machine.get("torch")
+    return str(machine.get("device") or "cpu"), None if release is None else str(release)
+
+
+def _same_device(first: dict, second: dict) -> bool:
+    """Whether two runs are shown to share device and release: an unknown release shows nothing."""
+    one, two = _device(first), _device(second)
+    return one[1] is not None and one == two
 
 
 def _spread(values: list[float]) -> dict:
@@ -316,7 +327,7 @@ def measurements(checked: list[dict]) -> dict:
     for row in rows:
         attempts.setdefault((row["executor"], row["seed"]), []).append(row)
     twice = [{"executor": executor, "seed": seed, **_distance(found[0], other),
-              "same_device": _device(found[0]) == _device(other)}
+              "same_device": _same_device(found[0], other)}
              for (executor, seed), found in attempts.items() for other in found[1:]]
     seeds = []
     for executor in sorted({executor for executor, _ in attempts}):

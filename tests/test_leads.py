@@ -442,6 +442,19 @@ class CommandLine(unittest.TestCase):
         self.assertEqual([row["actor"] for row in db.query("SELECT actor FROM lead")], ["human:owner"] * 3)
         self.assertEqual({row["actor"] for row in db.query("SELECT actor FROM paper")}, {RESOLVER})
 
+    def test_a_resolved_work_outside_the_record_s_contract_is_refused_in_one_line(self):
+        """Final review R-0012: a Crossref title made only of markup becomes an empty title, and
+        `literature add` and `resolve` ended in a traceback."""
+        work = json.loads(WORK)
+        work["message"]["title"] = ["<i></i>"]
+        wire = Wire({"/works": json.dumps(work).encode("utf-8")})
+        added = self.run_cli("add", "10.1609/aaai.v37i9.26317", crossref_wire=wire)
+        self.assertIsInstance(added.exception, SystemExit, repr(added.exception))
+        self.assertIn("does not fit the contract of a bibliographic record", added.output)
+        again = self.run_cli("resolve", crossref_wire=wire)             # the lead still waits
+        self.assertIsInstance(again.exception, SystemExit, repr(again.exception))
+        self.assertIn("does not fit the contract of a bibliographic record", again.output)
+
     def test_a_paper_added_by_hand_is_screened_under_the_signed_protocol(self):
         tiers = [{"id": "T1", "label": "conferences", "venues": ["AAAI"]},
                  {"id": "T3", "label": "not peer reviewed", "venues": ["arXiv"]}]

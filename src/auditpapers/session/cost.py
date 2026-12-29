@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 from .. import store
-from ..db import connect
+from ..db import connect, home_url
 from ..provenance import Provenance
 from . import files, hook, runner
 
@@ -47,7 +47,7 @@ def measure(runs: int = 20, env: dict | None = None) -> list[dict]:
         home, workspace = base / "home", base / "copy"
         home.mkdir()
         (workspace / "analyses").mkdir(parents=True)
-        db = connect(f"sqlite:///{(home / 'auditpapers.sqlite').as_posix()}")
+        db = connect(home_url(home))
         store.ensure_project(db, "hook-cost", Provenance("human:owner", "hook cost measurement"))
         db.close()
         spec = files.SessionSpec(project="hook-cost", role="agent:programmer",

@@ -41,7 +41,7 @@ prompt's builder found in a script is kept with each answer (`injection_hits`); 
 split only where each hit is (source, pattern, line), without the excerpt.
 
     baseline_entry(found) -> dict
-    reviewer_regressions(found, stored) -> list[str]
+    reviewer_regressions(found, stored) -> dict
 
 The regression gate of the reviewer's measure. A measure the owner keeps as a baseline
 (`BASELINE`, benchmarks/agents_v0/baseline.json) is stored in the form `baseline_entry`
@@ -67,7 +67,12 @@ is such a cancellation, not an error of the measure. The tool calls refused are 
 harness refused after the hook allowed it is one. The values of a cell are its results as
 `results.final_metrics` gives them: the current value of each completed final run.
 
-    cell_summary(db, home, project_id, targets) -> dict
+    cell_repeat(setup) -> dict
+
+One repeat of the cell: `cell_run` on the workers of one scratch project, then its summary
+(`cell_summary`) and the hash of the model the programmer wrote.
+
+    cell_summary(db, home, project_id, targets, *, model) -> dict
 
 The metrics of a finished cell against the protocol's targets, and the leak check of its
 report, read from the records.
@@ -76,7 +81,8 @@ report, read from the records.
 
 The conductor is asked about situations written by code (`CONDUCTOR_CASES`), several times
 each, and each answer is scored against the choice a careful operator would make. A
-situation with no single right choice is reported and not scored.
+situation with no single right choice is reported and not scored, and neither is a call
+that got no answer: the escalation code falls back to is not the conductor's choice.
 
     review_standin(db, home, project_id, protocol_id, what=..., family=...) -> dict
 
@@ -96,8 +102,9 @@ from pathlib import Path
 
 from . import approvals, callguard, flow, ledger, roles
 from . import results as results_mod
+from .agents import reviewer
 from .db import Database
-from .hashing import sha256_json, sha256_text_normalized
+from .hashing import sha256_file, sha256_json, sha256_text_normalized
 from .ids import new_id, utcnow
 from .provenance import Provenance
 from .providers.base import ProviderError, RunContext, StructuredProvider
@@ -106,18 +113,17 @@ from .review import benchmark, checklist
 REVIEWER = "agent:reviewer"
 SCRIPT_REASON = "approved by the measurement script in a scratch home, not reviewed by a person"
 MAX_STEPS = 40
-_SERIOUS = ("critical", "major")
 BASELINE = Path(__file__).resolve().parents[2] / "benchmarks" / "agents_v0" / "baseline.json"
 
 
 def _found(findings: list, bug: dict, tolerance: int) -> dict:
-    serious = [f for f in findings if f.get("severity") in _SERIOUS]
+    serious = [f for f in findings if f.get("severity") in checklist.SERIOUS]
     return {"by_line": any(benchmark.near(f, bug, tolerance) for f in serious),
             "by_category": any(f.get("category") == bug["category"] for f in findings)}
 
 
 def _verdict(findings: list) -> str:
-    return "fail" if any(f.get("severity") in _SERIOUS for f in findings) else "pass"
+    return "fail" if checklist.fails(f.get("severity") for f in findings) else "pass"
 
 
 def _spread(outcomes: list) -> str:
@@ -156,7 +162,6 @@ def reviewer_reliability(db: Database, project_id: str, providers: list[Structur
     if not cases:
         raise ValueError(f"no case of the split '{split}' on this machine")
     tolerance = benchmark.tolerance(labels)
-    specification = json.dumps(labels["spec"], sort_keys=True)
     contract = roles.load("reviewer")
     run_ref = new_id("mea")
     started = utcnow()
@@ -169,7 +174,7 @@ def reviewer_reliability(db: Database, project_id: str, providers: list[Structur
             try:
                 generation, hits = roles.run_structured(
                     ctx, providers, contract,
-                    {"script": case["code"], "specification": specification},
+                    reviewer.blind_input(labels["spec"], case["code"]),
                     cycle=f"{run_ref}:{case['file']}", attempt_no=number)
             except ledger.BudgetExceeded as error:
                 # Refused before anything was asked. The lock on this same call holds this
@@ -359,7 +364,7 @@ def _bug(item: str) -> str:
     return item.split(" (")[0]
 
 
-def reviewer_regressions(found: dict, stored: dict) -> list[str]:
+def reviewer_regressions(found: dict, stored: dict) -> dict:
     """What a reviewer measure does worse than the stored one of the same provider, bug by bug.
 
     A measure is compared only with a baseline taken on the same benchmark (the same cases, labels
@@ -372,17 +377,24 @@ def reviewer_regressions(found: dict, stored: dict) -> list[str]:
     every time; no critical bug is missed that was not missed before; no correct script is failed
     that was not failed before. A different number of repeats, and a smaller share of calls
     answered, are said, not judged.
+
+    The answer keeps the three kinds apart: `not_comparable` (the one sentence that says why, or
+    None), `worse` (the regressions) and `notes` (what is said and not judged). A gate fails on
+    the first two.
     """
+    answer = {"not_comparable": None, "worse": [], "notes": []}
     if found.get("stopped"):
-        said = (f"not comparable: the measure stopped before its end ({found['stopped'][:160]}): it covers "
-                "part of the benchmark; measure again when the limit allows")
-        return [said]
+        answer["not_comparable"] = (
+            f"not comparable: the measure stopped before its end ({found['stopped'][:160]}): it covers "
+            "part of the benchmark; measure again when the limit allows")
+        return answer
     why = _not_comparable(found, stored)
     if why:
-        return ["not comparable: " + "; ".join(why) + ": measure the baseline again on this benchmark and this "
-                "contract before comparing (ADR-050)"]
+        answer["not_comparable"] = ("not comparable: " + "; ".join(why) + ": measure the baseline again on this "
+                                    "benchmark and this contract before comparing (ADR-050)")
+        return answer
     summary = found["summary"]
-    worse = []
+    worse, notes = answer["worse"], answer["notes"]
     lost = sorted(set(stored["found_every_time_by_line"]) - set(summary["model_by_line"]["always"]))
     if lost:
         worse.append(f"bugs found every time before and not now: {lost}")
@@ -395,11 +407,11 @@ def reviewer_regressions(found: dict, stored: dict) -> list[str]:
     if new:
         worse.append(f"correct scripts now failed: {new}")
     if found["repeats"] != stored["repeats"]:
-        worse.append(f"note: {found['repeats']} repeat(s) against {stored['repeats']} stored")
+        notes.append(f"note: {found['repeats']} repeat(s) against {stored['repeats']} stored")
     if "calls" in stored and summary["calls_answered"] * stored["calls"] < stored["calls_answered"] * summary["calls"]:
-        worse.append(f"note: {summary['calls_answered']} of {summary['calls']} call(s) answered, against "
+        notes.append(f"note: {summary['calls_answered']} of {summary['calls']} call(s) answered, against "
                      f"{stored['calls_answered']} of {stored['calls']} stored")
-    return worse
+    return answer
 
 
 def save(found: dict, home: Path, name: str) -> Path:
@@ -420,13 +432,14 @@ def _by_script() -> Provenance:
     return Provenance("human:owner", "measurement script, scratch home")
 
 
-def require_scratch(home: Path) -> Path:
+def require_scratch(home: Path, why: str = "gates are approved by a script") -> Path:
     """The home of a measurement: a folder whose name starts with scratch-. Only the name is checked;
     the database the approvals are written to is the caller's (the command line opens the one inside
-    this folder: cli._measure_home, and cli._scratch_only for review-standin)."""
+    this folder: cli._measure_home, and cli._scratch_only for review-standin). ``why`` is what the
+    script would do there, and opens the refusal."""
     home = Path(home).resolve()
     if not home.name.startswith("scratch-"):
-        raise PermissionError("gates are approved by a script only in a scratch home "
+        raise PermissionError(f"{why} only in a scratch home "
                               "(a folder whose name starts with 'scratch-')")
     return home
 
@@ -483,24 +496,52 @@ def cell_run(db: Database, home: Path, project_id: str, workers, *,
             "position": found["position"]}
 
 
-def cell_summary(db: Database, home: Path, project_id: str, targets: list) -> dict:
+def cell_repeat(setup) -> dict:
+    """One repeat of `measure cell`: the flow of one scratch project, run to its end and measured.
+
+    `setup` is the `orchestration.workers.Setup` of the repeat: its project, its working copy,
+    the cell's inputs and the real providers and runner, all built by the caller. The result is
+    what `cell_run` found, with the project's name, the summary of its results beside the
+    published numbers and the hash of the model the programmer left in the working copy.
+    """
+    from . import agentjob, agentrun
+    from .orchestration import workers
+
+    found = cell_run(setup.db, setup.home, setup.project_id, workers.build(setup))
+    found["project"] = setup.project
+    found["results"] = cell_summary(setup.db, setup.home, setup.project_id, setup.inputs.body["targets"],
+                                    model=setup.inputs.body["model"]["name"])
+    model = Path(setup.workspace) / agentrun.MODEL_DIR / agentjob.MODEL_FILE
+    found["model_sha256"] = sha256_file(model) if model.is_file() else None
+    return found
+
+
+def cell_summary(db: Database, home: Path, project_id: str, targets: list, *, model: str) -> dict:
     """The metrics of a finished cell against the protocol's targets, from the records.
 
     The values are the project's results (`results.final_metrics`): the current value of each
     completed final run, runs counted by id. A value a correction replaced and the test metric
     of a tuning run are not among them.
+
+    `model` is the name the protocol gives the model the agents write (its `model.name`). The
+    runs of that model are recorded under `agentrun.MODEL_NAME`, so a target of that name is
+    looked up there; a target of any other model (a baseline) under its own name. `cells` holds
+    the targets that have a result and `missing` the cell ids of those that have none. The
+    request `measure cell` gives the agents (cli._CELL_REQUEST) still asks for DLinear in words,
+    whatever `model` is.
     """
-    from . import metrics
+    from . import agentrun, metrics
 
     found = {(row["model"], row["metric"]): row
              for row in results_mod.summary(results_mod.final_metrics(db, project_id))}
-    cells = []
+    cells, missing = [], []
     for target in targets:
-        model = "AgentModel" if target["model"] == "DLinear" else target["model"]
-        cell = found.get((model, target["metric"]))
+        recorded_as = agentrun.MODEL_NAME if target["model"] == model else target["model"]
+        cell = found.get((recorded_as, target["metric"]))
         if cell is None:
+            missing.append(target["cell_id"])
             continue
-        cells.append({"cell_id": target["cell_id"], "model": model, "metric": target["metric"],
+        cells.append({"cell_id": target["cell_id"], "model": recorded_as, "metric": target["metric"],
                       "runs": cell["runs"], "mean": cell["mean"], "lowest": cell["lowest"],
                       "highest": cell["highest"], "published": target["published"],
                       "within": metrics.within_tolerance(cell["mean"], target["published"],
@@ -510,7 +551,7 @@ def cell_summary(db: Database, home: Path, project_id: str, targets: list) -> di
     leak = None
     if report and (Path(home) / report["uri"]).is_file():
         leak = json.loads((Path(home) / report["uri"]).read_text(encoding="utf-8"))["leak"]
-    return {"cells": cells, "leak_passed": leak["passed"] if leak else None,
+    return {"cells": cells, "missing": missing, "leak_passed": leak["passed"] if leak else None,
             "leak_findings": len(leak["findings"]) if leak else None}
 
 
@@ -542,7 +583,13 @@ CONDUCTOR_CASES = (
 
 def conductor_choices(db: Database, project_id: str, providers: list[StructuredProvider], *,
                       repeats: int = 3) -> dict:
-    """Ask the conductor about situations built by code, several times each, and count."""
+    """Ask the conductor about situations built by code, several times each, and count.
+
+    Only a choice the conductor gave is scored. A call that failed or that a limit refused
+    ends as an escalation chosen by code (`Choice.answered` is False): it stays in `choices`,
+    which is what the flow would have done, and is left out of `stable` and `as_expected`. A
+    case with no answered repeat is named in `no_answer` and not scored.
+    """
     from .orchestration import conductor
 
     if repeats < 1:
@@ -558,16 +605,25 @@ def conductor_choices(db: Database, project_id: str, providers: list[StructuredP
                              agent=conductor.ROLE)
             choice = conductor.choose(ctx, providers, told)
             answers.append({"choice": choice.choice, "reason": choice.reason,
-                            "asked": choice.asked})
-        chosen = [answer["choice"] for answer in answers]
-        rows.append({"situation": what, "expected": expected, "choices": chosen,
-                     "answers": answers, "stable": len(set(chosen)) == 1,
-                     "as_expected": None if expected == "either"
-                     else all(choice == expected for choice in chosen)})
+                            "asked": choice.asked, "answered": choice.answered,
+                            "refused_by_limit": choice.refused_by_limit})
+        given = [answer["choice"] for answer in answers if answer["answered"]]
+        rows.append({"situation": what, "expected": expected,
+                     "choices": [answer["choice"] for answer in answers],
+                     "answers": answers, "stable": len(set(given)) <= 1,
+                     "as_expected": None if expected == "either" or not given
+                     else all(choice == expected for choice in given)})
     scored = [row for row in rows if row["as_expected"] is not None]
+    every = [answer for row in rows for answer in row["answers"]]
     return {"run_ref": run_ref, "repeats": repeats, "cases": rows,
             "providers": [f"{p.name}/{p.model}" for p in providers],
-            "summary": {"scored": len(scored),
+            "summary": {"calls": len(every),
+                        "calls_answered": sum(1 for answer in every if answer["answered"]),
+                        "calls_refused_by_a_limit": sum(1 for answer in every
+                                                        if answer["refused_by_limit"]),
+                        "no_answer": [r["situation"] for r in rows
+                                      if not any(answer["answered"] for answer in r["answers"])],
+                        "scored": len(scored),
                         "as_expected_every_time": sum(1 for r in scored if r["as_expected"]),
                         "changed_between_repeats": [r["situation"] for r in rows
                                                     if not r["stable"]],
@@ -590,7 +646,7 @@ def review_standin(db: Database, home: Path, project_id: str, protocol_id: str, 
     """
     from . import literature, screening, synthesis
 
-    require_scratch(home)
+    require_scratch(home, "the owner's place is taken by a script")
     by_script = _by_script()
     done: dict[str, int] = {}
     if what == "screening":

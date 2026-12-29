@@ -38,7 +38,7 @@ runs first), each through `localrun.execute`, each carrying its plan key (ADR-05
 
 What a study must say to be run here, checked before anything is written: first what
 `study check` and `study sign` check (`design.file_problems`, through `static_problems`), but
-the tests it asks for, which `study conclude` refuses (`hypotheses.refused`): its
+the tests it asks for, which `study conclude` refuses (`hypotheses.problems`): its
 data come from the dataset manifests it names (split and columns), each range of a split
 inside the dataset and holding a complete window where a run needs one; every value a
 trained model is trained with is in its `configuration`, with no default in this code; a
@@ -79,6 +79,7 @@ from . import (
     grid,
     leakage,
     localrun,
+    results,
     store,
     third_party,
     training,
@@ -351,8 +352,7 @@ def _selection(db: Database, home: Path, found: protocol_mod.Protocol, model: di
     candidates = []
     for row in rows:
         if row.status == "completed":
-            run = db.one("SELECT id FROM run WHERE project_id = ? AND plan_key = ? AND status = 'completed' "
-                         "ORDER BY created_at, id LIMIT 1", (project["id"], row.key))
+            run = results.first_completed(db, project["id"], row.key)
             candidates.append({"key": row.key, "index": planned[row.key].index, "point": planned[row.key].point,
                                "run_id": run["id"], "best_val_loss": _validation_loss(db, home, run["id"])})
     chosen = min(candidates, key=lambda item: (item["best_val_loss"], item["index"])) if candidates else None
@@ -370,12 +370,6 @@ def _selection(db: Database, home: Path, found: protocol_mod.Protocol, model: di
     return {"id": analysis_id, "chosen": chosen}
 
 
-def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Provenance) -> str:
-    clauses = " AND ".join(f"{name} = ?" for name in match)
-    before = db.one(f"SELECT id FROM {table} WHERE {clauses}", list(match.values()))  # nosec B608
-    return before["id"] if before else store.insert(db, table, {**match, **row}, prov)
-
-
 def _agent_predictor(job: Path, source: Path, sha256: str, values: np.ndarray, split, cell: design.Cell,
                      seed: int, runner):
     """Run a file written by an agent through the harness of ADR-028, for one seed (ADR-058).
@@ -390,17 +384,11 @@ def _agent_predictor(job: Path, source: Path, sha256: str, values: np.ndarray, s
     def run_job():
         from . import agentrun  # the runners' module; it does not import this one
 
-        if job.exists():
-            shutil.rmtree(job)
-        job.parent.mkdir(parents=True, exist_ok=True)
-        job.mkdir(mode=0o700)
-        code, data, out = job / "code", job / "data", job / "out"
-        for folder in (code, data, out):
-            folder.mkdir()
+        code, data, out = agentrun.job_folders(job)
         shutil.copyfile(source, code / agentjob.MODEL_FILE)
         if sha256_file(code / agentjob.MODEL_FILE) != sha256:
             raise GridError(f"{source.name} is not the file the protocol pins: it is not run")
-        (code / "run_job.py").write_text(agentjob.ENTRY, encoding="utf-8")
+        (code / agentrun.ENTRY_FILE).write_text(agentjob.ENTRY, encoding="utf-8")
         agentjob.write_data(data, values, split, cell.lookback, cell.horizon, seed)
         ready = prepare(values, split, cell.lookback, cell.horizon)
         feed = agentjob.Feed(ready.inputs(ready.origins("test")), cell.horizon)
@@ -427,8 +415,7 @@ def _predictor(name: str, configuration: dict, ready, x_test: np.ndarray, cell: 
             ready, max_epochs=configuration["max_epochs"], batch_size=configuration["batch_size"],
             learning_rate=configuration["learning_rate"], patience=configuration["early_stopping_patience"],
             seed=seed, drop_last=configuration["drop_last_train"])
-        return model.predict(x_test), {"best_epoch": history.best_epoch, "best_val_loss": history.best_val_loss,
-                                       "epochs_run": len(history.epochs), "stopped_early": history.stopped_early}
+        return model.predict(x_test), history.summary()
     return train_and_predict
 
 
@@ -525,23 +512,23 @@ def _cannot_start(job: Path, runner) -> tuple[str | None, dict | None]:
         (`where: container`): no docker, no image, an image without this package
       the harness files of the image are not this code's: the image was not built again after a
         change, and its jobs would prepare the windows with other code than the code that scores them
-    A runner that cannot be asked this is judged by its attempts. Nothing is recorded, no file the
-    job wrote is read, and the folder is removed. With what the image said goes the id of the image
-    (``image_id``) when the runner can give it (`agentrun.docker_runner`).
+    A runner that cannot be asked this (the probe folder cannot be made, or the runner raises on it)
+    is judged by its attempts; an error while its answer is read is raised. Nothing is recorded, no
+    file the job wrote is read, and the folder is removed. With what the image said goes the id of
+    the image (``image_id``) when the runner can give it (`agentrun.docker_runner`).
     """
     from . import agentrun  # the runners' module; it does not import this one
 
     try:
-        if job.exists():
-            shutil.rmtree(job)
-        job.parent.mkdir(parents=True, exist_ok=True)
-        job.mkdir(mode=0o700)
-        code, data, out = job / "code", job / "data", job / "out"
-        for folder in (code, data, out):
-            folder.mkdir()
-        (code / "run_job.py").write_text(PROBE_ENTRY, encoding="utf-8")
-        probe = Probe()
-        runner(code, data, out, probe)
+        try:
+            code, data, out = agentrun.job_folders(job)
+            (code / agentrun.ENTRY_FILE).write_text(PROBE_ENTRY, encoding="utf-8")
+            probe = Probe()
+            runner(code, data, out, probe)
+        except Exception:  # noqa: BLE001 - a runner that cannot be asked this is judged by its attempts
+            return None, None
+        # The answer is read outside that guard: an error of this code here must stop the call, not
+        # pass for "no objection" and let the jobs run on an image nobody compared.
         if probe.said is None and probe.failed is None:
             note = agentrun.host_note(out)
             if note is not None and note.get("where") == "container":
@@ -560,8 +547,6 @@ def _cannot_start(job: Path, runner) -> tuple[str | None, dict | None]:
             return (f"the image of the jobs holds another harness than this code ({', '.join(other)} "
                     "differ): build the image again before models written by an agent are run"), image
         return None, image
-    except Exception:  # noqa: BLE001 - a runner that cannot be asked this is judged by its attempts
-        return None, None
     finally:
         shutil.rmtree(job, ignore_errors=True)
 
@@ -699,11 +684,11 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             prov = Provenance(ACTOR, source, run_ref=new_id("pip"))
             with db.tx():
                 project_id = store.ensure_project(db, store.project_name(body), prov)
-                protocol_id = _get_or_create(
+                protocol_id = store.get_or_create(
                     db, "protocol", {"project_id": project_id, "sha256": found.sha256},
                     {"name": body["id"], "version": body["version"], "signed": found.signed, "body_json": body},
                     prov)
-                experiment_id = _get_or_create(
+                experiment_id = store.get_or_create(
                     db, "experiment", {"project_id": project_id, "name": EXPERIMENT, "protocol_id": protocol_id},
                     {"protocol_signed": found.signed, "branch": None}, prov)
             ids.update(prov=prov, project_id=project_id, experiment_id=experiment_id,
@@ -731,7 +716,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             ready = prepare(series.values, series.split, cell.lookback, cell.horizon)
             result["leak_findings"] += [f"{cell.id}: {finding.message}" for finding in pipeline_findings(series, cell)]
             known = registered()
-            dataset_id = _get_or_create(
+            dataset_id = store.get_or_create(
                 db, "dataset", {"project_id": known["project_id"], "sha256": manifest["sha256"]},
                 {"name": manifest["name"], "kind": manifest["kind"], "license": manifest["license"],
                  "origin": manifest["origin"]["url"], "split_json": series.split.to_dict()}, known["prov"])
@@ -800,7 +785,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             shared, x_test = setting(item.cell)
             known = registered()
             project_id, prov = known["project_id"], known["prov"]
-            model_id = _get_or_create(db, "model", {"project_id": project_id, "name": model["name"]},
+            model_id = store.get_or_create(db, "model", {"project_id": project_id, "name": model["name"]},
                                       {"role": _ROLE[model["role"]], "config_json": model}, prov)
             seed = 0 if item.seed is None else item.seed
             config = {"study": body["id"], "kind": row.kind, "model": model["name"], "dataset": item.cell.dataset,

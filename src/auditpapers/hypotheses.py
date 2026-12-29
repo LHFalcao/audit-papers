@@ -33,7 +33,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import design, grid, gridrun, leakage, metrics, store
+from . import design, grid, gridrun, leakage, metrics, results, store
 from . import protocol as protocol_mod
 from .db import Database
 from .hashing import sha256_file
@@ -41,7 +41,7 @@ from .ids import new_id
 from .provenance import Provenance
 from .stats import multiple
 from .stats.contract import Design, DesignError, Unit, choose_test
-from .stats.dm import diebold_mariano
+from .stats.contract import run as run_test
 from .tables import read_table
 
 ACTOR = "tool:hypotheses"
@@ -58,9 +58,9 @@ class HypothesisError(RuntimeError):
     """The hypotheses of this study cannot be tested here."""
 
 
-def refused(body: dict) -> list[str]:
-    """One message per thing a hypothesis asks that this code cannot test: its statistic, its unit of
-    analysis, its metric. An empty list: every test can be made."""
+def problems(body: dict) -> list[str]:
+    """What stops this code from making the tests the study asks for, one sentence each: a statistic,
+    a unit of analysis or a metric it does not have. An empty list: nothing stops it."""
     wrong = []
     for hypothesis in body["hypotheses"]:
         test = hypothesis["test"]
@@ -78,8 +78,7 @@ def refused(body: dict) -> list[str]:
 def predictions(db: Database, home: Path, project_id: str, plan_key: str):
     """The completed run that answers a planned run (the first, if repeated) and its prediction table,
     read only when the file is the one that was recorded."""
-    run = db.one("SELECT id FROM run WHERE project_id = ? AND plan_key = ? AND status = 'completed' "
-                 "ORDER BY created_at, id LIMIT 1", (project_id, plan_key))
+    run = results.first_completed(db, project_id, plan_key)
     kept = db.one("SELECT uri, sha256 FROM artifact WHERE project_id = ? AND run_id = ? AND kind = 'predictions' "
                   "ORDER BY created_at, id LIMIT 1", (project_id, run["id"]))
     path = home / kept["uri"] if kept else None
@@ -233,8 +232,8 @@ def _one(db: Database, home: Path, project_id: str, body: dict, final: list[grid
             supported = choose_test(units)
             if supported != test["statistic"]:
                 raise DesignError(f"the design supports {supported}, not {test['statistic']}")
-            result = diebold_mariano(read[first]["mean"], read[second]["mean"], h=cell.horizon,
-                                     alternative=ALTERNATIVE[direction]).to_dict()
+            result = run_test(units, {first: read[first]["mean"], second: read[second]["mean"]},
+                              alternative=ALTERNATIVE[direction])["result"]
         except (ValueError, ArithmeticError) as problem:
             error = str(problem)
             deviations.append(f"the test could not be computed: {error}")
@@ -270,7 +269,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     wrong = design.problems(body)
     if wrong:
         raise HypothesisError("the design has problems: " + "; ".join(wrong))
-    wrong = refused(body)
+    wrong = problems(body)
     if wrong:
         raise HypothesisError("this study cannot be tested here: " + "; ".join(wrong))
     final = [item for item in grid.state(db, body).runs if item.kind == "final"]

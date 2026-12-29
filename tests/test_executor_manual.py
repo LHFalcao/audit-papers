@@ -8,6 +8,7 @@ import sys
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from _util import temp_home
@@ -135,6 +136,48 @@ class ByHand(unittest.TestCase):
                 self.assertEqual({path.name: sha256_file(path) for path in folder.iterdir()}, kept)
                 self.assertEqual(sorted(path.name for path in self.built["staged_dir"].iterdir()), beside)
         self.assertEqual(len(manual.accept(self.built["staged_dir"], again)[0]), 2)   # the hashes alone pass
+
+    def test_an_accepted_folder_is_kept_beside_its_package_and_a_failed_copy_leaves_the_one_kept_before(self):
+        """Final review R-0063: keeping a returned folder was done in the command, where no test of the
+        executor reached it."""
+        staged, out = self.built["staged_dir"], self.run_there()
+        manual.refuse_folder(staged, out)
+        collected, folder = manual.accept(staged, out)
+        kept = manual.keep_folder(staged, out, folder)
+        self.assertEqual(kept, (staged / "returned").resolve())
+        self.assertEqual({item.name: sha256_file(kept / item.name) for item in collected},
+                         {item.name: item.sha256 for item in collected})
+        # The kept folder given again is not copied onto itself.
+        manual.refuse_folder(staged, kept)
+        self.assertEqual(manual.keep_folder(staged, kept, kept), kept)
+        before = {path.name: sha256_file(path) for path in kept.iterdir()}
+        beside = sorted(path.name for path in staged.iterdir())
+        with mock.patch.object(manual.shutil, "copytree", side_effect=OSError("the disk is full")), \
+                self.assertRaisesRegex(OSError, "disk is full"):
+            manual.keep_folder(staged, out, folder)
+        self.assertEqual({path.name: sha256_file(path) for path in kept.iterdir()}, before)
+        self.assertEqual(sorted(path.name for path in staged.iterdir()), beside)
+        # A zip is kept by `accept` itself: the folder it names comes back as it was given.
+        packed = shutil.make_archive(str(self.root / "returned"), "zip", root_dir=out.parent, base_dir="out")
+        manual.refuse_folder(staged, packed)
+        _, unpacked = manual.accept(staged, packed)
+        self.assertEqual(manual.keep_folder(staged, packed, unpacked), unpacked)
+
+    def test_a_folder_that_holds_the_package_or_a_symbolic_link_is_refused(self):
+        """Final review R-0063: the two refusals of a returned folder were run by no test."""
+        staged = self.built["staged_dir"]
+        for holding in (staged, staged.parent):
+            with self.assertRaisesRegex(ExecutorError, "a folder that holds the package itself"):
+                manual.refuse_folder(staged, holding)
+        out = self.run_there()
+        link = out / "linked"
+        try:
+            link.symlink_to(self.root / "package", target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"no symbolic links on this system: {error}")
+        with self.assertRaisesRegex(ExecutorError, "holds a symbolic link: refused"):
+            manual.refuse_folder(staged, out)
+        self.assertFalse((staged / "returned").exists())
 
     def test_a_return_that_does_not_name_its_package_is_refused_when_brought_by_hand(self):
         out = self.run_there()

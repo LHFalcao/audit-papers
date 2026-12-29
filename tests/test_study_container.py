@@ -212,6 +212,16 @@ class TheImage(World):
         again = self.run_grid(runner=image_saying())
         self.assertEqual((again["completed"], again["failed"], again["runner"]), (4, 0, None))
 
+    def test_a_fault_while_the_answer_of_the_image_is_read_is_not_taken_for_no_objection(self):
+        """Final review R-0083: an error of this code while it compared the harness of the image with its
+        own was answered as "no objection", so the jobs ran on an image nobody had checked."""
+        self.written()
+        with mock.patch.object(gridrun, "harness", side_effect=OSError("harness file unreadable")), \
+                self.assertRaisesRegex(OSError, "harness file unreadable"):
+            self.run_grid(runner=image_saying())
+        self.assertEqual(self.written_rows(), 0)
+        self.assertFalse((self.home / "jobs" / "study" / "small-study" / gridrun.PROBE).exists())
+
     def test_the_probe_says_what_the_image_runs(self):
         # The entry runs as a process of its own, as in the image, and answers on its stream: it writes no file.
         with tempfile.TemporaryDirectory() as folder:

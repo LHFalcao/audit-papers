@@ -10,7 +10,7 @@ import unittest
 
 from _util import HUMAN, PROTOCOL_SHA, world
 
-from auditpapers import audit, ledger
+from auditpapers import audit, ledger, roles
 from auditpapers.agents import reviewer
 from auditpapers.providers.base import (
     Capabilities,
@@ -177,7 +177,9 @@ LEAKY = "from sklearn.preprocessing import StandardScaler\nscaler = StandardScal
 
 class Reviewer(unittest.TestCase):
     def test_review_is_blind_to_the_author(self):
-        self.assertEqual(set(reviewer.blind_input({"a": 1}, "code")), {"specification", "code"})
+        """Final review R-0309: what the reviewer is handed is the inputs of its contract, no more."""
+        self.assertEqual(set(reviewer.blind_input({"a": 1}, "code")),
+                         {item.name for item in roles.load("reviewer").inputs})
 
     def test_deterministic_review_needs_no_model(self):
         out = reviewer.review({}, LEAKY)

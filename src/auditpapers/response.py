@@ -54,8 +54,8 @@ Not covered: a review that asks for nothing has no closing (a resubmission answe
 point of each review); an answer that changes nothing in the text (a revised build is
 required); a review that is not a text file; a round that will never be answered.
 
-STATUS: tested on scratch databases with made-up reviews. No review of a real article was
-registered, and no real model proposed an item.
+STATUS: tested on scratch databases with made-up reviews. A real model proposed items in the walks of the
+three tracks on 2026-12-23 (placeholder text only); no review of a real article was registered.
 """
 
 from __future__ import annotations
@@ -69,7 +69,6 @@ from pathlib import Path
 from . import charter, contracts, manuscript, manuscript_build, manuscript_review, store, submission
 from .db import Database
 from .hashing import sha256_bytes, sha256_file
-from .ids import new_id
 from .provenance import Provenance
 from .security.prompts import injection_spans, scan_injection
 
@@ -592,6 +591,8 @@ def diff(db: Database, project_id: str, from_build: str, to_build: str, home: st
         raise ResponseError("a diff is asked for by a person or a tool, never by an agent")
     home = Path(home)
     with db.tx():
+        # Compared first: this is what refuses one build given twice, a build of another project and
+        # builds of two manuscripts, even when the list returned below is one stored earlier.
         listed = compare(db, project_id, from_build, to_build)
         for row in db.query(
                 "SELECT a.id, a.uri, a.sha256 FROM artifact a WHERE a.project_id = ? AND a.kind = 'report' "
@@ -604,7 +605,7 @@ def diff(db: Database, project_id: str, from_build: str, to_build: str, home: st
                 if (stored.get("from"), stored.get("to")) == (from_build, to_build):
                     return {"diff": row["id"], "path": path, "sha256": row["sha256"], "counts": _counts(stored),
                             "listed": stored, "already": True}
-        diff_id = new_id(store._PREFIX["artifact"])
+        diff_id = store.new_row_id("artifact")
         data = (json.dumps(listed, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
         path = home / DIFFS / project_id / f"{diff_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)

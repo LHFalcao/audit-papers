@@ -13,9 +13,8 @@ from __future__ import annotations
 
 import re
 
-from .security.redact import redact
+from .security.redact import EMAIL, redact
 
-EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 ALLOWED_EMAIL_DOMAINS = ("example.org", "example.com", "users.noreply.github.com")
 # The last alternative is written in two pieces so that this file does not hold what it looks for.
 USER_PATH = re.compile(r"(?i)(c:\\users\\|/users/[a-z]|/home/[a-z]|/sessi" r"ons/)")

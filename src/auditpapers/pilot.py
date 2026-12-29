@@ -22,7 +22,7 @@ from . import audit, contracts, leakage, lineage, localrun, metrics, report, sto
 from . import protocol as protocol_mod
 from .codestate import code_state, environment
 from .data import fetch
-from .data.ett import load_ett
+from .data.ett import ETT_COLUMNS, load_ett
 from .data.synthetic import make_series
 from .data.windows import prepare, proportional_split
 from .db import Database
@@ -82,14 +82,6 @@ class PilotOutcome:
 
     def to_dict(self) -> dict:
         return asdict(self)
-
-
-def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Provenance) -> str:
-    clauses = " AND ".join(f"{k} = ?" for k in match)
-    found = db.one(f"SELECT id FROM {table} WHERE {clauses}", list(match.values()))  # nosec B608
-    if found:
-        return found["id"]
-    return store.insert(db, table, {**match, **row}, prov)
 
 
 def _classification(outcome: PilotOutcome, leakage_passed: bool) -> str:
@@ -207,6 +199,12 @@ def run_pilot(
                 "the published target values have not been confirmed by a human. Check them against "
                 "the pinned PDF and set human_verified: true in the paper manifest before running on real data."
             )
+        if channels != ETT_COLUMNS:
+            # The names label the predictions and the loader gives the values: they must be the same list.
+            raise PilotError(
+                f"the features of the protocol are not the columns the loader of the dataset returns, in "
+                f"its order: {channels} is written, {ETT_COLUMNS} is read"
+            )
         path = fetch.locate(home, manifest)
         if path is None:
             raise PilotError("dataset not found in the bronze layer: run `auditpapers data fetch` first")
@@ -251,8 +249,8 @@ def run_pilot(
     env = environment()
     with db.tx():
         project_id = store.ensure_project(db, store.project_name(body), prov)
-        dataset_id = _get_or_create(db, "dataset", {"project_id": project_id, "sha256": dataset_sha}, dataset_row, prov)
-        protocol_id = _get_or_create(
+        dataset_id = store.get_or_create(db, "dataset", {"project_id": project_id, "sha256": dataset_sha}, dataset_row, prov)
+        protocol_id = store.get_or_create(
             db, "protocol", {"project_id": project_id, "sha256": proto.sha256},
             {"name": body["id"], "version": body["version"], "signed": proto.signed, "body_json": body}, prov,
         )
@@ -262,9 +260,9 @@ def run_pilot(
              "protocol_id": protocol_id, "protocol_signed": proto.signed, "branch": None}, prov,
         )
         model_ids = {
-            "DLinear": _get_or_create(db, "model", {"project_id": project_id, "name": "DLinear"},
+            "DLinear": store.get_or_create(db, "model", {"project_id": project_id, "name": "DLinear"},
                                       {"role": "paper", "config_json": body["model"]}, prov),
-            "Repeat": _get_or_create(db, "model", {"project_id": project_id, "name": "Repeat"},
+            "Repeat": store.get_or_create(db, "model", {"project_id": project_id, "name": "Repeat"},
                                      {"role": "baseline", "config_json": body["baselines"][0]}, prov),
         }
     # `outcome.deviations` is the same list as the local `deviations`: the deviation appended below when
@@ -289,7 +287,7 @@ def run_pilot(
         experiment_id=experiment_id, dataset_id=dataset_id, dataset_sha256=dataset_sha,
         protocol_sha256=proto.sha256, code=code, env=env, values=values, split=split, prepared=prepared,
         test_origins=test_origins, y_test=y_test, channels=channels, lookback=lookback, horizon=horizon,
-        metric_names=tuple(body["metrics"]), metric_scale=body.get("metric_scale", "standardized"),
+        metric_names=tuple(body["metrics"]), metric_scale=body.get("metric_scale", localrun.SCALE),
         leak_variant=leak, error=PilotError)
 
     def execute(model_name: str, seed: int, predict, *, run_kernel: int | None = None, trained: bool = False,
@@ -300,9 +298,7 @@ def run_pilot(
         # One run, recorded the way every local run is: `localrun.execute`.
         made = localrun.execute(db, setting, model_name=model_name, model_id=model_ids[model_name], seed=seed,
                                 config=config, predict=predict)
-        leak_report.findings += [f for f in made.pop("leak_findings") if f not in leak_report.findings]
-        if "predictions" not in leak_report.checks_run:
-            leak_report.checks_run.append("predictions")
+        leak_report.add("predictions", made.pop("leak_findings"))
         frames[made["run_id"]] = made.pop("frame")
         info = {**made, "exploratory": exploratory}
         outcome.runs.append(info)
@@ -319,10 +315,7 @@ def run_pilot(
                 seed=seed, lr_decay=LR_DECAY_BY_SCHEDULE[training["lr_schedule"]["kind"]],
                 drop_last=training["drop_last_train"],
             )
-            return model.predict(x_test), {"best_epoch": history.best_epoch,
-                                           "best_val_loss": history.best_val_loss,
-                                           "epochs_run": len(history.epochs),
-                                           "stopped_early": history.stopped_early}
+            return model.predict(x_test), history.summary()
         return train_and_predict
 
     execute("Repeat", 0, lambda: (repeat_last(x_test, horizon), None))
@@ -335,10 +328,10 @@ def run_pilot(
         # `execute` reads `model_ids` when it is called, so the extra models added here can be run by it.
         with db.tx():
             if lookback >= SEASON:
-                model_ids["SeasonalNaive"] = _get_or_create(
+                model_ids["SeasonalNaive"] = store.get_or_create(
                     db, "model", {"project_id": project_id, "name": "SeasonalNaive"},
                     {"role": "baseline", "config_json": {"name": "SeasonalNaive", "period": SEASON}}, prov)
-            model_ids["Linear"] = _get_or_create(
+            model_ids["Linear"] = store.get_or_create(
                 db, "model", {"project_id": project_id, "name": "Linear"},
                 {"role": "ablation", "config_json": {"name": "Linear", "ablates": COMPONENT,
                                                      "moving_average_kernel": 1}}, prov)

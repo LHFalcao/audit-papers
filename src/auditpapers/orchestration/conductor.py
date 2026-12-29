@@ -51,6 +51,7 @@ class Choice:
     reason: str
     asked: bool                # False when code decided without asking the conductor
     refused_by_limit: bool = False   # a limit refused the call to the conductor itself
+    answered: bool = True      # False when the choice is code's: not asked, refused, or no valid answer came
 
 
 def options(position: Position, stalls: int) -> list[str]:
@@ -83,9 +84,9 @@ def choose(ctx: RunContext, providers: list[StructuredProvider], told: dict) -> 
     """Ask the conductor. Anything but a valid `proceed` is an escalation."""
     allowed = told["options"]
     if not allowed:
-        return Choice(ESCALATE, "no worker may move here", asked=False)
+        return Choice(ESCALATE, "no worker may move here", asked=False, answered=False)
     if allowed == [ESCALATE]:
-        return Choice(ESCALATE, NO_RETRY_LEFT, asked=False)
+        return Choice(ESCALATE, NO_RETRY_LEFT, asked=False, answered=False)
     if ctx.agent != ROLE:
         raise PermissionError(f"the conductor runs as {ROLE}")
     try:
@@ -94,9 +95,11 @@ def choose(ctx: RunContext, providers: list[StructuredProvider], told: dict) -> 
             {"situation": json.dumps(told, indent=2, sort_keys=True)})
     except ledger.BudgetExceeded as refusal:          # a call guard lock is one too
         return Choice(ESCALATE, f"the conductor was not asked, a limit refused the call: "
-                                f"{refusal}"[:300], asked=False, refused_by_limit=True)
+                                f"{refusal}"[:300], asked=False, refused_by_limit=True,
+                      answered=False)
     except (ProviderError, roles.ContractViolation) as error:
-        return Choice(ESCALATE, f"the conductor did not answer: {error}"[:300], asked=True)
+        return Choice(ESCALATE, f"the conductor did not answer: {error}"[:300], asked=True,
+                      answered=False)
     answer = generation.data
     if answer["choice"] not in allowed:
         return Choice(ESCALATE, f"the conductor answered '{answer['choice'][:40]}', which is "

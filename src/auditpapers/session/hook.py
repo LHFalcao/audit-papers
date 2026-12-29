@@ -44,8 +44,8 @@ from .policy import Policy
 
 ALLOW, BLOCK = 0, 2
 ALLOW_REASON = "allowed by the session policy"
-_ROLE = re.compile(r"agent:[a-z_]{1,40}")
-_SESSION = re.compile(r"[A-Za-z0-9_.-]{1,80}")
+SESSION_ROLE = re.compile(r"agent:[a-z_]{1,40}")
+SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
 
 @contextmanager
@@ -55,14 +55,14 @@ def _database(home: Path):
     Only one that exists: a hook pointed at another home must not start a database of its
     own there, where nobody counts its rows (the call then fails, and is blocked).
     """
-    from ..db import DEFAULT_URL, connect, database_url
+    from ..db import DEFAULT_URL, connect, database_url, home_url
 
     # A session's environment never holds AUDITPAPERS_DB_URL (providers/environment.py keeps
     # none of this project's variables), so inside a session this is always the default.
     # The variable is honoured only for a hook started by hand outside a session.
     url = database_url()
     if url == DEFAULT_URL:
-        url = f"sqlite:///{(home / 'auditpapers.sqlite').as_posix()}"
+        url = home_url(home)
     if url.startswith("sqlite:///") and not Path(url[len("sqlite:///"):]).is_file():
         raise FileNotFoundError("there is no database where this session's records go")
     db = connect(url)
@@ -84,11 +84,12 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--role", required=True)
     parser.add_argument("--session", required=True)
     parser.add_argument("--workspace", required=True)
-    parser.add_argument("--home", default=os.environ.get("AUDITPAPERS_HOME", "var"))
+    # An empty or blank AUDITPAPERS_HOME names no folder: the default home, as cli._home reads it.
+    parser.add_argument("--home", default=os.environ.get("AUDITPAPERS_HOME", "").strip() or "var")
     parser.add_argument("--run-ref", default=None)
     parser.add_argument("--failed", action="store_true")
     args = parser.parse_args(argv)
-    if not _ROLE.fullmatch(args.role) or not _SESSION.fullmatch(args.session):
+    if not SESSION_ROLE.fullmatch(args.role) or not SESSION_ID.fullmatch(args.session):
         parser.error("role or session id is not well formed")
     if not Path(args.workspace).is_dir():
         parser.error("the working copy does not exist")

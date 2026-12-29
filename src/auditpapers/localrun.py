@@ -17,6 +17,9 @@ own and whose predictions are handed over here):
   a run that raised ends `failed` and the error goes on; the entry `run:failed` of the audit
     log keeps why (`reason`), an interruption included
 
+The steps after the contract are `record`, which a training job that came back takes too
+(`deeprun.record`: its table is checked there, and refused without a quarantine).
+
 Nothing here concludes: no claim, no analysis, no comparison with a published value.
 """
 
@@ -41,9 +44,10 @@ from .tables import read_table, write_table
 
 # The audit log keeps a text of up to this many characters as words, and a longer one as its hash.
 REASON_CHARS = audit.MAX_STRING
-# The scale the metrics are computed on: the table holds the series scaled with the statistics of its
-# training rows (`data.windows.prepare`). No code here turns predictions back to the original scale.
-SCALE = "standardized"
+# The scale the metrics are computed on (`metrics.SCALE`): the table holds the series scaled with the
+# statistics of its training rows (`data.windows.prepare`). No code here turns predictions back to the
+# original scale.
+SCALE = metrics.SCALE
 
 def failure_text(error: BaseException) -> str:
     """Why something failed, in one sentence, whole: neither redacted nor cut.
@@ -149,58 +153,79 @@ def execute(db: Database, setting: Setting, *, model_name: str, model_id: str, s
         frame = predictions_frame(run_id, model_name, s.test_origins, s.y_test, y_pred, s.channels)
         errors = contracts.prediction_errors(frame, horizon=s.horizon)
         if errors:
-            record = contracts.quarantine_payload(s.home / "quarantine", "predictions", frame, errors,
-                                                       home=s.home)
-            store.insert(db, "quarantine_item", {"project_id": s.project_id, **record}, run_prov)
+            refused = contracts.quarantine_payload(s.home / "quarantine", "predictions", frame, errors,
+                                                   home=s.home)
+            store.insert(db, "quarantine_item", {"project_id": s.project_id, **refused}, run_prov)
             raise s.error(f"predictions of {run_id} failed their contract and were quarantined: {errors}")
-        path, fmt = write_table(frame, s.home / "runs" / run_id / "predictions")
-        table_sha = sha256_file(path)
-        uri = path.relative_to(s.home).as_posix()
-        # Metrics come from the file on disk, never from the arrays in memory or a training log;
-        # the file is hashed again after the read, so a table that changed meanwhile is refused.
-        saved = read_table(path)
-        if sha256_file(path) != table_sha:
-            raise s.error("prediction table changed between write and read")
-        computed = metrics.from_predictions(saved, names=s.metric_names)
-        run_manifest = contracts.validate("run_manifest", {
-            "run_id": run_id, "model": model_name, "seed": seed, "config": config,
-            "config_sha256": config_sha, "dataset_sha256": s.dataset_sha256,
-            "protocol_sha256": s.protocol_sha256, "code": s.code, "environment": s.env,
-            "scaler": s.prepared.scaler.to_dict(), "split": s.prepared.split.to_dict(),
-            "predictions": {"uri": uri, "sha256": table_sha, "format": fmt, "rows": len(saved)},
-            "training": train_info, "leak_variant": s.leak_variant,
-        })
-        manifest_path = s.home / "runs" / run_id / "manifest.json"
-        manifest_path.write_text(json.dumps(run_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        leak_findings = leakage.check_predictions(saved, s.values, s.split, s.lookback, s.horizon, s.channels)
-        # Everything that can fail is done: the table, its metrics and the manifest are recorded
-        # together or not at all, so a run that failed leaves no metric that reads as current.
-        metric_ids = {}
-        with db.tx():
-            artifact_id = store.insert(db, "artifact", {
-                "project_id": s.project_id, "run_id": run_id, "kind": "predictions", "uri": uri,
-                "sha256": table_sha, "format": fmt, "bytes": path.stat().st_size,
-            }, run_prov)
-            for name, item in computed.items():
-                metric_ids[name] = store.insert(db, "metric", {
-                    "project_id": s.project_id, "run_id": run_id, "predictions_artifact_id": artifact_id,
-                    "name": name, "value": item["value"], "scale": s.metric_scale,
-                    "n_obs": item["n_obs"], "formula_ref": item["formula_ref"],
-                    "formula_sha256": item["formula_sha256"],
-                }, run_prov)
-            store.insert(db, "artifact", {
-                "project_id": s.project_id, "run_id": run_id, "kind": "log",
-                "uri": manifest_path.relative_to(s.home).as_posix(), "sha256": sha256_file(manifest_path),
-                "format": "json", "bytes": manifest_path.stat().st_size,
-            }, run_prov)
-            # The end of the run is written with its metrics: a run cannot keep current metrics
-            # and never have ended (a busy database between the two would have left that).
-            end_run(db, run_id, "completed", actor=s.actor, project_id=s.project_id,
-                    details={"predictions_sha256": table_sha})
+        done = record(db, s, run_id=run_id, frame=frame, model_name=model_name, seed=seed, config=config,
+                      config_sha=config_sha, train_info=train_info)
     except BaseException as error:
         end_failed(db, run_id, s.actor, s.project_id, error)
         raise
-    return {"run_id": run_id, "model": model_name, "seed": seed, "predictions_sha256": table_sha,
-            "predictions_uri": uri, "predictions_format": fmt, "config_sha256": config_sha,
+    return {"run_id": run_id, "model": model_name, "seed": seed, "config_sha256": config_sha,
+            "training": train_info, **done}
+
+
+def record(db: Database, setting: Setting, *, run_id: str, frame, model_name: str, seed: int, config: dict,
+           config_sha: str, train_info: dict | None) -> dict:
+    """Record the results of a run whose row is written and whose predictions passed their contract.
+
+    The one place a run's numbers are written, for a run made here (`execute`) and for a
+    training job that came back (`deeprun.record`): the table is written, hashed and read back,
+    the metrics come from the file, the run manifest is written beside it, the saved predictions
+    go through the leak check, and then one transaction holds the table's artifact, the metrics,
+    the manifest's artifact and the end of the run. The caller writes the run row before, checks
+    ``frame`` against its contract, and ends the run as failed if this raises.
+
+    Returns ``predictions_sha256``, ``predictions_uri``, ``predictions_format``, ``metrics`` and
+    ``metric_ids`` by name, ``frame`` (the saved table as read back) and ``leak_findings``.
+    """
+    s = setting
+    prov = Provenance(s.actor, s.source, run_ref=run_id)
+    path, fmt = write_table(frame, s.home / "runs" / run_id / "predictions")
+    table_sha = sha256_file(path)
+    uri = path.relative_to(s.home).as_posix()
+    # Metrics come from the file on disk, never from the arrays in memory or a training log;
+    # the file is hashed again after the read, so a table that changed meanwhile is refused.
+    saved = read_table(path)
+    if sha256_file(path) != table_sha:
+        raise s.error("prediction table changed between write and read")
+    computed = metrics.from_predictions(saved, names=s.metric_names)
+    run_manifest = contracts.validate("run_manifest", {
+        "run_id": run_id, "model": model_name, "seed": seed, "config": config,
+        "config_sha256": config_sha, "dataset_sha256": s.dataset_sha256,
+        "protocol_sha256": s.protocol_sha256, "code": s.code, "environment": s.env,
+        "scaler": s.prepared.scaler.to_dict(), "split": s.prepared.split.to_dict(),
+        "predictions": {"uri": uri, "sha256": table_sha, "format": fmt, "rows": len(saved)},
+        "training": train_info, "leak_variant": s.leak_variant,
+    })
+    manifest_path = s.home / "runs" / run_id / "manifest.json"
+    manifest_path.write_text(json.dumps(run_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    leak_findings = leakage.check_predictions(saved, s.values, s.split, s.lookback, s.horizon, s.channels)
+    # Everything that can fail is done: the table, its metrics and the manifest are recorded
+    # together or not at all, so a run that failed leaves no metric that reads as current.
+    metric_ids = {}
+    with db.tx():
+        artifact_id = store.insert(db, "artifact", {
+            "project_id": s.project_id, "run_id": run_id, "kind": "predictions", "uri": uri,
+            "sha256": table_sha, "format": fmt, "bytes": path.stat().st_size,
+        }, prov)
+        for name, item in computed.items():
+            metric_ids[name] = store.insert(db, "metric", {
+                "project_id": s.project_id, "run_id": run_id, "predictions_artifact_id": artifact_id,
+                "name": name, "value": item["value"], "scale": s.metric_scale,
+                "n_obs": item["n_obs"], "formula_ref": item["formula_ref"],
+                "formula_sha256": item["formula_sha256"],
+            }, prov)
+        store.insert(db, "artifact", {
+            "project_id": s.project_id, "run_id": run_id, "kind": "log",
+            "uri": manifest_path.relative_to(s.home).as_posix(), "sha256": sha256_file(manifest_path),
+            "format": "json", "bytes": manifest_path.stat().st_size,
+        }, prov)
+        # The end of the run is written with its metrics: a run cannot keep current metrics
+        # and never have ended (a busy database between the two would have left that).
+        end_run(db, run_id, "completed", actor=s.actor, project_id=s.project_id,
+                details={"predictions_sha256": table_sha})
+    return {"predictions_sha256": table_sha, "predictions_uri": uri, "predictions_format": fmt,
             "metrics": {k: v["value"] for k, v in computed.items()}, "metric_ids": metric_ids,
-            "training": train_info, "frame": saved, "leak_findings": leak_findings}
+            "frame": saved, "leak_findings": leak_findings}

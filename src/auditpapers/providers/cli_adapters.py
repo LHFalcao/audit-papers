@@ -1,4 +1,4 @@
-"""Adapters for the three subscription CLIs and the API gateway.
+"""Adapters for the three subscription CLIs.
 
 STATUS: the Claude Code adapter answered one real structured question on 2026-12-05
 (Claude Code 2.1.337, Windows, subscription login). That run found one fault, since
@@ -6,7 +6,7 @@ fixed: denying every tool also denied `StructuredOutput`, the tool through which
 `--json-schema` returns its answer. The Codex adapter answered the same question the
 same day (Codex CLI 0.174.0), with no change needed. That first day was one call each.
 Both follow the vendors' documentation as read on 2026-12-05, and their translation is
-tested with scripted stand-in executables. The gateway adapter was never executed. The
+tested with scripted stand-in executables. The
 allow-listed environment of rule 4 came after those two calls: it is tested with the
 stand-in, and the Claude Code adapter has since carried real calls under it (2026-12-23, the
 three tracks walked on placeholder content); the Codex adapter has made none under it. The Claude Code and
@@ -33,7 +33,6 @@ stand-in. What that call settled and what it did not is in the adapter's docstri
     https://antigravity.google/docs/cli/headless
     https://antigravity.google/docs/settings
     https://antigravity.google/docs/cli/permissions
-  Gateway: an OpenAI-compatible /v1/chat/completions endpoint (for example LiteLLM)
 
 Five rules hold for the CLI adapters:
 
@@ -76,9 +75,6 @@ import re
 import shutil
 import subprocess  # nosec B404 - fixed argv, no shell
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -706,69 +702,3 @@ class AntigravityProvider:
             return json.dumps(result["structured_output"]), spent
         # No structured output: the model declined, or the schema travelled in the prompt.
         return str(result.get("response") or ""), spent
-
-
-# -- the gateway --------------------------------------------------------------------------------
-
-@dataclass
-class GatewayProvider:
-    """OpenAI-compatible gateway (for example LiteLLM). Billed per call."""
-
-    model: str
-    name: str = "gateway"
-    base_url_env: str = "LITELLM_BASE_URL"
-    api_key_env: str = "LITELLM_API_KEY"
-    usd_per_1k_in: float = 0.0
-    usd_per_1k_out: float = 0.0
-    capabilities: Capabilities = field(default_factory=lambda: Capabilities(
-        billing="api", family="other", accepts_private_data=False, auth_context="gateway api key"))
-
-    def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
-        base, key = os.environ.get(self.base_url_env), os.environ.get(self.api_key_env)
-        if not base or not key:
-            raise ProviderError(
-                f"{self.base_url_env} and {self.api_key_env} must be set outside the repository")
-        # The address is parsed: a name that only begins with "localhost" is another host, and the
-        # key would go to it in clear.
-        try:
-            where = urllib.parse.urlsplit(base)
-            host = where.hostname
-        except ValueError:
-            where, host = None, None
-        local = where is not None and where.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")
-        if where is None or not host or not (where.scheme == "https" or local):
-            raise ProviderError("the gateway must be reached over https or on localhost")
-        body = json.dumps({
-            "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
-            "response_format": {"type": "json_schema",
-                                "json_schema": {"name": schema.get("title", "output"),
-                                                "schema": schema}},
-        }).encode("utf-8")
-        request = urllib.request.Request(
-            base.rstrip("/") + "/v1/chat/completions", data=body, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
-        try:
-            with urllib.request.urlopen(request, timeout=timeout_s) as response:  # nosec B310
-                payload = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as error:
-            if error.code == 429:
-                raise QuotaExceeded("gateway: rate limit or quota reached") from error
-            raise ProviderError(f"gateway answered {error.code}") from error
-        except TimeoutError as error:
-            raise ProviderTimeout(f"gateway did not answer in {timeout_s}s") from error
-        except urllib.error.URLError as error:
-            if isinstance(error.reason, TimeoutError):
-                raise ProviderTimeout(f"gateway did not answer in {timeout_s}s") from error
-            raise ProviderError(f"gateway unreachable: {error.reason}") from error
-        except ValueError as error:
-            raise ProviderError("gateway answered something that is not JSON") from error
-        try:
-            content = payload["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as error:
-            raise ProviderError("gateway answered without a message") from error
-        usage = payload.get("usage") or {}
-        tokens_in = int(usage.get("prompt_tokens") or 0)
-        tokens_out = int(usage.get("completion_tokens") or 0)
-        cost = tokens_in / 1000 * self.usd_per_1k_in + tokens_out / 1000 * self.usd_per_1k_out
-        return content, Usage(tokens_in, tokens_out, cost)

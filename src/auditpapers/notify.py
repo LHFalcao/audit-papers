@@ -42,6 +42,8 @@ def notify(message: str) -> bool:
             subprocess.Popen(["osascript", "-e", f"on run argv\n{script}\nend run", message],  # nosec B603 B607
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True
-    except OSError:
+    except (OSError, ValueError):
+        # OSError: the notifier could not be started. ValueError: the message cannot be an
+        # argument or an environment value (a NUL byte).
         return False
     return False

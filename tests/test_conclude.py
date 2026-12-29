@@ -138,7 +138,7 @@ class Concluded(World):
             self.assertIn(f"Without it (Linear): {ablated:.4f}", claims[(cell, "mechanism")]["text"])
 
     def test_a_claim_says_which_standard_deviation_it_gives(self):
-        # numerics-P4: the spread a claim gives is the table's, the sample standard deviation (ADR-057).
+        # The spread a claim gives is the table's, the sample standard deviation (ADR-057).
         self.made().concluded()
         for (cell, kind), claim in self.claims().items():
             spread = statistics.stdev(self.values("DLinear", cell))

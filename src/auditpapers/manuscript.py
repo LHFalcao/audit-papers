@@ -57,6 +57,7 @@ from . import (
     literature,
     manuscript_lint,
     manuscript_text,
+    results,
     review_conclusions,
     review_report,
     store,
@@ -380,7 +381,7 @@ def record_problem(db: Database, project_id: str, kind: str, record: str, field:
             return f"{record} is not a metric of this project"
         if row["status"] != "current":
             return f"the metric {record} is not current: it was corrected"
-        if (row["plan_key"] or "").startswith("tune-"):
+        if results.is_tuning(row["plan_key"]):
             return f"the metric {record} is of a tuning run: the test metric of a tuning run is not a result"
         problem = _unprintable(row["value"], "metric")
         return f"the metric {record}: {problem}" if problem else None

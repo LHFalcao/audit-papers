@@ -270,7 +270,9 @@ class WholeGroup(Supervised):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the keeper is used on Linux")
     def test_a_keeper_that_does_not_start_the_session_is_an_outcome(self):
-        with mock.patch.object(supervisor, "_KEEPER", "import sys; sys.exit('broken')"):
+        broken = self.folder / "broken_keeper.py"
+        broken.write_text("import sys; sys.exit('broken')", encoding="utf-8")
+        with mock.patch.object(supervisor, "KEEPER", broken):
             outcome, took = self.run_session("print('never')")
         self.assertEqual((outcome.status, outcome.returncode, outcome.stdout),
                          ("not_started", None, ""))

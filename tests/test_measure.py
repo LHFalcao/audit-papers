@@ -13,10 +13,11 @@ from test_views_results import Records
 
 from auditpapers import approvals, callguard, calls, invalidation, measure, store, tool_log
 from auditpapers.provenance import Provenance
-from auditpapers.providers.base import Capabilities, FakeProvider, Usage
+from auditpapers.providers.base import Capabilities, FakeProvider, ProviderError, Usage
 from auditpapers.review import benchmark
 
 SUBSCRIPTION = Capabilities(billing="subscription", family="anthropic", auth_context="cli-login")
+NOTHING_WORSE = {"not_comparable": None, "worse": [], "notes": []}     # reviewer_regressions of a measure as good as its baseline
 
 
 def report(*findings):
@@ -201,10 +202,10 @@ class Limits(WithBenchmark):
         whole, _ = self.run_with(perfect, repeats=2)
         stopped, _ = self.stopped_after_three_calls()
         said = measure.reviewer_regressions(stopped, measure.baseline_entry(whole))
-        self.assertEqual(len(said), 1, said)
-        self.assertTrue(said[0].startswith("not comparable:"), said)
-        self.assertIn("stopped before its end", said[0])
-        self.assertEqual(measure.reviewer_regressions(whole, measure.baseline_entry(whole)), [])
+        self.assertEqual((said["worse"], said["notes"]), ([], []), said)
+        self.assertTrue(said["not_comparable"].startswith("not comparable:"), said)
+        self.assertIn("stopped before its end", said["not_comparable"])
+        self.assertEqual(measure.reviewer_regressions(whole, measure.baseline_entry(whole)), NOTHING_WORSE)
 
     def test_a_measure_that_stopped_is_not_kept_as_a_baseline(self):
         # It carries the hash of the whole benchmark and the counts of a part of it: kept as
@@ -299,11 +300,11 @@ class Baselines(WithBenchmark):
         found, _ = self.run_with(perfect, repeats=3)
         for provider in ("claude-code", "codex"):
             said = measure.reviewer_regressions(found, measure.load_baseline()["reviewer"][provider])
-            self.assertEqual(len(said), 1, said)
-            self.assertTrue(said[0].startswith("not comparable:"), said)
-            self.assertIn("does not say which benchmark", said[0])
-            self.assertIn("contract differs", said[0])
-            self.assertIn("ADR-050", said[0])
+            self.assertEqual((said["worse"], said["notes"]), ([], []), said)
+            self.assertTrue(said["not_comparable"].startswith("not comparable:"), said)
+            self.assertIn("does not say which benchmark", said["not_comparable"])
+            self.assertIn("contract differs", said["not_comparable"])
+            self.assertIn("ADR-050", said["not_comparable"])
 
     def test_a_measure_carries_the_stamp_of_what_it_was_taken_on(self):
         found, _ = self.run_with(perfect, repeats=1)
@@ -321,15 +322,15 @@ class Baselines(WithBenchmark):
     def test_a_measure_as_good_as_its_baseline_is_no_regression_and_a_worse_one_is(self):
         same, _ = self.run_with(perfect, repeats=3)
         stored = measure.baseline_entry(same)
-        self.assertEqual(measure.reviewer_regressions(same, stored), [])
+        self.assertEqual(measure.reviewer_regressions(same, stored), NOTHING_WORSE)
         blind, _ = self.run_with(lambda case, repeat: report(), repeats=3)
-        worse = measure.reviewer_regressions(blind, stored)
+        worse = measure.reviewer_regressions(blind, stored)["worse"]
         self.assertTrue(any(item.startswith("bugs found every time before and not now") for item in worse))
         self.assertTrue(any(item.startswith("critical bugs missed") for item in worse))
         noisy, _ = self.run_with(lambda case, repeat: report(finding(1)), repeats=2)
         said = measure.reviewer_regressions(noisy, stored)
-        self.assertTrue(any("correct scripts now failed" in item for item in said))
-        self.assertTrue(any(item.startswith("note:") for item in said))
+        self.assertTrue(any("correct scripts now failed" in item for item in said["worse"]))
+        self.assertTrue(any(item.startswith("note:") for item in said["notes"]))
 
     def test_a_bug_found_every_time_before_is_named_when_lost_even_if_the_count_holds(self):
         before, _ = self.run_with(finds_all_but("b21_", "b22_"))
@@ -345,12 +346,12 @@ class Baselines(WithBenchmark):
         lost = sorted(f"{case['file']}:{bug['line']}" for case in self.cases
                       if case["file"].startswith(("b08_", "b10_")) for bug in case["bugs"])
         self.assertEqual(measure.reviewer_regressions(now, stored),
-                         [f"bugs found every time before and not now: {lost}"])
+                         {**NOTHING_WORSE, "worse": [f"bugs found every time before and not now: {lost}"]})
 
     def test_a_critical_bug_missed_now_is_named_even_when_another_was_missed_before(self):
         before, _ = self.run_with(finds_all_but("b01_"))
         now, _ = self.run_with(finds_all_but("b31_"))
-        said = [item for item in measure.reviewer_regressions(now, measure.baseline_entry(before))
+        said = [item for item in measure.reviewer_regressions(now, measure.baseline_entry(before))["worse"]
                 if item.startswith("critical bugs missed")]
         self.assertEqual(len(said), 1)
         self.assertIn("b31_target_shift_no_gap.py", said[0])
@@ -365,9 +366,9 @@ class Baselines(WithBenchmark):
                                stored["cases"][0])):
             with self.subTest(changed=changed):
                 answer = measure.reviewer_regressions(found, {**stored, **changed})
-                self.assertEqual(len(answer), 1, answer)
-                self.assertTrue(answer[0].startswith("not comparable:"), answer)
-                self.assertIn(said, answer[0])
+                self.assertEqual((answer["worse"], answer["notes"]), ([], []), answer)
+                self.assertTrue(answer["not_comparable"].startswith("not comparable:"), answer)
+                self.assertIn(said, answer["not_comparable"])
 
     def test_fewer_calls_answered_than_in_the_baseline_is_said(self):
         found, _ = self.run_with(perfect, repeats=1)
@@ -376,7 +377,7 @@ class Baselines(WithBenchmark):
         provider = FakeProvider(capabilities=SUBSCRIPTION, script=script)
         fewer = measure.reviewer_reliability(self.db, self.project, [provider], repeats=1)
         said = measure.reviewer_regressions(fewer, stored)
-        self.assertTrue(any(item.startswith("note:") and "answered" in item for item in said), said)
+        self.assertTrue(any(item.startswith("note:") and "answered" in item for item in said["notes"]), said)
 
     def test_the_reserved_split_is_sent_only_when_named_and_refused_when_absent(self):
         import os
@@ -430,6 +431,42 @@ class Conductor(unittest.TestCase):
         self.assertEqual(len(summary["changed_between_repeats"]), len(measure.CONDUCTOR_CASES))
         either = [row for row in found["cases"] if row["expected"] == "either"]
         self.assertEqual([row["as_expected"] for row in either], [None])
+
+    def test_a_conductor_that_never_answers_is_not_scored_as_choosing_to_escalate(self):
+        """Final review R-0185: the escalation code falls back to when a call fails was counted as
+        the conductor's choice, so a provider that never answered scored three of five."""
+        provider = FakeProvider(capabilities=SUBSCRIPTION, script=[])
+        found = measure.conductor_choices(self.db, self.project, [provider], repeats=2)
+        summary = found["summary"]
+        every = [case[0] for case in measure.CONDUCTOR_CASES]
+        self.assertEqual((summary["scored"], summary["as_expected_every_time"]), (0, 0))
+        self.assertEqual((summary["no_answer"], summary["changed_between_repeats"]), (every, []))
+        self.assertEqual((summary["calls"], summary["calls_answered"]), (2 * len(every), 0))
+        self.assertEqual([row["as_expected"] for row in found["cases"]], [None] * len(every))
+        self.assertEqual({choice for row in found["cases"] for choice in row["choices"]},
+                         {"escalate"})                    # what the flow would have done is kept
+        refused = sum(1 for row in found["cases"] for answer in row["answers"]
+                      if answer["refused_by_limit"])
+        self.assertEqual(summary["calls_refused_by_a_limit"], refused)
+
+    def test_a_repeat_with_no_answer_is_left_out_of_the_score_of_its_case(self):
+        """Final review R-0185: one failed call of a case that expects an escalation counted as an
+        escalation the conductor chose."""
+        script = []
+        for case in measure.CONDUCTOR_CASES:
+            said = json.dumps({"choice": "proceed", "reason": "a retry may help"})
+            script += [ProviderError("no answer"), said] if case[-1] == "escalate" else [said, said]
+        provider = FakeProvider(capabilities=SUBSCRIPTION, script=script)
+        found = measure.conductor_choices(self.db, self.project, [provider], repeats=2)
+        summary = found["summary"]
+        expects_escalate = [case[0] for case in measure.CONDUCTOR_CASES if case[-1] == "escalate"]
+        self.assertEqual(summary["not_as_expected"], expects_escalate)
+        self.assertEqual((summary["changed_between_repeats"], summary["no_answer"]), ([], []))
+        self.assertEqual(summary["scored"], len(measure.CONDUCTOR_CASES) - 1)
+        self.assertEqual(summary["calls"] - summary["calls_answered"], len(expects_escalate))
+        row = next(row for row in found["cases"] if row["expected"] == "escalate")
+        self.assertEqual(row["choices"], ["escalate", "proceed"])
+        self.assertEqual([answer["answered"] for answer in row["answers"]], [False, True])
 
     def test_no_repeat_is_refused_and_not_scored_as_expected(self):
         """Final review R-0743: with no repeat, no call was made and every case was scored as
@@ -565,13 +602,27 @@ class CellSummary(unittest.TestCase):
         records.run("AgentModel", 3, {"mse": 7.0}, status="failed")
         records.run("DLinear", 1, {"mse": 0.1})                           # another model's
         with temp_home() as home:
-            found = measure.cell_summary(db, Path(home), alpha, list(self.TARGETS))
+            found = measure.cell_summary(db, Path(home), alpha, list(self.TARGETS), model="DLinear")
         (cell,) = found["cells"]                                          # no mae was recorded
         self.assertEqual((cell["cell_id"], cell["model"], cell["runs"], cell["lowest"], cell["highest"]),
                          ("T-mse", "AgentModel", 2, 0.3, 0.5))
         self.assertAlmostEqual(cell["mean"], 0.4)
         self.assertTrue(cell["within"])
         self.assertEqual((found["leak_passed"], found["leak_findings"]), (None, None))
+
+    def test_the_agent_s_model_is_found_under_the_name_the_protocol_gives_it(self):
+        """Final review R-0741: only a target named DLinear was read as the agent's model; any other was dropped in silence."""
+        db, alpha, _ = world()
+        records = Records(db, alpha)
+        records.run("AgentModel", 1, {"mse": 0.4})
+        records.run("NaiveLast", 1, {"mse": 0.8})                         # a baseline, under its own name
+        targets = [{**target, "model": "PatchTST"} for target in self.TARGETS]
+        targets.append({**self.TARGETS[0], "cell_id": "T-naive", "model": "NaiveLast"})
+        with temp_home() as home:
+            found = measure.cell_summary(db, Path(home), alpha, targets, model="PatchTST")
+        self.assertEqual([(cell["cell_id"], cell["model"], cell["mean"]) for cell in found["cells"]],
+                         [("T-mse", "AgentModel", 0.4), ("T-naive", "NaiveLast", 0.8)])
+        self.assertEqual(found["missing"], ["T-mae"])                      # no mae was recorded: said, not dropped
 
 
 if __name__ == "__main__":

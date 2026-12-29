@@ -319,7 +319,7 @@ class AReferenceThatDidNotRun(unittest.TestCase):
 class TheSpreadOfTheSeeds(unittest.TestCase):
     """The judge's rule on the spread of the seeds, as it is today: a population standard deviation above
     2% of the mean weakens a claim on the studied model. A study's claim and its table give the sample
-    standard deviation; which one the rule reads is the owner's to decide (numerics-P4)."""
+    standard deviation; which one the rule reads is the owner's to decide."""
 
     def verdict(self, studied):
         world = World(cell(A, studied=studied, ablated=(1.5,) * 3, naive=(2.0,)))

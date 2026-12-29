@@ -40,7 +40,6 @@ from pathlib import Path
 from . import approvals, keepout, manuscript, manuscript_lint, store
 from .db import Database
 from .hashing import sha256_bytes, sha256_json
-from .ids import new_id
 from .manuscript_text import Unprintable, format_value
 from .provenance import Provenance
 
@@ -292,7 +291,7 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
         rows = manuscript.statements(db, project_id, manuscript_id)
         gathered = _gather(db, project_id, rows)
         values, papers = gathered.values, gathered.papers
-        build_id = new_id(store._PREFIX[SUBJECT])
+        build_id = store.new_row_id(SUBJECT)
         ai_use = ai_statement(outline["sections"], gathered.authorship)
         tex = document(outline["sections"], rows, values, ai_use, bool(papers),
                        f"manuscript {manuscript_id}, outline version {outline['version']}")

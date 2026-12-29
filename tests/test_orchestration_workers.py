@@ -367,6 +367,39 @@ class ProgrammingAndReviewing(WithWorkers):
         reviews = self.db.query("SELECT id FROM artifact WHERE kind = 'review'")
         self.assertEqual(len(reviews), 2)
 
+    def test_after_the_owner_rejects_the_code_the_programmer_is_given_his_reason(self):
+        """Final review R-0186: after a passing review, the owner's reason for rejecting the code
+        at gate 2 reached no input of the programmer."""
+        self.to_code()
+        self.step()
+        self.script.append(review_json())
+        code = self.step().after.ids["code"]
+        approvals.decide(self.db, code, verdict="rejected", prov=HUMAN, review_seconds=5,
+                         rationale="uses the test split for early stopping")
+        self.step()
+        given = self.sessions[-1]
+        self.assertEqual((given["role"], given["attempt_no"]), ("agent:programmer", 2))
+        (finding,) = json.loads(given["inputs"]["findings"])
+        self.assertEqual((finding["rule"], finding["severity"]), ("OWNER", "critical"))
+        self.assertIn("uses the test split for early stopping", finding["message"])
+
+    def test_code_rejected_before_its_review_passed_goes_back_with_the_findings_and_the_reason(self):
+        """Final review R-0186: the owner may reject code whose review failed, and then both the
+        reviewer's findings and his reason are what the programmer must fix."""
+        self.to_code()
+        self.step()
+        finding = {"rule": "L1", "severity": "critical", "line": 4, "message": "scaler fitted on all rows",
+                   "failure_scenario": "the scaler has seen the level of the test period"}
+        self.script.append(review_json([finding]))
+        self.step()
+        code = self.db.one("SELECT id FROM approval WHERE gate = 2")["id"]
+        approvals.decide(self.db, code, verdict="rejected", prov=HUMAN, review_seconds=5,
+                         rationale="the horizon is not the protocol's")
+        self.step()
+        handed = json.loads(self.sessions[-1]["inputs"]["findings"])
+        self.assertEqual([item["rule"] for item in handed], ["LLM:L1", "OWNER"])
+        self.assertIn("the horizon is not the protocol's", handed[1]["message"])
+
     def test_a_new_round_closes_the_earlier_proposal_that_still_waits(self):
         plan = self.to_code()
         self.step()

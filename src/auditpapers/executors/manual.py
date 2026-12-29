@@ -8,7 +8,8 @@ success, and every file still has the hash recorded where it was written. Those 
 are the job's own: they show that the files came back as it left them and that the
 return is of this package, not that the job computed what the package asks. A refused
 zip leaves the return accepted before in place, and so does one whose content the
-caller's check refuses (`accept`, ``check``).
+caller's check refuses (`accept`, ``check``). A return that came as a folder is kept
+beside its package by a second act, a copy (`refuse_folder`, `keep_folder`).
 
 Nothing here opens a connection: a person carries the package there and the return back.
 """
@@ -133,8 +134,9 @@ def accept(staged_dir: str | Path, returned: str | Path, *,
     checks the content (the predictions, say): it is called with the folder that holds the
     job's report once the hashes passed, before the return takes the place of the one
     accepted before, and whatever it raises refuses the return. For a zip that folder is
-    renamed afterwards: keep no path to it. A folder is checked where it is; nothing here
-    copies it.
+    renamed afterwards: keep no path to it. A folder is checked where it is and left there:
+    a caller that keeps returns beside their package asks `refuse_folder` before this
+    function and `keep_folder` after it.
     """
     staged_dir, returned = Path(staged_dir), Path(returned)
     if not returned.is_file():
@@ -162,3 +164,54 @@ def accept(staged_dir: str | Path, returned: str | Path, *,
     fresh.rename(target)
     return ([replace(item, path=target / item.path.relative_to(fresh)) for item in collected],
             target / folder.relative_to(fresh))
+
+
+def _to_copy(staged_dir: Path, returned: Path) -> bool:
+    """Whether a return is a folder that `keep_folder` copies: not a zip (`accept` keeps
+    that one itself), and not the folder kept before or one inside it."""
+    given, kept = returned.resolve(), (staged_dir / "returned").resolve()
+    return not returned.is_file() and given != kept and kept not in given.parents
+
+
+def refuse_folder(staged_dir: str | Path, returned: str | Path) -> None:
+    """Refuse a returned folder for what it is, before anything in it is checked or listed.
+
+    One that holds the package (the package's own folder, or one above it) is not the
+    folder `out` the job left, and copying it beside the package would copy the package
+    into itself. One that is to be copied and holds a symbolic link is refused, since a
+    copy would bring in whatever the link points at. A zip is not looked at here.
+    """
+    staged_dir, returned = Path(staged_dir), Path(returned)
+    if returned.is_file():
+        return
+    given, package = returned.resolve(), staged_dir.resolve()
+    if given == package or given in package.parents:
+        raise ExecutorError("the return is a folder that holds the package itself: give the "
+                            "folder `out` the job left")
+    if _to_copy(staged_dir, returned) and any(path.is_symlink() for path in given.rglob("*")):
+        raise ExecutorError("the returned folder holds a symbolic link: refused")
+
+
+def keep_folder(staged_dir: str | Path, returned: str | Path, folder: str | Path) -> Path:
+    """Keep an accepted folder beside its package, as `accept` keeps a zip. Returns the
+    folder of the job's report where it is kept.
+
+    ``folder`` is what `accept` returned for ``returned``. The folder is copied into a new
+    one beside the package, and only a whole copy takes the place of ``returned/``: a copy
+    that fails leaves the return accepted before as it was. A zip, the kept folder itself
+    and a folder inside it are not copied, and ``folder`` comes back as it was given.
+    """
+    staged_dir, returned = Path(staged_dir), Path(returned)
+    if not _to_copy(staged_dir, returned):
+        return Path(folder)
+    given, kept = returned.resolve(), (staged_dir / "returned").resolve()
+    fresh = Path(tempfile.mkdtemp(prefix="returned-", dir=staged_dir))
+    try:
+        shutil.copytree(given, fresh, dirs_exist_ok=True)
+    except BaseException:
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise
+    if kept.exists():
+        shutil.rmtree(kept)
+    fresh.rename(kept)
+    return kept / Path(folder).resolve().relative_to(given)

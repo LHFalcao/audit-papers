@@ -822,13 +822,6 @@ def screening_status(db: Database, *, project_id: str, protocol_id: str, stage: 
     return [{"paper_id": paper_id, **state.get(paper_id, blank)} for paper_id in sorted(papers | set(state))]
 
 
-def screening_digest(db: Database, *, project_id: str, protocol_id: str, stage: str) -> str:
-    """Hash of the screening state: what an approval of the inclusion list is bound to."""
-    row, _ = _review_protocol(db, project_id, protocol_id)
-    status = screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=stage)
-    return sha256_json({"protocol_sha256": row["sha256"], "stage": stage, "papers": status})
-
-
 def stages_of(body: dict) -> list[str]:
     """The screening stages a review protocol names, in the order a paper goes through them."""
     return [stage for stage in STAGES if stage in body["screening"]["stages"]]

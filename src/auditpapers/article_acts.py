@@ -323,19 +323,18 @@ def _study_act(db: Database, number: int, name: str, phase: article.Phase, folde
     return Act(7, "study.conclude", CODE, phase.what, _ap("study", "conclude", folder))
 
 
-def _experiment(db: Database, project_id: str, project: str, home: Path, given: Given, number: int) -> Act | None:
-    agents = article.flow_line(flow.position(db, project_id, home))
-    if agents:
-        act = _flow_act(db, project_id, project, number, agents[number])
+def _experiment(db: Database, project_id: str, project: str, position: article.Position, given: Given,
+                number: int) -> Act | None:
+    """The act of the first experiment that has one in this phase, read from the lines the position kept:
+    the agents' experiment first, then each study by name."""
+    for name, line in position.experiments:
+        if name is None:
+            act = _flow_act(db, project_id, project, number, line[number])
+        else:
+            act = _study_act(db, number, name, line[number], _study_dir(given, name))
         if act:
             return act
-    studies = sorted(article.studies(db, project_id).items())
-    for name, study in studies:
-        act = _study_act(db, number, name, article.study_line(db, project_id, name, study)[number],
-                         _study_dir(given, name))
-        if act:
-            return act
-    if number == 3 and not agents and not studies:
+    if number == 3 and not position.experiments:
         folder = given.studies[0] if given.studies else STUDY_DIR
         return Act(3, "study.sign", OWNER,
                    "no study protocol of this article is signed and no plan was proposed: sign a study (`study draft` "
@@ -460,7 +459,7 @@ def _internal_review(db: Database, project_id: str, project: str) -> Act | None:
             again = found["rereads"][0]
             answer = next(item["resolution_id"] for item in manuscript_review.comments(db, project_id, row["id"])
                           if item["id"] == again["comment"])
-            if not manuscript_review._made(build["id"]) > manuscript_review._made(answer):
+            if not manuscript_review.made_after(build["id"], answer):
                 return Act(9, "review.revise", OWNER,
                            f"your answer to {again['comment']} asks for a change in '{row['name']}': revise the text "
                            f"and build it; the {again['profile']} ({again['family']}) reads the new build",
@@ -578,8 +577,6 @@ def next_act(db: Database, project_id: str, home: str | Path, given: Given | Non
     if position is None:
         return None
     given, home, project = given or Given(), Path(home), position.project
-    survey = 3 not in {phase.number for phase in position.phases} and not article.studies(db, project_id) \
-        and article.flow_line(flow.position(db, project_id, home)) is None
     act, passed = None, []
     for phase in position.phases:
         if phase.state == article.CLOSED:                # the charter (phase 0) is always closed
@@ -589,10 +586,10 @@ def next_act(db: Database, project_id: str, home: str | Path, given: Given | Non
             act = _literature(db, project_id, given)
         elif number == 2:
             act = _ideation(db, project_id, project)
-        elif number == 7 and survey:
+        elif number == 7 and position.survey:
             act = _survey(db, project_id, given)
         elif number in (3, 4, 5, 7):
-            act = _experiment(db, project_id, project, home, given, number)
+            act = _experiment(db, project_id, project, position, given, number)
         elif number == 8:
             act = _manuscript(db, project_id, project)
         elif number == 9:

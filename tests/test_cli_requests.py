@@ -418,7 +418,7 @@ class AWorkingCopyThatCannotBeMade(Home):
         before the finished repeats were saved."""
         protocol = self.root / "protocol"
         protocol.mkdir()
-        inputs = mock.Mock(body={"targets": []})
+        inputs = mock.Mock(body={"targets": [], "model": {"name": "DLinear"}})
         ran = {"ended": "done", "reached_done": True, "gates_approved_by_script": 4, "rounds_of_code": 1,
                "refused_tool_calls": []}
         with mock.patch("auditpapers.cli.agentrun.load_inputs", return_value=inputs), \
@@ -430,7 +430,7 @@ class AWorkingCopyThatCannotBeMade(Home):
                 mock.patch("auditpapers.orchestration.workers.build"), \
                 mock.patch("auditpapers.cli.measure.cell_run",
                            side_effect=[dict(ran), RuntimeError("the container went away")]), \
-                mock.patch("auditpapers.cli.measure.cell_summary", return_value={"cells": [], "leak_passed": True}), \
+                mock.patch("auditpapers.cli.measure.cell_summary", return_value={"cells": [], "missing": [], "leak_passed": True}), \
                 mock.patch("auditpapers.cli.measure.save", return_value=self.root / "saved.json") as save:
             done = self.invoke("measure", "cell", "--protocol-dir", str(protocol), "--repeats", "3")
         self.assertIsInstance(done.exception, RuntimeError, done.output)
@@ -571,7 +571,8 @@ class NotComparableIsNotARegression(Home):
     """W12 part 2 (review-lint-P7): a baseline of another benchmark or contract is 'not comparable'.
     No real reviewer is asked: the measure and the baseline are stand-ins."""
 
-    def run_with(self, worse):
+    def run_with(self, **said):
+        worse = {"not_comparable": None, "worse": [], "notes": [], **said}
         found = {"run_ref": "mea_test", "stand-in": True}
         with mock.patch("auditpapers.cli.measure.reviewer_reliability", return_value=found), \
                 mock.patch("auditpapers.cli.measure.render", return_value="rendered"), \
@@ -582,13 +583,13 @@ class NotComparableIsNotARegression(Home):
         return done
 
     def test_not_comparable_is_said_as_such_and_still_fails(self):
-        done = self.run_with(["not comparable: the baseline was measured on another benchmark"])
+        done = self.run_with(not_comparable="not comparable: the baseline was measured on another benchmark")
         self.assertEqual(done.exit_code, 1, done.output)
         self.assertIn("NOT COMPARABLE  not comparable: the baseline was measured on another benchmark", done.output)
         self.assertNotIn("REGRESSION", done.output)
 
     def test_a_regression_is_still_a_regression(self):
-        done = self.run_with(["recall 0.5 < 0.8"])
+        done = self.run_with(worse=["recall 0.5 < 0.8"])
         self.assertEqual(done.exit_code, 1, done.output)
         self.assertIn("REGRESSION  recall 0.5 < 0.8", done.output)
 
@@ -638,7 +639,7 @@ class ACheckThatFindsSomethingEndsInASentence(Home):
 
     def test_measure_reviewer_says_it_is_worse_or_not_comparable(self):
         """Final review R-0052: `measure reviewer` ended with exit 1 and no line saying why."""
-        done = NotComparableIsNotARegression.run_with(self, ["recall 0.5 < 0.8"])
+        done = NotComparableIsNotARegression.run_with(self, worse=["recall 0.5 < 0.8"])
         self.assertIn("Error: worse than the stored baseline, or not comparable with it", done.output)
 
 

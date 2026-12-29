@@ -104,6 +104,24 @@ class Choosing(unittest.TestCase):
         self.assertIn("already made 1 agent calls", choice.reason)
         self.assertEqual(len(provider.calls), 1)
 
+    def test_a_choice_says_whether_the_conductor_gave_it_or_code_did(self):
+        """Final review R-0185: a choice had no word for an escalation code fell back to, so a
+        measure counted it as the conductor's own."""
+        given, _ = self.ask([answer("proceed")])
+        not_an_option, _ = self.ask([answer("approve")])
+        silent, _ = self.ask(["not json", "still not json"])
+        no_retry_left, _ = self.ask([answer("proceed")], stalls=conductor.MAX_RETRIES + 1)
+        owners_move, _ = self.ask([answer("proceed")], position=Position("plan", flow.OWNER, "x"))
+        self.assertEqual([choice.answered for choice in
+                          (given, not_an_option, silent, no_retry_left, owners_move)],
+                         [True, True, False, False, False])
+        provider = FakeProvider(capabilities=SUBSCRIPTION, script=[answer("proceed")] * 2)
+        ctx = RunContext(db=self.db, run_id="run_test", project_id=self.project,
+                         agent=conductor.ROLE, call_limits=CallLimits(calls_per_run=1))
+        told = conductor.situation(AT_PLANNER, "plan failed: no answer", 1)
+        conductor.choose(ctx, [provider], told)
+        self.assertFalse(conductor.choose(ctx, [provider], told).answered)
+
     def test_only_the_conductor_s_own_role_runs_its_contract(self):
         with self.assertRaises(PermissionError):
             self.ask([answer("proceed")], role="agent:planner")

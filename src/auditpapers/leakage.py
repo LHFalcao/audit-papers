@@ -52,6 +52,12 @@ class LeakReport:
     def passed(self) -> bool:
         return not self.findings
 
+    def add(self, check: str, findings: list[LeakFinding]) -> None:
+        """Take what one check found: its findings that are not already here, and its name once."""
+        self.findings += [found for found in findings if found not in self.findings]
+        if check not in self.checks_run:
+            self.checks_run.append(check)
+
     def to_dict(self) -> dict:
         return {
             "passed": self.passed,
@@ -224,8 +230,6 @@ def run_all(
     report.checks_run.append("future")
     report.findings += check_future_invariance(prepare_fn, values)
     if frame is not None:
-        report.checks_run.append("predictions")
-        report.findings += check_predictions(
-            frame, values, protocol_split, prepared.lookback, prepared.horizon, channels
-        )
+        report.add("predictions", check_predictions(
+            frame, values, protocol_split, prepared.lookback, prepared.horizon, channels))
     return report

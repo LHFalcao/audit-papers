@@ -207,11 +207,9 @@ def dispatch(
             row(provider=providers[0].name, model=providers[0].model, status=status,
                 error=f"{type(error).__name__}: {error}", attempts=_sent(ctx, seen))
         raise
-    answered_billing = next((p.capabilities.billing for p in providers if p.name == out.provider), "")
-    usage = out.usage if answered_billing == "api" else Usage(out.usage.tokens_in, out.usage.tokens_out)
     try:
         row(provider=out.provider, model=out.model, status="ok", output=out.data,
-            call_id=out.call_id, attempts=_sent(ctx, seen), usage=usage)
+            call_id=out.call_id, attempts=_sent(ctx, seen), usage=out.usage)
     except Exception as error:
         # The answer could not be recorded: the call is recorded as an error, without the
         # answer, and the error is raised again unchanged. If even that row cannot be
@@ -219,7 +217,7 @@ def dispatch(
         with contextlib.suppress(Exception):
             row(provider=out.provider, model=out.model, status="error",
                 error=f"{type(error).__name__}: {error}", call_id=out.call_id,
-                attempts=_sent(ctx, seen), usage=usage)
+                attempts=_sent(ctx, seen), usage=out.usage)
         raise
     return out
 

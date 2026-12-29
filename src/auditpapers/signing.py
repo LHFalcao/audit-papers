@@ -22,6 +22,11 @@ when) and a decision row in the database. A sign command goes through here so th
     lock and a decision and no row: signing it again writes the row and nothing else. The
     reverse, a row with no lock that holds its body (the lock removed, or the file edited back to
     a body signed earlier), is refused with a SigningError: nothing here writes the lock again.
+  - a signed review protocol is also a row: its version in the table `protocol`, which the
+    commands of the literature work from, written in the transaction of its decision
+    (`literature.register_protocol`). A review whose version cannot be written is not signed.
+    A review signed before this was so, or by `protocol.sign` alone, has a lock and no row:
+    the sign command records that version (cli._record_signed_review), nothing here does.
   - in an article the charter comes first (ADR-061). A protocol that names an article is not
     signed while the article has no charter in force, nor when its phase is not in the track of
     the article's type (a study in a survey). A protocol that names no article is not looked at.
@@ -32,7 +37,7 @@ when) and a decision row in the database. A sign command goes through here so th
 STATUS: tested with a protocol of each contract and with a charter, on an in-memory
 database: a first signature, a second one, a lock with no decision, a body changed after
 it was shown, checks that fail, a lock that cannot be written, a failure after it was
-written, an agent as signer. The four sign commands of the command line call it
+written, a review whose version cannot be written, an agent as signer. The four sign commands of the command line call it
 (cli._sign); tests/test_cli_requests.SignOnceTheBodyShown runs them: a body already signed,
 a lock with no decision, a body changed while the prompt waits.
 """
@@ -172,6 +177,11 @@ def sign(db: Database, directory: str | Path, prov: Provenance, *, shown_sha256:
                 signed = charter.sign(directory, prov.actor, expected_sha256=shown_sha256)
             else:
                 signed = protocol.sign(directory, prov.actor, contract, expected_sha256=shown_sha256)
+                if contract == "review_protocol":
+                    # The version the literature's commands work from, written with the decision
+                    # and from the body that was just signed, with no further reading of the folder.
+                    from . import literature
+                    literature.register_protocol(db, project_id, signed, prov)
     except BaseException:
         _put_back(lock, earlier)
         raise

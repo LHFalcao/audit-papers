@@ -35,7 +35,6 @@ from pathlib import Path
 from . import charter, hygiene, keepout, manuscript_build, manuscript_lint, manuscript_review, store
 from .db import Database
 from .hashing import sha256_bytes, sha256_json
-from .ids import new_id
 from .provenance import Provenance
 
 ACTOR = "tool:submission"
@@ -61,10 +60,7 @@ def file_findings(texts: dict[str, str], terms: tuple[str, ...]) -> dict[str, li
     found: dict[str, list[str]] = {"hygiene": [], "keep_out": []}
     for name, text in texts.items():
         found["hygiene"] += [f"{name}, {finding}" for finding in hygiene.findings(text)]
-        lines = set()
-        for term in terms:
-            lines |= {text.count("\n", 0, start) + 1 for start in keepout.hits(text, term)}
-        found["keep_out"] += [f"{name}, line {line}" for line in sorted(lines)]
+        found["keep_out"] += [f"{name}, line {line}" for line in keepout.lines(text, terms)]
     return found
 
 
@@ -201,7 +197,7 @@ def bundle(db: Database, project_id: str, manuscript_id: str, home: str | Path, 
                         and bundle_hash(folder) == row["sha256"]:
                     return {"bundle": row["bundle"], "folder": folder, "sha256": row["sha256"],
                             "build": build["id"], "already": True}
-            bundle_id = new_id(store._PREFIX["artifact"])
+            bundle_id = store.new_row_id("artifact")
             folder = home / FOLDER / manuscript_id / bundle_id
             folder.mkdir(parents=True, exist_ok=False)
             written = folder

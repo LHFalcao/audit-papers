@@ -24,7 +24,7 @@ from pathlib import Path
 from . import charter, store
 from .db import Database
 from .hashing import sha256_bytes, sha256_file
-from .manuscript_lint import term_hits as hits  # noqa: F401  (where a term is in a text: the one search)
+from .manuscript_lint import term_hits as hits  # where a term is in a text: the one search
 from .provenance import Provenance
 
 TABLE = "keep_out_list"
@@ -102,6 +102,14 @@ def terms(db: Database, project_id: str, home: str | Path) -> tuple[tuple[str, .
         raise KeepOutError(f"the file at {row['uri']} is not the file that was recorded as the keep-out list "
                            f"({row['id']}): {again}")
     return parse(raw.decode("utf-8")), row
+
+
+def lines(text: str, terms: tuple[str, ...]) -> list[int]:
+    """The numbers of the lines of a text that hold a term of the list, in order, each once.
+
+    The line is the one a find starts on; a line that holds two terms is named once.
+    """
+    return sorted({text.count("\n", 0, start) + 1 for term in terms for start in hits(text, term)})
 
 
 def missing(db: Database, project_id: str) -> str | None:

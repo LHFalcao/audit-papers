@@ -23,7 +23,7 @@ from __future__ import annotations
 from . import callguard, literature, roles
 from .db import Database
 from .provenance import Provenance
-from .providers.base import QuotaExceeded, RunContext, StructuredProvider
+from .providers.base import RunContext, StructuredProvider
 
 ROLE = "agent:screener"
 STAGE = "title_abstract"
@@ -165,35 +165,16 @@ def screen_waiting(
     error. For a provider whose usage limit has words this code does not know: its limit
     would be read as one failed call, and every paper left would be asked and fail.
     """
-    def stopped(paper_id: str, error: Exception) -> dict:
-        return {"paper_id": paper_id, "verdict": None, "stopped": True,
-                "error": f"the call gave no proposal, stopped here: {type(error).__name__}: {error}"[:300]}
-
     out = []
     for paper_id in waiting(db, project_id, protocol_id, label(providers[0]))[:limit]:
         try:
             out.append(propose(db, project_id, protocol_id, paper_id, providers=providers,
                                run_ref=run_ref))
-        except QuotaExceeded as error:
-            out.append({"paper_id": paper_id, "verdict": None, "stopped": True,
-                        "error": f"usage limit reached, stopped here: {error}"[:300]})
-            break
-        except callguard.CallLimitReached as error:
-            if not error.holds_the_run:
-                if stop_at_failure:
-                    out.append(stopped(paper_id, error))
-                    break
-                out.append({"paper_id": paper_id, "verdict": None,
-                            "error": f"{type(error).__name__}: {error}"[:300]})
-                continue
-            out.append({"paper_id": paper_id, "verdict": None, "stopped": True,
-                        "error": f"a call limit was reached, stopped here: {error}"[:300]})
-            break
-        except (literature.LiteratureError, RuntimeError, ValueError) as error:
-            if stop_at_failure:
-                out.append(stopped(paper_id, error))
+        except (RuntimeError, ValueError) as error:
+            stop, said = callguard.after_failure(error, gave_no="proposal", stop_at_failure=stop_at_failure)
+            out.append({"paper_id": paper_id, "verdict": None, "error": said} | ({"stopped": True} if stop else {}))
+            if stop:
                 break
-            out.append({"paper_id": paper_id, "verdict": None, "error": f"{type(error).__name__}: {error}"[:300]})
     return out
 
 

@@ -19,6 +19,7 @@ metric that is not recorded.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 from . import metrics
@@ -154,10 +155,22 @@ def verify(db: Database, claim_id: str, *, project_id: str, home: str | Path) ->
     return problems
 
 
-def render(rows: list[dict]) -> str:
-    """Human-readable chain for the CLI."""
-    if not rows:
-        return "(no evidence chain)"
+def render(rows: Sequence[dict], against: Sequence[dict] = ()) -> str:
+    """What `lineage show` prints: the evidence chain of a claim (the rows of `trace`) and, after
+    it, the metrics the claim is judged against (the rows of `judged_against`), when it has any."""
+    lines = _chain_lines(rows) if rows else ["(no evidence chain)"]
+    if against:
+        lines.append("judged against (not evidence; `lineage verify` checks these too):")
+    for row in against:
+        lines.append(
+            f"- {row['metric_name']} = {row['metric_value']:.6f}  ({row['metric_status']}, n={row['n_obs']}, "
+            f"scale={row['metric_scale']})  run {row['run_id']}  model={row['model_name']} "
+            f"({row['model_role']})  seed={row['seed']}")
+    return "\n".join(lines)
+
+
+def _chain_lines(rows: Sequence[dict]) -> list[str]:
+    """The lines of an evidence chain: the claim, its protocol and dataset, then each metric."""
     head = rows[0]
     lines = [
         f"claim      {head['claim_id']}  [{head['claim_assessment']}{', STALE' if head['claim_stale'] else ''}]",
@@ -178,4 +191,4 @@ def render(rows: list[dict]) -> str:
             f"    config      sha256={row['config_sha256'][:16]}",
             f"    code        {commit}{dirty}  tree={row['code_tree_sha256'][:16]}",
         ]
-    return "\n".join(lines)
+    return lines

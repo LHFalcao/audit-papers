@@ -191,6 +191,16 @@ class WindowsNotification(unittest.TestCase):
         self.assertNotIn(message, launch.call_args.args[0])
         self.assertIn(message, launch.call_args.kwargs["env"].values())
 
+    def test_a_message_the_launcher_refuses_as_a_value_is_no_notification_and_no_error(self):
+        """Final review R-0756: a NUL byte in the message made the launch raise ValueError, from a function that says it never raises."""
+        from unittest.mock import patch
+
+        from auditpapers import notify
+
+        with patch("platform.system", return_value="Linux"), patch("shutil.which", return_value="notify-send"), \
+                patch("subprocess.Popen", side_effect=ValueError("embedded null byte")):
+            self.assertFalse(notify.notify("a\x00b"))
+
 
 class AuditLog(unittest.TestCase):
     def test_a_text_up_to_the_limit_is_kept_as_words_and_a_longer_one_as_its_hash(self):

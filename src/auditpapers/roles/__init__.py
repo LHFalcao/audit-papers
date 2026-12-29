@@ -36,11 +36,11 @@ from pathlib import Path
 
 import yaml
 
-from .. import calls, contracts, memory
+from .. import calls, contracts
 from ..db import Database
 from ..hashing import sha256_json, sha256_text_normalized
 from ..providers.base import Generation, RunContext, StructuredProvider
-from ..security.prompts import build_prompt
+from ..security.prompts import build_prompt, estimate_tokens
 
 ROLE_DIR = Path(__file__).parent
 
@@ -142,7 +142,7 @@ def render(contract: RoleContract, inputs: dict) -> tuple[str, list[dict]]:
     if contract.rules:
         lines += ["", "RULES"] + [f"- {rule}" for rule in contract.rules]
     prompt, hits = build_prompt("\n".join(lines), untrusted, trusted)
-    size = memory.estimate_tokens(prompt)
+    size = estimate_tokens(prompt)
     if size > contract.budget["context_tokens"]:
         raise ContractViolation(
             f"the prompt of {contract.role} is about {size} tokens, over its budget of "

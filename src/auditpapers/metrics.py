@@ -17,6 +17,11 @@ import pandas as pd
 
 from .hashing import sha256_text_normalized
 
+# The scale every metric of a run is computed on and labelled with: the table of a run holds the series
+# scaled with the statistics of its training rows (`data.windows.prepare`), and no code turns predictions
+# back to the original scale. The functions below compute on the arrays they are given.
+SCALE = "standardized"
+
 
 def _check(y_true, y_pred) -> tuple[np.ndarray, np.ndarray]:
     y_true = np.asarray(y_true, dtype=np.float64)

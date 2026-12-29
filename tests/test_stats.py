@@ -599,6 +599,27 @@ class DesignContract(unittest.TestCase):
         with self.assertRaises(DesignError):    # the design is checked before the losses are tested
             run(Design(("A", "B"), self._origins(), True, horizon=2), {"A": a[:10], "B": a[:10] + 1})
 
+    def test_run_tests_the_side_it_is_given_on_a_paired_design(self):
+        """Final review R-0119: run took no alternative, so a one-sided test had to call the statistic
+        beside the design contract."""
+        rng = np.random.default_rng(0)
+        a = rng.normal(size=60) ** 2
+        b = a + 1.0 + rng.normal(0, 0.3, 60)
+        design = Design(("A", "B"), self._origins(), True, horizon=2)
+        for side in ("less", "greater", "two-sided"):
+            self.assertEqual(run(design, {"A": a, "B": b}, alternative=side)["result"],
+                             diebold_mariano(a, b, h=2, alternative=side).to_dict())
+        self.assertLess(run(design, {"A": a, "B": b}, alternative="less")["result"]["p_value"], 0.05)
+        self.assertGreater(run(design, {"A": a, "B": b}, alternative="greater")["result"]["p_value"], 0.95)
+
+    def test_run_refuses_a_side_for_a_friedman_design(self):
+        """Final review R-0119: a one-sided alternative given with a Friedman design is refused, not
+        ignored."""
+        units = tuple(Unit(f"d{i}", f"d{i}", "dataset") for i in range(12))
+        scores = np.random.default_rng(0).uniform(size=(12, 3))
+        with self.assertRaisesRegex(DesignError, "no side"):
+            run(Design(("A", "B", "C"), units, True), scores, alternative="less")
+
     def test_small_number_of_datasets_carries_a_warning(self):
         units = tuple(Unit(f"d{i}", f"d{i}", "dataset") for i in range(6))
         design = Design(("A", "B", "C"), units, True)

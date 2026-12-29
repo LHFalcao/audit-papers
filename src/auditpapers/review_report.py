@@ -55,7 +55,7 @@ ACTOR = "tool:review-report"
 ANSWERS = ("yes", "no", "not_reported", "no_answer")
 OUT_OF_DATE = "the review changed since this count: run `literature report` again"
 # What a count whose number changed reaches: the text that printed it and the builds made from that text.
-_REACHES = frozenset({"statement", "manuscript_build"})
+_REACHES = invalidation.MANUSCRIPT_TEXT
 
 
 class ReportError(ValueError):

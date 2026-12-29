@@ -9,7 +9,7 @@ cannot be sent for approval without that list attached.
 A claim says its kind (ADR-038). A reproduction claim is judged against the
 tolerance registered for its cell and against the baseline's own tolerance; a
 mechanism claim against the baseline, the confirmatory test and the ablation.
-A claim with no kind was written before the kinds: it is judged as it was then.
+A claim with no kind hears both the reproduction and the mechanism arguments.
 
 A study keeps every cell in one experiment and stores its naive reference and a baseline
 trained elsewhere under the same model role. Told the study's roles (``study``), the judge
@@ -18,13 +18,13 @@ runs only; a baseline of the study that is not its reference says nothing here. 
 placed in its cell by the key of the planned run it answers, as the tables and the tests
 place it, so a run trained elsewhere (whose configuration is the job it was sent) is read
 like a run made here; a planned run answered twice is read by the run that answers it (the
-first completed of its key), the one the tables, the tests and the claims read. The number it reads for a model is the study's aggregate over the
-seeds, the one its results table prints (`results_table.center`: the mean or the median),
-and each ablation of the claimed model is judged on its own number, by the rule that
-`explained` holds. A reproduction is set against the target the study
-registers for that model and metric in that cell; it falls when a reference of the cell
-misses a target of its own, and is weak when a reference with a target in the cell has no
-value there (the check of the pipeline was not made). The confirmatory tests it hears are
+first completed of its key), the one the tables, the tests and the claims read. The number
+it reads for a model is the study's aggregate over the seeds, the one its results table
+prints (`results_table.center`: the mean or the median), and each ablation of the claimed
+model is judged on its own number, by the rule that `explained` holds. A reproduction is set
+against the target the study registers for that model and metric in that cell; it falls
+when a reference of the cell misses a target of its own, and is weak when a reference with a
+target in the cell has no value there (the check of the pipeline was not made). The confirmatory tests it hears are
 those of the hypotheses about the claimed model in that cell, on the claim's metric, and
 one counts for the claim when it rejected equal error in the model's favour. What the leak
 checks found in what a claim is read from refutes it, in the words `conclude` tells it.
@@ -33,12 +33,12 @@ STATUS: the study's aggregate, two ablations of one model, a reference with a ta
 run, and the leak texts are tested on made-up numbers (`tests/test_conclusions_study.py`)
 and through `study conclude` on a generated series (`tests/test_conclude.py`); runs trained
 elsewhere, and a planned run answered twice, on made-up numbers and through `study conclude`
-with returns the tests write (`tests/test_conclusions_returned.py`), never with a real job. Without ``study`` (the pilot,
-an agents' experiment) the judge reads the mean as before. The thresholds that decide a grade are
-named: `ABLATION_RULE` (1%, see `explained`), `MIN_SEEDS`, `MAX_SPREAD` and `MIN_GAIN`. The spread
-rule (a population standard deviation over `MAX_SPREAD`, 2%, of the mean weakens) is tested at its threshold; it is not the
-sample standard deviation a study's claim gives, and which one it should be is the owner's
-to decide (numerics-P4).
+with returns the tests write (`tests/test_conclusions_returned.py`), never with a real job.
+Without ``study`` (the pilot, an agents' experiment) the judge reads the plain mean of the
+runs. The thresholds that decide a grade are named: `ABLATION_RULE` (1%, see `explained`),
+`MIN_SEEDS`, `MAX_SPREAD` and `MIN_GAIN`. The spread rule (a population standard deviation
+over `MAX_SPREAD`, 2%, of the mean weakens) is tested at its threshold; it is not the sample
+standard deviation a study's claim gives, and which one it should be is the owner's to decide.
 """
 
 from __future__ import annotations
@@ -52,6 +52,7 @@ from . import approvals, audit, claim_lint, design, invalidation, metrics, resul
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
+from .results import first_completed_by_key
 
 ACTOR = "tool:advocate"
 ARGUMENTS_AS_TEXT = "text"      # in the bundle of a gate 4 request: its arguments were hashed as recorded text
@@ -98,7 +99,8 @@ def _study_targets(body: dict, cell: str | None, model: str, metric: str) -> tup
     mine, here = None, []
     for target in body.get("targets") or []:
         try:
-            where = f"{target['cell']['dataset']}-{target['cell']['lookback']}-{target['cell']['horizon']}"
+            said = target["cell"]
+            where = design.id_of_cell(said["dataset"], said["lookback"], said["horizon"])
         except (KeyError, TypeError):
             continue
         if where != cell:
@@ -205,7 +207,7 @@ def _cell_of(config_json: str | None) -> str | None:
     """The cell a run of a study was made for, as its configuration names it; None for any other run."""
     said = _said(config_json)
     parts = [said.get(name) for name in ("dataset", "lookback", "horizon")]
-    return None if any(part is None for part in parts) else "-".join(str(part) for part in parts)
+    return None if any(part is None for part in parts) else design.id_of_cell(*parts)
 
 
 def _planned_runs(body: dict) -> dict[str, tuple[str, str]]:
@@ -230,7 +232,7 @@ def _others(db: Database, project_id: str, experiment_id: str, metric: str, stor
     planned run it answers (``planned``, by key), as the tables and the tests place it, whether it
     was made here or trained elsewhere; a run with no planned key, by what its configuration says.
     A planned run answered more than once is read by the run that answers it, as the tables, the
-    tests and the claims read it (`conclude._rows`, `hypotheses.predictions`): the first completed
+    tests and the claims read it (`results.first_completed_by_key`): the first completed
     run of its key in this experiment. A later one is not read. The role of a model of a study is
     the one the study gives it now (``study["roles"]``), not the one of the model's row, which is
     written once and keeps the role of the version of the protocol that first ran the model.
@@ -242,11 +244,7 @@ def _others(db: Database, project_id: str, experiment_id: str, metric: str, stor
         (project_id, experiment_id, metric))
     if study is None:
         return [{"name": row["name"], "value": row["value"]} for row in rows if row["role"] == stored_role]
-    answers: dict[str, str] = {}
-    for run in db.query("SELECT id, plan_key FROM run WHERE project_id = ? AND experiment_id = ? "
-                        "AND status = 'completed' AND plan_key IS NOT NULL ORDER BY created_at, id",
-                        (project_id, experiment_id)):
-        answers.setdefault(run["plan_key"], run["id"])
+    answers = first_completed_by_key(db, project_id, experiment_id)
     roles, ablation_of = study.get("roles") or {}, study.get("ablation_of") or {}
     kept = []
     for row in rows:
@@ -565,7 +563,7 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
                 invalidation.propagate(db, project_id, "claim", claim["id"],
                                        f"the judge of gate 4 changed the assessment of claim {claim['id']} from "
                                        f"{claim['assessment']} to {assessment}", prov,
-                                       only={"statement", "manuscript_build"})
+                                       only=invalidation.MANUSCRIPT_TEXT)
         results.append({"claim_id": claim["id"], "text": claim["text"], "assessment": assessment,
                         "counterarguments": arguments})
     return results
@@ -641,6 +639,24 @@ def shown(db: Database, approval: dict) -> dict:
         {"claim_id": row["id"], "text": row["text"], "kind": row["kind"], "cell": row["cell_id"],
          "assessment": row["assessment"], "counterarguments": arguments_of(db, project_id, row["id"])}
         for row in rows]}
+
+
+def refusal(db: Database, approval: dict) -> str | None:
+    """What changed under a request on an experiment's conclusions (gate 4) since it was made, or None.
+
+    `shown` is the one reader of the three hashes the request keeps (the claims that stand and
+    their texts, the judge's verdicts and arguments, the metrics behind them): what it calls
+    changed is what `approvals.decide` refuses the approval for, in its words, so the inbox and
+    the refusal cannot name different parts. Every request made by ``request_gate`` hashes the
+    arguments as the text the judge recorded, so a verdict that changed alone is caught here for
+    both shapes a caller holds them in. A request of an earlier release that hashed the judge's
+    list with its levels cannot be hashed again (the database keeps no levels): for it only a
+    newer request catches a verdict that changed alone.
+    """
+    changed = shown(db, approval)["changed"]
+    if not changed:
+        return None
+    return f"the conclusions changed after the request ({' and '.join(changed)}); ask again"
 
 
 def request_gate(

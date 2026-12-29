@@ -128,6 +128,12 @@ class Position:
     next: str | None               # whose move it is
     waiting: tuple[dict, ...]      # the requests that wait for the owner in this project
     what: str                      # one sentence, for a person or a cold session
+    # What the phases 3, 4, 5 and 7 were put together from, kept for `article_acts`, which names the act
+    # of one experiment; `to_dict` leaves both out, since the phases already say what a reader needs.
+    # One entry per experiment, in the order they are read: the agents' line (name None), then each
+    # study by name, each with its own phases 3, 4, 5 and 7.
+    experiments: tuple[tuple[str | None, dict[int, Phase]], ...] = ()
+    survey: bool = False           # phase 7 is the conclusions of the reviews: no experiment, none in the track
 
     def to_dict(self) -> dict:
         return {"project": self.project, "project_id": self.project_id, "article_type": self.article_type,
@@ -515,11 +521,13 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
     found = charter.in_force(db, project_id)
     if found is None:
         return None
-    lines = []
+    experiments = []
     agents = flow_line(flow.position(db, project_id, Path(home)))
     if agents:
-        lines.append(agents)
-    lines += [study_line(db, project_id, name, study) for name, study in sorted(studies(db, project_id).items())]
+        experiments.append((None, agents))
+    experiments += [(name, study_line(db, project_id, name, study))
+                    for name, study in sorted(studies(db, project_id).items())]
+    lines = [line for _, line in experiments]
     every = {0: _charter_phase(found), 1: _literature(db, project_id), 2: _ideation(db, project_id),
              6: _analysis(db, project_id),
              8: _manuscript(db, project_id), 9: _internal_review(db, project_id), 10: _submission(db, project_id),
@@ -528,7 +536,8 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
     every.update({number: _phase(number, NOT_BUILT, "no code of this system runs this phase; nothing records it",
                                  closes=False) for number in UNBUILT})
     track = found["phases"]
-    if 3 not in track and not lines:
+    survey = 3 not in track and not lines
+    if survey:
         every[7] = _survey_conclusions(db, project_id)
     phases = tuple(every[number] for number in track)
     outside = tuple(every[number] for number in sorted(every) if number not in track
@@ -558,4 +567,5 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
         project=name, project_id=project_id, article_type=found["article_type"],
         charter={key: found[key] for key in ("id", "version", "sha256", "signed_by", "signed_at")},
         phases=phases, outside=outside, first_open=not_closed[0].number if not_closed else None,
-        at=at.number if at else None, next=at.next if at else None, waiting=waiting, what=what)
+        at=at.number if at else None, next=at.next if at else None, waiting=waiting, what=what,
+        experiments=tuple(experiments), survey=survey)

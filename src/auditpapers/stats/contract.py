@@ -104,7 +104,8 @@ def _cautions(design: Design) -> list[str]:
     return []
 
 
-def run(design: Design, data, *, alpha: float = 0.05, higher_is_better: bool = False) -> dict:
+def run(design: Design, data, *, alpha: float = 0.05, higher_is_better: bool = False,
+        alternative: str = "two-sided") -> dict:
     """Run the test the design allows. ``data`` is:
 
     diebold_mariano   -> {design.models[0]: losses per origin, design.models[1]: losses per origin}
@@ -112,6 +113,8 @@ def run(design: Design, data, *, alpha: float = 0.05, higher_is_better: bool = F
 
     ``higher_is_better`` is the direction of the Friedman scores; Diebold-Mariano reads losses and
     ignores it. Friedman takes ``alpha`` 0.05 or 0.10 (the Nemenyi table holds those two).
+    ``alternative`` is the side of a Diebold-Mariano test ('two-sided', 'less': the first model has the
+    smaller loss, 'greater'); Friedman has no side, so any other than 'two-sided' is refused with it.
     """
     test = choose_test(design)
     if test == "diebold_mariano":
@@ -119,9 +122,11 @@ def run(design: Design, data, *, alpha: float = 0.05, higher_is_better: bool = F
         # The design first: losses that are not one per declared origin are not this design's test.
         if len(data[a]) != len(design.units):
             raise DesignError("one loss per declared forecast origin is required")
-        result = diebold_mariano(data[a], data[b], h=design.horizon)
+        result = diebold_mariano(data[a], data[b], h=design.horizon, alternative=alternative)
         return {"test": test, "alpha": alpha, "design": design.to_dict(), "warnings": _cautions(design),
                 "result": result.to_dict(), "reject_h0": bool(result.p_value < alpha)}
+    if alternative != "two-sided":
+        raise DesignError(f"the Friedman test has no side: the alternative '{alternative}' is not tested by it")
     scores = np.asarray(data, dtype=np.float64)
     if scores.shape != (len(design.units), len(design.models)):
         raise DesignError("score matrix must be units x models")

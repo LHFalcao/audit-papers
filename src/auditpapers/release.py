@@ -65,7 +65,6 @@ from pathlib import Path
 from . import charter, hygiene, keepout, manuscript_build, store
 from .db import Database
 from .hashing import sha256_bytes, sha256_json
-from .ids import new_id
 from .provenance import Provenance
 
 ACTOR = "tool:release"
@@ -253,10 +252,7 @@ def _look(db: Database, project_id: str, home: Path, files: dict[str, bytes]) ->
     for name in sorted(files):
         text = files[name].decode("utf-8", errors="replace")
         found += [f"{name}, {finding}" for finding in hygiene.findings(text)]
-        lines = set()
-        for term in terms:
-            lines |= {text.count("\n", 0, start) + 1 for start in keepout.hits(text, term)}
-        found += [f"{name}, line {line}: a term of the keep-out list" for line in sorted(lines)]
+        found += [f"{name}, line {line}: a term of the keep-out list" for line in keepout.lines(text, terms)]
     return found
 
 
@@ -337,7 +333,7 @@ def make(db: Database, project_id: str, home: str | Path, prov: Provenance) -> d
             from . import article
 
             position = article.position(db, project_id, home)
-            release_id = new_id(store._PREFIX["artifact"])
+            release_id = store.new_row_id("artifact")
             maker = Provenance(ACTOR, f"release asked by {prov.actor}", run_ref=prov.run_ref or release_id)
             manifest = _text({
                 "release": release_id, "project": position.project, "made_by": prov.actor,

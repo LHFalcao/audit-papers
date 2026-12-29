@@ -24,9 +24,14 @@ import shutil
 from pathlib import Path
 
 from ..hashing import sha256_file, sha256_json
-from .base import ExecutorError, JobSpec, inside, package_files
+from .base import Collected, ExecutorError, JobSpec, inside, package_files
 
 NAME = "apuana-manual"
+
+# The files `build_package` writes at the top of the package. A code folder that holds one of
+# these names there would have its own file hashed and then replaced, and no return of such a
+# package could ever be validated.
+_GENERATED = ("ENVIRONMENT.txt", "EXPECTED_OUTPUTS.json", "README.txt", "submit.slurm", "MANIFEST.json")
 
 _SLURM = """#!/bin/bash
 #SBATCH --job-name={job_name}
@@ -45,8 +50,9 @@ set -euo pipefail
 mkdir -p outputs
 python {entrypoint} {args}
 
-# Hashes of every output, so the return can be validated before it is accepted.
-( cd outputs && sha256sum * > ../OUTPUTS.sha256 )
+# Hashes of every output, those in sub-folders too, each under its path inside outputs/, so
+# the return can be validated before it is accepted. An empty outputs/ stops the script here.
+( cd outputs && find * -type f -print0 | sort -z | xargs -0 sha256sum > ../OUTPUTS.sha256 )
 cp MANIFEST.json outputs/MANIFEST.returned.json
 """
 
@@ -75,7 +81,8 @@ def build_package(destination: str | Path, spec: JobSpec, *, idempotency_key: st
     """Write the package directory. Returns its manifest, whose ``files`` lists every file packed.
 
     The code folder goes through `base.package_files`: a folder holding a link, a dot-file,
-    a protected folder or a secret-looking name is refused before anything is written.
+    a protected folder or a secret-looking name is refused before anything is written, and so
+    is one whose top level holds a name this function writes itself (`_GENERATED`).
     """
     destination = Path(destination)
     if destination.exists() and any(destination.iterdir()):
@@ -84,6 +91,11 @@ def build_package(destination: str | Path, spec: JobSpec, *, idempotency_key: st
     taken = package_files(source)
     if spec.entrypoint not in {path.relative_to(source).as_posix() for path in taken}:
         raise ExecutorError(f"entrypoint {spec.entrypoint} not found in {source}")
+    clashing = sorted({path.relative_to(source).parts[0] for path in taken} & set(_GENERATED))
+    if clashing:
+        raise ExecutorError(
+            f"{source} holds {', '.join(clashing)}: the package writes a file of that name itself. "
+            "Rename it in the code folder")
     destination.mkdir(parents=True, exist_ok=True)
     files = {}
     for path in taken:
@@ -114,8 +126,12 @@ def build_package(destination: str | Path, spec: JobSpec, *, idempotency_key: st
     return manifest
 
 
-def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[dict]:
+def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[Collected]:
     """Check a manual return against the package. Returns the accepted outputs or raises.
+
+    `returned_dir` is the folder that came back, holding `outputs`, or the `outputs` folder
+    itself. OUTPUTS.sha256 is read from the returned folder, or from beside it when the folder
+    given is `outputs` itself: the job writes the sums next to `outputs`, not inside it.
 
     Rejected when: the returned manifest is not the one that was sent, an
     expected output is missing, an output is not listed in OUTPUTS.sha256 or
@@ -165,5 +181,5 @@ def validate_return(package_dir: str | Path, returned_dir: str | Path) -> list[d
         actual = sha256_file(path)
         if actual != declared[name]:
             raise ExecutorError(f"output {name} differs from the hash computed on the cluster")
-        accepted.append({"name": name, "path": path.as_posix(), "sha256": actual, "bytes": path.stat().st_size})
+        accepted.append(Collected(name, path, actual, path.stat().st_size))
     return accepted

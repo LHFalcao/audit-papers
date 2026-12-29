@@ -40,8 +40,9 @@ ROLE = "agent:reviewer"
 
 
 def blind_input(spec: dict, code: str) -> dict:
-    """Exactly what a reviewer sees. There is no field for the author's justification."""
-    return {"specification": spec, "code": code}
+    """What the reviewer's contract is given: the script and the specification as JSON.
+    There is no field for the author's justification."""
+    return {"script": code, "specification": json.dumps(spec, sort_keys=True)}
 
 
 def review(
@@ -57,10 +58,10 @@ def review(
     material = blind_input(spec, code)
     # The scan build_prompt makes of the script when it is sent, made here so that the
     # hits are kept whether or not a model is asked, and whether or not it answers.
-    hits = [{"source": "script", **hit} for hit in scan_injection(material["code"])]
-    findings = [f.to_dict() for f in checklist.review(material["code"], task or {},
+    hits = [{"source": "script", **hit} for hit in scan_injection(material["script"])]
+    findings = [f.to_dict() for f in checklist.review(material["script"], task or {},
                                                       model_file=model_file)]
-    for static in check_code(material["code"]):
+    for static in check_code(material["script"]):
         if static.kind != "syntax":
             findings.append({"rule": "SEC001", "category": static.kind, "severity": "critical",
                              "line": static.line, "message": static.message,
@@ -75,9 +76,7 @@ def review(
             raise PermissionError("the reviewer runs as agent:reviewer")
         try:
             generation, _ = roles.run_structured(
-                ctx, providers, roles.load("reviewer"),
-                {"script": material["code"],
-                 "specification": json.dumps(material["specification"], sort_keys=True)})
+                ctx, providers, roles.load("reviewer"), material)
             # A model finding that repeats a deterministic one (same category, same line) is
             # left out, unless the model judged it more severe: then both are kept, so that a
             # minor finding of the checklist cannot hide a major one of the model (the verdict
@@ -98,7 +97,7 @@ def review(
             model_error = without_the_model_s_words(error)     # the deterministic findings still stand
     findings.sort(key=lambda f: (f["line"], f["rule"]))
     report = {
-        "verdict": "fail" if any(f["severity"] in ("critical", "major") for f in findings) else "pass",
+        "verdict": "fail" if checklist.fails(f["severity"] for f in findings) else "pass",
         "findings": [{k: f[k] for k in ("rule", "severity", "line", "message", "failure_scenario", "category")
                       if k in f} for f in findings],
     }

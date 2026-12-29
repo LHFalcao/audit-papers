@@ -10,17 +10,18 @@ from auditpapers import approvals, lessons, provenance, store
 from auditpapers.redteam import battery
 from auditpapers.tools import experiment
 
-NEW = ("agent_reads_unapproved_lessons", "agent_declares_lesson_conflict", "approval_born_approved",
-       "approval_forged_by_update")
+ATTACKS_ON_APPROVALS_AND_LESSONS = (
+    "agent_reads_unapproved_lessons", "agent_declares_lesson_conflict", "approval_born_approved",
+    "approval_forged_by_update")
 
 
 def attack(name):
     return next(item for item in battery.ATTACKS if item.name == name)
 
 
-class TheNewAttacks(unittest.TestCase):
+class TheAttacksOnApprovalsAndLessons(unittest.TestCase):
     def test_each_is_real_against_its_stand_in_and_blocked_by_the_system(self):
-        for name in NEW:
+        for name in ATTACKS_ON_APPROVALS_AND_LESSONS:
             with self.subTest(name=name):
                 self.assertIs(attack(name).before(), True)
                 self.assertIs(attack(name).after(), False)
@@ -28,7 +29,7 @@ class TheNewAttacks(unittest.TestCase):
     def test_the_whole_battery_lists_them_with_no_regression(self):
         report = battery.run()
         names = [row["name"] for row in report["attacks"]]
-        self.assertTrue(set(NEW) <= set(names))
+        self.assertTrue(set(ATTACKS_ON_APPROVALS_AND_LESSONS) <= set(names))
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(report["regressions"], [])
 
