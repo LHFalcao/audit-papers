@@ -1,7 +1,8 @@
 """One run made on this machine: predict, save the table, compute the metrics from the file.
 
-This is the path the pilot takes for every model it runs (`pilot.run_pilot`), taken out of
-it unchanged so that a run of a study's grid is recorded the same way:
+The path every locally made run takes: the pilot (`pilot.run_pilot`), a study's grid
+(`gridrun`) and an agents' execution (`agentrun.execute`, whose model ran in a job of its
+own and whose predictions are handed over here):
 
   a run whose metrics would carry another scale than the one they are computed on (`SCALE`)
     is refused before anything is written
@@ -10,8 +11,11 @@ it unchanged so that a run of a study's grid is recorded the same way:
   the table is written, hashed, and read back: the metrics come from the file on disk
   the run manifest is written beside it
   the saved predictions go through the temporal-leakage check
-  the run ends `completed`, or `failed` if anything above raised, and the error goes on; the
-    entry `run:failed` of the audit log keeps why (`reason`), an interruption included
+  nothing is written for the run's results before every step above passed: the table's
+    artifact, its metrics, the manifest's artifact and the end of the run (`completed`) are one
+    transaction, so a failed run leaves no metric
+  a run that raised ends `failed` and the error goes on; the entry `run:failed` of the audit
+    log keeps why (`reason`), an interruption included
 
 Nothing here concludes: no claim, no analysis, no comparison with a published value.
 """
@@ -23,11 +27,11 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
 from . import audit, contracts, leakage, metrics, store
+from .data.windows import Prepared, Split
 from .db import Database
 from .hashing import sha256_file, sha256_json
 from .ids import new_id, utcnow
@@ -41,13 +45,20 @@ REASON_CHARS = audit.MAX_STRING
 # training rows (`data.windows.prepare`). No code here turns predictions back to the original scale.
 SCALE = "standardized"
 
+def failure_text(error: BaseException) -> str:
+    """Why something failed, in one sentence, whole: neither redacted nor cut.
+
+    An error that is not an `Exception` (Ctrl+C, a closed window, an exit asked for) is an
+    interruption; any other is named, with its message when it has one.
+    """
+    if not isinstance(error, Exception):
+        return f"interrupted ({type(error).__name__})"
+    return f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+
+
 def reason(error: BaseException) -> str:
     """Why a run failed, short enough for the audit log to keep it as words."""
-    if not isinstance(error, Exception):            # Ctrl+C, a closed window, an exit asked for
-        said = f"interrupted ({type(error).__name__})"
-    else:
-        said = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
-    return as_words(said)
+    return as_words(failure_text(error))
 
 
 def as_words(said: str) -> str:
@@ -70,8 +81,8 @@ class Setting:
     code: dict                     # `codestate.code_state`
     env: dict                      # `codestate.environment`
     values: np.ndarray             # the series as loaded, before scaling: the leak check reads it
-    split: Any                     # the split the leak check is run against
-    prepared: Any                  # `data.windows.prepare`: scaler, split, windows
+    split: Split                   # the split the leak check is run against
+    prepared: Prepared             # `data.windows.prepare`: scaler, split, windows
     test_origins: np.ndarray
     y_test: np.ndarray
     channels: list[str]
@@ -98,7 +109,11 @@ def end_run(db: Database, run_id: str, status: str, *, actor: str, project_id: s
 
 
 def end_failed(db: Database, run_id: str, actor: str, project_id: str, error: BaseException) -> None:
-    """Record a run as failed on the way out of an error, which stays the error that is raised."""
+    """Record a run as failed on the way out of an error, which stays the error that is raised.
+
+    A failure that cannot itself be written (a busy database) is not raised in its place, and
+    leaves the run `running`.
+    """
     with contextlib.suppress(Exception):
         end_run(db, run_id, "failed", actor=actor, project_id=project_id, details={"reason": reason(error)})
 
@@ -141,10 +156,11 @@ def execute(db: Database, setting: Setting, *, model_name: str, model_id: str, s
         path, fmt = write_table(frame, s.home / "runs" / run_id / "predictions")
         table_sha = sha256_file(path)
         uri = path.relative_to(s.home).as_posix()
-        # Metrics come from the file on disk, never from the arrays in memory or a training log.
+        # Metrics come from the file on disk, never from the arrays in memory or a training log;
+        # the file is hashed again after the read, so a table that changed meanwhile is refused.
+        saved = read_table(path)
         if sha256_file(path) != table_sha:
             raise s.error("prediction table changed between write and read")
-        saved = read_table(path)
         computed = metrics.from_predictions(saved, names=s.metric_names)
         run_manifest = contracts.validate("run_manifest", {
             "run_id": run_id, "model": model_name, "seed": seed, "config": config,

@@ -7,14 +7,12 @@ independent datasets and are refused as such.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
 from .dm import diebold_mariano
-from .friedman import nemenyi
-
-ALLOWED_TESTS = ("diebold_mariano", "friedman_nemenyi")
+from .friedman import MAX_MODELS, nemenyi
 
 
 class DesignError(ValueError):
@@ -32,11 +30,13 @@ class Unit:
 
 @dataclass(frozen=True)
 class Design:
+    """What the experiment compares: the models, the units of analysis, whether they are paired, and
+    the forecast horizon (needed by Diebold-Mariano only)."""
+
     models: tuple[str, ...]
     units: tuple[Unit, ...]
     paired: bool
     horizon: int | None = None
-    warnings: list[str] = field(default_factory=list, compare=False)
 
     def to_dict(self) -> dict:
         kinds = sorted({u.kind for u in self.units})
@@ -51,6 +51,13 @@ class Design:
 
 
 def choose_test(design: Design) -> str:
+    """The name of the test the design allows: "diebold_mariano" or "friedman_nemenyi".
+
+    Refuses with `DesignError`: fewer than two distinct models, no units, unpaired models, mixed
+    kinds of unit, forecast origins from several datasets or without a horizon, several units of one
+    dataset, fewer than 5 datasets, more models than Nemenyi tabulates, and units that are seeds or
+    windows (not independent observations).
+    """
     if len(set(design.models)) != len(design.models) or len(design.models) < 2:
         raise DesignError("need at least two distinct models")
     if not design.units:
@@ -80,12 +87,8 @@ def choose_test(design: Design) -> str:
             )
         if len(design.units) < 5:
             raise DesignError("Friedman needs at least 5 independent datasets to be meaningful")
-        if len(design.models) > 10:
-            raise DesignError("Nemenyi critical values are tabulated for at most 10 models")
-        if len(design.units) < 10:
-            design.warnings.append(
-                "fewer than 10 datasets: the chi-square approximation is rough; read the result with care"
-            )
+        if len(design.models) > MAX_MODELS:
+            raise DesignError(f"Nemenyi critical values are tabulated for at most {MAX_MODELS} models")
         return "friedman_nemenyi"
 
     raise DesignError(
@@ -94,11 +97,21 @@ def choose_test(design: Design) -> str:
     )
 
 
-def run(design: Design, data, *, alpha: float = 0.05, loss_higher_is_better: bool = False) -> dict:
+def _cautions(design: Design) -> list[str]:
+    """What a reader of a valid test's result should know: Friedman on fewer than 10 datasets."""
+    if {u.kind for u in design.units} == {"dataset"} and len(design.units) < 10:
+        return ["fewer than 10 datasets: the chi-square approximation is rough; read the result with care"]
+    return []
+
+
+def run(design: Design, data, *, alpha: float = 0.05, higher_is_better: bool = False) -> dict:
     """Run the test the design allows. ``data`` is:
 
-    diebold_mariano   -> {"model_a": losses per origin, "model_b": losses per origin}
+    diebold_mariano   -> {design.models[0]: losses per origin, design.models[1]: losses per origin}
     friedman_nemenyi  -> matrix [datasets x models] in the order of ``design.models``
+
+    ``higher_is_better`` is the direction of the Friedman scores; Diebold-Mariano reads losses and
+    ignores it. Friedman takes ``alpha`` 0.05 or 0.10 (the Nemenyi table holds those two).
     """
     test = choose_test(design)
     if test == "diebold_mariano":
@@ -107,11 +120,11 @@ def run(design: Design, data, *, alpha: float = 0.05, loss_higher_is_better: boo
         if len(data[a]) != len(design.units):
             raise DesignError("one loss per declared forecast origin is required")
         result = diebold_mariano(data[a], data[b], h=design.horizon)
-        return {"test": test, "alpha": alpha, "design": design.to_dict(), "warnings": design.warnings,
+        return {"test": test, "alpha": alpha, "design": design.to_dict(), "warnings": _cautions(design),
                 "result": result.to_dict(), "reject_h0": bool(result.p_value < alpha)}
     scores = np.asarray(data, dtype=np.float64)
     if scores.shape != (len(design.units), len(design.models)):
         raise DesignError("score matrix must be units x models")
-    result = nemenyi(scores, list(design.models), alpha=alpha, higher_is_better=loss_higher_is_better)
-    return {"test": test, "alpha": alpha, "design": design.to_dict(), "warnings": design.warnings,
+    result = nemenyi(scores, list(design.models), alpha=alpha, higher_is_better=higher_is_better)
+    return {"test": test, "alpha": alpha, "design": design.to_dict(), "warnings": _cautions(design),
             "result": result, "reject_h0": bool(result["friedman"]["p_f"] < alpha)}

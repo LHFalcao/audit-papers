@@ -26,6 +26,17 @@ class RegistryError(RuntimeError):
 
 @dataclass
 class SearchResult:
+    """What one search through a client returned.
+
+    ``registry`` and ``query`` are as asked. ``urls`` are the requests, one per request, never
+    with a key. ``pages`` is one entry per page as the client read it (a parsed JSON object for
+    OpenAlex, the decoded text of the Atom feed for arXiv), kept so ``run_search`` can store
+    what came back. ``records`` are the works that became a bibliographic record; ``skipped``
+    holds the ids of those that did not. ``n_returned`` is how many works the registry sent
+    (cut at the limit); ``n_matched`` is how many it said match, None when it did not say.
+    ``note`` says why fewer were returned than matched.
+    """
+
     registry: str
     query: str
     urls: list[str] = field(default_factory=list)

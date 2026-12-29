@@ -4,9 +4,9 @@ A metric is never edited. A correction inserts a superseding row, and every
 conclusion, figure and report that depended on the old number is marked stale.
 Nothing is deleted, so the old chain stays queryable.
 
-A request still waiting on what went stale is cancelled (ADR-005: any change cancels
-the approval): the approval asked for a build that went stale, and the gate 4 requests
-waiting on the conclusions of an experiment one of whose claims went stale.
+A request on what went stale is cancelled (ADR-005: any change cancels the approval): the approval
+asked for a build that went stale, whether it still waits or was already approved, and the gate 4
+requests still waiting on the conclusions of an experiment one of whose claims went stale.
 """
 
 from __future__ import annotations
@@ -20,35 +20,34 @@ from .hashing import sha256_file
 from .provenance import Provenance
 from .tables import read_table
 
-_STALE_TABLES = {"claim": "claim", "artifact": "artifact", "statement": "statement",
-                 "manuscript_build": "manuscript_build"}
+# The kinds whose table has a stale column; the kind is the name of the table.
+_STALE_KINDS = frozenset({"claim", "artifact", "statement", "manuscript_build"})
 
 
 def _mark_stale(db: Database, kind: str, row_id: str, reason: str, prov: Provenance,
                 project_id: str | None = None) -> bool:
-    table = _STALE_TABLES.get(kind)
-    if table is None:
+    if kind not in _STALE_KINDS:
         return False
     changed = db.execute(
-        f"UPDATE {table} SET stale = 1, stale_reason = ? WHERE id = ? AND stale = 0", (reason, row_id)  # nosec B608
+        f"UPDATE {kind} SET stale = 1, stale_reason = ? WHERE id = ? AND stale = 0", (reason, row_id)  # nosec B608
     )
     if changed:
         # The entry is the only record of who marked the row and when: it names the project, so
         # that a reading of the log by project finds it.
         audit.append(db, actor=prov.actor, action="mark_stale", subject_type=kind, subject_id=row_id,
                      project_id=project_id, details={"reason": reason, "run_ref": prov.run_ref})
-        if table == "manuscript_build":
-            _cancel_approvals(db, kind, row_id, reason, prov)
-        elif table == "claim":
+        if kind == "manuscript_build":
+            _cancel_approvals(db, row_id, reason, prov)
+        elif kind == "claim":
             _cancel_conclusions(db, row_id, reason, prov)
     return bool(changed)
 
 
-def _cancel_approvals(db: Database, kind: str, row_id: str, reason: str, prov: Provenance) -> None:
+def _cancel_approvals(db: Database, row_id: str, reason: str, prov: Provenance) -> None:
     """Cancel the approval asked for a build that went stale: it was asked for a text that no longer holds."""
-    canceller = Provenance("tool:invalidation", f"{kind}:{row_id}", run_ref=prov.run_ref or row_id)
-    for row in db.query("SELECT id FROM approval WHERE subject_type = ? AND subject_id = ? "
-                        "AND state IN ('waiting', 'approved')", (kind, row_id)):
+    canceller = Provenance("tool:invalidation", f"manuscript_build:{row_id}", run_ref=prov.run_ref or row_id)
+    for row in db.query("SELECT id FROM approval WHERE subject_type = 'manuscript_build' AND subject_id = ? "
+                        "AND state IN ('waiting', 'approved')", (row_id,)):
         approvals.invalidate(db, row["id"], f"the build is stale: {reason}", canceller)
 
 
@@ -76,9 +75,16 @@ def propagate(db: Database, project_id: str, root_type: str, root_id: str, reaso
     as true as they were (a claim judged again with another grade reaches the statements written
     on its grade, not a report that lists the claim). A dependent of another kind is neither
     marked nor followed. Without it every dependent is reached, as a correction needs.
+
+    Returns the dependents it marked, in the order they were reached. Call it inside the
+    transaction of the change: each mark, its audit entry and the requests it cancels are one
+    unit only there, since this function opens no transaction of its own.
     """
-    return [key for key in _dependents(db, project_id, root_type, root_id, only)
-            if _mark_stale(db, key[0], key[1], reason, prov, project_id)]
+    marked = []
+    for kind, row_id in _dependents(db, project_id, root_type, root_id, only):
+        if _mark_stale(db, kind, row_id, reason, prov, project_id):
+            marked.append((kind, row_id))
+    return marked
 
 
 def reach(db: Database, project_id: str, root_type: str, root_id: str,
@@ -86,8 +92,7 @@ def reach(db: Database, project_id: str, root_type: str, root_id: str,
     """What ``propagate`` would mark stale now: the dependents that are not stale yet. Reads only."""
     found = []
     for kind, row_id in _dependents(db, project_id, root_type, root_id, only):
-        table = _STALE_TABLES.get(kind)
-        if table and db.one(f"SELECT 1 AS fresh FROM {table} WHERE id = ? AND stale = 0", (row_id,)):  # nosec B608
+        if kind in _STALE_KINDS and db.one(f"SELECT 1 AS fresh FROM {kind} WHERE id = ? AND stale = 0", (row_id,)):  # nosec B608
             found.append((kind, row_id))
     return found
 

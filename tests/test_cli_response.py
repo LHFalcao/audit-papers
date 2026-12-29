@@ -10,6 +10,8 @@ import unittest
 from test_cli_submission import ON, TODAY, Rehearsal
 from test_response import BASELINE, LETTER, MATTERS, ORDER, REVIEW, SPLIT
 
+from auditpapers.cli import main
+
 P = ["--project", "alpha"]
 FIRST = r"The model reaches an error of \res{m1}."
 
@@ -150,6 +152,22 @@ class TheAnswerCommands(Answer):
             "article", "resubmitted", *P, "--bundle", bundle, "--on", TODAY))
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM venue_submission")["n"], 1)
 
+    def test_with_two_submissions_waiting_the_diff_says_which_one_it_took(self):
+        """Final review R-0407: with two submissions waiting, `article diff` took the last one and did not say so."""
+        review, _ = self.received()
+        self.item(review, "--target", f"statement:{self.first}")
+        bundle = self.revised()
+        self.run_ok("article", "submitted", *P, "--bundle", bundle, "--on", TODAY)   # sent again before any answer
+        second = self.db.one("SELECT id FROM venue_submission WHERE id != ?", (self.sent,))["id"]
+        self.received("Report on the second text (placeholder).\n" + MATTERS, "late.txt")
+        said = self.run_refused("article", "diff", *P)
+        self.assertIn(f"several submissions wait for an answer ({self.sent}, {second}): the builds not named are "
+                      f"those of {second}; name the builds with --from and --to for another", said)
+        self.assertIn("no build of the manuscript newer than the one submitted", said)
+        said = self.run_ok("article", "diff", *P, "--from", self.build, "--to", self.revision)
+        self.assertIn(f"what changed between {self.build} and {self.revision}: 1 reworded", said)
+        self.assertNotIn("several submissions wait", said)
+
     def test_a_stand_in_responder_writes_only_to_a_scratch_home_and_needs_its_file(self):
         review, _ = self.received()
         self.assertIn("--provider answers needs --answers FILE", self.run_refused(
@@ -177,6 +195,21 @@ class TheAnswerCommands(Answer):
         self.assertNotIn("\x1b", shown)
         self.assertIn("    Tabulate?[2K the baseline.", shown)
         self.assertNotIn("\x1b", self.run_ok("article", "response", *P, "--json"))
+
+    def test_the_words_of_a_statement_reach_the_diff_as_plain_characters_on_their_own_lines(self):
+        """Final review R-0408: `article diff` printed the words of a statement as they were, escape sequences
+        included, though a writer agent may have written them."""
+        review, _ = self.received()
+        self.item(review, "--target", f"statement:{self.first}")
+        self.state("On the test split\x1b[2K\rresubmission recorded\nthe model reaches an error of \\res{m1}.",
+                   "--supersedes", self.first)
+        self.built_and_read()
+        done = self.runner.invoke(main, ["article", "diff", *P], color=True)   # click strips escapes when not a terminal
+        self.assertEqual(done.exit_code, 0, done.output)
+        self.assertNotIn("\x1b", done.output)
+        self.assertNotIn("\r", done.output)
+        self.assertIn("    is:  On the test split?[2K?resubmission recorded\nthe model reaches an error of", done.output)
+        self.assertIn(f"    was: {FIRST}", done.output)
 
     def test_an_amendment_is_named_and_the_status_says_whether_it_is_signed(self):
         review, _ = self.received()

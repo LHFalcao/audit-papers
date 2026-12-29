@@ -52,6 +52,17 @@ class Boundary(unittest.TestCase):
             "train, test = df.iloc[:cut], df.iloc[cut:]", "y_train, y_test = y[:cut], y[cut:]")
         self.assertEqual(found(code), [("TS012", 7)])
 
+    def test_a_column_whose_name_only_starts_with_y_is_not_the_target(self):
+        """Final review R-0865: any column whose name began with 'y' was read as the target, so
+        `df['year_ahead']` filled with a future value was no future feature (TS003)."""
+        for column in ("year_ahead", "yield"):
+            with self.subTest(column=column):
+                code = TABULAR.replace('df["target"] = df["OT"].shift(-96)', f'df["{column}"] = df["OT"].shift(-1)')
+                self.assertEqual(found(code), [("TS003", 4)])
+        for column in ("y", "y+1", "y_next", "y1"):
+            with self.subTest(column=column):
+                self.assertEqual(found(TABULAR.replace('df["target"]', f'df["{column}"]')), [("TS012", 7)])
+
     def test_two_statements_and_a_horizon_by_name(self):
         code = TABULAR.replace("shift(-96)", "shift(-horizon)").replace(
             "train, test = df.iloc[:cut], df.iloc[cut:]", "train = df.iloc[:cut]\ntest = df.iloc[cut:]")
@@ -75,7 +86,7 @@ class Boundary(unittest.TestCase):
         self.assertEqual(found(by_date), [])
 
     def test_the_public_cases_have_no_critical_miss_and_no_false_alarm(self):
-        dev = benchmark.evaluate(benchmark.checklist_reviewer)["per_split"]["dev"]
+        dev = benchmark.evaluate(benchmark.checklist_reviewer)["dev"]
         self.assertEqual(dev["critical_misses"], [])
         self.assertEqual(dev["false_positives_on_clean"], 0)
 

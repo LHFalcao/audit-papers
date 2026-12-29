@@ -1,9 +1,13 @@
 """The write path. Every insert goes through here.
 
 ``insert`` validates provenance, enforces least privilege, writes the row and
-appends an audit entry in one transaction. Reads are always scoped to a project, and an
-agent reads only the rows of a table it may see (a lesson once a human approved it). Table
-and column names are checked here before they go into SQL: values travel as parameters.
+appends an audit entry in one transaction. Every insert of a record goes through here (the
+audit log and the list of migrations write their own rows). ``get`` and ``select`` are the
+scoped reads the tools of an agent session use: one project, and for an agent only the rows
+it may see (a lesson once a human approved it). Other modules read with ``db.query`` and name
+the project in their own WHERE. A change of state (an approval, a lesson, the status of a
+metric or a run, a stale mark) is an UPDATE in the module that owns that state. Table and
+column names are checked here before they go into SQL: values travel as parameters.
 
 A row is born in its first state: an approval waiting, a lesson proposed, a claim
 written by an agent not yet judged. The outcome is written by the step that decides
@@ -51,8 +55,15 @@ _PREFIX = {
     "idea": "ide", "idea_basis": "idb",
 }
 
-# Tables that are global by design (no project_id column or nullable project).
+# The project table: its row is its own project, read by id; the caller decides which project it
+# may see (tools/experiment.py). A table with a nullable project (lesson, cost_entry, budget,
+# quarantine_item) is read by project like any other, so a row of no project is not returned here.
 _UNSCOPED = {"project"}
+
+# A table whose key is the pair (fingerprint, scope_key): it has no id column, so insert gives
+# its rows none and names the row "fingerprint:scope_key" in the audit entry. It is written
+# here and read by lessons.py with its own SQL, never through get or select.
+_KEYED_BY_PAIR = frozenset({"lesson_tombstone"})
 
 # Values travel as parameters; table and column names cannot, so they are checked here before
 # they go into SQL, whoever the caller is: a table the store knows, a column a plain identifier.
@@ -61,7 +72,7 @@ _ORDER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?: (?:asc|desc|ASC|DESC))?")
 
 
 def _known(table: str) -> None:
-    if table not in _PREFIX and table != "lesson_tombstone":
+    if table not in _PREFIX and table not in _KEYED_BY_PAIR:
         raise ValueError(f"unknown table: {table}")
 
 
@@ -103,7 +114,7 @@ def insert(db: Database, table: str, row: dict, prov: Provenance, *, audit_actio
         check_artifact_kind(prov.actor, row.get("kind"))
     _check_born(table, row, prov)
     data = dict(row)
-    if table != "lesson_tombstone":
+    if table not in _KEYED_BY_PAIR:
         data.setdefault("id", new_id(_PREFIX[table]))
     data.update(prov.columns())
     for key, value in list(data.items()):
@@ -113,6 +124,7 @@ def insert(db: Database, table: str, row: dict, prov: Provenance, *, audit_actio
             data[key] = int(value)
     columns = ", ".join(data)
     marks = ", ".join("?" for _ in data)
+    # A row of a table in _KEYED_BY_PAIR has no id: its audit entry names it by its pair.
     row_id = data.get("id") or f"{data.get('fingerprint')}:{data.get('scope_key')}"
     with db.tx():
         db.execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})", list(data.values()))  # nosec B608
@@ -186,6 +198,7 @@ def project_name(body: dict) -> str:
 
 
 def ensure_project(db: Database, name: str, prov: Provenance) -> str:
+    """The id of the project of this name, made now if there is none."""
     existing = db.one("SELECT id FROM project WHERE name = ?", (name,))
     if existing:
         return existing["id"]

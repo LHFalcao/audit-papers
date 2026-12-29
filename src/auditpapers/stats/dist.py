@@ -20,14 +20,15 @@ _TINY = 1e-300
 _MAX_ITER = 10_000
 
 
-def norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
-
-
 def norm_sf(x: float) -> float:
+    """P(Z > x) for the standard normal."""
     return 0.5 * math.erfc(x / math.sqrt(2.0))
 
 
+# The continued fraction of the incomplete beta function, evaluated by the modified Lentz method:
+# c and d are the two ratios of the method, h the running value of the fraction, delta the factor of
+# one step; a ratio that falls to zero is replaced by _TINY so that no step divides by zero. It stops
+# when a step changes h by less than _EPS.
 def _betacf(a: float, b: float, x: float) -> float:
     qab, qap, qam = a + b, a + 1.0, a - 1.0
     c, d = 1.0, 1.0 - qab * x / qap
@@ -93,7 +94,8 @@ def gammainc_upper(a: float, x: float) -> float:
             if abs(term) < abs(total) * _EPS:
                 return 1.0 - total * math.exp(log_front)
         raise ArithmeticError("incomplete gamma series did not converge")
-    b = x + 1.0 - a  # continued fraction for Q
+    # The continued fraction of Q(a, x), by the same modified Lentz method (c, d, h, delta as in _betacf).
+    b = x + 1.0 - a
     c = 1.0 / _TINY
     d = 1.0 / b
     h = d
@@ -122,17 +124,15 @@ def t_sf(t: float, df: float) -> float:
     return tail if t >= 0 else 1.0 - tail
 
 
-def t_two_sided(t: float, df: float) -> float:
-    return betainc(df / 2.0, 0.5, df / (df + t * t))
-
-
 def chi2_sf(x: float, df: float) -> float:
+    """P(X > x) for the chi-square with ``df`` degrees of freedom."""
     if x <= 0:
         return 1.0
     return gammainc_upper(df / 2.0, x / 2.0)
 
 
 def f_sf(f: float, d1: float, d2: float) -> float:
+    """P(F > f) for the F distribution with ``d1`` and ``d2`` degrees of freedom."""
     if f <= 0:
         return 1.0
     return betainc(d2 / 2.0, d1 / 2.0, d2 / (d2 + d1 * f))

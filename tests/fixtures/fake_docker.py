@@ -8,7 +8,10 @@
     run --detach ... IMAGE node ...    (the proxy) is written down and answers at once;
     network ..., logs NAME, kill NAME  are written down; `logs` prints one proxy line.
 
-Every call is appended to `docker.json` in the directory named by FAKE_CLI_DIR.
+Every call is appended to `docker.json` in the directory named by FAKE_CLI_DIR. A call
+fails as a test scripted it in `docker_fail.json` there, a list of
+{"when": WORD, "exit": N, "stderr": TEXT}: the first entry whose word is one of the
+call's words makes it write that text on standard error and end with that code.
 """
 
 import json
@@ -19,7 +22,8 @@ from pathlib import Path
 
 HARNESS = str(Path(__file__).with_name("fake_cli.py"))
 _WITH_VALUE = {"--name", "--workdir", "--mount", "--cap-drop", "--security-opt",
-               "--pids-limit", "--memory", "--cpus", "--network", "--env", "--user"}
+               "--pids-limit", "--memory", "--cpus", "--network", "--env", "--user",
+               "--pull"}
 # What a process needs to start at all on this machine; a container has its own.
 _MACHINE = ("PATH", "PATHEXT", "SYSTEMROOT", "TEMP", "TMP", "FAKE_CLI_DIR", "PYTHONPATH")
 
@@ -31,6 +35,11 @@ def main() -> int:
     argv = sys.argv[1:]
     seen.append({"argv": argv, "env_names": sorted(os.environ)})
     log.write_text(json.dumps(seen), encoding="utf-8")
+    failures = home / "docker_fail.json"
+    for failure in json.loads(failures.read_text(encoding="utf-8")) if failures.is_file() else []:
+        if failure["when"] in argv:
+            sys.stderr.write(failure.get("stderr", ""))
+            return int(failure.get("exit", 1))
     if argv and argv[0] == "logs":
         sys.stdout.write("2026-01-01T00:00:00Z allow api.anthropic.com:443\n")
     if not argv or argv[0] != "run":

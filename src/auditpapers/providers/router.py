@@ -8,14 +8,15 @@ Rules enforced here, the same for every backend:
     fails loudly when no API budget exists. A second attempt is authorized
     again, after what the first one cost;
   - only a quota error triggers a fallback, and every fallback is an event and
-    an audit entry. Timeouts, cancellations and invalid output are reported,
+    an audit entry. Timeouts and invalid output are reported,
     never papered over by switching provider;
   - the output is parsed and validated against the contract; invalid output is
     retried on the same provider a bounded number of times. An answer that is not
     text, or that only Python reads as JSON (NaN, Infinity, a number too large for a
     float, half of a surrogate pair), is invalid output too: the record could not
     hash it;
-  - the destination and the authentication context of every send are recorded;
+  - the destination and the authentication context of every send are recorded, and every
+    send is a 'sent' event, which the record of the call counts (calls.py);
   - what is kept of an invalid answer (the contract's error quotes it) is redacted before
     it is cut: cut first, a key would keep its start (security/redact.py).
 
@@ -76,10 +77,19 @@ def generate_structured(
     max_attempts: int = 2,
     timeout_s: int = 120,
 ) -> Generation:
+    """Send `prompt` to the providers in order until one gives an answer that fits `contract`.
+
+    For each provider, in the order of the code: the private-data policy (audited), the size of
+    the prompt, the budget (`ledger.authorize`), the fallback audit entry when it is not the
+    first, then up to `max_attempts` sends, each audited, generated, costed in the ledger and
+    validated; an invalid answer is tried again. Only a QuotaExceeded moves on to the next
+    provider. Raises ProviderError (no provider, or a prompt over the limit), PolicyViolation,
+    BudgetExceeded, InvalidOutput (the attempts ran out) or, when every provider hit its limit,
+    the last QuotaExceeded.
+    """
     if not providers:
         raise ProviderError("no provider configured")
     schema = contracts.schema(contract)
-    prov = Provenance(ctx.agent, f"prompt:{contract}", run_ref=ctx.run_id)
     last_quota: QuotaExceeded | None = None
     for position, provider in enumerate(providers):
         caps = provider.capabilities
@@ -88,6 +98,8 @@ def generate_structured(
             audit.append(ctx.db, actor=ctx.agent, action="provider:policy_block", subject_type="provider",
                          subject_id=provider.name, project_id=ctx.project_id,
                          details={"classification": ctx.data_classification, "run_id": ctx.run_id})
+            # Only a usage limit moves a call on: a block on the first provider ends it; after a
+            # limit, a provider that may not take the data is skipped unless it is the last.
             if position == len(providers) - 1 or last_quota is None:
                 raise PolicyViolation(
                     f"private data may not be sent to '{provider.name}': it did not declare a no-training guarantee"
@@ -115,7 +127,11 @@ def generate_structured(
                                       "auth_context": caps.auth_context, "contract": contract,
                                       "classification": ctx.data_classification, "prompt_chars": len(prompt),
                                       "run_id": ctx.run_id})
+                ctx.emit("sent", provider=provider.name, call_id=call_id)
                 raw, usage = provider.generate(prompt, schema, timeout_s=timeout_s)
+                # Stamped now, when the answer came back: the entry is dated, and counted in the
+                # month, of its own attempt, not of the first send of the call.
+                prov = Provenance(ctx.agent, f"prompt:{contract}", run_ref=ctx.run_id)
                 ledger.record(ctx.db, agent=ctx.agent, provider=provider.name, model=provider.model,
                               billing=caps.billing, call_id=call_id, prov=prov, project_id=ctx.project_id,
                               run_id=ctx.run_id, tokens_in=usage.tokens_in, tokens_out=usage.tokens_out,

@@ -21,12 +21,15 @@
     "reported": {
       "type": "boolean"
     },
-    "value": {},
+    "value": {
+      "description": "Any type here; the then branches below require it when reported and forbid it when not."
+    },
     "passage_id": {
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "description": "The id of the passage; the model answered with its number, extractor.check maps it."
     },
     "quote": {
       "type": [

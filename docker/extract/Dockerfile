@@ -3,6 +3,8 @@
 # with no network, a read-only root, no capabilities and an unprivileged user (the flags
 # are in src/auditpapers/extraction.py). Ubuntu 22.04 ships Poppler 22.02, the version the
 # extractor test of 2026-12-07 was run with.
+# extraction.command replaces the entry point with `timeout` and runs `sh -c` over four pdftotext
+# calls, so the image must keep coreutils' timeout and sh; the ENTRYPOINT below serves a run by hand.
 #   docker build -t auditpapers-extract:1 docker/extract
 FROM ubuntu:22.04
 RUN apt-get update \

@@ -28,7 +28,9 @@ def new_id(prefix: str) -> str:
     Ids made by one process sort in creation order, even within the same millisecond:
     the tail is random for the first id of a millisecond and is incremented after that.
     Timestamps have millisecond precision, so queries that mean "in creation order"
-    break ties by id.
+    break ties by id. Guards frozen in migration 019 (``review_count``) and
+    ``review_report.newest`` read "the row written last" as the largest id, so this format
+    must keep sorting by time; changing it needs a new migration.
     """
     global _last
     if not prefix or not prefix.isalnum():

@@ -40,11 +40,11 @@
       "additionalProperties": false,
       "required": ["context_tokens"],
       "properties": {
-        "context_tokens": {"type": "integer", "minimum": 500, "maximum": 60000},
-        "max_attempts": {"type": "integer", "minimum": 1, "maximum": 3},
-        "wall_s": {"type": "integer", "minimum": 30, "maximum": 7200},
-        "silence_s": {"type": "integer", "minimum": 30, "maximum": 3600},
-        "max_calls": {"type": "integer", "minimum": 1, "maximum": 500}
+        "context_tokens": {"type": "integer", "minimum": 500, "maximum": 60000, "description": "Both kinds: the largest prompt, in estimated tokens; a larger one is refused, not shortened."},
+        "max_attempts": {"type": "integer", "minimum": 1, "maximum": 3, "description": "Structured role only (ignored by a session): attempts of one call. Default 2."},
+        "wall_s": {"type": "integer", "minimum": 30, "maximum": 7200, "description": "Structured role: seconds of one provider call (default 120). Session role: seconds of the whole session (default 1800)."},
+        "silence_s": {"type": "integer", "minimum": 30, "maximum": 3600, "description": "Session role only (ignored by a structured role): seconds without output before the session is stopped. Default 600."},
+        "max_calls": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Session role only (ignored by a structured role): tool calls the session may make. No limit when absent."}
       }
     }
   },

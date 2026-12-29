@@ -2,8 +2,11 @@
 
 Manifests, protocols and agent outputs are validated against JSON Schema files
 (one format shared by data files, structured generation and MCP tool schemas).
-Prediction tables are validated by explicit frame checks. Anything that fails
-goes to quarantine instead of into the evidence tables.
+Prediction tables are validated by explicit frame checks. A payload that fails raises
+ContractError from `validate`, or is listed by `prediction_errors`; what happens next is the
+caller's: a local or an agents' run writes the refused prediction table to quarantine
+(`quarantine_payload`), a deep run refuses without writing it, and the router counts a model's
+answer that fails as an attempt.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ class ContractError(ValueError):
 
 @cache
 def schema(name: str) -> dict:
+    """The JSON Schema of a contract, read once from the schemas folder."""
     path = SCHEMA_DIR / f"{name}.schema.json"
     if not path.exists():
         raise KeyError(f"unknown contract: {name}")
@@ -41,6 +45,7 @@ def schema(name: str) -> dict:
 
 
 def errors_for(name: str, payload: Any) -> list[str]:
+    """Every way the payload breaks the contract, one line each; empty when it holds."""
     validator = jsonschema.Draft7Validator(schema(name))
     found = []
     for error in sorted(validator.iter_errors(payload), key=lambda e: list(e.absolute_path)):
@@ -50,6 +55,7 @@ def errors_for(name: str, payload: Any) -> list[str]:
 
 
 def validate(name: str, payload: Any) -> Any:
+    """The payload itself if it holds the contract; ContractError listing the breaks if not."""
     found = errors_for(name, payload)
     if found:
         raise ContractError(name, found)
@@ -64,10 +70,12 @@ def load_yaml(path: str | Path, contract: str) -> dict:
 
 # --- prediction tables -----------------------------------------------------
 
+QUARANTINE_ROWS = 1000     # a refused prediction table is kept only up to this many rows
 PREDICTION_COLUMNS = ["run_id", "model", "window_id", "t0", "step", "channel", "y_true", "y_pred"]
 
 
 def prediction_errors(frame: pd.DataFrame, *, horizon: int | None = None) -> list[str]:
+    """Every way a prediction table breaks its contract; empty when it holds."""
     found: list[str] = []
     missing = [c for c in PREDICTION_COLUMNS if c not in frame.columns]
     if missing:
@@ -87,7 +95,7 @@ def prediction_errors(frame: pd.DataFrame, *, horizon: int | None = None) -> lis
     if found:
         return found
     if (frame["step"] < 1).any():
-        found.append("step: must start at 1")
+        found.append("step: below 1 (steps start at 1)")
     if horizon is not None and (frame["step"] > horizon).any():
         found.append(f"step: exceeds horizon {horizon}")
     if (frame["t0"] < 0).any():
@@ -108,13 +116,6 @@ def prediction_errors(frame: pd.DataFrame, *, horizon: int | None = None) -> lis
     return found
 
 
-def validate_predictions(frame: pd.DataFrame, *, horizon: int | None = None) -> pd.DataFrame:
-    found = prediction_errors(frame, horizon=horizon)
-    if found:
-        raise ContractError("predictions", found)
-    return frame
-
-
 # --- quarantine ------------------------------------------------------------
 
 def quarantine_payload(directory: str | Path, contract: str, payload: Any, errors: list[str],
@@ -123,11 +124,13 @@ def quarantine_payload(directory: str | Path, contract: str, payload: Any, error
 
     With ``home``, the record names the file by its path under the home, as every other artifact
     does: a full path would put the machine's folders, and the account's name, in the database.
+    A prediction table is cut to its first QUARANTINE_ROWS rows; `payload_sha256` is the hash of
+    the text written to the file, not of the table that was refused.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     if isinstance(payload, pd.DataFrame):
-        body = payload.head(1000).to_json(orient="records")
+        body = payload.head(QUARANTINE_ROWS).to_json(orient="records")
     else:
         try:
             body = canonical_json(payload)

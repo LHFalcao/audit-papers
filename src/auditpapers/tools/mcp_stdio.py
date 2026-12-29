@@ -1,8 +1,7 @@
 """The tools, served over the Model Context Protocol on standard input and output.
 
-STATUS: WRITTEN FROM THE SPECIFICATION, NOT YET RUN AGAINST A REAL CLIENT. It is tested
-with scripted requests, in process and through a real pipe. Whether Claude Code and
-Codex accept it is checked at the first real run.
+STATUS: written from the specification. Tested with scripted requests, in process and through
+a real pipe. One real client, Claude Code, has connected to it, once; Codex has not.
 
 Specification pages read on 2026-12-05 (modelcontextprotocol.io/specification):
   2026-07-28  server/tools, basic/versioning, basic/transports/stdio, server/discover

@@ -19,7 +19,8 @@ the record, it exits 2: a call that cannot be recorded does not run. The setting
 also marks the hook so that a hook which cannot even start blocks the call. A session's
 environment names no database, so the hook writes to `<home>/auditpapers.sqlite` (the
 runner starts a host session on no other database), and only if it exists: the hook
-never makes one.
+never makes one. A hook started outside a session with AUDITPAPERS_DB_URL set writes to
+the database that names.
 
 STATUS: the input and output shapes follow Claude Code's hooks reference as read on
 2026-12-05 (code.claude.com/docs/en/hooks). Tested with scripted events. Real Claude Code
@@ -42,6 +43,7 @@ from pathlib import Path
 from .policy import Policy
 
 ALLOW, BLOCK = 0, 2
+ALLOW_REASON = "allowed by the session policy"
 _ROLE = re.compile(r"agent:[a-z_]{1,40}")
 _SESSION = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
@@ -55,6 +57,9 @@ def _database(home: Path):
     """
     from ..db import DEFAULT_URL, connect, database_url
 
+    # A session's environment never holds AUDITPAPERS_DB_URL (providers/environment.py keeps
+    # none of this project's variables), so inside a session this is always the default.
+    # The variable is honoured only for a hook started by hand outside a session.
     url = database_url()
     if url == DEFAULT_URL:
         url = f"sqlite:///{(home / 'auditpapers.sqlite').as_posix()}"
@@ -112,6 +117,36 @@ def _session_fields(db, args: argparse.Namespace) -> dict:
             "run_ref": args.run_ref or args.session}
 
 
+def refusal_words(rule: str | None) -> str:
+    """What the agent is told when the policy refuses a call, on either transport."""
+    return (f"audit.papers: this call is not allowed in this session ({rule}). "
+            f"Do not try another way to do the same thing; continue with what you may do "
+            f"or report that you are blocked.")
+
+
+def allowed_at(db, project_id: str, session_id: str, call_ref: str) -> str | None:
+    """When the policy's allowed decision of this call was recorded, or None.
+
+    None means the hook recorded no allowed decision: the call is recorded elsewhere (a
+    project tool, by the tool layer) or was never allowed, so it has no result to record.
+    """
+    decided = db.one(
+        "SELECT created_at FROM tool_call WHERE project_id = ? AND session_id = ? "
+        "AND call_ref = ? AND phase = 'decision' AND decision = 'allowed'",
+        (project_id, session_id, call_ref))
+    return None if decided is None else decided["created_at"]
+
+
+def elapsed_ms(start: str, end: str) -> int | None:
+    """Milliseconds between two recorded UTC times, never below 0; None if one is unreadable."""
+    try:
+        begin = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        finish = datetime.fromisoformat(end.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max(0, int((finish - begin).total_seconds() * 1000))
+
+
 def pre(args: argparse.Namespace, stdin, stdout, stderr) -> int:
     try:
         tool, tool_input, call_ref = _event(stdin)
@@ -130,57 +165,48 @@ def pre(args: argparse.Namespace, stdin, stdout, stderr) -> int:
               f"({type(error).__name__}). Stop and report this; do not retry.", file=stderr)
         return BLOCK
     if not decision.allowed:
-        print(f"audit.papers: this call is not allowed in this session ({decision.rule}). "
-              f"Do not try another way to do the same thing; continue with what you may do "
-              f"or report that you are blocked.", file=stderr)
+        print(refusal_words(decision.rule), file=stderr)
         return BLOCK
     json.dump({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                       "permissionDecision": "allow",
-                                      "permissionDecisionReason": "allowed by the session policy"}},
+                                      "permissionDecisionReason": ALLOW_REASON}},
               stdout)
     return ALLOW
 
 
 def post(args: argparse.Namespace, stdin, stdout, stderr) -> int:
-    from .. import tool_log
-    from ..ids import utcnow
-
     try:
+        from .. import tool_log
+        from ..ids import utcnow
+
         tool, tool_input, call_ref = _event(stdin)
         with _database(Path(args.home)) as db:
             fields = _session_fields(db, args)
-            decided = db.one(
-                "SELECT created_at FROM tool_call WHERE project_id = ? AND session_id = ? "
-                "AND call_ref = ? AND phase = 'decision' AND decision = 'allowed'",
-                (fields["project_id"], args.session, call_ref))
-            # No allowed decision: recorded elsewhere (a project tool), or never allowed.
+            decided = allowed_at(db, fields["project_id"], args.session, call_ref)
             if decided is not None:
                 tool_log.record_tool_result(
                     db, call_ref=call_ref, tool=tool, tool_input=tool_input,
                     outcome="error" if args.failed else "ok",
-                    duration_ms=_elapsed_ms(decided["created_at"], utcnow()), **fields)
+                    duration_ms=elapsed_ms(decided, utcnow()), **fields)
     except Exception as error:  # noqa: BLE001 - the call already ran; say so and go on
         print(f"audit.papers: the result of this call could not be recorded "
               f"({type(error).__name__}).", file=stderr)
     return ALLOW
 
 
-def _elapsed_ms(start: str, end: str) -> int | None:
-    try:
-        begin = datetime.fromisoformat(start.replace("Z", "+00:00"))
-        finish = datetime.fromisoformat(end.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return max(0, int((finish - begin).total_seconds() * 1000))
-
-
 def main(argv: list[str] | None = None, stdin=None, stdout=None, stderr=None) -> int:
     # The harness writes UTF-8; the console encoding of the machine must not get in the way.
     stdin = stdin or io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
     stdout, stderr = stdout or sys.stdout, stderr or sys.stderr
+    words = list(sys.argv[1:] if argv is None else argv)
     try:
-        args = _arguments(list(sys.argv[1:] if argv is None else argv))
+        args = _arguments(words)
     except ValueError as error:
+        if words[:1] == ["post"]:
+            # The call already ran: there is nothing left to block, only a result not recorded.
+            print(f"audit.papers: the result of this call could not be recorded (the session "
+                  f"hook was started with bad arguments: {error}).", file=stderr)
+            return ALLOW
         # A hook that cannot tell who the session is must block.
         print(f"audit.papers: the session hook was started with bad arguments ({error}); "
               f"the call was blocked.", file=stderr)

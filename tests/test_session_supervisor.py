@@ -144,6 +144,21 @@ class Limits(Supervised):
         outcome, _ = self.run_session("print('done')", calls=broken)
         self.assertEqual((outcome.status, outcome.calls), ("completed", 0))
 
+    def test_a_counter_that_fails_now_and_then_is_no_sign_of_life(self):
+        """Final review R-0965: each switch between a real count and a failed one reset the silence clock, so a silent session was never ended as stalled."""
+        asked = []
+
+        def flaky():
+            asked.append(None)
+            if len(asked) % 2:
+                raise RuntimeError("database is locked")
+            return 5
+
+        outcome, took = self.run_session("import time; time.sleep(120)", calls=flaky,
+                                         budget=Budget(wall_s=10, silence_s=1))
+        self.assertEqual((outcome.status, outcome.killed, outcome.calls), ("stalled", True, 5))
+        self.assertLess(took, 8)
+
     def test_a_budget_needs_limits_that_mean_something(self):
         for arguments in ({"wall_s": 0, "silence_s": 5}, {"wall_s": 5, "silence_s": 0},
                           {"wall_s": -1, "silence_s": 5},
@@ -265,9 +280,9 @@ class WholeGroup(Supervised):
 
     @unittest.skipIf(supervisor.WINDOWS, "signals are a POSIX matter")
     def test_output_still_held_when_the_session_ends_is_said_not_waited_for(self):
-        # Where the tree cannot be ended, the supervisor returns and says so.
+        # Where the session is not started under the keeper, the supervisor returns and says so.
         marker = self.folder / "marker.txt"
-        with mock.patch.object(supervisor, "TREE", False):
+        with mock.patch.object(supervisor, "UNDER_KEEPER", False):
             outcome, took = self.run_detached(marker)
         self.assertEqual(outcome.status, "timeout")
         self.assertLess(took, self.LATER_S - 1)

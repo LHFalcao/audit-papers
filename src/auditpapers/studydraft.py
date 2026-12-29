@@ -55,22 +55,19 @@ PROTOCOL_FILE, REQUEST_FILE, REASONS_FILE = "protocol.yaml", "request.yaml", "PL
 _HEAD = (
     "# DRAFT of a study protocol, not signed.\n"
     f"# The design around the hypotheses was proposed by a model ({PLANNER}); the question and\n"
-    "# the hypotheses were copied from the owner's request (request.yaml, beside this file).\n"
-    "# The model's reasons are in PLANNER.md. Read it, change what you want, then:\n"
+    f"# the hypotheses were copied from the owner's request ({REQUEST_FILE}, beside this file).\n"
+    f"# The model's reasons are in {REASONS_FILE}. Read it, change what you want, then:\n"
     "#   auditpapers study check <this folder>\n"
     "#   auditpapers study sign <this folder>     (the owner's act; nothing here is signed)\n"
 )
 _HARNESS = ("lookback", "horizon", "channels", "seed")   # what the harness of ADR-028 gives make_model
+# The patterns of `models[].name` and `models[].origin.written_by` in the study_protocol schema.
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 _AGENT = re.compile(r"^agent:[a-z0-9_-]+$")
 
 
 class StudyDraftError(ValueError):
     """A draft cannot be written, or a file cannot be brought into a study's folder."""
-
-
-def _twice(names: list[str]) -> list[str]:
-    return sorted({name for name in names if names.count(name) > 1})
 
 
 def _fit(request: dict, proposal: dict) -> list[str]:
@@ -80,7 +77,7 @@ def _fit(request: dict, proposal: dict) -> list[str]:
     datasets = {entry["name"] for entry in request["datasets"]}
     said += [f"datasets: '{name}' is not a dataset the request allows" for name in proposal["datasets"]
              if name not in datasets]
-    said += [f"models: '{name}' is in the proposal twice" for name in _twice([m["name"] for m in proposal["models"]])]
+    said += [f"models: '{name}' is in the proposal twice" for name in design.twice([m["name"] for m in proposal["models"]])]
     for model in proposal["models"]:
         name = model["name"]
         if name not in allowed:
@@ -200,27 +197,48 @@ def write(directory: str | Path, draft: dict, *, request: dict, reasons: dict,
     for key in REASONS:
         lines += [f"## {key}", "", reasons.get(key, "(no reason given)"), ""]
     files[2].write_text("\n".join(lines), encoding="utf-8")
+    files += _copy_agent_files(draft, source, directory)
+    files += _copy_manifests(draft, source, directory)
+    return files
+
+
+def _copy_agent_files(draft: dict, source: str | Path | None, directory: Path) -> list[Path]:
+    """Copy from ``source`` the file of each model written by an agent, when it is the one its origin
+    pins (same sha256). Returns the files copied; none when ``source`` is not given."""
+    if source is None:
+        return []
+    copied = []
     for model in draft["models"]:
-        origin = model["origin"]
-        if source is None or origin["kind"] != design.AGENT:
+        if not design.by_agent(model):
             continue
+        origin = model["origin"]
         found = Path(source) / origin["file"]
         if found.is_file() and sha256_file(found) == origin["sha256"]:
             target = directory / origin["file"]
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(found, target)
-            files.append(target)
+            copied.append(target)
+    return copied
+
+
+def _copy_manifests(draft: dict, source: str | Path | None, directory: Path) -> list[Path]:
+    """Copy from ``source`` the dataset manifests and the pinned manifests of third-party models, each
+    with the lock beside it, that lie inside it and are not in ``directory`` yet. Returns the files
+    copied, each once; none when ``source`` is not given."""
+    if source is None:
+        return []
     manifests = [entry["manifest"] for entry in draft["datasets"]]
     pinned = [model["origin"].get("manifest") for model in draft["models"]
-              if model["origin"]["kind"] == "third_party" and model["origin"].get("manifest")]
+              if model["origin"]["kind"] == design.THIRD_PARTY and model["origin"].get("manifest")]
     manifests += pinned + [str(PurePosixPath(path).with_name(third_party.LOCK)) for path in pinned]
-    for relative in dict.fromkeys(manifests) if source is not None else []:
+    copied = []
+    for relative in dict.fromkeys(manifests):
         found, target = Path(source) / relative, directory / relative
-        if _beside(relative) and found.is_file() and not target.exists():
+        if design.inside(relative) and found.is_file() and not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(found, target)
-            files.append(target)
-    return files
+            copied.append(target)
+    return copied
 
 
 def relocated(draft: dict, source: str | Path | None, directory: str | Path) -> tuple[dict, list[tuple[str, str, str]]]:
@@ -242,10 +260,10 @@ def relocated(draft: dict, source: str | Path | None, directory: str | Path) -> 
         return placed, changed
     named = [(f"datasets.{entry['name']}.manifest", entry) for entry in placed["datasets"]]
     named += [(f"models.{model['name']}.origin.manifest", model["origin"]) for model in placed["models"]
-              if model["origin"]["kind"] == "third_party" and model["origin"].get("manifest")]
+              if model["origin"]["kind"] == design.THIRD_PARTY and model["origin"].get("manifest")]
     for where, holder in named:
         written = holder["manifest"]
-        if _beside(written) or PurePosixPath(written).is_absolute() or Path(written).is_absolute():
+        if design.inside(written) or PurePosixPath(written).is_absolute() or Path(written).is_absolute():
             continue
         found = Path(source) / written
         if not found.is_file():
@@ -260,13 +278,6 @@ def relocated(draft: dict, source: str | Path | None, directory: str | Path) -> 
     return placed, changed
 
 
-def _beside(path: str) -> bool:
-    """Whether a path a draft names lies inside the folder it names it from: relative, with no `..`."""
-    parts = PurePosixPath(path).parts
-    return bool(parts) and not PurePosixPath(path).is_absolute() and ".." not in parts and "\\" not in path \
-        and ":" not in path
-
-
 def _is_a_model(path: Path) -> str | None:
     """Why the file is not a model the harness can build; None when it is. The file is not run."""
     try:
@@ -276,7 +287,15 @@ def _is_a_model(path: Path) -> str | None:
     made = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "make_model"]
     if not made:
         return f"{path.name} defines no make_model at its top level"
-    given = tuple(argument.arg for argument in made[-1].args.args)
+    # The harness calls make_model by name (`agentjob`): a parameter given by position only cannot be
+    # passed, and every keyword-only parameter without a default must be one the harness gives.
+    arguments = made[-1].args
+    if arguments.posonlyargs:
+        return (f"make_model of {path.name} takes {', '.join(item.arg for item in arguments.posonlyargs)} "
+                "by position only: the harness gives its arguments by name")
+    given = (*(item.arg for item in arguments.args),
+             *(item.arg for item, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True)
+               if default is None))
     if given != _HARNESS:
         return f"make_model of {path.name} takes ({', '.join(given)}): the harness gives it ({', '.join(_HARNESS)})"
     return None

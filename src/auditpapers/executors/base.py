@@ -1,4 +1,4 @@
-"""Executor contract: submit, status, cancel, collect, reconcile.
+"""Executor contract: submit, find, status, cancel, collect.
 
 Every submission carries an idempotency key and the executor must be able to
 find a job by that key. That is what lets the system recover from a crash
@@ -18,8 +18,6 @@ from typing import Protocol
 
 from ..session.policy import PROTECTED_DIRS, SECRET_NAMES
 
-JOB_STATES = ("queued", "running", "completed", "failed", "cancelled")
-
 
 class ExecutorError(RuntimeError):
     pass
@@ -37,7 +35,7 @@ def package_files(folder: str | Path) -> list[Path]:
     found: a symbolic link (its target may be anywhere), a name that starts with a dot
     (`.env`, `.git/`), a folder the session policy protects (`private/`, `var/`, `notes/`)
     and a name it takes for a secret, at any depth and in any case. ``__pycache__``
-    folders are left out without a word, as before. Nothing is written here.
+    folders are left out silently: Python makes them, they are not part of the job. Nothing is written here.
     """
     folder = Path(folder)
     taken, refused = [], []
@@ -87,11 +85,13 @@ def inside(folder: str | Path, name: str) -> Path:
 
 @dataclass(frozen=True)
 class Capabilities:
+    """What an executor declares about itself; only ``cancel`` is read (by FakeExecutor in tests)."""
+
     cancel: bool = True
     gpu: bool = False
     network: bool = False
     automated: bool = True     # False = a human submits by hand (Apuana)
-    billing: str = "gpu"       # billing kind used in the cost ledger
+    billing: str = "gpu"       # what kind of cost a job has (declared, not read)
 
 
 @dataclass(frozen=True)
@@ -112,7 +112,7 @@ class JobSpec:
 @dataclass(frozen=True)
 class JobStatus:
     job_id: str
-    state: str
+    state: str                  # queued, running, completed, failed or cancelled
     detail: str = ""
 
 

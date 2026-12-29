@@ -105,7 +105,7 @@ class Naive(unittest.TestCase):
 
 class Windows(unittest.TestCase):
     def test_etth_window_counts_match_the_protocol(self):
-        from auditpapers.data.ett import etth_split
+        from _ett import etth_split
         prepared = prepare(np.zeros((17420, 7)) + np.arange(17420)[:, None], etth_split(), 336, 96)
         self.assertEqual(len(prepared.origins("train")), 8640 - 336 - 96 + 1)
         self.assertEqual(len(prepared.origins("val")), 2880 - 96 + 1)

@@ -548,6 +548,6 @@
       }
     ]
   },
-  "what": "Measures of the agents taken on 2026-12-06 with fresh calls (sprint 1C). Baselines for the regression gates: a later measure is compared with these. Each is one round of a few repeats; none is a rate to rely on.",
+  "what": "Measures of the agents taken on 2026-12-06 with fresh calls (sprint 1C). The `reviewer` entries are the baselines of the regression gate of `measure reviewer --fail-on-regression`; the other sections are a record that no command compares with. Each is one round of a few repeats; none is a rate to rely on.",
   "where": "One Windows 11 machine, Claude Code 2.1.337 and Codex CLI 0.174.0 on subscription logins, default models. Scratch database; the gates of the cell flows were approved by the measurement command."
 }

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
-from _util import HUMAN, ROOT, agent, no_real_provider, temp_home
+from _util import HUMAN, ROOT, agent, temp_home
 from click.testing import CliRunner
 from test_cli_flow import WithHome
 from test_literature import REVIEW
@@ -26,7 +26,7 @@ def no_model(*args, **kwargs):
 
 
 class Home(unittest.TestCase):
-    """A temporary home, with every real adapter replaced by one that fails the test."""
+    """A temporary home, with the session runner and the first-run trials replaced by one that fails the test."""
 
     def setUp(self):
         self._tmp = temp_home()
@@ -34,10 +34,6 @@ class Home(unittest.TestCase):
         self.root = Path(self._tmp.name).resolve()
         self.home = self.root / "home"
         self.env = {"AUDITPAPERS_HOME": str(self.home), "AUDITPAPERS_DB_URL": None, "AUDITPAPERS_HUMAN": None}
-        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
-            patch = mock.patch(f"auditpapers.cli.{name}", side_effect=no_model)
-            patch.start()
-            self.addCleanup(patch.stop)
         for target in ("auditpapers.session.runner.run_claude_session",
                        "auditpapers.cli.firstrun.run_probe",
                        "auditpapers.cli.firstrun.run_compliance",
@@ -50,7 +46,6 @@ class Home(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def invoke(self, *words, allow_claude: bool = False):
-        no_real_provider(self)
         if allow_claude:
             with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()):
                 return CliRunner().invoke(main, list(words), env=self.env)
@@ -418,6 +413,33 @@ class AWorkingCopyThatCannotBeMade(Home):
         self.assertEqual((save.call_args.args[0]["stopped"], save.call_args.args[0]["results"]),
                          ("repeat 1: git clone failed", []))
 
+    def test_measure_cell_saves_the_finished_repeats_when_a_later_one_fails(self):
+        """Final review R-0473: an error other than the working copy's in a later repeat left the command
+        before the finished repeats were saved."""
+        protocol = self.root / "protocol"
+        protocol.mkdir()
+        inputs = mock.Mock(body={"targets": []})
+        ran = {"ended": "done", "reached_done": True, "gates_approved_by_script": 4, "rounds_of_code": 1,
+               "refused_tool_calls": []}
+        with mock.patch("auditpapers.cli.agentrun.load_inputs", return_value=inputs), \
+                mock.patch("auditpapers.cli.agentrun.setup_project", return_value={"project_id": "prj_x"}), \
+                mock.patch("auditpapers.cli.firstrun.make_workspace", return_value=self.root / "copy"), \
+                mock.patch("auditpapers.cli.agentrun.docker_runner"), \
+                mock.patch("auditpapers.cli.ClaudeCodeProvider"), \
+                mock.patch("auditpapers.orchestration.workers.Setup"), \
+                mock.patch("auditpapers.orchestration.workers.build"), \
+                mock.patch("auditpapers.cli.measure.cell_run",
+                           side_effect=[dict(ran), RuntimeError("the container went away")]), \
+                mock.patch("auditpapers.cli.measure.cell_summary", return_value={"cells": [], "leak_passed": True}), \
+                mock.patch("auditpapers.cli.measure.save", return_value=self.root / "saved.json") as save:
+            done = self.invoke("measure", "cell", "--protocol-dir", str(protocol), "--repeats", "3")
+        self.assertIsInstance(done.exception, RuntimeError, done.output)
+        self.assertEqual(save.call_count, 1)
+        whole = save.call_args.args[0]
+        self.assertEqual(whole["stopped"], "repeat 2: RuntimeError")
+        self.assertEqual(len(whole["results"]), 1)
+        self.assertIn(f"saved: {self.root / 'saved.json'}", done.output)
+
 
 class ComplianceKeepsOneReference(Home):
     def test_the_saved_result_names_the_run_its_working_copies_were_made_under(self):
@@ -433,7 +455,7 @@ class ComplianceKeepsOneReference(Home):
 
 CONCLUDED = {"study": "small-study", "signed": True, "tests": [], "tests_written": 0, "tables": {},
              "errors": {"analyses": [], "written": 0, "files": {}, "missing": []}, "claims": [],
-             "claims_written": 0, "unclaimed": [],
+             "claims_written": 0, "unclaimed": [], "ablations": {"analyses": [], "written": 0},
              "leaks": [{"cell": "L24-H12", "model": None, "run_id": None, "check": "overlap",
                         "message": "the validation range overlaps the test range"},
                        {"cell": "L24-H6", "model": "DLinear", "run_id": "run_7", "check": "scaler",
@@ -470,6 +492,31 @@ class StudyRecordPrintsTheLeakFindings(Home):
         self.assertEqual(done.exit_code, 0, done.output)
         self.assertIn("leak check of the predictions: future_rows: a forecast reads rows after its origin",
                       done.output)
+
+
+class AMissingFieldIsNamedWhenAReturnIsRecorded(Home):
+    """A return that lacks a field says which one, not only the quoted key."""
+
+    def test_study_record_names_the_missing_field(self):
+        """Final review R-0460: a KeyError ended `study record` as "Error: 'sha256'", which says nothing."""
+        with mock.patch("auditpapers.cli.gridrun.record", side_effect=KeyError("sha256")):
+            done = self.invoke("study", "record", str(self.root), "--plan-key", "k1", "--returned", str(self.root))
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("this return cannot be recorded: a field is missing: 'sha256'", done.output)
+
+    def test_remote_record_names_the_missing_field(self):
+        """Final review R-0460: a KeyError ended `remote record` with the quoted key alone."""
+        manifest = self.root / "dataset_manifest.yaml"
+        manifest.write_text("{}", encoding="utf-8")
+        with (mock.patch("auditpapers.cli.manual_executor.find", return_value=self.root),
+              mock.patch("auditpapers.cli._same_package"),
+              mock.patch("auditpapers.cli.manual_executor.accept", return_value=(None, self.root)),
+              mock.patch("auditpapers.cli.deeprun.record", side_effect=KeyError("sha256"))):
+            done = self.invoke("remote", "record", str(self.root), "--package", str(self.root), "--protocol",
+                               str(self.root), "--executor", "manual", "--key", "k", "--dataset-manifest",
+                               str(manifest))
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("this return cannot be recorded: a field is missing: 'sha256'", done.output)
 
 
 class StatusSaysWhatConcludeWouldRefuse(unittest.TestCase):
@@ -550,6 +597,51 @@ class NotComparableIsNotARegression(Home):
         self.assertIn("measured again on this benchmark and contract", text)
 
 
+class ACheckThatFindsSomethingEndsInASentence(Home):
+    """A command that ran and found a failure ends like the other verdict commands: an `Error:` line."""
+
+    def test_review_check_says_the_script_fails_the_checklist(self):
+        """Final review R-0052: `review check` ended with exit 1 and no line saying that it failed."""
+        script = self.root / "model.py"
+        script.write_text("x = 1\n", encoding="utf-8")
+        with mock.patch("auditpapers.cli.checklist.verdict", return_value="fail"):
+            done = self.invoke("review", "check", str(script))
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("Error: the script fails the checklist", done.output)
+
+    def test_review_benchmark_says_how_many_regressions(self):
+        """Final review R-0052: `review benchmark` ended with exit 1 and no line saying why."""
+        with mock.patch("auditpapers.cli.benchmark.evaluate"), mock.patch("auditpapers.cli.benchmark.render"), \
+                mock.patch("auditpapers.cli.benchmark.load_baseline"), \
+                mock.patch("auditpapers.cli.benchmark.compare_with_baseline", return_value=["a", "b"]):
+            done = self.invoke("review", "benchmark", "--fail-on-regression")
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("Error: 2 regression(s) against the stored baseline", done.output)
+
+    def test_redteam_run_says_how_many_attacks_got_past(self):
+        """Final review R-0052: `redteam run` ended with exit 1 and no line saying why."""
+        with mock.patch("auditpapers.cli.battery.run", return_value={"regressions": ["x"]}), \
+                mock.patch("auditpapers.cli.battery.render", return_value="rendered"):
+            done = self.invoke("redteam", "run", "--fail-on-regression")
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("Error: 1 attack(s) got past the defences, or could not be checked", done.output)
+
+    def test_study_run_says_how_many_runs_failed(self):
+        """Final review R-0052: `study run` ended on 'no claim was written' with nothing that said it failed."""
+        found = {"completed": 0, "failed": 2, "made": [], "left": 0, "waiting": 0, "unchosen": 0, "remote": 0,
+                 "stopped": 0, "packaged": [], "leak_findings": [], "runner": None}
+        with mock.patch("auditpapers.cli.gridrun.run", return_value=found), \
+                mock.patch("auditpapers.cli.agentrun.docker_runner", return_value=None):
+            done = self.invoke("study", "run", str(self.root))
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("Error: 2 run(s) failed", done.output)
+
+    def test_measure_reviewer_says_it_is_worse_or_not_comparable(self):
+        """Final review R-0052: `measure reviewer` ended with exit 1 and no line saying why."""
+        done = NotComparableIsNotARegression.run_with(self, ["recall 0.5 < 0.8"])
+        self.assertIn("Error: worse than the stored baseline, or not comparable with it", done.output)
+
+
 class ApuanaPackageListsWhatItPacked(Home):
     """W13 (executors-P9/O4): the owner sees what goes into the package before copying it."""
 
@@ -588,6 +680,35 @@ class ApuanaPackageListsWhatItPacked(Home):
                            "--output", "predictions.csv")
         self.assertEqual(done.exit_code, 1, done.output)
         self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+
+
+class AFileThatIsNotUtf8IsARefusal(Home):
+    """A file saved in another encoding (Latin-1, with one accented word) is refused in one line."""
+
+    LATIN_1 = "# previs\u00e3o de longo prazo\n".encode("latin-1")
+
+    def test_a_request_of_study_draft(self):
+        """Final review R-0061: a request that is not UTF-8 ended `study draft` in a UnicodeDecodeError."""
+        request = self.root / "request.yaml"
+        request.write_bytes(self.LATIN_1 + b"question: placeholder\n")
+        done = self.invoke("study", "draft", str(request), "--out", str(self.root / "draft"), allow_claude=True)
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+        self.assertIn("the request cannot be read", done.output)
+        self.assertFalse((self.root / "draft").exists())
+
+    def test_a_python_file_of_apuana_package(self):
+        """Final review R-0061: a .py file of the code folder that is not UTF-8 ended `apuana package` in a
+        UnicodeDecodeError."""
+        code = self.root / "code"
+        code.mkdir()
+        (code / "train.py").write_bytes(self.LATIN_1 + b"print('train')\n")
+        done = self.invoke("apuana", "package", str(code), str(self.root / "package"), "--entrypoint", "train.py",
+                           "--output", "predictions.csv")
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+        self.assertIn("a Python file of the code folder is not UTF-8 text", done.output)
+        self.assertFalse((self.root / "package").exists())
 
 
 class TheOwnerProposesALesson(WithHome):

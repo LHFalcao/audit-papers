@@ -7,7 +7,7 @@ refused, because a number could reach the printed text through a command no chec
 import unittest
 
 from auditpapers import manuscript_lint
-from auditpapers.manuscript_text import is_key, keys_in, read
+from auditpapers.manuscript_text import is_key, read
 
 
 class Accepted(unittest.TestCase):
@@ -29,7 +29,8 @@ class Accepted(unittest.TestCase):
                 self.assertEqual((reading.results, reading.cited), (results, cited))
 
     def test_keys_are_given_once_each_in_the_order_of_the_text(self):
-        self.assertEqual(keys_in(r"\res{b} \cite{x,y} \res{a} \res{b} \citep{y}"), (["b", "a"], ["x", "y"]))
+        reading = read(r"\res{b} \cite{x,y} \res{a} \res{b} \citep{y}")
+        self.assertEqual((reading.results, reading.cited), (["b", "a"], ["x", "y"]))
 
     def test_a_key_is_a_short_word_of_letters_digits_and_a_few_marks(self):
         for key in ("m1", "t1-padj", "Zeng2023", "doe:2019", "a.b_c"):
@@ -52,6 +53,20 @@ class Refused(unittest.TestCase):
                 "   "):
             with self.subTest(text=text):
                 self.assertTrue(read(text).problems, f"{text!r} was accepted")
+
+    def test_a_backslash_at_the_end_is_not_said_to_open_mathematics(self):
+        """Final review R-0096: a text that ended in a backslash was told it opened or closed mathematics."""
+        self.assertEqual(read("The end \\").problems, ["'\\' is not a command a statement may use"])
+
+    def test_a_note_without_a_number_is_refused_for_the_character_it_holds(self):
+        """Final review R-0096: a note with an accented letter and no digit was refused as holding a number."""
+        problems = read("As shown \\citep[see tamb\u00e9m]{k}.").problems
+        self.assertEqual(len(problems), 1)
+        self.assertIn("a character a note may not hold", problems[0])
+        self.assertNotIn("number", problems[0])
+        for note in ("MSE 0.384", "MSE \u0663"):
+            with self.subTest(note=note):
+                self.assertIn("holds a number", read(rf"As shown \citep[{note}]{{k}}.").problems[0])
 
     def test_what_is_refused_is_what_the_manuscript_check_would_miss_or_read_differently(self):
         # The check reads these as a result or a citation; a statement must not hold them unbound.

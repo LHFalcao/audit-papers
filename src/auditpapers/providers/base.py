@@ -1,15 +1,10 @@
-"""Provider interfaces.
+"""The words of a structured call: its errors, what an adapter declares, what a call
+carries and returns.
 
-Two interfaces, because the sources do not share one surface:
-  1. structured generation   prompt -> output validated against a schema
-  2. executor                runs experiments (see auditpapers.executors)
-
-They share the run id, the event stream, the budget and the data policy. An agent that
-works with tools in a working copy is not a provider here: it is a session under the
-rails (roles.run_session, session/runner.py). Each adapter declares its capabilities and
-raises the errors below.
+Executors have their own (executors/base.py). An agent that works with tools in a working
+copy is not a provider here: it is a session under the rails (roles.run_session,
+session/runner.py). Each adapter declares its capabilities and raises the errors below.
 """
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -27,15 +22,15 @@ class QuotaExceeded(ProviderError):
 
 
 class ProviderTimeout(ProviderError):
-    pass
-
-
-class Cancelled(ProviderError):
-    pass
+    """The provider did not answer within the time allowed for the call."""
 
 
 class InvalidOutput(ProviderError):
     """The provider answered, but not with output that satisfies the contract."""
+
+
+class PolicyViolation(ProviderError):
+    """Sending this payload to this provider would break the data policy."""
 
 
 def without_the_model_s_words(error: Exception) -> str:
@@ -52,14 +47,8 @@ def without_the_model_s_words(error: Exception) -> str:
     return str(error)
 
 
-class PolicyViolation(ProviderError):
-    """Sending this payload to this provider would break the data policy."""
-
-
 @dataclass(frozen=True)
 class Capabilities:
-    structured_output: bool = True
-    code_agent: bool = False
     billing: str = "api"                 # 'subscription' or 'api'
     family: str = "other"                # model family, for the cross-family review hypothesis
     accepts_private_data: bool = False   # True only when training on the payload is contractually off
@@ -76,7 +65,14 @@ class Usage:
 
 @dataclass
 class RunContext:
-    """What every call carries, whichever provider answers it."""
+    """What every call carries, whichever provider answers it.
+
+    `events` is the trace of the call, one dict per event, `kind` first. The kinds:
+    `cached` and `call_limit` from calls.dispatch; `policy_block`, `fallback`, `sent`,
+    `invalid_output`, `generated` and `quota` from router.generate_structured. calls.dispatch
+    counts the `sent` ones of a call for the row's `attempts`; the others are a trace that
+    no code reads.
+    """
 
     db: Database
     run_id: str
@@ -113,7 +109,9 @@ class StructuredProvider(Protocol):
 
 @dataclass
 class FakeProvider:
-    """Scripted provider for tests: answers, or raises, in the order given."""
+    """Scripted provider: the stand-in of tests, of the red-team battery and of every
+    `--provider answers` command (scratch homes only). It answers, or raises, in the order
+    given. Its token counts are an estimate, a quarter of the characters."""
 
     name: str = "fake"
     model: str = "fake-1"

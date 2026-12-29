@@ -5,6 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+# The types of the columns of a prediction table read back from CSV, where nothing records
+# them: a channel such as "07" stays text and every value keeps its float64 bits. The other
+# columns (window_id, t0, step) are read as integers by inference.
+CSV_TYPES = {"run_id": str, "model": str, "channel": str, "y_true": "float64", "y_pred": "float64"}
+
 
 def predictions_frame(
     run_id: str, model: str, origins: np.ndarray, y_true: np.ndarray, y_pred: np.ndarray, channels: list[str]
@@ -16,6 +21,8 @@ def predictions_frame(
     n, horizon, n_channels = y_true.shape
     if y_pred.shape != y_true.shape or len(origins) != n or len(channels) != n_channels:
         raise ValueError("inconsistent shapes for the prediction table")
+    # Rows follow reshape(-1) on (window, step, channel): window_id and t0 repeat per step * channel,
+    # step repeats per channel and tiles per window, channel tiles per window * step.
     return pd.DataFrame(
         {
             "run_id": run_id,

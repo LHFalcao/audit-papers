@@ -11,6 +11,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _util import HUMAN, ROOT, temp_home
 
@@ -186,6 +187,27 @@ class After(WithSession):
             code, out, err = self.run_hook("post", payload, project="missing")
             self.assertEqual((code, out), (0, ""))
             self.assertIn("could not be recorded", err)
+
+    def test_a_result_hook_with_bad_arguments_does_not_block_and_says_so(self):
+        """Final review R-0937: a `post` event with bad arguments exited 2 and told the agent its call was blocked, for a call that had already run."""
+        code, out, err = self.run_hook("post", event("Read", {"file_path": "a"}, "toolu_y"),
+                                       workspace=str(self.workspace / "gone"))
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn("could not be recorded", err)
+        self.assertNotIn("blocked", err)
+        self.assertEqual(self.rows(), [])
+
+    def test_a_result_hook_whose_records_cannot_be_loaded_does_not_block(self):
+        """Final review R-0937: a `post` event whose record module failed to import ended in a traceback, not in the line that says the result could not be recorded."""
+        import auditpapers
+
+        saved = auditpapers.tool_log
+        del auditpapers.tool_log
+        self.addCleanup(setattr, auditpapers, "tool_log", saved)
+        with mock.patch.dict(sys.modules, {"auditpapers.tool_log": None}):
+            code, out, err = self.run_hook("post", event("Read", {"file_path": "a"}, "toolu_z"))
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn("could not be recorded (ModuleNotFoundError)", err)
 
 
 class AsAProgram(WithSession):

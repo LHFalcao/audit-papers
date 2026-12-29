@@ -73,6 +73,15 @@ class Pinned(unittest.TestCase):
         rebuilt = Archive({**FILES, "README.md": "# somemodel, archive rebuilt by the host\n"})
         self.assertFalse(third_party.fetch(self.path, self.home, download=rebuilt)["pinned_now"])
 
+    def test_an_archive_built_differently_is_found_again_and_not_downloaded_twice(self):
+        """Final review R-1018: an archive stored under a hash other than the lock's was never looked up again."""
+        third_party.fetch(self.path, self.home, download=Archive())
+        shutil.rmtree(self.home)
+        rebuilt = Archive({**FILES, "README.md": "# somemodel, archive rebuilt by the host\n"})
+        third_party.fetch(self.path, self.home, download=rebuilt)
+        third_party.fetch(self.path, self.home, download=rebuilt)
+        self.assertEqual(len(rebuilt.urls), 1)
+
     def test_a_new_commit_is_not_taken_under_the_old_lock(self):
         third_party.fetch(self.path, self.home, download=Archive())
         moved = dict(MANIFEST, origin=dict(MANIFEST["origin"], commit="b" * 40))
@@ -96,6 +105,16 @@ class Pinned(unittest.TestCase):
         origin = json.loads((target / "ORIGIN.json").read_text(encoding="utf-8"))
         self.assertEqual((origin["commit"], origin["license"]), (COMMIT, "MIT"))
 
+    def test_two_used_files_that_would_land_on_one_place_are_refused_before_anything_is_fetched(self):
+        """Final review R-1019: a file outside the import root goes to the top by its name, so one silently replaced another."""
+        flat = {k: v for k, v in MANIFEST.items() if k != "import_root"}
+        flat["used_files"] = ["LICENSE", "a/__init__.py", "b/__init__.py"]
+        self.path.write_text(yaml.safe_dump(flat), encoding="utf-8")
+        github = Archive({"LICENSE": "MIT License\n", "a/__init__.py": "A = 1\n", "b/__init__.py": "B = 2\n"})
+        with self.assertRaisesRegex(third_party.ThirdPartyError, "__init__.py"):
+            third_party.unpack(self.path, self.home, self.root / "job" / "code", download=github)
+        self.assertEqual((github.urls, (self.root / "job").exists()), ([], False))
+
     def test_the_manifest_takes_permissive_licences_and_github_at_a_full_commit_only(self):
         self.assertEqual(errors_for("third_party_manifest", MANIFEST), [])
         bad = (dict(MANIFEST, license={"spdx": "GPL-3.0", "file": "LICENSE"}),
@@ -110,12 +129,39 @@ class Pinned(unittest.TestCase):
         with self.assertRaisesRegex(third_party.ThirdPartyError, "licence file"):
             third_party.fetch(self.path, self.home, download=Archive())
 
+    def test_a_manifest_whose_licence_file_is_not_used_is_refused_when_loaded_before_any_download(self):
+        """Final review R-0123: the rule reads two fields of the manifest, yet was asked only after the archive was downloaded and opened."""
+        self.path.write_text(yaml.safe_dump(dict(MANIFEST, used_files=["pkg/models/model.py"])), encoding="utf-8")
+        with self.assertRaisesRegex(third_party.ThirdPartyError, "licence file"):
+            third_party.load(self.path)
+        github = Archive()
+        with self.assertRaisesRegex(third_party.ThirdPartyError, "licence file"):
+            third_party.fetch(self.path, self.home, download=github)
+        self.assertEqual(github.urls, [])
+
     def test_downloads_come_from_github_over_https(self):
         for url, expected in {"https://github.com/a/b/archive/x.zip": True,
                               "https://codeload.github.com/a/b/zip/x": True,
                               "http://github.com/a/b/archive/x.zip": False,
                               "https://github.com.example.org/a/b": False}.items():
             self.assertEqual(third_party._from_github(url), expected, url)
+
+    def test_an_archive_shorter_than_github_announced_is_refused_before_it_is_kept(self):
+        """Final review R-0122: this copy of the download loop lacked the check S-142 added to the others."""
+        import io
+        from types import MappingProxyType
+        from unittest import mock
+
+        class Short(io.BytesIO):
+            headers = MappingProxyType({"Content-Length": "5000"})
+
+            def geturl(self):
+                return "https://codeload.github.com/a/b/zip/x"
+
+        target = self.root / "archive.zip"
+        with mock.patch.object(third_party.urllib.request, "urlopen", lambda request, timeout: Short(b"PK cut")), \
+                self.assertRaisesRegex(third_party.ThirdPartyError, "ended at 6 of the 5000 bytes announced"):
+            third_party._http_download("https://github.com/a/b/archive/x.zip", target)
 
     def test_the_manifest_of_the_repository_is_valid_and_names_its_licence(self):
         manifest = third_party.load(ROOT / "third_party" / "patchtst" / "manifest.yaml")

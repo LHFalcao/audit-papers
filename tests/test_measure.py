@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
-from _util import HUMAN, memory_db, no_real_provider, temp_home, tool, world
+from _util import HUMAN, memory_db, temp_home, tool, world
 from test_views_results import Records
 
 from auditpapers import approvals, callguard, calls, invalidation, measure, store, tool_log
@@ -237,7 +237,6 @@ class Limits(WithBenchmark):
 
 class Command(unittest.TestCase):
     def test_the_reviewer_command_runs_against_a_database_file_and_saves_its_result(self):
-        no_real_provider(self)
         import os
         from unittest import mock
 
@@ -260,7 +259,6 @@ class Command(unittest.TestCase):
 
     def test_the_regression_gate_fails_when_its_baseline_is_of_another_benchmark(self):
         """The stored baselines are of 9 scripts and another contract (ADR-050): the gate cannot pass on them."""
-        no_real_provider(self)
         import os
         from unittest import mock
 
@@ -433,6 +431,15 @@ class Conductor(unittest.TestCase):
         either = [row for row in found["cases"] if row["expected"] == "either"]
         self.assertEqual([row["as_expected"] for row in either], [None])
 
+    def test_no_repeat_is_refused_and_not_scored_as_expected(self):
+        """Final review R-0743: with no repeat, no call was made and every case was scored as
+        expected every time."""
+        provider = FakeProvider(capabilities=SUBSCRIPTION, script=[])
+        for count in (measure.conductor_choices, measure.reviewer_reliability):
+            with self.subTest(count.__name__), self.assertRaises(ValueError):
+                count(self.db, self.project, [provider], repeats=0)
+        self.assertEqual(provider.calls, [])
+
 
 class Cell(unittest.TestCase):
     """The whole flow with the gates approved by the script, on scripted workers."""
@@ -464,6 +471,15 @@ class Cell(unittest.TestCase):
         self.assertEqual(reasons, {measure.SCRIPT_REASON})
         sources = {row["source"] for row in self.world.db.query("SELECT source FROM decision")}
         self.assertEqual(sources, {"measurement script, scratch home"})
+
+    def test_a_gate_the_script_approved_is_not_counted_as_minutes_of_human_review(self):
+        """Final review R-0740: each gate the script approved was stored as a timed review of
+        0 seconds, so the inbox's minutes counted it as a human decision."""
+        found = self.run_cell()
+        self.assertEqual(found["gates_approved_by_script"], [1, 2, 3, 4])
+        timed = self.world.db.query("SELECT gate FROM approval WHERE review_seconds IS NOT NULL")
+        self.assertEqual(timed, [])
+        self.assertEqual(approvals.review_minutes(self.world.db, self.world.project), [])
 
     def test_outside_a_scratch_home_no_gate_is_approved_and_no_worker_is_called(self):
         real = Path(self._tmp.name) / "var"

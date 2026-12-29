@@ -6,6 +6,7 @@ timer was one file for every approval.
 """
 
 import json
+import shutil
 import time
 import unittest
 from pathlib import Path
@@ -15,6 +16,7 @@ from _util import DRAFT_PROTOCOL_DIR, tool
 from test_cli_flow import WithHome
 
 from auditpapers import approvals, conclusions, queue, store
+from auditpapers import db as db_module
 from auditpapers.cli import main
 
 
@@ -52,6 +54,16 @@ class WrongIds(Refusal):
 
     def test_an_unknown_claim_is_refused_by_lineage_show(self):
         self.refused(["lineage", "show", "clm_typo", "--project", "alpha"], "claim clm_typo")
+
+    def test_an_unknown_claim_is_refused_by_lineage_verify(self):
+        """Final review R-0049: `lineage verify` said a mistyped claim id had no evidence chain."""
+        done = self.refused(["lineage", "verify", "clm_typo", "--project", "alpha"], "claim clm_typo not found")
+        self.assertNotIn("no evidence chain", done.output)
+
+    def test_an_unknown_claim_is_refused_by_literature_trace(self):
+        """Final review R-0049: `literature trace` said a mistyped claim id cites no passage."""
+        done = self.refused(["literature", "trace", "clm_typo", "--project", "alpha"], "claim clm_typo not found")
+        self.assertNotIn("cites no passage", done.output)
 
     def test_an_unknown_experiment_is_refused_by_conclusions_challenge(self):
         for more in ([], ["--request-gate"]):
@@ -146,6 +158,33 @@ class Tracebacks(Refusal):
                 mock.patch("auditpapers.cli.connect", side_effect=missing):
             self.refused(["audit", "verify"], "auditpapers[postgres]")
 
+    def test_a_database_url_of_another_kind_is_refused_in_one_line(self):
+        """Final review R-0009: a URL that is neither SQLite nor PostgreSQL ended every command in a traceback."""
+        with mock.patch.dict("os.environ", {"AUDITPAPERS_DB_URL": "mysql://somewhere/db"}):
+            self.refused(["audit", "verify"], "the database cannot be opened: database URL must start with")
+
+    def test_a_migration_edited_after_it_was_applied_is_refused_in_one_line(self):
+        """Final review R-0009: an applied migration file whose text changed ended every command in a traceback."""
+        sql = self.home / "sql-edited"
+        shutil.copytree(db_module.SQL_DIR, sql)
+        for item in [sql, *sql.rglob("*")]:
+            item.chmod(item.stat().st_mode | 0o200)
+        edited = sql / "core" / "001_core.sql"
+        edited.write_text(edited.read_text(encoding="utf-8") + "\n-- a tidied comment\n", encoding="utf-8")
+        with mock.patch.object(db_module, "SQL_DIR", sql):
+            self.refused(["audit", "verify"], "core/001_core.sql changed after it was applied; add a new file instead")
+
+
+class HumanActor(Refusal):
+    def test_an_actor_that_is_not_a_human_role_is_refused_in_one_line_and_decides_nothing(self):
+        """Final review R-0010: an AUDITPAPERS_HUMAN that is not human:<id> in lower case ended in a traceback."""
+        waiting = self.world.ask(1, "session:s", "agent:planner")
+        for actor in ("owner", "human:forged!", "agent:planner"):
+            with self.subTest(actor=actor), mock.patch.dict("os.environ", {"AUDITPAPERS_HUMAN": actor}):
+                done = self.refused(["inbox", "approve", waiting], f"AUDITPAPERS_HUMAN holds {actor!r}")
+                self.assertIn("written human:<id> in lower case", done.output)
+        self.assertEqual(approvals.get(self.db, waiting)["state"], "waiting")
+
 
 class InboxTimer(WithHome):
     def timer(self):
@@ -198,6 +237,7 @@ class InboxTimer(WithHome):
         with mock.patch.dict("os.environ", {"AUDITPAPERS_HUMAN": "agent:planner"}):
             refused = self.runner.invoke(main, ["inbox", "approve", waiting])
         self.assertNotEqual(refused.exit_code, 0, refused.output)
+        self.assertIn("AUDITPAPERS_HUMAN holds 'agent:planner'", refused.output)
         self.assertEqual(set(self.timer()), {waiting})
 
     def test_a_clock_file_of_the_old_shape_is_still_read(self):

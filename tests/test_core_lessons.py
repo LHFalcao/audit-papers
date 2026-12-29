@@ -251,6 +251,14 @@ class Conflicts(Fixture):
         lessons.declare_conflict(self.db, a, b, PROPOSER, "they contradict")
         self.assertEqual(self.usable(), [])
 
+    def test_a_lesson_is_not_declared_in_conflict_with_itself(self):
+        """Final review R-0667: a lesson declared against itself was withheld and could be released only by revoking it."""
+        a = self.propose("Prefer a long lookback window for hourly series.")
+        lessons.decide(self.db, a, "approved", HUMAN, "ok")
+        with self.assertRaises(lessons.LessonError):
+            lessons.declare_conflict(self.db, a, a, PROPOSER, "it contradicts itself")
+        self.assertEqual(self.usable(), [a])
+
 
 if __name__ == "__main__":
     unittest.main()

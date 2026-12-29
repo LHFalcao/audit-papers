@@ -15,12 +15,17 @@ It looks for the classic ways a forecasting experiment leaks the future:
   TS012 boundary_leak     a target shifted forward and a positional cut with no gap: the
                           last training labels are values of the test period
 
-Four more rules are not leaks: they are defects of the training loop and of repeatability.
+The numbers follow the order in which the rules were written, not the kind of rule. Four more
+rules are not leaks: they are defects of the training loop and of repeatability.
 
   TS008 train_mode_eval        (major) the model is never put in evaluation mode before it is scored
   TS009 gradient_accumulation  (major) the gradients are never cleared between steps
   TS010 eval_drop_last         (major) an evaluation loader drops its last, incomplete batch
   TS011 nondeterminism         (minor) the convolution algorithm is chosen by timing at run time
+
+A script that cannot be read or walked gets one finding of its own, and no rule is applied to it:
+
+  TS000 syntax                 (critical) the script does not parse, or is too deep to walk
 
 Every finding carries a failure scenario: the situation in which the defect gives a wrong
 result, so that the finding can be checked and is not an opinion (SCENARIOS, one per rule).
@@ -90,13 +95,13 @@ _LOOKBACK_NAMES = {"seq_len", "lookback", "look_back", "input_len", "input_lengt
 # Of the lookback names, those that a model more often gives to something else: a kernel.
 _KERNEL_NAMES = {"window_size"}
 _HORIZON_NAMES = {"pred_len", "horizon", "forecast_horizon", "output_len", "prediction_length", "pred_length"}
-_STAT_NAMES = ("mean", "mu", "std", "sigma", "avg", "minimum", "maximum", "vmin", "vmax", "scale")
+# The beginnings of a word that names a scaling statistic; `mu` is matched as a whole word only.
+_STAT_NAMES_STARTS = ("mean", "std", "sigma", "avg", "minimum", "maximum", "vmin", "vmax", "scale")
 _SEED_CALLS = {"seed", "manual_seed", "manual_seed_all", "seed_everything", "set_seed", "set_random_seed"}
 _RANDOM_ROOTS = {"random", "torch", "tf", "tensorflow"}
 # Layers that behave differently in training and in evaluation.
 _MODE_LAYERS = {"Dropout", "Dropout1d", "Dropout2d", "AlphaDropout", "BatchNorm1d", "BatchNorm2d",
                 "TransformerEncoderLayer", "TransformerDecoderLayer", "Transformer"}
-_EVAL_WORDS = ("test", "val", "eval")
 # Names of what measures a fit: a statistic of these summarizes errors, it does not scale data.
 _FIT_WORDS = {"loss", "losses", "error", "errors", "err", "errs", "mse", "mae", "rmse", "mape", "metric", "metrics",
               "score", "scores"}
@@ -207,6 +212,33 @@ def _words(text: str) -> list[str]:
     return [word.lower() for word in re.findall(r"[A-Za-z0-9]+", text)]
 
 
+def _has_word(text: str, starts: tuple[str, ...]) -> bool:
+    """Whether a word of the names in a piece of code starts with one of the given beginnings.
+
+    A name is read by its words, not its letters: `x_test` and `testloss` start a word with
+    "test", `latest` does not. A name written with no separator (`besttest`) is one word.
+    """
+    return any(word.startswith(starts) for word in _words(text))
+
+
+def _names_stat(text: str) -> bool:
+    """Whether a name is a scaling statistic's: a word that starts with one of _STAT_NAMES_STARTS.
+
+    `means`, `stdev` and `scaler` are; `mu` must be the whole word, since many words start
+    with it (`multiplier`, `mult`).
+    """
+    return any(word == "mu" or word.startswith(_STAT_NAMES_STARTS) for word in _words(text))
+
+
+def _names_evaluation(text: str) -> bool:
+    """Whether a name is an evaluation set's: a word that starts with test, eval or val.
+
+    `val`, `valid`, `valloader` are; `values` and `value` are not, nor `interval`.
+    """
+    return any(word.startswith(("test", "eval")) or (word.startswith("val") and not word.startswith("valu"))
+               for word in _words(text))
+
+
 def _names_fit_measure(text: str, words: set[str] = _FIT_WORDS) -> bool:
     return any(word in words for word in _words(text))
 
@@ -214,9 +246,10 @@ def _names_fit_measure(text: str, words: set[str] = _FIT_WORDS) -> bool:
 def _values(node: ast.AST | None) -> list[str]:
     """The arrays a piece of code passes on as values, leaving out bounds, masks and indices.
 
-    `np.vstack([train_raw, test_raw])` gives train_raw and test_raw; `train_data[:-n_test]`
-    gives train_data, and `df[df.index < test_start]` gives df: a name used to cut rows off
-    is not a row that is kept.
+    The object a method is called on is a value too: `np.vstack([train_raw, test_raw])` gives
+    np, train_raw and test_raw, and `x_test.reshape(-1, 3)` gives x_test (a module's name is
+    harmless: no word of it starts with "test"). `train_data[:-n_test]` gives train_data, and
+    `df[df.index < test_start]` gives df: a name used to cut rows off is not a row that is kept.
     """
     if node is None:
         return []
@@ -227,14 +260,15 @@ def _values(node: ast.AST | None) -> list[str]:
     if isinstance(node, (ast.Compare, ast.Constant)):
         return []
     if isinstance(node, ast.Call):
-        return [name for argument in node.args for name in _values(argument)] \
+        receiver = _values(node.func.value) if isinstance(node.func, ast.Attribute) else []
+        return receiver + [name for argument in node.args for name in _values(argument)] \
             + [name for keyword in node.keywords for name in _values(keyword.value)]
     return [name for child in ast.iter_child_nodes(node) for name in _values(child)]
 
 
 def _names_test_rows(node: ast.AST | None) -> bool:
     """Whether test rows are among the arrays a piece of code passes on (see `_values`)."""
-    return any(word.startswith("test") for value in _values(node) for word in _words(value))
+    return any(_has_word(value, ("test",)) for value in _values(node))
 
 
 def _reads_data(tree: ast.AST) -> bool:
@@ -254,6 +288,25 @@ def _pairs(targets: list[ast.AST], value: ast.AST) -> list[tuple[ast.AST, ast.AS
         else:
             pairs.append((target, value))
     return pairs
+
+
+def _stat_data(call: ast.Call) -> ast.AST | None:
+    """The data a statistic is taken over: the object of `x.mean()`, the first argument of `np.mean(x)`."""
+    if _src(call.func.value) in ("np", "numpy", "torch", "math"):
+        return call.args[0] if call.args else None
+    return call.func.value
+
+
+def _seed_given(call: ast.Call, any_keyword: bool = False) -> bool:
+    """Whether a call is given a seed: a first argument, or `seed=`, that is not None.
+
+    With ``any_keyword`` a value under any keyword counts too, for the seeding functions whose
+    parameter has another name (`random.seed(a=1)`). Given no value or None, numpy and the
+    standard library seed from the operating system: the run is not repeatable.
+    """
+    given = [call.args[0]] if call.args else []
+    given += [keyword.value for keyword in call.keywords if keyword.arg == "seed" or (any_keyword and keyword.arg)]
+    return any(not (isinstance(value, ast.Constant) and value.value is None) for value in given)
 
 
 def _per_window(call: ast.Call) -> bool:
@@ -324,6 +377,16 @@ class _Visitor(ast.NodeVisitor):
         self.generic_visit(node)
         self._loops.pop()
 
+    def visit_While(self, node: ast.While) -> None:
+        # `while epoch < n_epochs:` is a loop over epochs as `for epoch in ...` is: its condition names it.
+        self._loops.append(_src(node.test).lower())
+        self.generic_visit(node)
+        self._loops.pop()
+
+    def _current_target(self) -> str:
+        """The target of the assignment being read, as written (`df['y']`), or "" outside one."""
+        return self._assign_targets[-1] if self._assign_targets else ""
+
     def _in_batching_helper(self) -> bool:
         return any(word in name for name in self._functions for word in ("batch", "loader", "epoch")) \
             or any("epoch" in loop for loop in self._loops)
@@ -391,21 +454,29 @@ class _Visitor(ast.NodeVisitor):
                          f"{target} = {value}, but the specification sets {key} = {self.spec[key]}")
 
     def _check_stat_assignment(self, node: ast.AST, target: str, call: ast.Call) -> None:
-        if not isinstance(call.func, ast.Attribute) or call.func.attr not in ("mean", "std", "min", "max"):
+        """A scaling statistic assigned to a name (`mean = x.mean()`): over which rows is it taken?
+
+        Test rows among the data are a leak whatever the names say, so they are looked for before
+        a training name can exempt the statistic: `train_mean = np.concatenate([train, test]).mean()`
+        is found. They are looked for only after what is not a scaling statistic has been left out:
+        a name that is no statistic's, an error measured on the test rows, a statistic of each window.
+        """
+        if not isinstance(call.func, ast.Attribute) or call.func.attr not in _STAT_CALLS:
             return
-        receiver = _src(call.func.value)
-        if receiver in ("np", "numpy", "torch", "math"):      # np.mean(x): look at the argument instead
-            receiver = _src(call.args[0]) if call.args else ""
-        named_like_stat = any(s in target.lower() for s in _STAT_NAMES)
-        if not named_like_stat or not receiver or _is_train_like(receiver) or _is_train_like(target):
+        data = _stat_data(call)
+        receiver = _src(data) if data is not None else ""
+        if not _names_stat(target) or not receiver:
             return
         if _names_fit_measure(target) or _names_fit_measure(receiver, _FIT_DATA_WORDS):  # np.mean(losses)
             return
-        data = call.func.value if receiver == _src(call.func.value) else (call.args[0] if call.args else None)
-        if self._of_each_window(call) or self._in_model_fit() and not _names_test_rows(data):
+        if self._of_each_window(call):
             return
-        self.add("TS001", "scaler_leak", "critical", node,
-                 f"scaling statistic computed on '{receiver}', which is not restricted to the training rows")
+        if _names_test_rows(data):
+            self.add("TS001", "scaler_leak", "critical", node,
+                     f"scaling statistic computed on '{receiver}', which holds test rows")
+        elif not _is_train_like(receiver) and not _is_train_like(target) and not self._in_model_fit():
+            self.add("TS001", "scaler_leak", "critical", node,
+                     f"scaling statistic computed on '{receiver}', which is not restricted to the training rows")
 
     # -- calls --------------------------------------------------------------
     def visit_Call(self, node: ast.Call) -> None:
@@ -417,9 +488,7 @@ class _Visitor(ast.NodeVisitor):
         self._check_seed(node, name, dotted)
         self._check_monitor(node)
         self._check_training(node, name)
-        if name in ("mean_absolute_percentage_error", "mape", "MAPE"):
-            self.add("TS007", "metric_adequacy", "minor", node,
-                     "MAPE is undefined at zero and unstable near it; check the data range or use another metric")
+        self._check_metric(node, name)
         self.generic_visit(node)
 
     def _check_scaler_fit(self, node: ast.Call, name: str) -> None:
@@ -430,12 +499,12 @@ class _Visitor(ast.NodeVisitor):
             receiver in self.scaler_names
             or "scal" in receiver.lower()
             or "normaliz" in receiver.lower()
-            or "Scaler(" in receiver
         )
-        if not looks_like_scaler or not node.args:
+        data = node.args[0] if node.args else _keyword(node, "X")     # fit(x) or fit(X=x)
+        if not looks_like_scaler or data is None:
             return
-        argument = _src(node.args[0])
-        if _names_test_rows(node.args[0]):              # fit(np.vstack([train_raw, test_raw]))
+        argument = _src(data)
+        if _names_test_rows(data):                      # fit(np.vstack([train_raw, test_raw]))
             self.add("TS001", "scaler_leak", "critical", node,
                      f"scaler fitted on '{argument}', which holds test rows")
         elif not _is_train_like(argument) and not self._in_model_fit():
@@ -472,7 +541,7 @@ class _Visitor(ast.NodeVisitor):
         if not isinstance(node.func, ast.Attribute):
             return False
         owner = node.func.value
-        return _src(owner) in self.generators or isinstance(owner, ast.Call) and _call_name(owner) in _GENERATORS
+        return _src(owner) in self.generators or (isinstance(owner, ast.Call) and _call_name(owner) in _GENERATORS)
 
     def _check_future(self, node: ast.Call, name: str) -> None:
         # Inside a model's functions every series is a window: a later row of it is still an input.
@@ -480,9 +549,11 @@ class _Visitor(ast.NodeVisitor):
         amount = (node.args[0] if node.args else _keyword(node, "periods")) if name == "shift" else None
         if amount is not None:
             periods = _const(amount)
-            target = (self._assign_targets[-1] if self._assign_targets else "").lower()
+            target = self._current_target().lower()
+            # A column keyed `y` and not a word that only begins with it: 'y', 'y+1', 'y_next', 'y1'
+            # are targets, 'year_ahead' and 'yield' are features.
             is_target = any(word in target for word in ("target", "label")) or target.strip("'\"[] ") in ("y",) \
-                or target.startswith("y_") or "['y" in target or '["y' in target
+                or target.startswith("y_") or re.search(r"\[\s*['\"]y(?![a-z])", target) is not None
             forward = periods < 0 if isinstance(periods, (int, float)) else (
                 isinstance(amount, ast.UnaryOp) and isinstance(amount.op, ast.USub))
             if forward and is_target:
@@ -495,7 +566,7 @@ class _Visitor(ast.NodeVisitor):
         elif name == "rolling" and _const(_keyword(node, "center")) is True:
             self.add("TS003", "future_feature", "critical", node,
                      "centered rolling window uses rows after the current one")
-        elif name in ("bfill", "backfill") or name == "fillna" and _const(_keyword(node, "method")) in ("bfill", "backfill"):
+        elif name in ("bfill", "backfill") or (name == "fillna" and _const(_keyword(node, "method")) in ("bfill", "backfill")):
             self.add("TS003", "future_feature", "critical", node, "backward fill copies future values into the past")
         elif name == "interpolate" and not self._interpolates_from_the_past(node):
             self.add("TS003", "future_feature", "critical", node,
@@ -518,9 +589,7 @@ class _Visitor(ast.NodeVisitor):
 
     def _check_seed(self, node: ast.Call, name: str, dotted: str) -> None:
         root = dotted.split(".")[0]
-        if name in _SEED_CALLS or (name == "default_rng" and node.args) or (
-            name in ("RandomState", "Generator") and node.args
-        ):
+        if (name in _SEED_CALLS and _seed_given(node, any_keyword=True)) or (name in _GENERATORS and _seed_given(node)):
             self.sets_seed = True
         elif root in _RANDOM_ROOTS or dotted.startswith(("np.random", "numpy.random")):
             self.uses_randomness = True
@@ -533,10 +602,10 @@ class _Visitor(ast.NodeVisitor):
             self.backward = node
         elif name == "step" and "opt" in receiver:
             self.optimizer_steps = True
-        elif name == "zero_grad" or name == "zero_" and receiver.endswith((".grad", ".grad.data")):
+        elif name == "zero_grad" or (name == "zero_" and receiver.endswith((".grad", ".grad.data"))):
             self.clears_gradients = True                    # optim.zero_grad(), or p.grad.zero_() by hand
-        elif receiver and (name == "eval" and not node.args
-                           or name == "train" and _const(node.args[0] if node.args else _keyword(node, "mode")) is False):
+        elif receiver and ((name == "eval" and not node.args)
+                           or (name == "train" and _const(node.args[0] if node.args else _keyword(node, "mode")) is False)):
             self.sets_eval_mode = True                      # model.eval(), model.train(False), model.train(mode=False)
         elif name in ("no_grad", "inference_mode") and self.first_no_grad is None:
             self.first_no_grad = node
@@ -545,12 +614,22 @@ class _Visitor(ast.NodeVisitor):
                 isinstance(dropout, (int, float)) and not isinstance(dropout, bool) and dropout > 0)):
             self.mode_layer = node
         if name == "DataLoader" and _const(_keyword(node, "drop_last")) is True:
-            context = ((self._assign_targets[-1] if self._assign_targets else "") + " "
-                       + (_src(node.args[0]) if node.args else "")).lower()
-            if any(word in context for word in _EVAL_WORDS) and not _is_train_like(context):
+            context = (self._current_target() + " " + (_src(node.args[0]) if node.args else "")).lower()
+            if _names_evaluation(context) and not _is_train_like(context):
                 self.add("TS010", "eval_drop_last", "major", node,
                          "the last incomplete batch of an evaluation loader is dropped: "
                          "the metric is not computed over every window")
+
+    def _check_monitor(self, node: ast.Call) -> None:
+        monitor = _const(_keyword(node, "monitor"))
+        if isinstance(monitor, str) and _has_word(monitor, ("test",)):
+            self.add("TS005", "test_selection", "major", node,
+                     f"checkpointing or early stopping monitors '{monitor}': the test set selects the model")
+
+    def _check_metric(self, node: ast.Call, name: str) -> None:
+        if name in ("mean_absolute_percentage_error", "mape", "MAPE"):
+            self.add("TS007", "metric_adequacy", "minor", node,
+                     "MAPE is undefined at zero and unstable near it; check the data range or use another metric")
 
     # -- slices -------------------------------------------------------------
     def visit_Subscript(self, node: ast.Subscript) -> None:
@@ -558,14 +637,50 @@ class _Visitor(ast.NodeVisitor):
         if isinstance(cut, ast.Slice) and cut.step is None:
             if cut.lower is None and cut.upper is not None:
                 # `x[:position]` counts as the end of training only where training is assigned.
-                if _is_train_like(self._assign_targets[-1] if self._assign_targets else ""):
+                if _is_train_like(self._current_target()):
                     self.train_ends.setdefault(_src(cut.upper), node)
             elif cut.upper is None and cut.lower is not None:
                 self.begins.add(_src(cut.lower))
         self.generic_visit(node)
 
+    # -- comparisons --------------------------------------------------------
+    def visit_Compare(self, node: ast.Compare) -> None:
+        sides = [_src(node.left).lower()] + [_src(c).lower() for c in node.comparators]
+        if any(_has_word(s, ("test",)) for s in sides) and any("best" in s for s in sides):
+            self.add("TS005", "test_selection", "major", node,
+                     "a test-set quantity is compared with the best value so far: the test set selects the model")
+        self.generic_visit(node)
+
+    # -- inline standardization (TS001) -------------------------------------
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        """`(x - m) / s` written inline, with `.mean(` and `.std(` in it: over which rows are they taken?
+
+        Each statistic is judged by its own text, whatever the standardized array is named:
+        `(train_x - values.mean()) / values.std()` scales training rows with every row's statistics.
+        """
+        if isinstance(node.op, ast.Div) and isinstance(node.left, ast.BinOp) and isinstance(node.left.op, ast.Sub):
+            text = _src(node)
+            if ".mean(" in text and ".std(" in text:
+                receiver = _src(node.left.left)
+                statistics = [call for call in ast.walk(node)
+                              if isinstance(call, ast.Call) and _call_name(call) in _STAT_CALLS]
+                outside = sorted((call for call in statistics if not _is_train_like(_src(call))),
+                                 key=lambda call: (call.lineno, call.col_offset))    # as written, left to right
+                of_each_window = bool(statistics) and all(self._of_each_window(call) for call in statistics)
+                if outside and not of_each_window and not (self._in_model_fit() and not _names_test_rows(node)):
+                    self.add("TS001", "scaler_leak", "critical", node,
+                             f"'{receiver}' is standardized with '{_src(outside[0])}', "
+                             "which is not restricted to the training rows")
+        self.generic_visit(node)
+
+    # -- once the script is read --------------------------------------------
     def finish(self) -> None:
         """Checks that need the whole script: something that should be there and is not."""
+        if self.uses_randomness and not self.sets_seed:
+            # The one finding with no node to point at: it is reported on line 1.
+            self.findings.append(Finding("TS004", "no_seed", "major", 1,
+                                         "randomness is used but no seed is fixed: the run is not repeatable",
+                                         scenario("TS004")))
         if self.target_shifted_forward:
             for position, node in self.train_ends.items():
                 if position in self.begins:
@@ -579,36 +694,6 @@ class _Visitor(ast.NodeVisitor):
             self.add("TS008", "train_mode_eval", "major", self.first_no_grad or self.mode_layer,
                      "the model is never put in evaluation mode: dropout and batch normalization keep "
                      "their training behaviour while validating and testing")
-
-    def _check_monitor(self, node: ast.Call) -> None:
-        monitor = _const(_keyword(node, "monitor"))
-        if isinstance(monitor, str) and "test" in monitor.lower():
-            self.add("TS005", "test_selection", "major", node,
-                     f"checkpointing or early stopping monitors '{monitor}': the test set selects the model")
-
-    # -- comparisons --------------------------------------------------------
-    def visit_Compare(self, node: ast.Compare) -> None:
-        sides = [_src(node.left).lower()] + [_src(c).lower() for c in node.comparators]
-        if any("test" in s for s in sides) and any("best" in s for s in sides):
-            self.add("TS005", "test_selection", "major", node,
-                     "a test-set quantity is compared with the best value so far: the test set selects the model")
-        self.generic_visit(node)
-
-    def visit_BinOp(self, node: ast.BinOp) -> None:
-        # (x - x.mean()) / x.std() written inline on something that is not the training set
-        if isinstance(node.op, ast.Div) and isinstance(node.left, ast.BinOp) and isinstance(node.left.op, ast.Sub):
-            text = _src(node)
-            if ".mean(" in text and ".std(" in text:
-                receiver = _src(node.left.left)
-                stat_source = _src(node.left.right)
-                statistics = [call for call in ast.walk(node)
-                              if isinstance(call, ast.Call) and _call_name(call) in _STAT_CALLS]
-                of_each_window = bool(statistics) and all(self._of_each_window(call) for call in statistics)
-                if not _is_train_like(stat_source) and not _is_train_like(receiver) and not of_each_window \
-                        and not (self._in_model_fit() and not _names_test_rows(node)):
-                    self.add("TS001", "scaler_leak", "critical", node,
-                             f"'{receiver}' is standardized with its own mean and std, not the training set's")
-        self.generic_visit(node)
 
 
 def scenario(rule: str, spec: dict | None = None) -> str:
@@ -646,10 +731,6 @@ def review(code: str, spec: dict | None = None, *, model_file: bool | None = Non
         visitor.finish()
     except RecursionError:
         return [_too_deep()]
-    if visitor.uses_randomness and not visitor.sets_seed:
-        visitor.findings.append(Finding("TS004", "no_seed", "major", 1,
-                                        "randomness is used but no seed is fixed: the run is not repeatable",
-                                        scenario("TS004")))
     unique = {(f.rule, f.line): f for f in visitor.findings}
     return sorted(unique.values(), key=lambda f: (f.line, f.rule))
 

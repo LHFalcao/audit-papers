@@ -115,6 +115,7 @@ class Crossref:
     def lookup(self, doi: str, *, retrieved_at: str) -> Lookup:
         """The work a DOI names. An unknown DOI gives a lookup without a record."""
         wanted = normalize_doi(doi)
+        # the DOI is one path segment (its slash is escaped), the form the tests pin
         url = f"{API}/{urllib.parse.quote(wanted, safe='')}"
         raw, message = self._message(url)
         record = to_record(message, retrieved_at) if message else None

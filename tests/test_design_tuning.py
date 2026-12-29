@@ -126,6 +126,21 @@ class Checks(unittest.TestCase):
         self.assertIn("tuning.space.lr lists 0.001 twice",
                       "\n".join(design.problems(example(space={"lr": [0.001, 0.001], "dropout": [0.2, 0.3]}))))
 
+    def test_a_value_written_twice_under_two_names_is_refused_under_each(self):
+        """Final review R-0538: a value written twice under one name hid the same value written twice under the next."""
+        said = "\n".join(design.problems(example(budget=1, space={"lr": [1, 1], "dropout": [1, 1]})))
+        self.assertIn("tuning.space.lr lists 1 twice", said)
+        self.assertIn("tuning.space.dropout lists 1 twice", said)
+
+    def test_a_budget_with_no_space_is_not_listed(self):
+        """Final review R-0539: a budget with no space passed the checks `tuning` applies and listed no run."""
+        body = example()
+        tuned = next(model for model in body["models"] if model["name"] == "PatchTST")
+        del tuned["tuning"]["space"]
+        self.assertIn("models.PatchTST: a tuning budget needs the space it searches", "\n".join(design.problems(body)))
+        with self.assertRaisesRegex(ValueError, "needs the space it searches"):
+            design.tuning(body)
+
 
 class Command(unittest.TestCase):
     def setUp(self):

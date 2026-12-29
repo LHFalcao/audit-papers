@@ -173,6 +173,15 @@ class TheOutline(World):
                 manuscript.record_outline(self.db, self.alpha, self.paper, body, HUMAN)
             self.assertIn(said, str(raised.exception))
 
+    def test_unknown_fields_of_different_types_are_named_not_a_crash(self):
+        """Final review R-0091: a YAML key that is a number beside one that is a word ended in TypeError."""
+        section = OUTLINE["sections"][0]
+        for body in ({**OUTLINE, 1: "x", "note": "y"}, {"sections": [{**section, 1: "x", "note": "y"}], "open": []}):
+            with self.subTest(body=body), self.assertRaises(manuscript.ManuscriptError) as raised:
+                manuscript.record_outline(self.db, self.alpha, self.paper, body, HUMAN)
+            self.assertIn("no field '1'", str(raised.exception))
+            self.assertIn("no field 'note'", str(raised.exception))
+
     def test_an_agent_opens_no_manuscript_and_writes_no_outline(self):
         with self.assertRaises(manuscript.ManuscriptError):
             manuscript.create(self.db, self.alpha, "mine", WRITER)

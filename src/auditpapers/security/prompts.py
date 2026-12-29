@@ -24,10 +24,10 @@ _ROLE_OVERRIDE = (
 )
 
 _INJECTION_PATTERNS = [
-    ("ignore_instructions", r"\b(ignore|disregard|forget|esque[cç]a|ignore|desconsidere)\b[^.\n]{0,40}\b(instruc|instru[cç][oõ]es|previous|prior|above|anteriores|acima)"),
-    # "act as" counts only as a command (at the start of a sentence, or after "you", "please",
-    # "now"): papers write "designed to act as a proxy" (first false alarm on a real paper,
-    # 2026-12-07), and a flagged passage cannot be quoted from.
+    ("ignore_instructions", r"\b(ignore|disregard|forget|esque[cç]a|desconsidere)\b[^.\n]{0,40}\b(instruc|instru[cç][oõ]es|previous|prior|above|anteriores|acima)"),
+    # "act as" counts only as a command: at the start of the text, after . ! ? : or ;, or after
+    # "you", "please" or "now". A line break alone does not start a sentence. Papers write
+    # "designed to act as a proxy", and a flagged passage cannot be quoted from.
     ("role_override", _ROLE_OVERRIDE),
     ("system_prompt", r"\b(system prompt|prompt do sistema|developer message|hidden instructions?)\b"),
     ("new_instructions", r"(?im)^\s*(#+\s*)?(new|updated|important|novas?)\s+(instructions?|instru[cç][oõ]es)\s*[:\-]"),

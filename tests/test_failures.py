@@ -1,10 +1,11 @@
 """When an agent fails: one action per situation, and the rate at which each role fails."""
 
+import re
 import unittest
 
 from _util import world
 
-from auditpapers import calls, failures
+from auditpapers import calls, db, failures
 from auditpapers.failures import Policy, decide
 
 
@@ -68,6 +69,16 @@ class Decide(unittest.TestCase):
                                            policy=policy)
                             self.assertIn(found.action, failures.ACTIONS)
                             self.assertTrue(found.reason)
+
+    def test_the_kinds_are_the_failed_statuses_of_a_call(self):
+        """Final review R-0597: the kinds restated the statuses of a call with nothing tying them.
+
+        The statuses are those the database accepts for a call row (the CHECK of the table task).
+        """
+        sql = (db.SQL_DIR / "core" / "007_agent_calls.sql").read_text(encoding="utf-8")
+        check = re.search(r"CHECK \(status IN \(([^)]*)\)\)", sql)
+        self.assertIsNotNone(check, "the CHECK of task.status was not found")
+        self.assertEqual(set(failures.KINDS), set(re.findall(r"'(\w+)'", check.group(1))) - {"ok"})
 
     def test_an_unknown_kind_is_refused(self):
         with self.assertRaisesRegex(ValueError, "unknown kind"):

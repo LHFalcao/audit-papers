@@ -90,6 +90,7 @@ class Conclude(Product):
     def test_a_name_that_is_not_a_person_s_grades_nothing(self):
         done = CliRunner().invoke(main, list(self.lit("conclude")), env={**self.env, "AUDITPAPERS_HUMAN": "agent:x"})
         self.assertNotEqual(done.exit_code, 0)
+        self.assertIn("AUDITPAPERS_HUMAN holds 'agent:x'", done.output)
         self.assertEqual(self.grade(self.first), "proposed")
 
     def written_on_the_grade(self):
@@ -163,6 +164,7 @@ class Report(Product):
     def test_a_name_that_is_not_a_person_s_records_nothing(self):
         done = CliRunner().invoke(main, list(self.lit("report")), env={**self.env, "AUDITPAPERS_HUMAN": "tool:x"})
         self.assertNotEqual(done.exit_code, 0)
+        self.assertIn("AUDITPAPERS_HUMAN holds 'tool:x'", done.output)
         self.assertEqual(self.file_db.one("SELECT COUNT(*) AS n FROM review_count")["n"], 0)
 
 
@@ -246,6 +248,7 @@ class SubmitTheConclusions(Product):
         done = CliRunner().invoke(main, list(self.lit("submit", "--part", "conclusions")),
                                   env={**self.env, "AUDITPAPERS_HUMAN": "agent:synthesizer"})
         self.assertNotEqual(done.exit_code, 0)
+        self.assertIn("AUDITPAPERS_HUMAN holds 'agent:synthesizer'", done.output)
         self.assertEqual(self.fourth(), [])
 
 

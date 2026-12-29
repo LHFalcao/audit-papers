@@ -8,8 +8,13 @@ itself:
                   training rows only
   future          perturbing rows at or after a forecast origin must not change
                   that origin's inputs (a behavioural test of causality)
-  predictions     saved targets sit inside the protocol's test range and equal
-                  the dataset values scaled with train-only statistics
+  predictions     saved targets sit inside the protocol's test range and the grid
+                  is the protocol's (every row is read); a fixed-seed sample of at
+                  most TARGET_SAMPLE_ROWS rows equals the dataset values scaled
+                  with train-only statistics
+
+The predictions check recomputes the grid from the protocol's split and the raw values,
+not from `Prepared.origins`, so the detector does not trust the code it checks.
 """
 
 from __future__ import annotations
@@ -23,9 +28,14 @@ import pandas as pd
 
 from .data.windows import Prepared, Split, StandardScaler
 
+# How many saved targets `check_predictions` compares in value (the rest are checked for range and grid only).
+TARGET_SAMPLE_ROWS = 20_000
+
 
 @dataclass(frozen=True)
 class LeakFinding:
+    """One thing a check found: the check's name, a sentence, and the numbers that show it."""
+
     check: str
     message: str
     evidence: dict
@@ -33,6 +43,8 @@ class LeakFinding:
 
 @dataclass
 class LeakReport:
+    """What the checks run and found; `passed` is true when nothing was found."""
+
     findings: list[LeakFinding] = field(default_factory=list)
     checks_run: list[str] = field(default_factory=list)
 
@@ -51,6 +63,8 @@ class LeakReport:
 
 
 def check_split(split: Split, n_rows: int, lookback: int, horizon: int) -> list[LeakFinding]:
+    """The three ranges lie inside the dataset, follow one another without overlap, and the
+    training range holds at least one window."""
     found = []
     segments = [("train", split.train), ("val", split.val), ("test", split.test)]
     for name, (start, end) in segments:
@@ -71,6 +85,7 @@ def check_split(split: Split, n_rows: int, lookback: int, horizon: int) -> list[
 
 
 def check_scaler(values: np.ndarray, split: Split, scaler: StandardScaler) -> list[LeakFinding]:
+    """``scaler`` was fitted on the training range of ``split`` and has the statistics of those rows."""
     expected = StandardScaler.fit(values, split.train)
     if scaler.fit_range == split.train and np.allclose(scaler.mean, expected.mean, rtol=1e-9, atol=1e-12) and np.allclose(
         scaler.std, expected.std, rtol=1e-9, atol=1e-12
@@ -131,16 +146,21 @@ def check_predictions(
     horizon: int,
     channels: list[str],
     *,
-    sample: int = 20000,
+    sample: int = TARGET_SAMPLE_ROWS,
     seed: int = 0,
 ) -> list[LeakFinding]:
-    """``split`` is the protocol's split, not the one the run claims to have used."""
+    """``split`` is the protocol's split, not the one the run claims to have used.
+
+    The range, grid and lookback checks read every row of ``frame``; the comparison of
+    ``y_true`` with the scaled dataset is made on a sample of at most ``sample`` rows drawn
+    with ``seed``.
+    """
     found = []
     if sample < 1:
         raise ValueError("at least one saved target must be checked")
     t0 = frame["t0"].to_numpy()
-    last_target = t0 + frame["step"].to_numpy() - 1
-    outside = (t0 < split.test[0]) | (last_target >= split.test[1])
+    target_row = t0 + frame["step"].to_numpy() - 1  # `step` counts from 1
+    outside = (t0 < split.test[0]) | (target_row >= split.test[1])
     if outside.any():
         in_train = int(((t0 < split.train[1]) & outside).sum())
         found.append(LeakFinding(
@@ -149,6 +169,7 @@ def check_predictions(
             {"rows_outside": int(outside.sum()), "rows_inside_train_range": in_train,
              "test_range": list(split.test), "t0_min": int(t0.min()), "t0_max": int(t0.max())},
         ))
+    # The grid is recomputed from the protocol's split, not taken from `Prepared`.
     first_origin = max(lookback, split.test[0])
     expected_origins = np.arange(first_origin, split.test[1] - horizon + 1)
     if (not np.array_equal(np.unique(t0), expected_origins)
@@ -166,7 +187,7 @@ def check_predictions(
         found.append(LeakFinding("predictions", "unknown channel name in the prediction table", {}))
         return found
     channel_index = channel_index.astype(int)
-    target_rows = rows["t0"].to_numpy() + rows["step"].to_numpy() - 1
+    target_rows = target_row[index]
     valid = (target_rows >= 0) & (target_rows < len(values))
     expected = (values[target_rows[valid], channel_index[valid]] - scaler.mean[channel_index[valid]]) / scaler.std[
         channel_index[valid]
@@ -191,6 +212,9 @@ def run_all(
     channels: list[str],
     frame: pd.DataFrame | None = None,
 ) -> LeakReport:
+    """Run the checks. `check_split` reads the split the pipeline used (``prepared.split``);
+    `check_scaler` and `check_predictions` read the protocol's, so a pipeline that drifted from
+    the protocol is caught. The prediction check runs only when ``frame`` is given."""
     report = LeakReport()
     prepared = prepare_fn(values)
     report.checks_run.append("split")

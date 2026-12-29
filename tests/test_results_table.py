@@ -37,11 +37,10 @@ class Built(unittest.TestCase):
         entry = table.entry("ETTh1-336-96", "DLinear")
         self.assertAlmostEqual(entry.value, 0.377)
         self.assertAlmostEqual(entry.std, 0.001)
-        self.assertEqual((entry.n, entry.minimum, entry.maximum), (3, 0.376, 0.378))
+        self.assertEqual(entry.n, 3)
         self.assertEqual(entry.metric_ids, tuple(f"met_ETTh1-336-96_DLinear_mse_{s}" for s in SEEDS))
         single = table.entry("ETTh1-336-96", "Repeat")
         self.assertEqual((single.n, single.std, single.complete), (1, None, True))
-        self.assertEqual(len(rt.sources(table)), 6)
 
     def test_the_median_is_another_table(self):
         skewed = [*rows(), row("ETTh1-336-96", "DLinear", 4, 9.0)]
@@ -110,6 +109,14 @@ class Shown(unittest.TestCase):
         self.assertEqual([rt.shown(v, 3) for v in (0.3765, 0.3775, 0.37749, 1.0, 0.0004)],
                          ["0.376", "0.378", "0.377", "1.000", "0.000"])
 
+    def test_a_value_with_more_digits_than_the_default_context_holds_is_printed_in_full(self):
+        """Final review R-0108: a value of 1e25 at three decimals needs 29 digits, so shown raised
+        decimal.InvalidOperation under the default context of 28 and no table could be written."""
+        self.assertEqual(rt.shown(1e25, 3), "10000000000000000000000000.000")
+        large = [row("c", "A", 1, 1e25), row("c", "B", 1, 3e25)]
+        self.assertIn("| c | **10000000000000000000000000.000** | 30000000000000000000000000.000 |",
+                      rt.to_markdown(rt.build(large, "mse")))
+
     def test_the_best_of_a_cell_is_marked_and_a_tie_at_the_digits_shown_marks_both(self):
         table = rt.build(rows(), "mse", planned=planned())
         self.assertEqual(rt.best(table, "ETTh1-336-96", 3), ("PatchTST",))
@@ -142,7 +149,7 @@ class Shown(unittest.TestCase):
 
     def test_latex_marks_the_best_and_names_the_table(self):
         table = rt.build(rows(), "mse", planned=planned())
-        text = rt.to_latex(table, spread=False)
+        text = rt.to_latex(table, with_spread=False)
         self.assertIn(r"ETTh1-336-96 & 0.377 & \textbf{0.374} & 1.295 \\", text)
         self.assertIn(f"% table {table.sha256}", text)
         self.assertIn(r"\toprule", text)

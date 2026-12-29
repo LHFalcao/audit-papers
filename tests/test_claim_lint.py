@@ -80,6 +80,12 @@ class TheCellIsNamed(unittest.TestCase):
         self.assertEqual(rules(text, **CELL), ["C003"])
         self.assertEqual(rules("Studied reaches an MSE of 0.38 on Series at horizon 96.", **CELL), [])
 
+    def test_a_horizon_glued_to_a_letter_is_not_named(self):
+        """Final review R-0369: the 1 at the end of a dataset name counted as naming horizon 1."""
+        found = claim_lint.check("DLinear reaches an MSE of 0.375 on ETTh1.", model="DLinear", dataset="ETTh1",
+                                 horizon=1)
+        self.assertEqual([finding.message for finding in found], ["does not name the horizon 1 of its cell"])
+
     def test_only_what_is_known_is_asked_for(self):
         self.assertEqual(rules("Studied reaches an MSE of 0.38.", model="Studied"), [])
         self.assertEqual(rules("Studied reaches an MSE of 0.38.", dataset="Series"), ["C003"])
@@ -89,6 +95,12 @@ class ANumberHasItsMetric(unittest.TestCase):
     def test_a_decimal_or_a_percentage_with_no_metric_named_is_found(self):
         for text in ("Studied reaches 0.38 on Series.", "Studied is 2.5% better than Ablated on Series."):
             self.assertEqual(rules(text), ["C004"], text)
+
+    def test_a_decimal_percentage_is_quoted_with_its_sign(self):
+        """Final review R-0367: the finding quoted '2.5% better' as the number 2.5, without its sign."""
+        finding = claim_lint.check("Studied is 2.5% better than Ablated on Series.")[0]
+        self.assertEqual(finding.excerpt, "2.5%")
+        self.assertIn("the number 2.5%", finding.message)
 
     def test_a_whole_number_is_not_a_measurement(self):
         self.assertEqual(rules("Studied was run with 3 seeds on Series at horizon 96."), [])

@@ -1,7 +1,9 @@
-# Run once by hand on the development scripts of the reviewer benchmark (one finding: the
-# planted whole-data scaler). In no workflow and no hook (SECURITY.md).
-# Extra layer for experiment code written by agents. It complements
-# src/auditpapers/security/static_checks.py and does not replace the sandbox.
+# Semgrep rules for experiment code written by agents: shorter, looser versions of what
+# src/auditpapers/security/static_checks.py refuses at gate 2 and of the checklist rule TS001.
+# Nothing runs them (no workflow, no hook; SECURITY.md); the package's own checks are the rule,
+# and neither replaces the sandbox.
+# Run once by hand on the development scripts of the reviewer benchmark: one finding, the
+# planted whole-data scaler.
 rules:
   - id: auditpapers-no-network
     languages: [python]

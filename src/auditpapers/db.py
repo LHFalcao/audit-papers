@@ -60,6 +60,12 @@ class Database:
 
     # -- statements ---------------------------------------------------------
     def _sql(self, sql: str) -> str:
+        """The statement as the driver takes it: PostgreSQL marks a parameter with ``%s``.
+
+        Every ``?`` is replaced, also one inside a quoted text, and the driver then reads any ``%`` as a
+        parameter mark: SQL text holds no literal ``?`` or ``%``, and a LIKE pattern travels as a
+        parameter (tests/test_postgres.py looks for one in the source).
+        """
         return sql if self.dialect == "sqlite" else sql.replace("?", "%s")
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
@@ -88,7 +94,9 @@ class Database:
         except BaseException:
             self._depth -= 1
             if self._depth == 0:
-                self._conn.execute("ROLLBACK")
+                # SQLite may have ended the transaction itself (a full disk, an I/O error); the
+                # ROLLBACK must not put its own error in place of the body's.
+                self._rollback_quietly()
             else:
                 self._conn.execute(f"ROLLBACK TO SAVEPOINT sp_{self._depth}")
                 self._conn.execute(f"RELEASE SAVEPOINT sp_{self._depth}")
@@ -120,6 +128,12 @@ class Database:
         part way leaves nothing behind and is applied whole once it is fixed. On SQLite the
         BEGIN is inside the script, because ``executescript`` commits a transaction opened
         before it.
+
+        Order: every pending file of ``core`` by name, then every pending file of the dialect by name;
+        the numbers are shared across the folders by convention only. So on a new database a core file
+        runs before any guard, and on a database that exists it runs after every guard applied earlier:
+        a core file is written to work in both orders, and tests/test_coretests_history.py is where the
+        second order is rehearsed.
         """
         if self._depth:
             raise RuntimeError("migrations run on their own, outside any transaction")

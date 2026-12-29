@@ -2,6 +2,9 @@
 
     position(db, project_id, home) -> Position | None
 
+`article_acts` reads the same records to name the next act, through the five readings of the
+phases that are public here: `flow_line`, `studies`, `study_line`, `texts` and `newest_builds`.
+
 An article is a project with a charter in force (`charter.in_force`). Its position is the phases
 of its track, in order, each with what the records say of it, then where the next move is and
 whose it is. Nothing is written and no worker is called: this says where the article is, it does
@@ -14,7 +17,7 @@ A phase is in one of four states:
   not started  no record of it exists
   not built    no code of this system runs it (no phase today)
 
-A phase is never shown as closed because a later one started. Two things are said as they are:
+A phase is never shown as closed because a later one started. What each phase is read from:
 
   - no record can close some phases today (``closes`` is False): the analysis (no gate by design)
     and the code of a study (no gate looks at it). They are shown open, with that sentence, and
@@ -30,15 +33,15 @@ A phase is never shown as closed because a later one started. Two things are sai
     on its graded statements and its counts is approved and what it hashed is still what the
     database holds. A change since reopens it. It is read so only for an article with no experiment
     line; one that holds experiment records reads phase 7 from them.
-  - the internal review (phase 9) is read with `manuscript_review.state`, for each manuscript: it
-    is closed when it is closed for each of them, and not started while no build was read.
+  - the internal review (phase 9) is read with `manuscript_review.state`, for each manuscript: it is
+    closed when it is closed for each of them, and not started while no build was read.
   - the submission (phase 10) is read with `submission.state`: closed when the owner recorded a
     submission whose build is still approved and not stale; open once a bundle was exported.
   - the answer to reviewers (phase 11) is read with `response.state`: not started while no review
     of a submission is registered, closed when every reviewed submission has a recorded resubmission
-    (what goes stale afterwards is said in the line and reopens nothing here). The letter of an answer is a
-    manuscript of the project, and it is left out of phases 8 and 9: they are about the texts of
-    the article.
+    (what goes stale afterwards is said in the line and reopens nothing here). The letter of an
+    answer is a manuscript of the project, and it is left out of phases 8 and 9: they are about the
+    texts of the article.
   - the archive (phase 12) is closed by the owner's archiving of the project and by nothing
     else. Its sentence names the newest release bundle (`release.newest`), says when an approved
     build is not in it, and says when the project was archived with none.
@@ -52,15 +55,17 @@ track that have records are listed in ``outside``.
 
 STATUS: tested on scratch databases: a fresh article of each type, a signed review, one and two
 studies signed and run, a request at gate 4 and its decision, a charter signed again with
-another type, a manuscript, the readings and comments of its internal review, the answer to a review received, lessons. The reading of an agents' flow is tested on positions made
-by the tests, not on a flow that ran; the closing of the manuscript's phase on build rows made by
+another type, a manuscript, the readings and comments of its internal review, the answer to a review received,
+lessons. The reading of an agents' flow is tested on positions made by the tests, not on a flow that ran; the closing of the manuscript's phase on build rows made by
 the tests. Never run on a real article.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from . import (
@@ -86,11 +91,12 @@ OWNER = flow.OWNER
 # Phases no code of this system runs: they would be in a track with nothing to record them. There
 # is none today; the state stays so that a phase added to a track before its code can say so.
 UNBUILT = ()
-# The stage of the agents' flow that is each phase, in the order the flow goes through them.
-_FLOW = (("plan", 3, ("plan",)), ("code", 4, ("code", "review")), ("execution", 5, ("execution",)),
-         ("conclusions", 7, ("conclusions",)))
-_STAGE = {"plan": 3, "code": 4, "review": 4, "execution": 5, "conclusions": 7}
-_DECIDED = ("approved", "rejected", "executing", "completed")
+# The phases that are stages of the agents' flow, in the order the flow goes through them, each with
+# the stages of the flow it holds (the keys of `flow.Position.ids`); `_STAGE` is the phase of each stage.
+_FLOW = ((3, ("plan",)), (4, ("code", "review")), (5, ("execution",)), (7, ("conclusions",)))
+_STAGE = {key: number for number, keys in _FLOW for key in keys}
+# A decision of the owner on the conclusions closes phase 7 either way, as it ends the agents' flow.
+_CONCLUSIONS_CLOSED = ("approved", "rejected")
 _NO_CLOSING = "no record closes this phase yet"
 
 
@@ -197,44 +203,60 @@ def _literature(db: Database, project_id: str) -> Phase:
     said, owner = [], False
     for review in reviews:
         for part in literature_gate.PARTS:
-            sentence, his = _gate_six(db, project_id, review, part)
+            sentence, his = _gate_line(
+                f"{literature_gate.NOUN[part]} of {review['review']}", literature_gate.GATE, review[part], part,
+                partial(literature_gate.problems, db, project_id, review["protocol_id"], part), lambda lines: False)
             said.append(sentence)
             owner = owner or his
-    said += [f"{name}: signed, and no version of it is recorded with its papers yet (nothing of it can be asked at "
-             "gate 6)" if name not in {review["review"] for review in reviews} else
-             f"{name}: the version signed last is not recorded yet (`literature sign` or a search of it records "
-             "it); gate 6 is read on the version before" for name in unrecorded]
+    with_papers = {review["review"] for review in reviews}
+    for name in unrecorded:
+        if name not in with_papers:
+            said.append(f"{name}: signed, and no version of it is recorded with its papers yet (nothing of it can "
+                        "be asked at gate 6)")
+        else:
+            said.append(f"{name}: the version signed last is not recorded yet (`literature sign` or a search of it "
+                        "records it); gate 6 is read on the version before")
     return _phase(1, OPEN, f"{head}; " + "; ".join(said), ids, mover=OWNER if owner else None)
 
 
-def _gate_six(db: Database, project_id: str, review: dict, part: str) -> tuple[str, bool]:
-    """One sentence on one request of gate 6 of a review, and whether the next move on it is the owner's."""
-    found, noun = review[part], f"{literature_gate.NOUN[part]} of {review['review']}"
+def _gate_line(noun: str, gate: int, found: dict, part: str, missing: Callable[[], list[str]],
+               his_when_not_ready: Callable[[list[str]], bool]) -> tuple[str, bool]:
+    """One sentence on the newest request of one part at a gate, and whether the next move on it is the owner's.
+
+    ``found`` holds the request's ``state``, ``current`` and ``approval``; ``part`` is the value of
+    `literature submit --part` that asks for it. ``missing`` is called only when no request is approved
+    or waiting (it reads the records again); ``his_when_not_ready`` says, from what is missing, whether
+    the owner can supply it himself.
+    """
     if found["state"] == "approved":
         if found["current"]:
             return f"{noun}: approved ({found['approval']})", False
-        return f"{noun}: approved at gate 6, and the records changed since: ask again", True
+        return f"{noun}: approved at gate {gate}, and the records changed since: ask again", True
     if found["state"] == "waiting":
         if found["current"]:
-            return f"{noun}: waits for the owner at gate 6 ({found['approval']})", True
+            return f"{noun}: waits for the owner at gate {gate} ({found['approval']})", True
         return f"{noun}: the request ({found['approval']}) is no longer for what the records hold: ask again", True
     earlier = {"rejected": f"the owner rejected the request ({found['approval']}); ",
                "cancelled": f"the request ({found['approval']}) was cancelled; "}.get(found["state"], "")
-    missing = literature_gate.problems(db, project_id, review["protocol_id"], part)
-    if missing:
-        listed = f"{len(missing)} thing(s) missing: `literature submit --part {part}` lists them"
-        return f"{noun}: {earlier}not ready to be asked for ({listed})", False
+    lines = missing()
+    if lines:
+        listed = f"{len(lines)} thing(s) missing: `literature submit --part {part}` lists them"
+        return f"{noun}: {earlier}not ready to be asked for ({listed})", his_when_not_ready(lines)
     return f"{noun}: {earlier}can be asked for (`literature submit --part {part}`)", True
 
 
 # ------------------------------------------------------------------ phases 3 to 7
-def _flow_line(found: flow.Position) -> dict[int, Phase] | None:
-    """The phases of an agents' experiment, from the position of its flow; None when it has none."""
+def flow_line(found: flow.Position) -> dict[int, Phase] | None:
+    """The phases 3, 4, 5 and 7 of an agents' experiment, from the position of its flow; None when it has none.
+
+    The phases before the stage the flow stands at are closed, that stage is open and names the flow's
+    mover, the later ones are not reached; a flow that is done closes the four.
+    """
     if found.phase == flow.STUDY or (found.phase == "plan" and not found.ids):
         return None
     at = None if found.phase == "done" else _STAGE[found.phase]
     line = {}
-    for _, number, keys in _FLOW:
+    for number, keys in _FLOW:
         ids = [found.ids[key] for key in keys if key in found.ids]
         if at is None or number < at:
             said = found.what if at is None and number == 7 else "closed by its request"
@@ -247,7 +269,7 @@ def _flow_line(found: flow.Position) -> dict[int, Phase] | None:
     return line
 
 
-def _studies(db: Database, project_id: str) -> dict[str, dict]:
+def studies(db: Database, project_id: str) -> dict[str, dict]:
     """The studies the project has records of, by name: the decisions that signed each and the newest
     version of its protocol the database holds (a study's protocol is recorded when it first runs)."""
     found: dict[str, dict] = {}
@@ -269,7 +291,9 @@ def _studies(db: Database, project_id: str) -> dict[str, dict]:
     return found
 
 
-def _study_line(db: Database, project_id: str, name: str, study: dict) -> dict[int, Phase]:
+def study_line(db: Database, project_id: str, name: str, study: dict) -> dict[int, Phase]:
+    """The phases 3, 4, 5 and 7 of one study (an entry of `studies`): its signature, the code no gate
+    looks at, the state of its final runs (`grid.state`) and the request on its conclusions at gate 4."""
     recorded = study["protocol"]
     if study["signed"] and recorded is not None and recorded["sha256"] not in study["signed_sha256"]:
         # Signed once, then changed and run: the version the runs are read from is not the one signed.
@@ -278,6 +302,7 @@ def _study_line(db: Database, project_id: str, name: str, study: dict) -> dict[i
     elif study["signed"]:
         design_phase = _phase(3, CLOSED, f"study {name}: its protocol is signed", study["signed"])
     else:
+        # Not signed: the study is known only from its recorded protocol (`studies`), so `recorded` is set.
         design_phase = _phase(3, OPEN, f"study {name}: its protocol was run and is not signed", [recorded["id"]],
                               mover=OWNER)
     code = _phase(4, OPEN, f"study {name}: no gate looks at the code of a study; {_NO_CLOSING}", closes=False)
@@ -311,8 +336,12 @@ def _study_line(db: Database, project_id: str, name: str, study: dict) -> dict[i
     elif not asked:
         conclusions = _phase(7, NOT_STARTED, f"study {name}: no conclusions were written (`study conclude`)",
                              mover=OWNER if execution.state == CLOSED else None)
-    elif asked["state"] in _DECIDED:
+    elif asked["state"] in _CONCLUSIONS_CLOSED:
         conclusions = _phase(7, CLOSED, f"study {name}: its conclusions were {asked['state']} at gate 4", [asked["id"]])
+    elif asked["state"] != "waiting" and not claims:
+        # A stale claim cancels the request; with no claim standing there is nothing to send again.
+        conclusions = _phase(7, OPEN, f"study {name}: the request on its conclusions was {asked['state']} and no "
+                                      "claim stands (`study conclude`)", [asked["id"]], mover=OWNER)
     else:
         conclusions = _phase(7, OPEN, f"study {name}: the request on its conclusions is {asked['state']}",
                              [asked["id"]], mover=OWNER)
@@ -334,6 +363,10 @@ def _together(number: int, lines: list[dict[int, Phase]]) -> Phase:
                   closes=all(part.closes for part in parts), mover=movers[0] if movers else None)
 
 
+# What `review_conclusions.problems` says when the missing thing is a command of the owner that calls no model.
+_HIS_COMMANDS = ("run `literature conclude`", "run `literature report`", "run `literature report` again")
+
+
 def _survey_conclusions(db: Database, project_id: str) -> Phase:
     """The conclusions of an article with no experiment: what its reviews say, graded by code from the
     owner's judgments and approved by him at gate 4 (`review_conclusions`)."""
@@ -349,36 +382,13 @@ def _survey_conclusions(db: Database, project_id: str) -> Phase:
                                       + ", ".join(review["review"] for review in reviews))
     said, owner = [], False
     for review in reviews:
-        sentence, his = _gate_four(db, project_id, review)
+        sentence, his = _gate_line(
+            f"the conclusions of {review['review']}", review_conclusions.GATE, review, review_conclusions.PART,
+            partial(review_conclusions.problems, db, project_id, review["protocol_id"]),
+            lambda lines: all(line.endswith(_HIS_COMMANDS) for line in lines))
         said.append(sentence)
         owner = owner or his
     return _phase(7, OPEN, "; ".join(said), ids, mover=OWNER if owner else None)
-
-
-# What `review_conclusions.problems` says when the missing thing is a command of the owner that calls no model.
-_HIS_COMMANDS = ("run `literature conclude`", "run `literature report`", "run `literature report` again")
-
-
-def _gate_four(db: Database, project_id: str, review: dict) -> tuple[str, bool]:
-    """One sentence on the request of gate 4 of a review, and whether the next move on it is the owner's."""
-    noun = f"the conclusions of {review['review']}"
-    if review["state"] == "approved":
-        if review["current"]:
-            return f"{noun}: approved ({review['approval']})", False
-        return f"{noun}: approved at gate 4, and the records changed since: ask again", True
-    if review["state"] == "waiting":
-        if review["current"]:
-            return f"{noun}: waits for the owner at gate 4 ({review['approval']})", True
-        return f"{noun}: the request ({review['approval']}) is no longer for what the records hold: ask again", True
-    earlier = {"rejected": f"the owner rejected the request ({review['approval']}); ",
-               "cancelled": f"the request ({review['approval']}) was cancelled; "}.get(review["state"], "")
-    part = review_conclusions.PART
-    missing = review_conclusions.problems(db, project_id, review["protocol_id"])
-    if missing:
-        listed = f"{len(missing)} thing(s) missing: `literature submit --part {part}` lists them"
-        return (f"{noun}: {earlier}not ready to be asked for ({listed})",
-                all(line.endswith(_HIS_COMMANDS) for line in missing))
-    return f"{noun}: {earlier}can be asked for (`literature submit --part {part}`)", True
 
 
 def _analysis(db: Database, project_id: str) -> Phase:
@@ -387,8 +397,8 @@ def _analysis(db: Database, project_id: str) -> Phase:
                   f"analyses recorded: {count}; the analysis has no gate by design: {_NO_CLOSING}", closes=False)
 
 
-# ------------------------------------------------------------------ phases 8, 12
-def _builds(db: Database, project_id: str) -> list[dict]:
+# ------------------------------------------------------------------ phases 8 to 12
+def newest_builds(db: Database, project_id: str) -> list[dict]:
     """The newest build of each manuscript of the project, with the newest request on it, if any."""
     found = []
     for row in db.query("SELECT id FROM manuscript WHERE project_id = ? ORDER BY created_at, id", (project_id,)):
@@ -404,7 +414,7 @@ def _builds(db: Database, project_id: str) -> list[dict]:
     return found
 
 
-def _texts(db: Database, project_id: str) -> list[dict]:
+def texts(db: Database, project_id: str) -> list[dict]:
     """The manuscripts of the article, without the letters of its answers to reviewers (phase 11)."""
     letters = response.letters(db, project_id)
     return [row for row in db.query("SELECT id, name FROM manuscript WHERE project_id = ? ORDER BY created_at, id",
@@ -412,10 +422,10 @@ def _texts(db: Database, project_id: str) -> list[dict]:
 
 
 def _manuscript(db: Database, project_id: str) -> Phase:
-    rows = _texts(db, project_id)
+    rows = texts(db, project_id)
     if not rows:
         return _phase(8, NOT_STARTED, "no manuscript of this article is open", mover=OWNER)
-    builds = {build["manuscript_id"]: build for build in _builds(db, project_id)}
+    builds = {build["manuscript_id"]: build for build in newest_builds(db, project_id)}
     said, ids, closed = [], [], []
     for row in rows:
         build = builds.get(row["id"])
@@ -429,6 +439,7 @@ def _manuscript(db: Database, project_id: str) -> Phase:
         if approved and not build["stale"]:
             said.append(f"manuscript '{row['name']}': its newest build was approved at gate 4")
         elif approved:
+            # Invalidation cancels the approval of a build that goes stale; this reads the rows as they are.
             said.append(f"manuscript '{row['name']}': the build approved at gate 4 is stale")
         else:
             said.append(f"manuscript '{row['name']}': its newest build is "
@@ -438,7 +449,7 @@ def _manuscript(db: Database, project_id: str) -> Phase:
 
 
 def _internal_review(db: Database, project_id: str) -> Phase:
-    rows = _texts(db, project_id)
+    rows = texts(db, project_id)
     found = [(row["name"], manuscript_review.state(db, project_id, row["id"])) for row in rows]
     if not any(state["build"] for _, state in found):
         return _phase(9, NOT_STARTED, "no build of a manuscript of this article exists to be read")
@@ -458,8 +469,7 @@ def _submission(db: Database, project_id: str) -> Phase:
     if found["submissions"] or found["bundles"]:
         return _phase(10, OPEN, said, [row["bundle"] for row in found["bundles"] if not row["stale"]][-1:],
                       mover=OWNER)
-    reviewed = any(manuscript_review.state(db, project_id, row["id"])["closed"] for row in db.query(
-        "SELECT id FROM manuscript WHERE project_id = ?", (project_id,)))
+    reviewed = any(manuscript_review.state(db, project_id, row["id"])["closed"] for row in texts(db, project_id))
     return _phase(10, NOT_STARTED, said, mover=OWNER if reviewed else None)
 
 
@@ -506,10 +516,10 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
     if found is None:
         return None
     lines = []
-    agents = _flow_line(flow.position(db, project_id, Path(home)))
+    agents = flow_line(flow.position(db, project_id, Path(home)))
     if agents:
         lines.append(agents)
-    lines += [_study_line(db, project_id, name, study) for name, study in sorted(_studies(db, project_id).items())]
+    lines += [study_line(db, project_id, name, study) for name, study in sorted(studies(db, project_id).items())]
     every = {0: _charter_phase(found), 1: _literature(db, project_id), 2: _ideation(db, project_id),
              6: _analysis(db, project_id),
              8: _manuscript(db, project_id), 9: _internal_review(db, project_id), 10: _submission(db, project_id),
@@ -539,7 +549,7 @@ def position(db: Database, project_id: str, home: str | Path) -> Position | None
         what += f"the next move is in phase {at.number} {at.name} ({at.state}), by {at.next}: {at.what}."
     before = [phase for phase in not_closed if at is None or phase.number < at.number]
     if before:
-        what += f" Not closed before it: {_named(before)}."
+        what += f" Not closed{'' if at is None else ' before it'}: {_named(before)}."
     if waiting:
         what += f" {len(waiting)} request(s) wait for the owner: {', '.join(row['id'] for row in waiting)}."
     if outside:

@@ -1,4 +1,6 @@
 # Disposable CPU image for the pilot and for sandboxed runs.
+# Jobs started by the code (executors/local_docker.build_command) run as user 65534 with their
+# own entry point; USER runner and the ENTRYPOINT below serve `docker run <image> pilot run --smoke`.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -14,6 +16,8 @@ COPY src ./src
 COPY protocols ./protocols
 COPY benchmarks ./benchmarks
 COPY uv.lock ./
+# No extra is asked for, so pytest, ruff and bandit are absent for that reason; --no-dev has
+# nothing to drop while the project has no dependency group.
 RUN uv sync --locked --no-dev
 ENV PATH="/app/.venv/bin:$PATH"
 

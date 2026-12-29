@@ -23,10 +23,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import kaggle
-from .base import Capabilities, Collected, ExecutorError, JobSpec
+from .base import Collected, ExecutorError, JobSpec
 
-NAME = "manual"
-CAPABILITIES = Capabilities(cancel=False, gpu=True, network=False, automated=False, billing="gpu")
 _LIMIT = 2 * 1024 ** 3   # a return larger than this is not unpacked
 _README = """audit.papers job, to be run by hand
 ===================================
@@ -78,7 +76,11 @@ changed on the way is refused where it is accepted.
 
 
 def build_package(spec: JobSpec, idempotency_key: str, work_root: str | Path) -> dict:
-    """Stage the job under ``work_root`` and write its zip. Returns the paths and the job's name."""
+    """Stage the job under ``work_root`` and write its zip. Returns the paths and the job's name.
+
+    Rebuilds ``<work_root>/<slug>/``, removing anything there, a return accepted there
+    included: callers ask `find` first.
+    """
     staged = kaggle.stage(spec, idempotency_key, "run-by-hand", work_root)
     base = Path(staged["dataset_dir"]).parent
     name = kaggle.slug(idempotency_key)
@@ -89,7 +91,7 @@ def build_package(spec: JobSpec, idempotency_key: str, work_root: str | Path) ->
                ("README.txt", _README.encode("utf-8")))
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as out:
         for member, content in members:
-            out.writestr(zipfile.ZipInfo(member, date_time=(1980, 1, 1, 0, 0, 0)), content)
+            out.writestr(kaggle.zip_entry(member), content)
     shutil.rmtree(staged["dataset_dir"])
     shutil.rmtree(staged["kernel_dir"])
     return {"name": name, "staged_dir": base, "archive": archive, "manifest": staged["manifest"]}

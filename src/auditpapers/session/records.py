@@ -25,7 +25,7 @@ HARNESS = "harness:permission"
 
 
 def decisions(rows: list) -> list:
-    """The decision rows of a session, a call the harness refused after the hook as refused."""
+    """Decision rows, with a call the harness refused after the hook allowed it read as blocked."""
     refused = {(row.get("session_id"), row.get("call_ref")) for row in rows
                if row.get("phase") == "result" and row.get("rule") == HARNESS
                and row.get("call_ref")}

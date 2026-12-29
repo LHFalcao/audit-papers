@@ -28,7 +28,7 @@ import json
 import re
 import unicodedata
 
-from . import approvals, charter, contracts, literature_gate, synthesis
+from . import approvals, charter, contracts, literature_gate, review_conclusions, synthesis
 from .db import Database
 from .hashing import sha256_bytes, sha256_json
 from .provenance import Provenance
@@ -41,15 +41,18 @@ GATE = 1
 ACTION = "approve_idea"
 SUBJECT = "idea"
 PHASE = 2
-KINDS = ("statement", "paper")
 MIN_WORDS = 3
 NOT_ASKED = literature_gate.NOT_ASKED
+_OTHER_WORDS = "Other words are another idea: `auditpapers article idea` records yours"
 
 # A word of an idea, in the order tried: a comparison sign; the percent sign; a number with its
 # decimals, and its sign when the sign starts a word; a whole number with such a sign; a run of
 # letters and digits of any script.
 _WORD = re.compile(r"[<>]=?|%|(?<!\w)[+-]?\d+(?:[.,]\d+)+|(?<!\w)[+-]\d+|[^\W_]+")
 _ARTICLES = frozenset({"a", "an", "the"})
+# Signs as printed that NFKD does not fold into the signs typed: the minus sign, and less or greater
+# than or equal to. Without this table they are no word and a sentence would lose its sign.
+_PRINTED_SIGNS = str.maketrans({"\u2212": "-", "\u2264": "<=", "\u2265": ">="})
 
 
 class IdeaError(ValueError):
@@ -61,9 +64,11 @@ def words(text: str) -> list[str]:
 
     Articles are dropped and nothing else is: "no", "not", "and" and "or" are words, and so are
     ``<``, ``>``, ``%`` and the sign of a number. A decimal number is one word whether it is
-    written with a point or a comma.
+    written with a point or a comma. The printed minus sign (U+2212) and the printed less or greater
+    than or equal to (U+2264, U+2265) are read as ``-``, ``<=`` and ``>=``.
     """
-    folded = "".join(char for char in unicodedata.normalize("NFKD", text) if not unicodedata.combining(char))
+    typed = text.translate(_PRINTED_SIGNS)
+    folded = "".join(char for char in unicodedata.normalize("NFKD", typed) if not unicodedata.combining(char))
     found = [word.replace(",", ".") if word[-1].isdigit() else word for word in _WORD.findall(folded.casefold())]
     return [word for word in found if word not in _ARTICLES]
 
@@ -86,7 +91,7 @@ def _article(db: Database, project_id: str) -> dict:
     return found
 
 
-def _words(contribution: str, refuted_if: str) -> list[str]:
+def _sentence_faults(contribution: str, refuted_if: str) -> list[str]:
     """What is wrong with the two sentences of an idea, whoever wrote them."""
     wrong = []
     if not contribution.strip():
@@ -134,7 +139,7 @@ def record(db: Database, project_id: str, prov: Provenance, *, contribution: str
                         "(`article ideate`), and a tool writes none")
     with db.tx():
         _article(db, project_id)
-        wrong = _words(contribution, refuted_if)
+        wrong = _sentence_faults(contribution, refuted_if)
         if wrong:
             raise IdeaError("; ".join(wrong))
         bases, named = [], set()
@@ -218,8 +223,9 @@ def record_proposals(db: Database, project_id: str, answer: dict, given: dict, *
     """Record the ideas the ideator proposed, in the contract ``idea_proposals``.
 
     ``given`` is what `shown` returned for the call. A proposal is left out, with why, when it
-    names a statement it was not shown or a paper by a key it was not given, names a paper in its
-    words, has too few words or a line break, has the words of an idea the owner rejected, or has
+    names a statement it was not shown or a paper by a key it was not given, names in its words a
+    paper by a key it was not given or as "et al." (a key it was given may stand in its words,
+    although the role is told to keep keys to ``closest_papers``), has too few words or a line break, has the words of an idea the owner rejected, or has
     words already recorded in this article or earlier in the same answer. The others are kept, in
     the ideator's name. Returns the ids of the ideas recorded and the proposals refused.
     """
@@ -232,7 +238,7 @@ def record_proposals(db: Database, project_id: str, answer: dict, given: dict, *
         rejected = _rejected(db, project_id)
         had = {fingerprint(row["contribution"]): row["id"] for row in db.query(
             "SELECT id, contribution FROM idea WHERE project_id = ? ORDER BY id DESC", (project_id,))}
-        kept, left_out = [], []
+        kept, refused = [], []
         for number, item in enumerate(answer["ideas"], 1):
             closest = item.get("closest_papers") or []
             texts = [item["contribution"], item["refuted_if"], *(basis["why"] for basis in item["rests_on"]),
@@ -243,7 +249,7 @@ def record_proposals(db: Database, project_id: str, answer: dict, given: dict, *
             wrong += [f"names the paper {paper['key']} by a key it was not given"
                       for paper in closest if paper["key"] not in given["keys"]]
             wrong += [said for said in (_named_papers(text, given["keys"]) for text in texts) if said]
-            wrong += _words(item["contribution"], item["refuted_if"])
+            wrong += _sentence_faults(item["contribution"], item["refuted_if"])
             if len({basis["ref"] for basis in item["rests_on"]}) < len(item["rests_on"]) or \
                     len({paper["key"] for paper in closest}) < len(closest):
                 wrong.append("names the same statement or the same paper twice")
@@ -252,16 +258,17 @@ def record_proposals(db: Database, project_id: str, answer: dict, given: dict, *
             elif mark in had:
                 wrong.append(f"the same words are already recorded ({had[mark]})")
             if wrong:
-                left_out.append({"number": number, "contribution": item["contribution"], "why": wrong[0]})
+                refused.append({"number": number, "contribution": item["contribution"], "why": wrong[0]})
                 continue
             bases = [("statement", given["refs"][basis["ref"]], basis["why"]) for basis in item["rests_on"]]
             bases += [("paper", given["keys"][paper["key"]], paper["why"]) for paper in closest]
             had[mark] = _write(db, project_id, prov, item["contribution"], item["refuted_if"], bases)
             kept.append(had[mark])
-    return {"ideas": kept, "refused": left_out}
+    return {"ideas": kept, "refused": refused}
 
 
 def _idea(db: Database, idea_id: str) -> dict:
+    """The row of an idea, or a refusal when none is recorded."""
     row = db.one("SELECT * FROM idea WHERE id = ?", (idea_id,))
     if row is None:
         raise IdeaError(f"no idea {idea_id} is recorded")
@@ -269,12 +276,16 @@ def _idea(db: Database, idea_id: str) -> dict:
 
 
 def _bases(db: Database, idea_id: str) -> list[dict]:
+    """What an idea rests on, in the order written: statements and papers, each with why."""
     return db.query("SELECT id, kind, record_id, why FROM idea_basis WHERE idea_id = ? ORDER BY id", (idea_id,))
 
 
 def bundle(db: Database, project_id: str, idea_id: str) -> dict:
     """The three hashes a request on an idea keeps: its two sentences, what it rests on and why, and
-    the records named (the words of each statement; the title, authors and year of each paper)."""
+    the records named (the words of each statement; the title, authors and year of each paper).
+
+    Under the three keys every request carries (``approvals.request``): the sentences as ``code``,
+    the bases as ``data``, the records named as ``config``."""
     row = db.one("SELECT contribution, refuted_if FROM idea WHERE id = ? AND project_id = ?", (idea_id, project_id))
     if row is None:
         raise IdeaError(f"no idea {idea_id} is recorded in this article")
@@ -303,11 +314,9 @@ def _plain_rejection(db: Database, idea_id: str) -> dict | None:
                   "AND verdict = 'rejected' AND approval_id IS NULL ORDER BY id LIMIT 1", (SUBJECT, idea_id))
 
 
-_OTHER_WORDS = "Other words are another idea: `auditpapers article idea` records yours"
-
-
 def _decided(db: Database, idea_id: str) -> str | None:
-    """Why nothing more is asked or decided on this idea, or None while it may still be sent or rejected."""
+    """Why nothing more is asked or decided on this idea, or None while the owner may still reject it;
+    ``select`` also refuses an idea whose request was cancelled."""
     plain = _plain_rejection(db, idea_id)
     if plain:
         return f"this idea was rejected ({plain['rationale']}). {_OTHER_WORDS}"
@@ -341,8 +350,9 @@ def select(db: Database, idea_id: str, prov: Provenance) -> str:
         refused = _decided(db, idea_id)
         if refused:
             raise IdeaError(refused)
-        if _requests(db, idea_id):
-            raise IdeaError(f"this idea was asked once and its request was cancelled ({_requests(db, idea_id)[0]['id']}): "
+        asked = _requests(db, idea_id)
+        if asked:
+            raise IdeaError(f"this idea was asked once and its request was cancelled ({asked[0]['id']}): "
                             f"an idea is asked once. {_OTHER_WORDS}")
         requester = Provenance(ACTOR, f"idea:{idea_id} asked by {prov.actor}", run_ref=prov.run_ref or idea_id)
         return approvals.request(
@@ -374,6 +384,7 @@ def reject(db: Database, idea_id: str, prov: Provenance, *, reason: str) -> str:
 
 
 def _basis_shown(db: Database, basis: dict) -> dict:
+    """A basis with the record it names as it stands now: the words of a statement, or the title and year of a paper."""
     found = {"kind": basis["kind"], "record_id": basis["record_id"], "why": basis["why"]}
     if basis["kind"] == "statement":
         found["text"] = db.one("SELECT text FROM claim WHERE id = ?", (basis["record_id"],))["text"]
@@ -383,7 +394,10 @@ def _basis_shown(db: Database, basis: dict) -> dict:
     return found
 
 
-def _one(db: Database, row: dict) -> dict:
+def _as_it_stands(db: Database, row: dict) -> dict:
+    """An idea with its bases as they read now and its state: the state of its newest request at
+    gate 1, or not asked; a rejection the owner made without a request overrides it. The reason is
+    the owner's: the one of the rejected request, or of that plain rejection."""
     requests = _requests(db, row["id"])
     plain = _plain_rejection(db, row["id"])
     state, approval_id, reason = NOT_ASKED, None, None
@@ -402,7 +416,7 @@ def ideas(db: Database, project_id: str) -> list[dict]:
     """Every idea of the article in the order written: who wrote it, what it rests on (each record
     as it stands now), its state (``not asked``, or the state of its request, or ``rejected``), the
     request and the owner's reason for a rejection."""
-    return [_one(db, row) for row in db.query("SELECT * FROM idea WHERE project_id = ? ORDER BY id", (project_id,))]
+    return [_as_it_stands(db, row) for row in db.query("SELECT * FROM idea WHERE project_id = ? ORDER BY id", (project_id,))]
 
 
 def approved(db: Database, project_id: str) -> dict | None:
@@ -446,8 +460,10 @@ def study_problem(db: Database, body: dict) -> str | None:
     row = db.one("SELECT * FROM idea WHERE id = ? AND project_id = ?", (idea_id, project["id"] if project else ""))
     if row is None:
         return f"{idea_id} is not an idea of the article '{body['article']}'"
-    found = _one(db, row)
+    found = _as_it_stands(db, row)
     if found["state"] != "approved":
+        # a request at gate 1 is never moved to executing (approvals.mark_executing takes gate 3 only),
+        # so these are its states besides approved
         said = {NOT_ASKED: "was not sent to gate 1 (`auditpapers article select-idea`)",
                 "waiting": f"waits at gate 1 ({found['approval_id']})", "rejected": "was rejected",
                 "cancelled": f"had its approval cancelled ({found['approval_id']})"}[found["state"]]
@@ -459,11 +475,11 @@ def study_problem(db: Database, body: dict) -> str | None:
 def shown_at_gate(db: Database, row: dict) -> dict:
     """What `inbox show` prints for a request on an idea: the idea as `ideas` lists it, and for
     each statement it rests on how many of its citations may be used today."""
-    found = _one(db, _idea(db, row["subject_id"]))
+    found = _as_it_stands(db, _idea(db, row["subject_id"]))
     for basis in found["bases"]:
         if basis["kind"] != "statement":
             continue
-        source = db.one("SELECT source FROM claim WHERE id = ?", (basis["record_id"],))["source"]
-        links = literature_gate.links_of(db, row["project_id"], source.split(":")[1], basis["record_id"])
+        review = review_conclusions.review_of(db, row["project_id"], basis["record_id"])
+        links = literature_gate.links_of(db, row["project_id"], review, basis["record_id"])
         basis["citations"], basis["usable"] = len(links), sum(link["usable"] for link in links)
     return found

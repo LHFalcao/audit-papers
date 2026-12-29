@@ -63,7 +63,7 @@ def record(db: Database, project_id: str, path: str | Path, home: str | Path, pr
     except OSError as error:
         raise KeepOutError(f"the keep-out list cannot be read: {error.strerror or error}") from None
     try:
-        terms = parse(raw.decode("utf-8"))
+        parsed = parse(raw.decode("utf-8"))
     except UnicodeDecodeError:
         raise KeepOutError("the keep-out list is a text file in UTF-8, one term per line") from None
     digest = sha256_bytes(raw)
@@ -73,7 +73,7 @@ def record(db: Database, project_id: str, path: str | Path, home: str | Path, pr
         current = in_force(db, project_id)
         already = current is not None and current["sha256"] == digest
         record_id = current["id"] if already else store.insert(db, TABLE, {
-            "project_id": project_id, "sha256": digest, "uri": uri, "terms": len(terms)}, prov)
+            "project_id": project_id, "sha256": digest, "uri": uri, "terms": len(parsed)}, prov)
         if not copy.is_file() or sha256_file(copy) != digest:
             # The bytes that were hashed, not the file read a second time: a file that changed in
             # between would leave a copy named by a hash it does not have. Moved into place whole.
@@ -84,7 +84,7 @@ def record(db: Database, project_id: str, path: str | Path, home: str | Path, pr
                 os.replace(partial, copy)
             finally:
                 partial.unlink(missing_ok=True)
-    return {"record": record_id, "sha256": digest, "terms": len(terms), "already": already}
+    return {"record": record_id, "sha256": digest, "terms": len(parsed), "already": already}
 
 
 def terms(db: Database, project_id: str, home: str | Path) -> tuple[tuple[str, ...], dict | None]:
@@ -96,10 +96,12 @@ def terms(db: Database, project_id: str, home: str | Path) -> tuple[tuple[str, .
     again = "record the list again (`auditpapers article keep-out`)"
     if not copy.is_file():
         raise KeepOutError(f"the keep-out list on record ({row['id']}) is not under the home, at {row['uri']}: {again}")
-    if sha256_file(copy) != row["sha256"]:
+    # Read once: the terms come from the bytes that were hashed, not from the file read a second time.
+    raw = copy.read_bytes()
+    if sha256_bytes(raw) != row["sha256"]:
         raise KeepOutError(f"the file at {row['uri']} is not the file that was recorded as the keep-out list "
                            f"({row['id']}): {again}")
-    return parse(copy.read_text(encoding="utf-8")), row
+    return parse(raw.decode("utf-8")), row
 
 
 def missing(db: Database, project_id: str) -> str | None:

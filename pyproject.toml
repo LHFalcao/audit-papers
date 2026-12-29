@@ -41,6 +41,7 @@ testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 
 [tool.ruff]
+# The formatter's width; `ruff check` does not test it (E501 is not selected).
 line-length = 100
 target-version = "py310"
 

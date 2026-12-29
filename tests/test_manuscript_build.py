@@ -6,6 +6,7 @@ that goes stale goes stale with it, and its approval is cancelled. The numbers a
 """
 import json
 import re
+import sqlite3
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,7 +22,8 @@ from auditpapers import (
     manuscript_build,
     manuscript_lint,
 )
-from auditpapers.manuscript_build import BuildError, format_value
+from auditpapers.manuscript_build import BuildError
+from auditpapers.manuscript_text import Unprintable, format_value
 
 
 class Values(unittest.TestCase):
@@ -35,10 +37,15 @@ class Values(unittest.TestCase):
             with self.subTest(value=value, field=field):
                 self.assertEqual(format_value(value, field), printed)
 
+    def test_an_alpha_below_the_fixed_range_is_written_in_scientific_notation(self):
+        """Final review R-0712: an alpha of 0.00005 was written '5e-05', which LaTeX prints as a formula in letters."""
+        self.assertEqual(format_value(0.00005, "alpha"), r"5.0\times 10^{-5}")
+        self.assertEqual(format_value(0.0001, "alpha"), "0.0001")
+
     def test_a_value_that_cannot_be_printed_truthfully_is_refused(self):
         for value, field in ((float("nan"), "metric"), (float("inf"), "metric"), (True, "metric"), ("0.3", "metric"),
                              (0.0, "p_value"), (1.5, "p_value"), (50.5, "n"), (-1, "n")):
-            with self.subTest(value=value, field=field), self.assertRaises(BuildError):
+            with self.subTest(value=value, field=field), self.assertRaises(Unprintable):
                 format_value(value, field)
 
 
@@ -99,7 +106,8 @@ class Built(World):
         self.assertIn(r"The model reaches an error of \res{m1}.", body)
         self.assertIn(r"\expandafter\def\csname res@m1\endcsname{\ensuremath{0.380}}", tex)
         self.assertIn(r"\expandafter\def\csname res@p1\endcsname{\ensuremath{0.030}}", tex)
-        self.assertEqual(manuscript_build.printed_keys(tex), ["m1", "p1"])
+        self.assertEqual(re.findall(r"^\\expandafter\\def\\csname res@([^\\]+)\\endcsname", tex, re.MULTILINE),
+                         ["m1", "p1"])
         self.assertLess(body.index(r"\aiuse{"), body.index(r"\section{"))
         # Sweep S-102: a statement may hold \ref (it is on the closed list), and no section had a label.
         self.assertEqual(body.count(r"\label{sec:"), body.count(r"\section{"))
@@ -234,6 +242,30 @@ class Built(World):
         self.assertEqual(list((self.home / "manuscripts" / self.paper).iterdir()), [])
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM manuscript_build")["n"], 0)
 
+    def test_nothing_is_left_behind_when_the_commit_fails(self):
+        """Final review R-0717: a build whose commit failed left its folder and files with no row that names them."""
+
+        class CommitFails:
+            """The connection, except that COMMIT fails as it does when a reader holds the file too long."""
+
+            def __init__(self, conn):
+                self.conn = conn
+
+            def execute(self, sql, *args):
+                if sql == "COMMIT":
+                    raise sqlite3.OperationalError("database is locked")
+                return self.conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+        self.draft()
+        with mock.patch.object(self.db, "_conn", CommitFails(self.db._conn)), \
+                self.assertRaises(sqlite3.OperationalError):
+            self.build()
+        self.assertEqual(list((self.home / "manuscripts" / self.paper).iterdir()), [])
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM manuscript_build")["n"], 0)
+
     def test_a_test_whose_p_value_is_zero_is_not_printed(self):
         zero = a_test(self.db, self.alpha, result={"p_value": 0.0, "alpha": 0.05, "result": {"statistic": 40.0}})
         with self.assertRaises(manuscript.ManuscriptError) as raised:
@@ -241,6 +273,16 @@ class Built(World):
         self.assertIn("print the statistic", str(raised.exception))
         self.state(r"Its statistic is \res{s0}.", [self.bound("s0", zero, "analysis", "statistic")])
         self.assertIn(r"{\ensuremath{40.00}}", self.build()["tex"].read_text(encoding="utf-8"))
+
+    def test_a_value_the_build_cannot_print_is_a_refusal_that_names_the_statement_and_the_key(self):
+        """Final review R-0093: the rule of what can be printed moved to manuscript_text, and a value it
+        refuses while the build prints it must still end the build as a BuildError, not a bare ValueError."""
+        self.draft()
+        with mock.patch.object(manuscript_build, "format_value", side_effect=Unprintable("it is not finite")), \
+                self.assertRaises(BuildError) as raised:
+            self.build()
+        self.assertRegex(str(raised.exception), r"^the manuscript was not built: \S+, '\w+': it is not finite$")
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM manuscript_build")["n"], 0)
 
     def test_an_agent_does_not_ask_for_a_build(self):
         self.draft()

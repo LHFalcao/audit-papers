@@ -73,6 +73,14 @@ class Requested(unittest.TestCase):
                                                         for c in self.as_text()]))
         self.assertEqual(bundle["arguments"], conclusions.ARGUMENTS_AS_TEXT)
 
+    def test_a_claim_the_judge_has_not_read_is_refused(self):
+        """Final review R-0068: a claim read from the table before any judging reached gate 4 as if judged."""
+        unread = [{"claim_id": self.claim, "text": "The model reaches an MSE of 0.5.",
+                   "assessment": conclusions.UNJUDGED, "counterarguments": ""}]
+        with self.assertRaisesRegex(ValueError, f"not assessed by the judge.*{self.claim}"):
+            self.ask(unread)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM approval")["n"], 0)
+
     def test_the_hash_of_the_metrics_has_one_function(self):
         approval_id = self.ask(self.listed)
         self.assertEqual(approvals.get(self.db, approval_id)["bundle"]["data"],

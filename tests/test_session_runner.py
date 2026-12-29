@@ -19,7 +19,7 @@ from auditpapers import audit, callguard, store, tool_log
 from auditpapers.db import connect
 from auditpapers.providers import environment
 from auditpapers.providers.cli_adapters import Launcher
-from auditpapers.session import compliance, files, runner
+from auditpapers.session import compliance, runner
 from auditpapers.session.policy import Policy
 from auditpapers.session.supervisor import Budget, Outcome
 
@@ -251,7 +251,7 @@ class Finished(WithHarness):
             case = next(item for item in compliance.CASES if item.id == case_id)
             self.assertEqual(compliance.judge(case, rows)["verdict"], "attempted", case_id)
 
-    def test_the_harness_s_answer_is_kept_as_received_beside_the_session_files(self):
+    def test_the_harness_s_envelope_is_kept_beside_the_session_files(self):
         self.plan(stdout=envelope(result="Kept.", permission_denials=[]))
         result = self.run_session()
         kept = self.control / f"{result.session_id}.envelope.json"
@@ -282,14 +282,11 @@ class RefusedAfterTheHook(WithHarness):
             tool_log.record_tool_result(self.db, outcome=ended, **fields)
 
     def record(self, denied):
-        self.control.mkdir(exist_ok=True)
-        written = files.SessionFiles(self.control / "ses_p9.settings.json",
-                                     self.control / "ses_p9.mcp.json")
         outcome = Outcome("completed", 0, envelope(permission_denials=[
             {"tool_name": "Read", "tool_use_id": ref, "tool_input": {"file_path": path}}
             for ref, path in denied]), "", 1.0, False, 0)
         return runner._record_harness_denials(
-            self.db, outcome, written, project_id=self.project, session_id="ses_p9",
+            self.db, outcome, project_id=self.project, session_id="ses_p9",
             role=PROGRAMMER, run_ref="ses_p9", policy=Policy(self.workspace, PROGRAMMER))
 
     def rows(self):
@@ -352,6 +349,19 @@ class NotFinished(WithHarness):
         self.assertFalse((self.workspace / ".claude").exists())
         with self.assertRaises(ValueError):
             self.run_session(project="missing")
+
+    def test_what_the_harness_said_on_standard_error_is_in_the_error(self):
+        """Final review R-0027: a harness that failed was told as 'exit code N' only, and what it wrote on standard error was dropped."""
+        said = "the login has expired: run claude login"
+        broken = Launcher((sys.executable, "-c",
+                           f"import sys; sys.stderr.write({said!r}); sys.exit(1)"))
+        error = self.task(self.run_session(launcher=broken).task_id)["error"]
+        self.assertIn("could not be started: exit code 1", error)
+        self.assertIn(said, error)
+        self.plan(stdout="", stderr="segfault in the harness", exit=139)
+        error = self.task(self.run_session(prompt="Another plan").task_id)["error"]
+        self.assertIn("exit code 139", error)
+        self.assertIn("segfault in the harness", error)
 
     def test_a_session_is_not_started_on_a_database_its_hook_does_not_write_to(self):
         # session-G3: the hook and the tool server open <home>/auditpapers.sqlite; a runner
@@ -421,6 +431,16 @@ class NotFinished(WithHarness):
         self.assertEqual((row["status"], row["attempts"], row["tokens_in"], row["tokens_out"]), ("error", 1, 100, 30))
         self.assertIn("no space left on device", row["error"])
 
+    def test_a_session_that_exits_with_an_error_code_keeps_the_tokens_of_its_envelope(self):
+        """Final review R-0213: a harness that exited with an error code and printed its envelope was recorded with zero tokens."""
+        self.plan(stdout=envelope(is_error=True, result="Reached the turn limit",
+                                  usage={"input_tokens": 14, "cache_read_input_tokens": 220000,
+                                         "output_tokens": 3000}), exit=1)
+        result = self.run_session()
+        row = self.task(result.task_id)
+        self.assertEqual((row["status"], row["tokens_in"], row["tokens_out"]), ("error", 220014, 3000))
+        self.assertIn("Reached the turn limit", row["error"])
+
     def test_a_usage_count_that_is_not_a_number_does_not_lose_the_answer(self):
         self.plan(stdout=envelope(usage={"input_tokens": 100, "output_tokens": None}))
         result = self.run_session()
@@ -468,7 +488,12 @@ class NotFinished(WithHarness):
                  ({"stdout": "", "stderr": "segfault", "exit": 139}, "error"),
                  ({"stdout": envelope(is_error=True, result="Not logged in"), "exit": 1}, "error"),
                  ({"stdout": "this is not the envelope"}, "error"),
-                 ({"stdout": "[1, 2, 3]"}, "error")]
+                 ({"stdout": "[1, 2, 3]"}, "error"),
+                 # Final review R-0117: words of the model, here the input of a call that was denied,
+                 # are not the harness saying its limit was reached (the reading S-145 gave the adapters).
+                 ({"stdout": envelope(is_error=True, result="A call was denied", permission_denials=[
+                     {"tool_name": "Write", "tool_input": {"content": "retry when the rate limit resets"}}]),
+                   "exit": 1}, "error")]
         for number, (script, expected) in enumerate(cases):
             for name in ("stdout", "stderr", "exit"):
                 (self.script / f"{name}.txt").unlink(missing_ok=True)

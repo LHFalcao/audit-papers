@@ -319,6 +319,33 @@ class Command(unittest.TestCase):
         self.assertNotEqual(out.exit_code, 0)
         self.assertIn("kaggle-gpu-1, seed 2021: not run in the deterministic mode", out.output)
 
+    def test_with_nothing_to_measure_it_prints_no_empty_sections(self):
+        """Final review R-0461: with nothing to measure the command printed the four headings, empty, and
+        its closing sentence before it said there was nothing to measure."""
+        self.kept("kaggle", 2021, 1, 0.3770, mode=False)
+        out = self.call()
+        self.assertEqual(out.exit_code, 1, out.output)
+        self.assertIn("nothing to measure yet", out.output)
+        for heading in ("1. the same executor twice", "2. across seeds on one executor",
+                        "3. two executors on the same seed", "4. the rule between executors",
+                        "a reproduction is judged by the tolerance of its cell"):
+            self.assertNotIn(heading, out.output)
+
+    def test_a_kept_check_that_cannot_be_read_is_named_in_one_line(self):
+        """Final review R-0454: a checked.json cut short, or holding no object, ended patchtst-measure and
+        patchtst-compare in a traceback."""
+        self.kept("kaggle", 2021, 1, 0.3770)
+        checked = self.work / kaggle.slug("patchtst-etth1-336-96-e100-s2021-gpu-1") / "checked.json"
+        for content in ("", '{"seed": 20', "[1, 2]"):
+            checked.write_text(content, encoding="utf-8")
+            for command in ("patchtst-measure", "patchtst-compare"):
+                with self.subTest(content=content, command=command), \
+                        mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(self.home)}):
+                    out = CliRunner().invoke(main, ["remote", command])
+                    self.assertEqual(out.exit_code, 1, out.output)
+                    self.assertIsInstance(out.exception, SystemExit, repr(out.exception))
+                    self.assertIn(f"{checked}: cannot be read as what a check kept", out.output)
+
 
 class ThePlace(unittest.TestCase):
     """A package run by hand says where it is meant to run: the place is part of its key."""

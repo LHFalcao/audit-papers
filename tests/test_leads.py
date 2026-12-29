@@ -34,6 +34,9 @@ ERROR_FEED = (b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><
               b"<title>Error</title><summary>incorrect id format</summary></entry></feed>")
 NOW = "2026-12-06T00:00:00.000Z"
 DLINEAR = "Are Transformers Effective for Time Series Forecasting?"
+# The fixture feed with its second entry given the title of the first: two works carry one title.
+TWICE_FEED = FEED.replace(b"iTransformer: Inverted Transformers Are Effective for Time Series Forecasting",
+                          DLINEAR.encode())
 RESOLVER = "tool:resolver"
 
 
@@ -192,6 +195,13 @@ class Clients(unittest.TestCase):
         at_once = arxiv.Arxiv(transport=Wire({"api/query": FEED}), sleep=pauses.append)
         self.assertEqual(at_once.find_title(DLINEAR, retrieved_at=NOW).earlier, [])
         self.assertIsNone(client.find_title("Are Transformers Effective", retrieved_at=NOW).record)
+
+    def test_an_arxiv_title_several_works_carry_is_not_resolved_by_a_later_answer(self):
+        """Final review R-0810: two exact titles in the phrase answer were forgotten when the word query
+        then returned one of them, and that one was taken as the work."""
+        wire = Wire({"ti%3A%22": TWICE_FEED, "api/query": FEED})
+        found = arxiv.Arxiv(transport=wire, sleep=lambda seconds: None).find_title(DLINEAR, retrieved_at=NOW)
+        self.assertEqual((found.record, found.matches, len(wire.calls)), (None, 2, 1))
 
     def test_doi_org_says_whether_a_doi_exists(self):
         made, wires = clients(doi_answers={"10.5281/zenodo.1": b'{"responseCode": 1}'})
@@ -369,6 +379,17 @@ class Resolution(unittest.TestCase):
         self.assertTrue(invented["reason"].startswith("no-exact-title-match"), invented["reason"])
         (row,) = leads.channel_report(self.db, self.a)
         self.assertEqual((row["named_nothing"], row["other_unresolved"]), (1, 1))
+
+    def test_a_title_several_arxiv_works_carry_is_not_resolved_by_crossref(self):
+        """Final review R-0810: when arXiv held two works with the exact title, Crossref was asked next and
+        its one work was registered as the paper."""
+        listing = json.dumps({"message": {"items": [json.loads(WORK)["message"]]}}).encode()
+        made, wires = clients({"api/query": TWICE_FEED}, crossref_answers={"query.bibliographic": listing})
+        out = self.resolve(self.lead(DLINEAR, channel="assistant:search"), made)
+        self.assertEqual(out["outcome"], "unresolved")
+        self.assertTrue(out["reason"].startswith("several-exact-title-matches"), out["reason"])
+        self.assertIn("(asked arxiv)", out["reason"])
+        self.assertEqual(wires["crossref"].calls, [])
 
     def test_a_lead_resolved_again_still_counts_the_paper_it_brought(self):
         lead_id = self.lead("2205.13504")

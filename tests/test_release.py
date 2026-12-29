@@ -7,12 +7,14 @@ with the owner's answers, the decisions, the submissions. `release.verify` compu
 again. Nothing closes a phase here: archiving stays the owner's act. The article is made up.
 """
 import json
+import sqlite3
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _util import HUMAN, agent, tool
 from test_manuscript_review import comment, said
-from test_submission import Submitting
+from test_submission import FailingCommit, Submitting
 
 from auditpapers import charter, ledger, manuscript_review, release, store, submission
 from auditpapers.hashing import sha256_bytes
@@ -124,6 +126,17 @@ class TheRelease(Releasing):
         self.assertNotEqual(newer["release"], first["release"])
         self.assertEqual(release.newest(self.db, self.alpha)["id"], newer["release"])
 
+    def test_a_failed_commit_removes_the_new_folder_and_keeps_the_earlier_release(self):
+        """Final review R-0823: a release whose COMMIT failed left its folder on disk, named by no row."""
+        earlier = Path(self.make()["folder"])
+        (earlier / "notes.txt").write_text("added later\n", encoding="utf-8")   # it no longer holds: a new one is made
+        with mock.patch.object(self.db, "_conn", FailingCommit(self.db._conn)), \
+                self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            self.make()
+        self.assertEqual(self.releases(), 1)
+        self.assertEqual(sorted(earlier.parent.iterdir()), [earlier])
+        self.assertTrue((earlier / "manifest.json").is_file())
+
     def test_an_approved_build_whose_file_changed_stops_it(self):
         with self.file_of().open("a", encoding="utf-8") as handle:
             handle.write("% a line added by hand\n")
@@ -198,6 +211,17 @@ class TheVerification(Releasing):
         found = self.verify()
         self.assertEqual(found[0], "manifest.json is not the manifest that was recorded")
         self.assertIn("runs.json is not in the manifest", found)
+
+    def test_a_manifest_of_another_shape_cannot_be_read_and_stops_nothing(self):
+        """Final review R-0023: a manifest edited by hand into another shape ended the verification in a traceback."""
+        row = release.newest(self.db, self.alpha)
+        for text in ('{"items": [1]}', '{"items": [{"path": 1, "sha256": "a"}]}', "[1, 2]"):
+            with self.subTest(text=text):
+                (self.folder / "manifest.json").write_text(text, encoding="utf-8")
+                self.assertEqual(self.verify(), ["manifest.json is not the manifest that was recorded",
+                                                 "manifest.json cannot be read"])
+                self.assertIsNone(release.not_in(self.db, self.alpha, row, self.home))
+        self.assertFalse(self.make()["already"])     # a release whose manifest cannot be read is not the same one
 
     def test_a_folder_gone_or_an_id_that_is_no_release_is_said(self):
         self.assertEqual(self.verify("art_nothing"), ["art_nothing is not a release of this project"])

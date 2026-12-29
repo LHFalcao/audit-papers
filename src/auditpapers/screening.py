@@ -15,7 +15,7 @@ What code does with the answer:
   model). It binds nothing: ``literature.screening_status`` reports the owner's decision
   as the verdict and everything else as proposals.
 
-Full-text screening is not here: it needs passages and goes with extraction.
+No model screens on the full text: that verdict is the owner's (`literature decide --stage full_text`).
 """
 
 from __future__ import annotations
@@ -76,7 +76,7 @@ def paper_text(paper: dict) -> str:
 
 def propose(
     db: Database, project_id: str, protocol_id: str, paper_id: str, *,
-    providers: list[StructuredProvider], run_ref: str, fresh: bool = True,
+    providers: list[StructuredProvider], run_ref: str,
 ) -> dict:
     """Ask a screener about one paper and record its proposal. Returns what was recorded."""
     _, body = literature._review_protocol(db, project_id, protocol_id)
@@ -84,8 +84,7 @@ def propose(
     contract = roles.load("screener")
     ctx = RunContext(db=db, run_id=run_ref, project_id=project_id, agent=ROLE)
     generation, hits = roles.run_structured(
-        ctx, providers, contract, {"criteria": criteria_text(body), "paper": paper_text(paper)},
-        fresh=fresh)
+        ctx, providers, contract, {"criteria": criteria_text(body), "paper": paper_text(paper)})
     answer = generation.data
     verdict, criterion, reason = answer["verdict"], answer.get("criterion"), answer["reason"].strip()
     changed = None
@@ -112,7 +111,10 @@ def propose(
 
 
 def next_for_owner(db: Database, project_id: str, protocol_id: str) -> dict | None:
-    """The next paper the owner has not decided, as a screener sees it: no proposal shown.
+    """The next paper with no verdict of the owner, as a screener sees it: no proposal shown.
+
+    A paper he marked ``unsure`` has a verdict and is not shown again here; the inclusion
+    list keeps it waiting for him (``literature.inclusion``).
 
     The owner's decisions are what the screeners are measured against, so they are made
     before the owner sees what a model proposed for the paper.
@@ -219,7 +221,9 @@ def agreement(db: Database, project_id: str, protocol_id: str) -> dict:
     """Where the screeners stand against each other and against the owner.
 
     ``disagree`` lists the papers on which two screeners gave different verdicts. For each
-    screener, ``against_owner`` counts its proposals on papers the owner decided: the same
+    screener, ``against_owner`` counts its proposals on papers the owner decided (a paper with any verdict of his, ``unsure``
+    included: a screener may say ``unsure`` too; ``review_report`` counts only include and
+    exclude as decided): the same
     verdict, a different one, and the two that matter most apart: a paper the owner
     included that the screener would have excluded (``missed``), and the reverse.
     Only proposals made under the current wording of the contract are counted;

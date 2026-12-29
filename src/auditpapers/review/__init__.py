@@ -1,1 +1,1 @@
-"""Code review: deterministic checklist, blind review inputs and the reviewer benchmark."""
+"""Code review: the deterministic checklist and the reviewer benchmark."""

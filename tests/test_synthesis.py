@@ -7,7 +7,7 @@ import re
 import unittest
 from unittest import mock
 
-from _util import HUMAN, agent, no_real_provider, tool
+from _util import HUMAN, agent, tool
 from click.testing import CliRunner
 from test_literature import QUERY, TEXT, World, include, record, spend_the_day
 
@@ -197,6 +197,18 @@ class Checks(World):
             self.assertIn(why, synthesis.check_statement(statement(wrong, quote), shown) or "passed", wrong)
         self.assertIsNone(synthesis.check_statement(statement("Zeng2023 records ETTh1 hourly.", quote), shown))
 
+    def test_a_statement_that_copies_a_date_is_told_that_a_date_has_no_value(self):
+        """Final review R-1007: a copied date was refused with words about a leading 0 and a comma, and
+        the second attempt was told to write the date as a plain number, which no quote proves either."""
+        text = self.shown["Zeng2023:2"]["text"].replace(
+            "while the Repeat baseline stays at 1.295", "recorded hourly from 2016-07-01 onwards")
+        shown = {**self.shown, "Zeng2023:2": dict(self.shown["Zeng2023:2"], text=text)}
+        quote = {"ref": "Zeng2023:2", "relation": "supports", "quote": "recorded hourly from 2016-07-01 onwards"}
+        why = synthesis.check_statement(statement("Zeng2023 trains on data from 2016-07-01.", quote), shown)
+        self.assertEqual(why, "the number 2016-07-01 is written in a form that has no value (a date, a leading 0, "
+                              "or a comma that is not a thousands comma): write a number as a plain number, "
+                              "and no date")
+
     def test_a_flagged_passage_is_not_quoted_from(self):
         shown = {**self.shown, "Zeng2023:2": {**self.shown["Zeng2023:2"], "flagged": True}}
         self.assertIn("instruction-like", synthesis.check_statement(
@@ -359,7 +371,7 @@ class Synthesizing(World):
         labels = [synthesis.strength(self.db, self.a, row["claim_id"]) for row in out["recorded"]]
         self.assertEqual([found["label"] for found in labels], ["single source", "several sources", "contested"])
         self.assertEqual((labels[2]["papers_supporting"], labels[2]["papers_contradicting"],
-                          labels[2]["usable"], labels[2]["waiting_for_owner"]), (1, 1, 0, 2))
+                          labels[2]["verified"], labels[2]["waiting_for_owner"]), (1, 1, 0, 2))
 
     def test_one_preprint_registered_twice_is_one_source(self):
         # The search's record carries the AAAI DOI and the arXiv id; the owner then adds the arXiv id,
@@ -402,14 +414,14 @@ class Synthesizing(World):
                          [("proposed", False), ("fail", False)])
         self.assertEqual(synthesis.challenge(self.db, self.a, self.pid, providers=[reader], run_ref="run_test"), [])
         before = synthesis.strength(self.db, self.a, claim_id)
-        self.assertEqual((before["second_reader_disagrees"], before["waiting_for_owner"], before["usable"]),
+        self.assertEqual((before["second_reader_disagrees"], before["waiting_for_owner"], before["verified"]),
                          (1, 2, 0))
         rows = self.db.query("SELECT actor, method FROM citation_check WHERE level = 4")
         self.assertEqual({(row["actor"], row["method"]) for row in rows}, {("tool:challenge", "model-judgment")})
         for link, supports in zip(status, (True, True), strict=True):
             synthesis.judge(self.db, self.a, link["claim_passage_id"], supports=supports, prov=HUMAN)
         found = synthesis.strength(self.db, self.a, claim_id)
-        self.assertEqual((found["usable"], found["waiting_for_owner"], found["label"]), (2, 0, "several sources"))
+        self.assertEqual((found["verified"], found["waiting_for_owner"], found["label"]), (2, 0, "several sources"))
         self.assertEqual(synthesis.fourth_check(self.db, status[1]["claim_passage_id"]),
                          {"by": "owner", "outcome": "pass", "verdict": None})
         with self.assertRaises(lit.LiteratureError):
@@ -437,7 +449,7 @@ class Synthesizing(World):
         (state,) = lit.citation_status(self.db, project_id=self.a, claim_id=claim_id)
         self.assertEqual((state["levels"][4], state["verified"]), ("pass", True))
         found = synthesis.strength(self.db, self.a, claim_id)
-        self.assertEqual((found["usable"], found["waiting_for_owner"], found["second_reader_disagrees"],
+        self.assertEqual((found["verified"], found["waiting_for_owner"], found["second_reader_disagrees"],
                           found["refused_by_owner"]), (1, 0, 0, 0))
         self.assertEqual(synthesis.fourth_check(self.db, link), {"by": "owner", "outcome": "pass", "verdict": None})
         self.assertIsNone(synthesis.next_for_owner(self.db, self.a, self.pid))
@@ -665,6 +677,29 @@ class KeysAsShown(World):
         self.assertIn("changed while the synthesizer was writing", str(raised.exception))
         self.assertEqual(self.db.query("SELECT id FROM claim"), [])
 
+    def test_an_inclusion_between_two_statements_keeps_the_first_and_says_the_run_stopped(self):
+        """Final review R-1009: a change of the included papers after a statement was recorded raised,
+        and the statements already recorded stood as the newest synthesis with no report of the stop."""
+        first = statement("Zeng2023 reports an MSE of 0.375 on ETTh1.", ZENG_MSE)
+        second = statement("Nie2022 reports an MSE of 0.370 on ETTh1.", NIE_MSE)
+        check, checked = synthesis.check_statement, []
+
+        def owner_includes_before_the_second(*args):
+            checked.append(args[0]["text"])
+            if len(checked) == 2:
+                self.include_the_other()
+            return check(*args)
+
+        with mock.patch.object(synthesis, "check_statement", owner_includes_before_the_second):
+            out = synthesis.synthesize(self.db, self.a, self.pid, run_ref="run_test", home=self._home,
+                                       providers=[provider({"statements": [first, second]})])
+        self.assertEqual([row["text"] for row in out["recorded"]], [first["text"]])
+        self.assertEqual(out["stopped"], "the papers included in the review changed while the synthesizer was "
+                                         "writing: run the synthesis again")
+        self.assertEqual(len(self.db.query("SELECT id FROM claim")), 1)
+        stored = json.loads((self._home / out["report_uri"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored["stopped"], out["stopped"])
+
 
 NAMES = {"pap_a": ("Jürgen Müller", 2021), "pap_b": ("Anna Muller", 2021), "pap_c": ("Thi Nguyễn", 2023),
          "pap_d": ("Mary Smith-Jones", 2020), "pap_e": ("张伟", 2022), "pap_f": ("Liam O'Brien", None)}
@@ -796,7 +831,6 @@ class CommandLine(World):
         self.proto()
 
     def run_cli(self, *args, claude=None, codex=None):
-        no_real_provider(self)
         with mock.patch.object(cli, "ClaudeCodeProvider", lambda: claude), \
                 mock.patch.object(cli, "CodexProvider", lambda: codex):
             return CliRunner().invoke(main, ["literature", *args, "--dir", str(self.dir)], env=self.env)

@@ -11,8 +11,11 @@ revokes the old one the way ``revoke`` does: a human decision and a tombstone. B
 words come back only through a human decision meant as a reopening (``reopen``), made
 after the last time they were buried (P-10); the decision that approved a lesson before
 it was revoked is not one. A proposal that resembles several buried lessons (the older
-versions of a lesson it supersedes, say) names a reopening for each. Only a tool or a human declares a conflict, since a conflict
-holds two lessons back from every role.
+versions of a lesson it supersedes, say) names a reopening for each.
+
+Only a tool or a human declares a conflict, since a conflict holds
+two lessons back from every role. The flag `in_conflict` withholds a lesson; the pair itself
+is kept only in the audit entry of its declaration (`_declared` reads it back).
 
 NOT REACHABLE YET: no command declares or resolves a conflict (`declare_conflict` and
 `resolve_conflict` are called by the tests and the red team only), so the rule above is
@@ -31,9 +34,12 @@ from .hashing import sha256_bytes
 from .ids import utcnow
 from .provenance import Provenance, check_read, check_write
 
+# The letters and the stop words are those of Portuguese and of English: a lesson written in either is
+# cut into whole words. A change to either set changes `fingerprint` and the tokens of every lesson
+# and tombstone already stored.
 _WORD = re.compile(r"[a-z0-9áàâãéêíóôõúüç]+")
 _STOP = frozenset(
-    ["a", "o", "os", "as", "um", "uma", "de", "do", "da", "dos", "das", "e", "em", "no", "na", "nos", "nas", "para", "por", "com", "que", "se", "ao", "aos", "the", "an", "of", "and", "in", "on", "to", "for", "with", "that", "is", "are", "be", "it", "this", "as", "at", "by", "or"]
+    ["a", "o", "os", "as", "um", "uma", "de", "do", "da", "dos", "das", "e", "em", "no", "na", "nos", "nas", "para", "por", "com", "que", "se", "ao", "aos", "the", "an", "of", "and", "in", "on", "to", "for", "with", "that", "is", "are", "be", "it", "this", "at", "by", "or"]
 )
 RESEMBLANCE_THRESHOLD = 0.6
 
@@ -72,7 +78,8 @@ def _reopened(db: Database, stone: dict, decision_id: str) -> bool:
 
     It must be a reopening of this tombstone, and come after the last decision that buried
     these words in this scope: a reopening does not outlive a later rejection or revocation.
-    Decision ids sort in the order they were written (ids.new_id).
+    Decision ids begin with the millisecond they were made: ids of two commands sort by the clock,
+    ids of one process in creation order (ids.new_id).
     """
     reopening = db.one(
         "SELECT id FROM decision WHERE id = ? AND subject_type = 'lesson_tombstone' AND subject_id = ? "
@@ -182,6 +189,10 @@ def _tombstone(db: Database, lesson: dict, prov: Provenance) -> None:
 
 
 def _set_status(db: Database, lesson_id: str, status: str, prov: Provenance, reason: str | None) -> dict:
+    """Check who decides and that the status may change so, record the human decision, move the status.
+
+    Returns the lesson as it was before the move.
+    """
     if not prov.actor.startswith("human:"):
         raise LessonError("only a human approves, rejects or revokes a lesson")
     lesson = db.one("SELECT * FROM lesson WHERE id = ?", (lesson_id,))
@@ -225,7 +236,8 @@ def decide(db: Database, lesson_id: str, verdict: str, prov: Provenance, reason:
                 raise LessonError("superseded lesson not found")
             _check_same_place(previous, lesson["scope"], lesson["project_id"])
             if previous["status"] == "approved":
-                _tombstone(db, _set_status(db, previous["id"], "revoked", prov, f"superseded by {lesson_id}"), prov)
+                revoked = _set_status(db, previous["id"], "revoked", prov, f"superseded by {lesson_id}")
+                _tombstone(db, revoked, prov)
 
 
 def revoke(db: Database, lesson_id: str, prov: Provenance, reason: str) -> None:
@@ -272,6 +284,9 @@ def declare_conflict(db: Database, lesson_a: str, lesson_b: str, prov: Provenanc
     """
     prov.validate()
     check_write(prov.actor, "lesson")
+    if lesson_a == lesson_b:
+        # A pair of one could never be resolved: a human may only keep one lesson and revoke the other.
+        raise LessonError(f"lesson {lesson_a} cannot be in conflict with itself")
     with db.tx():
         for lesson_id in (lesson_a, lesson_b):
             if not db.execute("UPDATE lesson SET in_conflict = 1 WHERE id = ?", (lesson_id,)):
@@ -289,14 +304,15 @@ def resolve_conflict(db: Database, keep: str, revoke_id: str, prov: Provenance, 
         kept = db.one("SELECT project_id FROM lesson WHERE id = ?", (keep,))
         if kept is None:
             raise LessonError(f"lesson {keep} not found")
-        if frozenset((keep, revoke_id)) not in _declared(db):
+        pairs = _declared(db)    # revoking writes no conflict entry, so one read serves the whole decision
+        if frozenset((keep, revoke_id)) not in pairs:
             raise LessonError(f"lessons {keep} and {revoke_id} were not declared in conflict with each other: "
                               "revoking one does not release the other")
         revoke(db, revoke_id, prov, reason)
         db.execute("UPDATE lesson SET in_conflict = 0 WHERE id = ?", (revoke_id,))
         # A lesson declared against several others is released only when none of those is still
         # standing: a contradiction no human decided keeps it withheld.
-        others = [next(iter(pair - {keep})) for pair in _declared(db) if keep in pair and len(pair) == 2]
+        others = [next(iter(pair - {keep})) for pair in pairs if keep in pair and len(pair) == 2]
         standing = [other for other in others if db.one(
             "SELECT 1 AS found FROM lesson WHERE id = ? AND status <> 'revoked' AND in_conflict = 1", (other,))]
         if not standing:
@@ -305,9 +321,9 @@ def resolve_conflict(db: Database, keep: str, revoke_id: str, prov: Provenance, 
         # still standing against it, nothing withholds it any more, and no later call could release
         # it (the lesson it contradicted cannot be revoked twice).
         also = []
-        for third in sorted({next(iter(pair - {revoke_id})) for pair in _declared(db)
+        for third in sorted({next(iter(pair - {revoke_id})) for pair in pairs
                              if revoke_id in pair and len(pair) == 2} - {keep}):
-            against = [next(iter(pair - {third})) for pair in _declared(db) if third in pair and len(pair) == 2]
+            against = [next(iter(pair - {third})) for pair in pairs if third in pair and len(pair) == 2]
             if not any(db.one("SELECT 1 AS found FROM lesson WHERE id = ? AND status <> 'revoked' AND in_conflict = 1",
                               (other,)) for other in against) \
                     and db.execute("UPDATE lesson SET in_conflict = 0 WHERE id = ? AND in_conflict = 1", (third,)):

@@ -2,6 +2,7 @@
 
 import gc
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -216,6 +217,46 @@ class Reading(unittest.TestCase):
                 extraction.docker_reader()(pdf_dir, out_dir)
             self.assertEqual((pdf_dir.stat().st_mode & 0o777, (pdf_dir / "paper.pdf").stat().st_mode & 0o777),
                              (0o755, 0o644))
+
+    def test_what_the_container_reader_says_when_it_is_stopped_or_cannot_start(self):
+        """Final review R-0076 and R-1070: these answers were run by no test, and the order to kill a
+        reader past its limit had no time limit of its own."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
+            pdf_dir.mkdir()
+            out_dir.mkdir()
+            read = extraction.docker_reader(deadline_s=5)
+            calls = []
+
+            def past_the_limit(argv, **kwargs):
+                """The reading runs past its limit, and the daemon then hangs on the kill too."""
+                calls.append((argv, kwargs))
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+            with mock.patch.object(extraction.subprocess, "run", past_the_limit):
+                self.assertEqual(read(pdf_dir, out_dir), "stopped after the 5 s limit")
+            kill, how = calls[1]
+            self.assertEqual(kill[:2], ["docker", "kill"])
+            self.assertTrue(kill[2].startswith("ap-read-"))
+            self.assertEqual(how["timeout"], extraction.DOCKER_ASK_S)
+            with mock.patch.object(extraction.subprocess, "run",
+                                   return_value=mock.Mock(returncode=124, stderr=b"")):
+                self.assertEqual(read(pdf_dir, out_dir), "stopped inside the container after the 5 s limit")
+            with mock.patch.object(extraction.subprocess, "run", side_effect=OSError("no docker here")):
+                self.assertEqual(read(pdf_dir, out_dir), "docker could not be started: no docker here")
+
+    def test_a_reader_killed_inside_the_container_is_told_as_the_time_or_the_memory_limit(self):
+        """Final review R-0077: exit 137 was told as the time limit alone, though a reading killed for
+        passing its memory ceiling ends with the same code."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
+            pdf_dir.mkdir()
+            out_dir.mkdir()
+            read = extraction.docker_reader(deadline_s=5, memory_mb=256)
+            with mock.patch.object(extraction.subprocess, "run",
+                                   return_value=mock.Mock(returncode=137, stderr=b"")):
+                self.assertEqual(read(pdf_dir, out_dir),
+                                 "killed inside the container: the 5 s limit, or the 256 MB of memory it may use")
 
     def test_a_quote_with_a_restored_hyphen_and_a_table_row_can_be_located(self):
         out = self.read()

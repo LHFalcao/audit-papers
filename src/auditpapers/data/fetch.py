@@ -83,10 +83,15 @@ def received(response, out, limit: int = MAX_BYTES) -> int:
     return taken
 
 
+def _bronze_name(url: str) -> str:
+    """Name a downloaded file is stored under: the last segment of its URL, or ``download``."""
+    return url.rsplit("/", 1)[-1] or "download"
+
+
 def _download(url: str, home: str | Path, pinned: str | None, timeout: int) -> tuple[Path, str, int]:
     if not url.startswith("https://"):
         raise ValueError("files are fetched over https only")
-    filename = url.rsplit("/", 1)[-1] or "download"
+    filename = _bronze_name(url)
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / filename
         request = urllib.request.Request(url, headers={"User-Agent": "auditpapers/0.0.1"})
@@ -134,8 +139,7 @@ def locate(home: str | Path, manifest: dict) -> Path | None:
     """Path of the pinned dataset in the bronze layer, if present and intact."""
     if not manifest.get("sha256"):
         return None
-    filename = manifest["origin"]["url"].rsplit("/", 1)[-1]
-    path = bronze_path(home, manifest["sha256"], filename)
+    path = bronze_path(home, manifest["sha256"], _bronze_name(manifest["origin"]["url"]))
     if path.exists() and sha256_file(path) == manifest["sha256"]:
         return path
     return None
@@ -146,9 +150,9 @@ def fetch(manifest_path: str | Path, home: str | Path, *, timeout: int = 120) ->
     manifest = validate("dataset_manifest", yaml.safe_load(manifest_path.read_text(encoding="utf-8")))
     final, digest, size = _download(manifest["origin"]["url"], home, manifest.get("sha256"), timeout)
     if not manifest.get("sha256"):
-        pinned = {"sha256": digest, "bytes": size, "fetched_at": utcnow()}
-        manifest.update(pinned)
-        _pin(manifest_path, manifest, pinned)
+        values = {"sha256": digest, "bytes": size, "fetched_at": utcnow()}
+        manifest.update(values)
+        _pin(manifest_path, manifest, values)
     return final
 
 
@@ -170,13 +174,18 @@ def fetch_paper(manifest_path: str | Path, home: str | Path, *, timeout: int = 1
 
 
 def register_manual_paper(manifest_path: str | Path, pdf_path: str | Path, home: str | Path) -> Path:
-    """Pin a PDF the owner downloaded by hand. The file stays local and is never committed."""
+    """Pin a PDF the owner downloaded by hand. The file stays local and is never committed.
+
+    The PDF is compared with the hash on record before it is stored, so a refused file leaves
+    nothing in the bronze layer.
+    """
     manifest_path = Path(manifest_path)
     manifest = validate("paper_manifest", yaml.safe_load(manifest_path.read_text(encoding="utf-8")))
-    final, digest = store_bronze(home, pdf_path)
+    digest = sha256_file(pdf_path)
     pinned = manifest["pdf"].get("sha256")
     if pinned and pinned != digest:
         raise HashMismatch(f"this PDF ({digest}) is not the pinned version ({pinned})")
+    final, _ = store_bronze(home, pdf_path)
     if not pinned:
         manifest["pdf"]["sha256"] = digest
         _pin(manifest_path, manifest, {"sha256": digest})

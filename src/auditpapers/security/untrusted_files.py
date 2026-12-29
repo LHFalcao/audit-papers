@@ -42,9 +42,10 @@ def _plain_name(name: str) -> str:
 def read_plain(folder: str | Path, name: str, *, limit: int) -> bytes:
     """The bytes of the regular file ``name`` directly in ``folder``, at most ``limit`` of them.
 
-    Raises FileNotFoundError when there is nothing of that name, and UnsafeFile when there is a
-    link, a FIFO, a device or a folder, or a file of more than ``limit`` bytes. The file is
-    opened without following a link and without waiting for a writer.
+    Raises FileNotFoundError when there is nothing of that name at the look, ValueError when
+    ``name`` is not the name of a file directly in the folder, and UnsafeFile when there is a
+    link, a FIFO, a device or a folder, or a file of more than ``limit`` bytes, or the open is
+    refused. The file is opened without following a link and without waiting for a writer.
     """
     path = Path(folder) / _plain_name(name)
     seen = os.lstat(path)
@@ -52,7 +53,9 @@ def read_plain(folder: str | Path, name: str, *, limit: int) -> bytes:
         raise UnsafeFile(f"{name} is not a plain file (a link, a FIFO, a device or a folder)")
     try:
         handle = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK | _BINARY)
-    except OSError as error:                  # ELOOP: it became a link after the look
+    except OSError as error:
+        # Whatever the open refuses is not a plain file to read: ELOOP (it became a link after
+        # the look), or a file gone or unreadable by then.
         raise UnsafeFile(f"{name} could not be opened as a plain file: {error.strerror}") from error
     try:
         opened = os.fstat(handle)

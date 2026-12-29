@@ -411,6 +411,6 @@ class TheModelEndsTheProcess(World):
             started = agentjob.Feed(np.zeros((1, 2, 1)), 1)
             started.started = True
             for kind in ("time_limit", "killed", "start"):
-                agentrun._ended(out, 137, "", "StreamError: the stream ended", cause="the host's account", kind=kind)
+                agentrun._ended(out, 137, "", "StreamError: the stream ended", account="the host's account", cause=kind)
                 self.assertEqual(agentrun.host_note(out)["cause"], kind)
                 self.assertNotIsInstance(agentrun.job_failure(out, started), agentrun.ModelFailed, kind)

@@ -30,6 +30,7 @@ searches:
 window:
   from_year: 2021
   to_year: 2026
+# Recorded and signed; no code filters papers by language.
 languages: [en]
 
 inclusion_criteria:
@@ -47,7 +48,9 @@ exclusion_criteria:
 
 screening:
   stages: [title_abstract, full_text]
-  # Share of the model's proposals a human re-screens blind, per stage.
+  # Recorded and signed; no code reads the next two fields. No sample is drawn, the owner
+  # decides every paper, and every "unsure" goes to the owner whatever is written here.
+  # Intended meaning: the share of the model's proposals a human re-screens blind, per stage.
   human_sample_fraction: 0.2
   unsure_goes_to: human
 

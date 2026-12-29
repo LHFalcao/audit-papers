@@ -24,13 +24,13 @@ from pathlib import Path
 from .. import store
 from ..db import connect
 from ..provenance import Provenance
-from . import files, runner
+from . import files, hook, runner
 
 # Kind of call: tool, input, and the exit code the hook must give for it.
 KINDS = {
-    "project tool": ("mcp__auditpapers__project_status", {}, 0),
-    "allowed call": ("Read", {"file_path": "analyses/plan.md"}, 0),
-    "refused call": ("WebFetch", {"url": "https://example.org"}, 2),
+    "project tool": ("mcp__auditpapers__project_status", {}, hook.ALLOW),
+    "allowed call": ("Read", {"file_path": "analyses/plan.md"}, hook.ALLOW),
+    "refused call": ("WebFetch", {"url": "https://example.org"}, hook.BLOCK),
 }
 
 
@@ -52,7 +52,9 @@ def measure(runs: int = 20, env: dict | None = None) -> list[dict]:
         db.close()
         spec = files.SessionSpec(project="hook-cost", role="agent:programmer",
                                  session_id="ses_cost", workspace=workspace, home=home)
-        entry = files.settings(spec)["hooks"]["PreToolUse"][0]["hooks"][0]
+        pre_tool_use = files.settings(spec)["hooks"]["PreToolUse"]
+        # The one matcher and its one hook: the command a session's harness starts.
+        entry = pre_tool_use[0]["hooks"][0]
         argv = [entry["command"], *entry["args"]]
         results = []
         for kind, (tool, tool_input, expected) in KINDS.items():

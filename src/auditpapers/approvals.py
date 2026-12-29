@@ -8,10 +8,11 @@ cannot approve it, and only a human decides.
 An approval is born waiting. 'approved' means that a human decision approving this
 exact bundle is on record: ``decide`` writes the decision row before it moves the
 approval, the database refuses the move without it (migration 014), and
-``authorize_execution`` looks for it again before anything runs. A request on an
-experiment's conclusions (gate 4) is approved only while its claims, the judge's
-verdicts and arguments on them and the metrics behind them are the ones it hashed, and
-a newer request on the same conclusions cancels the one still waiting.
+``authorize_execution`` looks for it again before anything runs. A request of a
+kind of ``_BOUND`` (an experiment's conclusions, a review's inclusion list, citations or
+conclusions) is approved only while what it hashed is what the database holds (for an
+experiment: its claims, the judge's verdicts and arguments on them and the metrics behind
+them), and a newer request on the same subject cancels the one still waiting.
 """
 
 from __future__ import annotations
@@ -25,6 +26,9 @@ from .hashing import sha256_json
 from .ids import utcnow
 from .provenance import Provenance
 
+# The name of a gate is the one subject it was made for; a gate also carries other actions
+# (gate 1: approve_outline and approve_idea; gate 4: approve_build and approve_synthesis;
+# gate 6: approve_inclusion). Gate 5 is decided in lessons.py (`lessons.decide`), with no approval row.
 GATES = {1: "plan", 2: "code", 3: "execution", 4: "conclusions", 5: "lessons", 6: "citations"}
 # A request on the conclusions of an experiment: (gate, action, subject_type).
 _CONCLUSIONS = (4, "approve_conclusions", "experiment")
@@ -33,10 +37,12 @@ _INCLUSION = (6, "approve_inclusion", "inclusion_list")
 _CITATIONS = (6, "approve_citations", "citation_list")
 # A request on the conclusions of a review (`review_conclusions`): its graded statements and its counts.
 _SYNTHESIS = (4, "approve_synthesis", "review_conclusions")
-# A request of one of these kinds is approved only while what it hashed is what the database holds,
-# and a newer request on the same subject cancels the one still waiting. Each says what it is on.
 _LITERATURE = "tool:literature"  # `literature_gate.ACTOR`: the one requester of the three kinds on a review
 _REVIEW = (_INCLUSION, _CITATIONS, _SYNTHESIS)
+# The four kinds bound to what they hashed: an experiment's conclusions; a review's inclusion list
+# and citations (gate 6); a review's conclusions (gate 4). A request of one of these kinds is approved
+# only while what it hashed is what the database holds, and a newer request on the same subject
+# cancels the one still waiting. Each says what it is on.
 _BOUND = {_CONCLUSIONS: "these conclusions", _INCLUSION: "this inclusion list", _CITATIONS: "these citations",
           _SYNTHESIS: "these conclusions of the review"}
 
@@ -49,6 +55,15 @@ _TRANSITIONS = {
     "cancelled": set(),
     "completed": set(),
 }
+# Every request carries three hashes under these keys, but what they hold depends on the action,
+# and the legend is in the function that builds the bundle: approve_plan (plan, dataset, protocol) and
+# approve_code (code tree, dataset, plan's config) in tools/proposals.py; execute in
+# orchestration/workers._request_execution (the bundle of the code request); approve_outline in
+# manuscript (outline body, manuscript and version, open list); approve_idea in ideas; approve_conclusions
+# in conclusions.request_gate (claims, evidence, what was judged); approve_synthesis in
+# review_conclusions.bundle; approve_build in manuscript_build; approve_inclusion and approve_citations
+# in literature_gate. A retry of an execution (agentrun), the trials of session/firstrun.py and the red
+# team ask with the bundles of gate 3 and gate 1 above.
 _REQUIRED_BUNDLE = ("code", "data", "config")
 
 
@@ -101,17 +116,23 @@ def request(
 ) -> str:
     """Ask for approval of one exact artifact. Asking twice returns the same request.
 
-    A new request on an experiment's conclusions (gate 4) cancels the older ones on them that
-    are still waiting. Asking again for conclusions whose request was cancelled makes a new
-    request (or returns the newest one on the same bundle that was not cancelled): a cancelled
-    request is never handed back as if it could still be decided. The same holds for the three
-    requests on a review (its inclusion list and its citations at gate 6, its conclusions at gate
-    4): the kinds of ``_BOUND``. Those three are refused unless the requester is
-    ``tool:literature``, the name ``literature_gate.submit`` and ``review_conclusions.submit``
-    write in: each checks that nothing waits for the owner and gives a key of its own when an
-    earlier request exists, so a list he rejected, or one back at a state asked for before, gets a
-    new request he can decide. A request written in that name by another caller is not checked
-    here; its approval is refused while something on it waits.
+    A repeat is found by its idempotency key (the one given, or the hash of the request's
+    identity) and returns the id of the request already made; a key that belongs to another
+    artifact is refused.
+
+    The kinds of ``_BOUND`` are an experiment's conclusions (gate 4) and the three requests on a
+    review (its inclusion list and its citations at gate 6, its conclusions at gate 4). A new
+    request of one of these kinds cancels the older ones on the same subject that are still
+    waiting. Asking again for a subject whose request was cancelled returns the newest request on
+    the same bundle that was not cancelled, or else makes a new one: a cancelled request is never
+    handed back as if it could still be decided.
+
+    The three requests on a review are refused unless the requester is ``tool:literature``, the
+    name ``literature_gate.submit`` and ``review_conclusions.submit`` write in: each checks that
+    nothing waits for the owner and gives a key of its own when an earlier request exists, so a
+    list he rejected, or one back at a state asked for before, gets a new request he can decide.
+    A request written in that name by another caller is not checked here; its approval is
+    refused while something on it waits.
     """
     if gate not in GATES:
         raise ApprovalError(f"unknown gate {gate}")
@@ -129,6 +150,9 @@ def request(
     with db.tx():
         existing = db.one("SELECT * FROM approval WHERE idempotency_key = ?", (key,))
         if not existing and idempotency_key is None:
+            # A request written before the key hashed the whole identity has the key of
+            # [project, gate, action, subject_type, subject_id, bundle hash] alone; it is still
+            # found by that key, and reused only when every field of its identity matches.
             old_key = sha256_json([project_id, gate, action, subject_type, subject_id, digest])
             legacy = db.one("SELECT * FROM approval WHERE idempotency_key = ?", (old_key,))
             if legacy and all(legacy[field] == value for field, value in identity.items()):
@@ -164,7 +188,7 @@ def _replace_waiting(db: Database, approval_id: str, project_id: str, kind: tupl
                      prov: Provenance) -> None:
     """Cancel the requests still waiting on a subject of a kind of ``_BOUND`` once a newer one is made.
 
-    Written for an experiment's conclusions, and the same for the two requests of gate 6:
+    Written for an experiment's conclusions, and the same for the other kinds of ``_BOUND``:
 
     A newer request is what the conclusions are asked for now, so it replaces the older ones
     (ADR-005: any change cancels the approval). The same conclusions give the same request
@@ -261,9 +285,9 @@ def decide(
     ``review_seconds`` is the owner's time over the request, or None when it was not timed:
     an untimed decision is stored with no time, so that it is not counted as a review of 0 s.
 
-    An approval of conclusions that changed after the request is refused and the request
-    cancelled (ADR-005: any change cancels the approval); so is an approval of an inclusion list
-    or of the citations of a review (gate 6). A rejection is recorded whatever changed.
+    An approval of a kind of ``_BOUND`` whose subject changed after the request is refused and the
+    request cancelled (ADR-005: any change cancels the approval). A rejection is recorded whatever
+    changed.
     """
     prov.validate()
     if verdict not in ("approved", "rejected"):
@@ -281,8 +305,8 @@ def decide(
             raise SelfApproval("whoever generated the artifact cannot approve it")
         if row["state"] != "waiting":
             raise InvalidTransition(f"approval is '{row['state']}', not waiting")
-        changed = _changed(db, row) if verdict == "approved" else None
-        if changed is None:
+        refusal = _changed(db, row) if verdict == "approved" else None
+        if refusal is None:
             # A decision is its own kind of information. It does not turn the subject into evidence.
             # It is written first: the database moves an approval only with its decision on record.
             decision_id = store.insert(db, "decision", {
@@ -302,8 +326,9 @@ def decide(
             _event(db, approval_id, "waiting", verdict, rationale, prov)
             return decision_id
         gate_prov = Provenance("tool:gates", f"actor:{prov.actor}", run_ref=prov.run_ref or approval_id)
-        invalidate(db, approval_id, changed, gate_prov)
-    raise StaleApproval(changed)
+        invalidate(db, approval_id, refusal, gate_prov)
+    # Raised after the transaction, so that the cancellation above is committed and not rolled back with it.
+    raise StaleApproval(refusal)
 
 
 def invalidate(db: Database, approval_id: str, reason: str, prov: Provenance) -> None:
@@ -314,8 +339,8 @@ def invalidate(db: Database, approval_id: str, reason: str, prov: Provenance) ->
 def authorize_execution(
     db: Database, approval_id: str, *, bundle: dict, cost_usd: float, protocol_sha256: str, prov: Provenance,
     cancel_on_stale: bool = True,
-) -> dict:
-    """Check the approval still covers this exact artifact, then move it to 'executing'.
+) -> None:
+    """Check the approval still covers this exact artifact, then move it to 'executing'; raises otherwise.
 
     The approval must carry the human decision that approved it: a decision row for this
     approval, by the human named in it, for this bundle. An approval whose state says
@@ -349,10 +374,11 @@ def authorize_execution(
             problems.append(f"cost {cost_usd:.2f} exceeds the approved ceiling {row['max_budget_usd']:.2f}")
         if not problems:
             transition(db, approval_id, "executing", prov)
-            return row
+            return
         reason = "invalidated: " + "; ".join(problems)
         if cancel_on_stale:
             invalidate(db, approval_id, reason, prov)
+    # Raised after the transaction, so that the cancellation above is committed and not rolled back with it.
     raise StaleApproval(reason)
 
 

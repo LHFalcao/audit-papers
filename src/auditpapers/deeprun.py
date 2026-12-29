@@ -1,7 +1,9 @@
 """A training job that came back, recorded as a run.
 
-`training.patchtst_check` says whether a return can be trusted: the job trained on the
-windows cut here, and its predictions are numbers of the right shape. `record` writes what
+`training.patchtst_return` checks whether a return can be trusted (the job trained on the
+windows cut here, and its predictions are numbers of the right shape) and gives the arrays
+`record` scores. It loads an ETT file, so only a PatchTST job on an ETT dataset can be
+recorded here; the channel names are `ETT_COLUMNS` for that reason. `record` writes what
 that check found where a run of the pilot is written: a run row, the predictions as the
 project's prediction table, the metrics computed here from that table, and the returned
 files beside them. From then on a metric of a deep model is traced and recomputed like any
@@ -10,10 +12,14 @@ other (`lineage`, `invalidation.recompute_run`).
 What a run row means here:
   code_tree_sha256  the code that trained (the package's code folder, the hash of the job)
   code_commit       the commit of this project that checked and scored the return
+  code_dirty        whether this project's tree had changes when it checked and scored
   env_json          `trained_on` (what the job said of its machine) and `scored_on` (here)
   config_json       the job file as it was sent, and the key of the job
   executor          where it trained, as the caller names it
   plan_key          the planned run of a study it answers, when the caller names one
+
+In the run manifest, `code.tree_sha256` is the job's code, as in the column, unlike a local
+run where it is this package: the scoring code is known by its commit and dirty flag only.
 
 A return that fails its check is recorded too, as a failed run with the reason and no
 metric: a seed that is missing from a grid has to be visible. Nothing is concluded here:
@@ -26,8 +32,6 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-
-import yaml
 
 from . import audit, contracts, leakage, localrun, metrics, store, training
 from . import protocol as protocol_mod
@@ -68,16 +72,34 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
            metric_names: tuple[str, ...] = METRICS) -> dict:
     """Record one return of the training job. The same return is recorded once.
 
-    ``metric_names``: the metrics computed from the table; a study gives its own, as its runs made here get.
+    ``returned_dir``      the folder of the files the job returned (`training.OUTPUTS`)
+    ``package_root``      the package that was sent: its `data/job.json` and the code folder
+                          whose hash is the run's `code_tree_sha256`
+    ``dataset_manifest``  the manifest of the dataset; the file must be in this home's bronze
+                          layer and be the one the job was written for (else ``ExecutorError``,
+                          and nothing is written)
+    ``protocol_dir``      gives the project and the protocol the experiment hangs from; it is
+                          not what the run is judged against
+    ``executor``          where the job trained, as the caller names it; a job recorded under
+                          one name is refused under another
+    ``key``               the key of the job, kept in the run's config beside the job file
+    ``repo_root``         the checkout whose commit is the run's `code_commit` (None: the
+                          checkout this package is installed from)
+    ``model_name``        the name of the model's row
+    ``experiment``        the name of the experiment's row
+    ``plan_key``          the key of the planned run this return answers (`design.runs`,
+                          `design.tuning`); a return already recorded keeps the key it was
+                          recorded with, and another key for it is refused
+    ``contract``          the kind of protocol in ``protocol_dir`` (a study's is `study_protocol`)
+    ``role``              the role the model's row is given if this is its first run
+    ``metric_names``      the metrics computed from the prediction table; a study names its own
 
-    Returns the run id, its status (`completed` or `failed`), whether it was `already`
-    recorded, and for a completed run the metrics and what the leak check of the
-    predictions found. ``protocol_dir`` gives the project and the protocol the experiment
-    hangs from; it is not what the run is judged against. ``plan_key`` is the key of the
-    planned run this return answers (`design.runs`, `design.tuning`); a return already
-    recorded keeps the key it was recorded with, and another key for it is refused.
-    ``contract`` is the kind of protocol in ``protocol_dir`` (a study's is `study_protocol`);
-    ``role`` is the role the model's row is given if this is its first run.
+    Returns a dict with ``run_id``, ``status`` (`completed` or `failed`), ``already`` (the
+    return was recorded before this call), ``reason`` (why the check refused it, or None),
+    ``project_id``, ``experiment_id``, ``metrics`` and ``metric_ids`` (empty for a failed run),
+    and ``leak_findings``. ``leak_findings`` is empty for a failed run and for a return
+    recorded before; ``predictions_sha256`` and ``predictions_uri`` are present only for a run
+    completed in this call.
     """
     home, returned_dir, package_root = Path(home), Path(returned_dir), Path(package_root)
     description = json.loads((package_root / "data" / "job.json").read_text(encoding="utf-8"))
@@ -85,12 +107,11 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
         staged_plan_key = description["plan"].get("key")
         if staged_plan_key != plan_key:
             raise ValueError(f"plan key {plan_key!r} does not match the package's planned run {staged_plan_key!r}")
-    manifest = yaml.safe_load(Path(dataset_manifest).read_text(encoding="utf-8"))
     proto = protocol_mod.load(protocol_dir, contract)
     # Whether the dataset is here, and is the file the job was written for, says nothing about the
     # return: asked before the check, so that a home with no dataset records no failed run and
     # spends no attempt of a planned run.
-    training.dataset_of_job(home, dataset_manifest, description)
+    manifest, _ = training.dataset_of_job(home, dataset_manifest, description)
     try:
         checked, reason = training.patchtst_return(returned_dir, package_root, home,
                                                    dataset_manifest=dataset_manifest), None
@@ -167,8 +188,6 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
     except BaseException as error:
         localrun.end_failed(db, run_id, ACTOR, project_id, error)
         raise
-    localrun.end_run(db, run_id, "completed", actor=ACTOR, project_id=project_id,
-                     details={"predictions_sha256": found["predictions_sha256"]})
     return {"run_id": run_id, "status": "completed", "already": False, "reason": None,
             "project_id": project_id, "experiment_id": experiment_id, **found}
 
@@ -176,7 +195,11 @@ def record(db: Database, home: str | Path, returned_dir: str | Path, package_roo
 def _score(db: Database, home: Path, project_id: str, run_id: str, model_name: str, checked: dict,
            description: dict, manifest: dict, proto, config: dict, config_sha: str, code: dict, env: dict,
            prov: Provenance, metric_names: tuple[str, ...] = METRICS) -> dict:
-    """The prediction table, the metrics computed from the file, the manifest, the leak check."""
+    """The prediction table, the metrics computed from the file, the manifest, the leak check, the end.
+
+    The run is ended "completed" in the transaction of its metrics: a run cannot keep current
+    metrics and never have ended (a busy database between two commits would leave that).
+    """
     horizon, lookback = description["horizon"], description["lookback"]
     channels = list(ETT_COLUMNS)
     frame = predictions_frame(run_id, model_name, checked["origins"], checked["targets"], checked["predictions"],
@@ -219,6 +242,8 @@ def _score(db: Database, home: Path, project_id: str, run_id: str, model_name: s
         manifest_path = home / "runs" / run_id / "manifest.json"
         manifest_path.write_text(json.dumps(run_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _keep(db, home, project_id, run_id, manifest_path, prov)
+        localrun.end_run(db, run_id, "completed", actor=ACTOR, project_id=project_id,
+                         details={"predictions_sha256": table_sha})
     return {"metrics": {name: item["value"] for name, item in computed.items()}, "metric_ids": metric_ids,
             "predictions_sha256": table_sha, "predictions_uri": uri, "leak_findings": list(findings)}
 

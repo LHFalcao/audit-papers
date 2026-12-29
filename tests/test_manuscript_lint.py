@@ -5,7 +5,7 @@ import unittest
 
 from _util import ROOT  # noqa: F401 - puts src on the path
 
-from auditpapers.manuscript_lint import lint, verdict
+from auditpapers.manuscript_lint import lint
 
 GOOD = r"""\documentclass[10pt]{article}
 \usepackage[margin=2.5cm]{geometry}
@@ -46,14 +46,12 @@ def body(extra: str) -> str:
 class Text(unittest.TestCase):
     def test_a_text_that_goes_through_the_macros_has_no_finding(self):
         self.assertEqual(lint(GOOD, results=RESULTS, citations=CITATIONS), [])
-        self.assertEqual(verdict([]), "pass")
 
     def test_a_number_written_by_hand_is_found_with_its_line(self):
         found = lint(body("The error falls to 0.375 after 10 epochs, a gain of 4.2\\%."),
                      results=RESULTS, citations=CITATIONS)
         self.assertEqual([(f.rule, f.line) for f in found], [("M001", 21)] * 3)
         self.assertIn("'0.375'", " ".join(f.message for f in found))
-        self.assertEqual(verdict(found), "fail")
 
     def test_names_that_carry_digits_are_not_numbers(self):
         self.assertEqual(rules(body("ETTh1, ETTm2, the T4 and hypothesis H1 are names; so is PatchTST-64.")),

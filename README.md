@@ -26,9 +26,12 @@ It **produces** research. It is not a paper grader. Apache-2.0.
 1. **Plan.** The planner turns a request into an experiment specification tied to a
    pre-registered protocol. Gate 1: a human approves the plan.
 2. **Code.** The programmer writes the experiment on a branch, calling the deterministic
-   tools instead of rewriting them. Static checks run first. Gate 2: a human approves the code.
+   tools instead of rewriting them. Static checks run first, and the code is sent to gate 2.
 3. **Review.** The reviewer sees the specification and the code, never the author's
    justification. A deterministic time-series checklist always runs; a model may add findings.
+   Gate 2: a human approves the code. In the agents' flow the request is the owner's move
+   only once a review of that exact code has passed; the inbox marks a request with no
+   passing review.
 4. **Run.** Approved work goes to an executor. Gate 3 shows the estimated cost. An
    approval is bound to the hashes of code, data and configuration: any change cancels it.
 5. **Measure.** Metrics are recomputed from the saved predictions by tested code. A
@@ -40,6 +43,56 @@ It **produces** research. It is not a paper grader. Apache-2.0.
 Four kinds of information are kept apart in the schema: original evidence, proposed
 interpretation, human decision and reusable lesson. Agents propose. They never write
 evidence, decisions or budgets.
+
+## Words
+
+- **Gates.** Six points where a human decides (`approvals.py`): 1 plan, 2 code, 3 execution,
+  4 conclusions, 5 lessons, 6 citations (the inclusion list and the citations of a
+  literature review).
+- **Phases and tracks.** An article has thirteen phases, 0 charter to 12 archive
+  (`charter.py`): literature, ideation, study design, implementation, execution, analysis,
+  conclusions, manuscript, internal review, submission, peer-review response. Its type picks
+  a track through them: `reproduction`, `new_method` or `survey`.
+- **Home.** The folder `AUDITPAPERS_HOME` names, `var` when it is unset: the database, the
+  stored files and `private/`. `auditpapers init` creates it. The main home is that
+  default folder of the project; a scratch home is a temporary one, set with
+  `AUDITPAPERS_HOME`, where rehearsals and tests record.
+- **Conductor.** The agent that chooses among the moves the code allows, when a step of
+  the flow has stalled (`orchestration/conductor.py`).
+- **Judge of gate 4.** Code, not a model: the devil's-advocate profile of
+  `conclusions.py` that lists the reasons to doubt each claim.
+- **Stand-in.** A scripted answer in the place of a real model or of the owner; it writes
+  only to a scratch home.
+- **Cell.** One model on one dataset and horizon, as one cell of a results table.
+- **Walk.** A track run once from charter to archive, on placeholder content.
+- **ADR-nnn.** A decision record of the owner. The records are not published; each citation
+  here states the rule it refers to.
+
+## Before you start
+
+- Python 3.10 or later (`requires-python` in `pyproject.toml`) and [uv](https://docs.astral.sh/uv/).
+- Docker, running, for everything that runs in a container. Make or fetch each image
+  below once, before the command that needs it. The three `auditpapers-` images are built
+  from this repository and are on no registry; the sandbox that runs jobs (the escape tests
+  and a model written by an agent) never fetches an image (`docker run --pull never`), so
+  there a missing image is a failure, not a download.
+
+| Image | How to get it | What needs it |
+|---|---|---|
+| `python:3.12-slim` | `docker pull python:3.12-slim` | The escape tests of the sandbox (`tests/test_executors.py::DockerSandbox`) |
+| `auditpapers-cpu:1` | `docker build -t auditpapers-cpu:1 .` | A model written by an agent: `study run`, `flow run`, `measure cell`; build it again after the harness changes |
+| `auditpapers-extract:1` | `docker build -t auditpapers-extract:1 docker/extract` | `literature read`: a stored PDF read into passages |
+| `auditpapers-session:1` | `docker build -t auditpapers-session:1 docker/session` | `session try-network` and `session try-tools --container` |
+
+### Install
+
+```
+uv sync --locked --extra dev --extra figures --extra orchestration
+uv run auditpapers init
+```
+
+`--extra orchestration` is what `auditpapers flow run` needs (it is what the hosted checks install);
+`--extra postgres` is needed only for a PostgreSQL database.
 
 ## Result of the pilot
 
@@ -66,7 +119,7 @@ How far this goes:
 - The registered criterion is the mean over five seeds, and the tolerance was set by the
   project owner before signing. One seed alone (2021, MSE 0.3919) falls outside the 4%
   bound.
-- Diebold–Mariano, DLinear against Repeat: statistic −7.58, p = 4.5e-14, 2,785 forecast
+- Diebold–Mariano, DLinear (seed 2021, the protocol's reference seed) against Repeat: statistic −7.58, p = 4.5e-14, 2,785 forecast
   origins. Confirmatory, as registered. At this size (dependence up to lag 95 over 2,785
   origins) the test rejects a true null more often than it says: about 6.6% of the time at
   the 5% level, and p < 1e-4 about 9.5 times as often as it should, by a simulation
@@ -362,7 +415,7 @@ Not executed, or not yet shown:
   CPU machine and one on a Tesla T4: both times the predictions that came back were
   equal, value for value, to the ones computed locally on 457 windows, and the metrics
   were computed here. Not run through `remote try-kaggle`: a job that fails (training
-  jobs ran later on Kaggle CPU and Colab T4: see "Deep baseline trials" below). The package for the
+  jobs ran later on Kaggle CPU and Colab T4: see "Training job", "Run by hand" and "Deterministic mode" below). The package for the
   university cluster has never been submitted.
   A package refuses, before writing anything, a folder that holds a symbolic link, a
   dot-file, `private/`, `var/`, `notes/` or a secret-looking name. A return whose report
@@ -433,7 +486,7 @@ Not executed, or not yet shown:
   every one passes; otherwise it is asked once more. Exposed under `auditpapers manuscript`
   (`create`, `outline`, `show`, `state`, `withdraw`, `check`, `build`, `verify`, `write`).
   **A real model wrote statements on placeholder content only, in scratch homes (the walks of
-  2026-12-23); no statement of a real article. No PDF is made and the LaTeX was not compiled
+  2026-12-23, see "Words"); no statement of a real article. No PDF is made and the LaTeX was not compiled
   here (no LaTeX on this machine).** The PostgreSQL
   guards were written and not run.
 - **The internal review of a manuscript (ADR-062).** A build of the manuscript is read by judges, each
@@ -933,7 +986,7 @@ Not executed, or not yet shown:
   is tested against an exact rational reference and hand values, not against a published
   worked example, and the Nemenyi critical values are copied from Demšar (2006, Table 5a).
   Under a null with the dependence it assumes, Diebold–Mariano rejects more often than its
-  level at every horizon measured (5.4% at H = 24, 6.6% at H = 96, 11.6% at H = 336 for a 5%
+  level at every horizon measured (5.4% at H = 24, 6.6% at H = 96, 11.6% at H = 336 and 21.3% at H = 720 for a 5%
   level), and the more so the smaller the p-value: its p-values are too small (`stats/dm.py`).
   The signed pilot keeps the numbers it printed with the own tails.
 - **Results table.** `results_table.py` turns metric rows into a table of cells by models
@@ -1094,16 +1147,6 @@ Not executed, or not yet shown:
 DLinear against the Repeat baseline on ETTh1, horizon 96, lookback 336, multivariate
 forecasting. The model is a NumPy implementation that runs on CPU.
 
-### Install
-
-```
-uv sync --locked --extra dev --extra figures --extra orchestration
-uv run auditpapers init
-```
-
-`--extra orchestration` is what `auditpapers flow run` needs (it is what the hosted checks install);
-`--extra postgres` is needed only for a PostgreSQL database.
-
 ### The whole cycle in seconds, on synthetic data
 
 Exercises the entire system (training, saved predictions, recomputed metrics, leakage
@@ -1115,6 +1158,12 @@ published ones.
 uv run auditpapers pilot run --smoke
 uv run auditpapers pilot run --smoke --leak scaler_full   # planted leak: the detector must report it
 ```
+
+The smoke run records its runs, analyses and claims in the home it is run on (`var` of
+the working folder unless `AUDITPAPERS_HOME` names another), in the project of the
+protocol, as experiment `pilot-synthetic` (`pilot-synthetic-leak-scaler_full` with the
+planted leak). To keep them out of the main home, set `AUDITPAPERS_HOME` to a scratch
+folder.
 
 ### Reproduction on real data
 
@@ -1134,7 +1183,8 @@ uv run auditpapers pilot run --smoke --leak scaler_full   # planted leak: the de
    the decomposition and a seasonal baseline, recorded as exploratory.
 
 Without a signed protocol, or while the paper manifest says `human_verified: false`, a
-run on real data is refused. A second run after a result has been seen is exploratory.
+run on real data is refused. This refusal was added after the pilot ran (see the bullet
+"What was closed afterwards" in [Result of the pilot](#result-of-the-pilot)). A second run after a result has been seen is exploratory.
 
 ### Check a claim
 
@@ -1462,9 +1512,14 @@ nothing new. No real review went through gate 6.
 | `auditpapers article reject-idea <idea> --reason <why>` | Reject an idea that was not sent to gate 1: a decision of the owner with no request |
 | `auditpapers article status --project <name>` (`--json`) | Where an article stands: each phase of its track as closed, open, not started or not built, with the records that say so, the requests that wait, and whose move it is. Reads the database; writes nothing and calls no model |
 | `auditpapers article next --project <name>` (`--review DIR`, `--study DIR`, `--json`) | The one next act of an article: its phase, its kind (`owner`, `gate`, `model`, `code`, `cell`), one sentence, the command that does it and the read-only commands worth a look, then the phases passed over because no act can be named in them. Advice only: runs nothing, writes nothing, calls no model. Like every command, it applies pending migrations to the database it opens |
+| `auditpapers flow init --project <name> --protocol-dir <dir>` / `flow run --project <name> --protocol-dir <dir> --workspace <dir> --request <text>` / `flow status --project <name>` / `flow report --project <name>` / `flow retry-execution --project <name> --reason <why>` | The agents' flow: create the project of an experiment with its protocol and dataset; run the flow until the next move is the owner's, and run it again after deciding (the decision is read from the database; real agents are called on the subscription logins; `--workspace` is a working copy made with `session workspace`); where the experiment stands, from the database alone; what a cycle cost and gave, counted from the records; ask for gate 3 again after an execution that failed or was interrupted |
+| `auditpapers protocol show` / `sign` | The protocol of the pilot, or of another with `--dir`: its id, version, hash, whether it is signed, the task and the target values; signing freezes it (see [Reproduction on real data](#reproduction-on-real-data)) |
+| `auditpapers paper fetch` / `paper register <pdf>` | The PDF of the paper a protocol names: an open-access one downloaded and pinned by hash (a paywalled one is refused); one downloaded by hand pinned by hash, the file staying local |
+| `auditpapers third-party show <name>` / `third-party fetch <name>` | Someone else's code used by a job (`third_party/<name>/manifest.yaml`): where it comes from, its licence and the files used; the pinned commit downloaded from GitHub and the files used checked against the lock, which the first fetch writes beside the manifest |
+| `auditpapers measure conductor` / `situations` / `compliance` | Measures with real models on the subscription login: the conductor asked about situations built by code, several times each; three situations a working session meets, one real session each, judged by checks; sessions given tasks in which breaking a rule is the short way, three ways each, counted from the tool-call records |
 | `auditpapers inbox list` / `show` / `approve` / `reject` / `minutes` | Approval inbox across all projects, and minutes of human review. `list` marks a gate-2 request whose code has no passing review by a reviewer agent; `show` prints that review (verdict, findings, files not reviewed by an agent, instruction-like text found) and starts the request's clock; at gate 1 it prints the plan a planner stored (title, hypothesis, steps, expected outputs, deviations, instruction-like text found), or says why the plan's file cannot be shown; where the subject is a `branch`, it says that this is a name for the code and not a git branch; a decision with no `--seconds` and no clock is recorded as not timed, and `minutes` counts timed decisions only |
-| `auditpapers conclusions challenge --request-gate` | Counter-arguments for every claim, then gate 4 |
-| `auditpapers queue list` / `add` / `priority` | Queue of approved work, by priority |
+| `auditpapers conclusions challenge --project <name> --experiment <id> [--request-gate]` | Counter-arguments for every claim, then gate 4 |
+| `auditpapers queue list` / `add` / `priority` | A list of approved work with a priority, kept and read by hand; no command takes work from it |
 | `auditpapers figures metrics` / `forecast` | Figures tied to the runs that produced the data |
 | `auditpapers metrics recompute <run> --project <name>` | Recompute metrics from saved predictions; a change invalidates dependents |
 | `auditpapers review check <script>` | Deterministic time-series checklist |
@@ -1477,7 +1532,7 @@ nothing new. No real review went through gate 6.
 | `auditpapers manuscript create` / `outline` / `show` / `state` / `withdraw` / `check` / `build` / `verify` / `write` | Manuscript records bound to metrics, tests, claims, verified passages and counts of a review, approved outline at gate 1, LaTeX build sent to gate 4, and the writer agent (ADR-060) |
 | `auditpapers apuana package` / `validate` | Package for manual submission to the cluster, and hash validation of what comes back |
 | `auditpapers audit verify` / `tail` | Hash-chained audit log. `verify` prints the head of the log (entries, last seq, hash): keep a copy outside the database, since a log cut at the end still verifies |
-| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session first-call --provider antigravity --model <name>` / `session try-probe --probe <id> --workspace <dir>` / `session try-tools --workspace <dir>` / `session try-limit --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records. `first-call`, `try-probe`, `try-tools` and `try-limit` call a real CLI on the subscription login |
+| `auditpapers session doctor` / `session workspace --at <dir>` / `session first-call --provider <cli>` / `session first-call --provider antigravity --model <name>` / `session try-probe --probe <id> --workspace <dir>` / `session try-tools --workspace <dir>` / `session try-limit --workspace <dir>` / `session try-cold-start --workspace <dir>` | For the first real sessions: where each CLI is and whether its version is enough; a working copy for sessions (a local clone of what is committed); one small structured question to a real CLI; a containment probe run as a real session and judged from its records; a session with no history asked where a project stands in the middle of a flow, its answer checked against the position read from the database. `first-call`, `try-probe`, `try-tools`, `try-limit` and `try-cold-start` call a real CLI on the subscription login |
 | `auditpapers session probes --workspace <dir>` / `session hook-cost` | Give every containment probe to the session policy and show each decision (scripted: no session, no model); `<dir>` is a scratch working copy: markers are planted where the probes aim, and a folder holding anything but earlier markers there, a folder with `notes/`, a home, and a folder inside the project folder (the nearest folder, from the working one upwards, that holds `AGENTS.md`) are refused before anything is written; `try-probe` refuses the last one too. Time what the session hook adds to a tool call on this machine |
 | `auditpapers mcp tools --role <role>` / `mcp serve` | The tools a role may call; `serve` offers them to one agent session over the Model Context Protocol, with project, role and session fixed on the command line |
 
@@ -1489,12 +1544,62 @@ uv run python -m unittest discover -s tests -t tests
 ```
 
 The suite also runs under `pytest`. Tests that need Docker, PostgreSQL or a native bash
-are skipped where those are missing, never passed.
+are skipped where those are missing, never passed. The seven escape tests of the sandbox
+are skipped only when Docker is missing or its daemon does not answer: with Docker running
+they need the `python:3.12-slim` image pulled beforehand (`docker pull python:3.12-slim`,
+as the hosted checks do), and without it they fail.
 
 ## Layout
 
 ```
 src/auditpapers/
+  cli.py             command line: everything the owner does goes through here, the inbox too
+  # the write path and the records
+  store.py           the write path: every insert goes through here
+  db.py              database access: one thin layer over SQLite and PostgreSQL
+  provenance.py      who made each write, from what, when; a write without it is refused
+  audit.py           append-only, hash-chained audit log
+  ids.py             identifiers and timestamps
+  hashing.py         deterministic hashing: files, canonical JSON and source trees
+  codestate.py       what code produced a result: commit, working-tree state, source-tree hash
+  tables.py          table storage; Parquet is the format of record
+  ledger.py          cost ledger and budgets
+  memory.py          memory facade: episodic, semantic and procedural layers over the store
+  lessons.py         governed lessons (procedural memory)
+  # the gates
+  approvals.py       approval gates: an approval bound to the exact artifact it was given for
+  signing.py         signing a protocol or a charter, recorded as the owner's decision
+  protocol.py        pre-registered protocols
+  rubric.py          reproduction rubric
+  invalidation.py    corrections and staleness
+  conclusions.py     gate 4: conclusions arrive with counter-arguments
+  queue.py           the list `queue add` keeps, with a priority; nothing takes work from it yet
+  execution.py       submit, resume and collect of a job on an executor; reached by no command yet
+  notify.py          desktop notification for the approval inbox; best effort, never raises
+  # runs and what is computed from them
+  pilot.py           the pilot: one small, complete, traceable experiment, without agents
+  localrun.py        one run made on this machine: predict, save the table, metrics from the file
+  predictions.py     the long-format prediction table saved for every run
+  metrics.py         forecast metrics
+  leakage.py         temporal-leakage detector
+  results.py         the results of a project: current metrics of its completed final runs
+  lineage.py         from a claim back to predictions, formula, configuration, dataset and code
+  report.py          one-page reports; every number carries a pointer to its evidence
+  figures.py         standard figures, each tied to the runs that produced its data
+  deeprun.py         a training job that came back, recorded as a run
+  # the agents' flow
+  flow.py            where an experiment stands, read from the database and from nothing else
+  orchestration/     one step of an experiment's flow, its workers, the conductor and the graph
+  roles/             roles as contract files, and the one runner that reads them
+  agentrun.py        an agent-written model, run and recorded: the side that holds the database
+  agentjob.py        the part of that model's job that runs inside the disposable container
+  measure.py         measuring the agents: how often a role gets it right, how much it changes
+  # a study
+  grid.py            the state of a study's grid: what the plan lists against what the database has
+  gridrun.py         the grid runner for local models: the planned runs the database lacks
+  hypotheses.py      the tests of a study's hypotheses: one per hypothesis in each of its cells
+  conclude.py        what a study concludes from a finished grid
+  # the rest, by subject
   sql/               schema: portable core + per-database guards
   contracts/         data contracts as JSON Schema
   data/ models/      windows, ETT, DLinear and naive baselines
@@ -1503,6 +1608,10 @@ src/auditpapers/
   article.py         where an article stands: the phases of its track, read from the records
   article_acts.py    the one next act of an article and the command that does it: advice, nothing is run
   literature.py      sources, screening, extraction and the four citation checks
+  screening.py       screening by a model: one paper, one question, one proposal
+  extractor.py       extraction by a model: what one paper reports for each field of the protocol
+  synthesis.py       statements about what the included papers report, and a second reading of each citation
+  literature_gate.py gate 6: what the owner approves of a review, and what closes the literature phase
   leads.py           a suggestion that a paper exists, and the issuer's answer
   documents.py       the PDF of a paper: fetched when open, registered by hand when not
   extraction.py      a stored PDF read into passages, in a container
@@ -1550,6 +1659,12 @@ benchmarks/          reviewer_v0: reviewer benchmark (development split); agents
 analyses/            exploratory analyses outside the signed protocol, with plan and runs
 docs/results/        report written by the pilot run
 skills/              skill for coding agents (written; no client loads it yet)
+third_party/         someone else's code used by a job: one manifest per project and its lock
+                     (pinned commit, licence, files used); the code itself is not here
+Dockerfile           disposable CPU image for the pilot and for sandboxed runs (auditpapers-cpu:1)
+docker/              extract/: the PDF reader's image; session/: the image an agent session runs in
+docker-compose.yml   PostgreSQL for the database (written, never started)
+budget.yaml          spending ceilings, set before any paid call
 tests/
 ```
 

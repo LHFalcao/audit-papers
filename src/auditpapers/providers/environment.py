@@ -7,7 +7,7 @@ call from the subscription to paid calls that no budget authorized (in print mod
 Code uses an exported ANTHROPIC_API_KEY whenever there is one), and a database URL or a
 registry key has no business within a model's reach.
 
-    agent_environment(extra={"NAME": "value"}) -> dict
+    agent_environment(base=None, extra={"NAME": "value"}) -> dict
 
 The caller adds by name what one start needs (the session's own switches, the folder a
 test's stand-in reads its script from). Nothing else is passed on.
@@ -16,8 +16,8 @@ STATUS: the names are the ones the real Claude Code sessions of 2026-12-05 ran w
 plus CODEX_HOME, where a Codex login may live. A session starts with this same list
 (session/runner.py's `session_environment` calls `agent_environment`); no real session
 has run since CODEX_HOME was added to it.
-The structured adapters were tested under it with a stand-in executable only; no real
-`claude` or `codex` structured call has run under it yet.
+What has run through the structured adapters under this list is in the STATUS of
+providers/cli_adapters.py.
 """
 
 from __future__ import annotations

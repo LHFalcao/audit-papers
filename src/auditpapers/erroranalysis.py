@@ -37,9 +37,10 @@ class ErrorAnalysisError(RuntimeError):
 
 def _one(db: Database, home: Path, project_id: str, body: dict, cell: design.Cell, model: str,
          planned: list[grid.Planned]) -> list[dict]:
-    """The rows of one model in one cell: one per metric and breakdown. None when no run completed."""
+    """The rows of one model in one cell: one per metric and breakdown. An empty list when no run completed."""
     runs, seeds, failed, frames = [], [], [], []
     for item in planned:
+        # Every seed that did not complete: failed, or left unmade for want of a tuning point (unchosen).
         if item.status != "completed":
             failed.append(item.seed)
             continue
@@ -79,13 +80,15 @@ def _told(rows) -> list[dict]:
     for row in rows:
         said, result = json.loads(row["design_json"]), json.loads(row["result_json"])
         parts, values = result["parts"], result["values"]
-        low, high = min(range(len(values)), key=values.__getitem__), max(range(len(values)), key=values.__getitem__)
+        low = min(range(len(values)), key=values.__getitem__)
+        high = max(range(len(values)), key=values.__getitem__)
         told.append({"analysis_id": row["id"], "cell": said["cell"], "model": said["model"], "metric": said["metric"],
                      "by": said["by"], "seeds": said["seeds"], "failed_seeds": said["failed_seeds"],
                      "parts": len(parts), "first": {"part": parts[0], "value": values[0]},
                      "last": {"part": parts[-1], "value": values[-1]},
                      "lowest": {"part": parts[low], "value": values[low]},
                      "highest": {"part": parts[high], "value": values[high]},
+                     # The file prints every period, and only the ends of the other two breakdowns.
                      "values": values if said["by"] == "period" else None})
     return told
 
@@ -107,8 +110,8 @@ def _files(home: Path, found: protocol_mod.Protocol, told: list[dict]) -> dict:
                       "period 1 | period 2 | period 3 |"),
                       "|---|---|---|---|---|---|---|---|---|"]
             for model in dict.fromkeys(entry["model"] for entry in mine if entry["cell"] == cell):
-                by = {entry["by"]: entry for entry in mine if (entry["cell"], entry["model"]) == (cell, model)}
-                step, channel, period = by["step"], by["channel"], by["period"]
+                breakdowns = {entry["by"]: entry for entry in mine if (entry["cell"], entry["model"]) == (cell, model)}
+                step, channel, period = breakdowns["step"], breakdowns["channel"], breakdowns["period"]
                 seeds = str(len(step["seeds"])) + (f" ({len(step['failed_seeds'])} failed)"
                                                    if step["failed_seeds"] else "")
                 lines.append(

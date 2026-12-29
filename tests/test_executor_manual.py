@@ -46,6 +46,13 @@ class ByHand(unittest.TestCase):
         self.assertEqual(manual.find("by-hand-key", self.root / "work"), self.built["staged_dir"])
         self.assertIsNone(manual.find("another-key", self.root / "work"))
 
+    def test_every_entry_of_the_zip_unpacks_readable_wherever_it_was_built(self):
+        """Final review R-0168: the entries carried no permissions, so `unzip` gave run.py the mode 000."""
+        with zipfile.ZipFile(self.built["archive"]) as packed:
+            for info in packed.infolist():
+                with self.subTest(info.filename):
+                    self.assertEqual((info.create_system, info.external_attr >> 16), (3, 0o100644))
+
     def test_a_return_as_a_folder_or_as_a_zip_is_accepted_and_checked(self):
         out = self.run_there()
         collected, folder = manual.accept(self.built["staged_dir"], out)

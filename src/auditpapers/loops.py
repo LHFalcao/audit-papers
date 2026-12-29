@@ -20,6 +20,8 @@ and not reproducing it. A loop contract closes both:
 
 The loop does not call a model. `step` does the work of one attempt (it may dispatch an
 agent, with this loop's cycle id and the attempt number) and `judge` checks it.
+
+STATUS: tested by tests/test_loops.py; nothing in the program runs a loop yet.
 """
 
 from __future__ import annotations
@@ -48,6 +50,9 @@ class LoopContract:
             raise ValueError("a loop contract needs a name and a statement of what done means")
         if self.max_attempts < 1:
             raise ValueError("a loop needs room for at least one attempt")
+        if isinstance(self.boundaries, str):
+            # A string is a sequence of characters: each would pass as a path and guard nothing.
+            raise TypeError(f"boundaries are a tuple of paths, not one string: {self.boundaries!r}")
         if not self.boundaries:
             raise ValueError("a loop with no boundary can move its own target: name what "
                              "must not change")

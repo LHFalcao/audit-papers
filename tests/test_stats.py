@@ -27,13 +27,12 @@ class Distributions(unittest.TestCase):
 
     def test_normal(self):
         self.assertAlmostEqual(dist.norm_sf(1.959964), 0.025, places=6)
-        self.assertAlmostEqual(dist.norm_cdf(0.0), 0.5)
 
     def test_student_t(self):
-        self.assertAlmostEqual(dist.t_two_sided(2.228, 10), 0.05, places=4)
+        self.assertAlmostEqual(2 * dist.t_sf(2.228, 10), 0.05, places=4)
         self.assertAlmostEqual(dist.t_sf(1.812, 10), 0.05, places=4)
         self.assertAlmostEqual(dist.t_sf(-1.812, 10), 0.95, places=4)
-        self.assertAlmostEqual(dist.t_two_sided(2.576, 1e6), 0.01, places=4)   # converges to the normal
+        self.assertAlmostEqual(2 * dist.t_sf(2.576, 1e6), 0.01, places=4)   # converges to the normal
 
     def test_chi_square(self):
         for x, df in ((3.841, 1), (7.815, 3), (18.307, 10), (43.773, 30)):
@@ -501,6 +500,15 @@ class FriedmanNemenyi(unittest.TestCase):
         self.assertLess(result.p_f, 0.05)
         self.assertAlmostEqual(nemenyi_critical_difference(4, 14), 1.25, places=2)
 
+    def test_mean_ranks_no_data_can_give_are_refused(self):
+        """Final review R-0987: a mean rank outside [1, k] was taken and reported as an infinite F
+        with p_F = 0."""
+        for ranks in ([1.0, 3.0], [0.5, 2.5, 3.0], [1.0, 2.0, float("nan")]):
+            with self.subTest(ranks=ranks), self.assertRaisesRegex(ValueError, "between 1 and k"):
+                friedman_from_mean_ranks(ranks, 10)
+        at_maximum = friedman_from_mean_ranks([1.0, 2.0, 3.0], 10)
+        self.assertEqual((at_maximum.chi2, at_maximum.f_statistic), (20.0, math.inf))
+
     def test_ties_get_average_ranks(self):
         np.testing.assert_array_equal(rank_rows(np.array([[0.3, 0.1, 0.1, 0.5]])), [[3.0, 1.5, 1.5, 4.0]])
         np.testing.assert_array_equal(rank_rows(np.array([[0.3, 0.1, 0.5]]), higher_is_better=True), [[2.0, 3.0, 1.0]])
@@ -596,6 +604,20 @@ class DesignContract(unittest.TestCase):
         design = Design(("A", "B", "C"), units, True)
         out = run(design, np.random.default_rng(0).uniform(size=(6, 3)))
         self.assertTrue(out["warnings"])
+
+    def test_choosing_the_test_again_does_not_repeat_the_warning(self):
+        """Final review R-0981: choose_test appended its warning to a list held by the frozen
+        design, so every call on one design added the same sentence again."""
+        units = tuple(Unit(f"d{i}", f"d{i}", "dataset") for i in range(6))
+        design = Design(("A", "B", "C"), units, True)
+        choose_test(design)
+        choose_test(design)
+        scores = np.random.default_rng(0).uniform(size=(6, 3))
+        self.assertEqual(len(run(design, scores)["warnings"]), 1)
+        self.assertEqual(len(run(design, scores)["warnings"]), 1)
+        twelve = tuple(Unit(f"d{i}", f"d{i}", "dataset") for i in range(12))
+        self.assertEqual(run(Design(("A", "B", "C"), twelve, True),
+                             np.random.default_rng(0).uniform(size=(12, 3)))["warnings"], [])
 
 
 if __name__ == "__main__":

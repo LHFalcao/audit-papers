@@ -105,6 +105,17 @@ class Adopt(Folder):
         self.refused_file(b"def make_model(lookback, horizon, channels, seed):\n    return None\n\n\n"
                           b"def make_model(x):\n    return None\n", "takes (x)")
 
+    def test_the_arguments_of_make_model_are_read_as_the_harness_passes_them_by_name(self):
+        """Final review R-0998: only the positional parameters were read, so a make_model the harness cannot call
+        by name was adopted and one it can call was refused."""
+        self.refused_file(b"def make_model(lookback, horizon, channels, seed, *, depth):\n    return None\n",
+                          "takes (lookback, horizon, channels, seed, depth)")
+        self.refused_file(b"def make_model(lookback, horizon, channels, seed, /):\n    return None\n",
+                          "by position only")
+        source = self.source(b"def make_model(*, lookback, horizon, channels, seed, depth=2):\n    return None\n")
+        origin = studydraft.adopt(source, self.root / "study", "Written", written_by="agent:programmer")
+        self.assertEqual(origin["file"], "models/Written.py")
+
     def test_a_file_that_is_not_text_is_refused_by_name(self):  # SD41
         # UnicodeDecodeError is a ValueError: dropping it from the except clause changes nothing; the message is pinned.
         self.refused_file(b"\xff\xfe\x00 not utf-8\n", "is not Python the harness can read (UnicodeDecodeError)")

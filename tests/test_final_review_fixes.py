@@ -15,7 +15,7 @@ from unittest import mock
 
 import click
 from _training_world import HORIZON, LOOKBACK, TrainingWorld, github
-from _util import DRAFT_PROTOCOL_DIR, ROOT, memory_db, no_real_provider, temp_home, tool, world
+from _util import DRAFT_PROTOCOL_DIR, ROOT, memory_db, temp_home, tool, world
 from click.testing import CliRunner
 
 from auditpapers import (
@@ -319,7 +319,6 @@ class CliAndFlowSeams(unittest.TestCase):
         self.env = {"AUDITPAPERS_HOME": str(self.home), "AUDITPAPERS_DB_URL": None}
 
     def test_manuscript_write_handles_bad_json_and_budget_exceeded(self):
-        no_real_provider(self)
         from auditpapers import manuscript as ms_mod
         from auditpapers.db import connect
 

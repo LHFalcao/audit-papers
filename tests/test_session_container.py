@@ -71,6 +71,16 @@ class WithDocker(unittest.TestCase):
                                  "PYTHONPATH": str(ROOT / "src")}, **changes}
         return container.run_container_session(self.db, **options)
 
+    def fail_docker(self, *failures):
+        """Make the stand-in for `docker` fail the calls that hold a word (fake_docker.py)."""
+        (self.script / "docker_fail.json").write_text(json.dumps(list(failures)), encoding="utf-8")
+
+    def service_port(self, session_id):
+        settings = json.loads(
+            (self.control / f"{session_id}.settings.json").read_text(encoding="utf-8"))
+        address = settings["hooks"]["PreToolUse"][0]["hooks"][0]["url"]
+        return int(address.split(":")[2].split("/")[0])
+
     def docker_calls(self):
         log = self.script / "docker.json"
         return json.loads(log.read_text(encoding="utf-8")) if log.is_file() else []
@@ -314,6 +324,29 @@ class ClosedNetwork(WithDocker):
         self.assertEqual(result.status, "error")
         self.assertEqual(len(self.docker_calls()), 1)          # the version only
 
+    def test_a_proxy_log_that_could_not_be_read_says_so(self):
+        """Final review R-0921: a proxy log that `docker logs` could not give was kept as an empty file, with no word that it could not be read."""
+        self.fail_docker({"when": "logs", "exit": 1, "stderr": "Error: No such container: proxy"})
+        self.plan(stdout=envelope())
+        result = self.run_session()
+        self.assertTrue(result.ok, result)
+        kept = (self.control / f"{result.session_id}.proxy.log").read_text(encoding="utf-8")
+        self.assertIn("the proxy's log could not be read", kept)
+        self.assertIn("No such container", kept)
+
+    def test_no_docker_run_fetches_an_image_from_a_registry(self):
+        """Final review R-0920: the `docker run` of a session, its proxy, its version and the network trial had no `--pull never`, so a missing image was asked of a registry."""
+        self.plan(stdout=envelope())
+        self.assertTrue(self.run_session().ok)
+        with mock.patch.dict(os.environ, {"FAKE_CLI_DIR": str(self.script)}):
+            container.network_trial(self.container, extra_env={"FAKE_CLI_DIR": str(self.script)})
+        runs = [call["argv"] for call in self.docker_calls() if call["argv"][0] == "run"]
+        # The version, the session, the proxy and the trial's tries are all among them.
+        for mark in ("--version", "--interactive", "--detach", container.REACH_PROGRAM):
+            self.assertTrue(any(mark in words for words in runs), mark)
+        for words in runs:
+            self.assertIn("--pull", words, words)
+            self.assertEqual(words[words.index("--pull") + 1], "never", words)
 
     def test_the_network_trial_tries_five_things_and_takes_everything_down(self):
         # The stand-in reaches everything, so the trial must say the network is not as designed.
@@ -358,6 +391,23 @@ class NotStarted(WithDocker):
         self.assertEqual(result.status, "error")
         self.assertIn("could not be started", self.task(result.task_id)["error"])
 
+    def test_what_docker_said_when_a_step_failed_is_in_the_error(self):
+        """Final review R-0027: a failed step of Docker was told as 'exit code N' only, and Docker's own sentence on standard error, which says what to do, was dropped."""
+        self.fail_docker({"when": "--version", "exit": 125,
+                          "stderr": "Unable to find image 'auditpapers-session:1' locally"})
+        missing = self.task(self.run_session().task_id)["error"]
+        self.assertIn("could not be started: exit code 125", missing)
+        self.assertIn("Unable to find image", missing)
+        daemon = "Cannot connect to the Docker daemon. Is the docker daemon running?"
+        self.fail_docker({"when": "create", "exit": 1, "stderr": daemon})
+        stopped = self.task(self.run_session(prompt="Another plan").task_id)["error"]
+        self.assertIn("docker network create failed: exit code 1", stopped)
+        self.assertIn(daemon, stopped)
+        with mock.patch.dict(os.environ, {"FAKE_CLI_DIR": str(self.script)}), \
+                self.assertRaises(container.NetworkError) as trial:
+            container.network_trial(self.container, extra_env={"FAKE_CLI_DIR": str(self.script)})
+        self.assertIn(daemon, str(trial.exception))
+
     def test_the_outer_lock_refuses_before_docker_is_asked_anything(self):
         working, self.container = self.container, Container(docker=("no-such-docker-program",))
         for _ in range(3):
@@ -398,6 +448,31 @@ class Ended(WithDocker):
         self.assertIn(["kill", "auditpapers-" + result.session_id], every)
         self.assertEqual(every[-1], ["network", "rm", "auditpapers-net-" + result.session_id])
         self.assertEqual(self.task(result.task_id)["status"], "timeout")
+
+    def test_a_proxy_log_that_cannot_be_kept_still_leaves_a_task_row_and_stops_the_service(self):
+        """Final review R-0924: an OSError while the proxy log was written left a session that ran with no task row, and its service still listening."""
+        real = Path.write_text
+
+        def write_text(path, *arguments, **options):
+            if path.name.endswith(".proxy.log"):
+                raise OSError(28, "No space left on device")
+            return real(path, *arguments, **options)
+
+        for number, script, status in ((1, {"stdout": envelope()}, "ok"),
+                                       (2, {"stdout": "", "stderr": "segfault", "exit": 139},
+                                        "error")):
+            self.plan(**script)
+            with mock.patch.object(Path, "write_text", write_text):
+                result = self.run_session(prompt=f"Add plan number {number}")
+            row = self.task(result.task_id)
+            self.assertEqual(row["status"], status)
+            if status == "error":
+                self.assertIn("the proxy log could not be kept: OSError", row["error"])
+            with socket.socket() as probe:
+                probe.settimeout(5)
+                self.assertNotEqual(probe.connect_ex(("127.0.0.1",
+                                                      self.service_port(result.session_id))), 0)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM task")["n"], 2)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,10 @@
 # Signing is refused while the venue's policy on AI is not recorded: read the policy
 # yourself, paste the relevant text, its URL and the date you read it. Whether the article
 # complies is your judgment, not the system's.
+#
+# Compute, budget, data, third-party and writing fields are recorded, signed and printed by
+# `auditpapers charter show`; code does not enforce them (see the docstring of charter.py).
+# Whether any of them should gate is yours to decide.
 id: example-reproduction-study
 version: 0.1.0
 status: draft
@@ -28,7 +32,8 @@ compute:
   executors: [local_cpu, kaggle, cluster_manual]
   gpu_hours_ceiling: 30
 
-# Ceiling for paid API calls of this project. Zero means subscriptions only.
+# Ceiling for paid API calls of this project. Zero means subscriptions only. Recorded and
+# signed, not enforced here; the spending limits that bind are in budget.yaml, through the ledger.
 budget_usd: 0
 
 data:
@@ -36,7 +41,8 @@ data:
   private_data_may_go_to: []
 
 third_parties:
-  # Text describing an unpublished idea is not sent to AI assistants unless this is true.
+  # Your rule: text describing an unpublished idea is not sent to AI assistants unless this
+  # is true. Recorded and signed; no code checks it.
   idea_text_to_ai_assistants: false
   discovery_channels: [openalex]
 
@@ -45,6 +51,7 @@ writing:
   owner_rewrites: [introduction, discussion]
 
 # Actions with effect outside the system. The system prepares and validates; a human acts.
+# Recorded and signed; the list is not checked by code.
 owner_only:
   - submit to the venue
   - submit a job to the cluster

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from _flow_world import FlowWorld
-from _util import DRAFT_PROTOCOL_DIR, HUMAN, no_real_provider, temp_home
+from _util import DRAFT_PROTOCOL_DIR, HUMAN, temp_home
 from click.testing import CliRunner
 
 from auditpapers import approvals, flow, store
@@ -98,6 +98,14 @@ class Status(WithHome):
                          "rounds of code for the current plan: 0"):
             self.assertIn(expected, done.output)
 
+    def test_the_report_refuses_a_reference_no_project_has(self):
+        """Final review R-0609: a --reference no project has ended the report with exit 0 and no word
+        about it, as if the reference had no result."""
+        done = self.runner.invoke(main, ["flow", "report", "--project", "alpha", "--reference", "nobody"])
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIsInstance(done.exception, SystemExit, repr(done.exception))
+        self.assertIn("project 'nobody' not found", done.output)
+
     def test_what_is_blocked_is_said_and_an_unknown_project_is_an_error(self):
         plan = self.world.ask(1, "session:s", "agent:planner")
         self.world.decide(plan)
@@ -113,7 +121,6 @@ class Status(WithHome):
 @unittest.skipUnless(HAS_LANGGRAPH, "langgraph is not installed")
 class Running(WithHome):
     def run_flow(self):
-        no_real_provider(self)
         from auditpapers.orchestration import workers
 
         with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()), \

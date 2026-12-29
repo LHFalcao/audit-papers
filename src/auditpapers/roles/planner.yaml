@@ -8,7 +8,7 @@ inputs:
     - name: request
       what: The request for the experiment, as the owner wrote it.
     - name: owner_note
-      what: Why the owner rejected the previous plan, in the owner's words.
+      what: Why the previous plan was closed. The owner's words when he rejected it, or the reason code recorded when it was cancelled or failed.
       optional: true
     - name: sources
       what: Passages of papers or other outside text the request refers to.

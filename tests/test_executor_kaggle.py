@@ -163,6 +163,15 @@ class Staging(Staged):
         self.assertNotEqual(first["code.zip"], changed["code.zip"])
         self.assertEqual(first["data.zip"], changed["data.zip"])
 
+    def test_the_archives_do_not_depend_on_the_system_that_staged_them(self):
+        """Final review R-0168: an entry took the creating system of the machine, so Windows gave other bytes."""
+        staged = self.stage()
+        for name in ("code.zip", "data.zip"):
+            with zipfile.ZipFile(staged["dataset_dir"] / name) as packed:
+                for info in packed.infolist():
+                    with self.subTest(name=name, entry=info.filename):
+                        self.assertEqual((info.create_system, info.external_attr >> 16), (3, 0o100644))
+
     def test_a_gpu_job_asks_for_the_t4(self):
         kernel = json.loads((self.stage(gpu=True)["kernel_dir"] / "kernel-metadata.json").read_text("utf-8"))
         self.assertEqual((kernel["enable_gpu"], kernel["machine_shape"]), (True, "NvidiaTeslaT4"))
@@ -213,6 +222,18 @@ class Bootstrap(Staged):
         done, out = self.run_bootstrap(staged)
         self.assertEqual(done.returncode, 70)
         with self.assertRaisesRegex(ExecutorError, "reported a failure"):
+            kaggle.validate_return(self.work / kaggle.slug("key-1"), out)
+
+    def test_inputs_that_cannot_be_unpacked_are_reported_as_a_failure_with_their_trace(self):
+        """Final review R-0566: an archive that was not a zip ended the script before its report was written."""
+        staged = self.stage()
+        (staged["dataset_dir"] / "data.zip").write_bytes(b"damaged on the way")
+        done, out = self.run_bootstrap(staged)
+        self.assertEqual(done.returncode, 70)
+        self.assertIn("Traceback", done.stderr)
+        report = json.loads((out / kaggle.RETURN_FILE).read_text(encoding="utf-8"))
+        self.assertIn("BadZipFile", report["error"])
+        with self.assertRaisesRegex(ExecutorError, "reported a failure: exit code 70.*BadZipFile"):
             kaggle.validate_return(self.work / kaggle.slug("key-1"), out)
 
     def test_a_failing_entry_point_is_reported_as_a_failure(self):
@@ -410,6 +431,23 @@ class Program(Staged):
                 with self.assertRaisesRegex(ExecutorError, "does not say"):
                     executor.submit(self.spec(), "key-1")
                 self.assertEqual((account.calls.count("create"), account.calls.count("push")), (1, 1))
+
+    def test_a_404_in_the_name_of_the_kernel_is_not_kaggle_saying_it_has_none(self):
+        """Final review R-0573: "404" was looked for in all that was printed, the kernel's quoted name too,
+        so a denied answer about a kernel whose name held it was read as "absent" and the kernel pushed again."""
+        with_404 = next(key for key in (f"key-{n}" for n in range(10_000)) if "404" in kaggle.slug(key))
+        for username, key in (("some-user", with_404), ("team-404", "key-1")):
+            job = f"{username}/{kaggle.slug(key)}"
+            with self.subTest(job):
+                shutil.rmtree(self.work, ignore_errors=True)
+                account = Account(kaggle.send_record(self.work, key), missing=(1, DENIED.format(job)),
+                                  trouble={"push": [((1, "502 Bad Gateway"), False)]})
+                executor = kaggle.KaggleExecutor(username, self.work, run=account)
+                with self.assertRaises(ExecutorError):
+                    executor.submit(self.spec(), key)
+                with self.assertRaisesRegex(ExecutorError, "does not say"):
+                    executor.submit(self.spec(), key)
+                self.assertEqual(account.calls.count("push"), 1)
 
     def test_an_upload_that_got_no_answer_is_asked_again_and_taken_as_up_if_it_went(self):
         for trouble in (NO_ANSWER, LOST):

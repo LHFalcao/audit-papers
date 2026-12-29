@@ -10,11 +10,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from _util import DRAFT_PROTOCOL_DIR, HUMAN, PROTOCOL_SHA, temp_home, world
+from _util import DRAFT_PROTOCOL_DIR, HUMAN, PROTOCOL_SHA, temp_home, tool, world
 from test_agentjob import REPEAT
 from test_reviewlint_checklist import SMOOTHED
 
-from auditpapers import agentrun, approvals, audit, callguard, calls, flow, roles, store
+from auditpapers import agentrun, approvals, audit, callguard, calls, flow, lessons, roles, store
 from auditpapers.db import connect
 from auditpapers.orchestration import advance
 from auditpapers.orchestration.workers import CHECKLIST, Setup, build
@@ -260,6 +260,29 @@ class Planning(WithWorkers):
         self.assertIn(PROTOCOL_SHA, asked)
         self.assertNotIn("7" * 64, asked)
         self.assertNotIn("Which papers?", asked)                     # neither in full nor in the summary
+
+    def approved_lesson(self, text):
+        artifact = store.insert(self.db, "artifact", {
+            "project_id": self.project, "run_id": None, "kind": "report", "uri": "u", "sha256": "a" * 64,
+            "bytes": 1, "format": "md"}, tool())
+        lesson = lessons.propose(self.db, scope="project", text=text, conditions="forecasting",
+                                 evidence=[{"type": "artifact", "id": artifact}], prov=tool(name="tool:lessons"),
+                                 project_id=self.project)
+        lessons.decide(self.db, lesson, "approved", HUMAN)
+
+    def test_a_lesson_left_out_of_the_planner_s_context_for_the_budget_leaves_a_record(self):
+        """Final review R-0749: a lesson dropped for the token budget left no trace anywhere."""
+        self.approved_lesson("never tune on the test windows " + "at all " * 1200)
+        self.script.append(spec_json())
+        self.assertTrue(self.step().moved)
+        (entry,) = self.db.query("SELECT details_json FROM audit_log WHERE action = 'flow:lessons-dropped'")
+        self.assertEqual(json.loads(entry["details_json"]), {"dropped": 1, "token_limit": 1500})
+
+    def test_a_context_that_holds_every_lesson_leaves_no_record_of_dropping(self):
+        self.approved_lesson("report the naive baseline next to every model")
+        self.script.append(spec_json())
+        self.assertTrue(self.step().moved)
+        self.assertEqual(self.db.query("SELECT action FROM audit_log WHERE action = 'flow:lessons-dropped'"), [])
 
     def test_a_plan_the_tool_refuses_stalls_the_flow_with_the_reason(self):
         self.script.append(spec_json(protocol_sha256="0" * 64))

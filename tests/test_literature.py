@@ -246,6 +246,15 @@ class Text(unittest.TestCase):
         self.assertEqual(context["negations"], ["cannot"])
         self.assertNotIn("Another sentence", context["sentence"])
 
+    def test_a_capitalised_abbreviation_before_a_capital_does_not_end_a_sentence(self):
+        """Final review R-0178: 'Fig.' followed by a capital cut the sentence there, so a negation before it was
+        not reported as left out."""
+        for abbreviation in ("Fig.", "Eq.", "Sec.", "Tab."):
+            passage = lit.matching_form(f"It does not hold in {abbreviation} A1 where X outperforms the baseline.")
+            context = lit.quote_context("X outperforms the baseline", passage)
+            self.assertEqual(context["negations"], ["not"], abbreviation)
+            self.assertTrue(context["sentence"].startswith("It does not hold"), abbreviation)
+
     def test_number_must_be_written_as_a_number(self):
         quote = "an MSE of 0.375 and an MAE of .399 over 1,000 windows at horizon 96."
         for value in (0.375, 0.399, 1000, 96):

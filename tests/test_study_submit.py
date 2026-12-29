@@ -110,6 +110,20 @@ class AfterACorrection(World):
         self.assertEqual((len(whole["claims"]), whole["stale"]), (4, []))
         self.assertEqual(approvals.get(self.db, again["approval_id"])["state"], "cancelled")
 
+    def test_a_study_whose_every_claim_went_stale_is_refused_with_the_act_that_mends_it(self):
+        """Final review R-0066: the refusal said the studied model completed no run when its claims had gone stale."""
+        self.made().concluded()
+        stale = self.corrected(CELLS[0]) | self.corrected(CELLS[1])
+        with self.assertRaises(conclude.ConcludeError) as caught:
+            self.submitted()
+        said = str(caught.exception)
+        self.assertNotIn("completed no run", said)
+        self.assertIn("4 claim(s) went stale", said)
+        for claim_id in stale:
+            self.assertIn(claim_id, said)
+        self.assertIn("run `auditpapers study conclude` again", said)
+        self.assertEqual(self.approvals(), [])
+
 
 class Refused(World):
     def refused(self):

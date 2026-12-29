@@ -3,7 +3,7 @@
   "title": "charter",
   "type": "object",
   "additionalProperties": false,
-  "description": "What one article is and under which constraints it is produced. Read by every later phase.",
+  "description": "What one article is and under which constraints it is produced. The article type gates the phases and a protocol naming the article is not signed before it; the other fields are recorded and signed, not enforced (ADR-061).",
   "required": [
     "id",
     "version",
@@ -78,7 +78,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "Recorded and signed; no code reads it."
         },
         "template": {
           "type": [

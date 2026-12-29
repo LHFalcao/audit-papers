@@ -11,7 +11,8 @@ printed as missing; a cell with fewer seeds than planned is marked and never tak
 in "best". The best model of a cell is the lowest (or highest) aggregate among complete
 entries; models that print the same number at the digits shown are all marked.
 
-Rounding is done once, on the decimal expansion of the stored value, half to even. The
+A number is rounded once, from the stored value: half to even on the shortest decimal that
+reads back as that float (its repr). The
 text of a table depends only on the rows: the same rows give the same bytes.
 
 The aggregate of one model's seeds is `center`. The judge of gate 4 reads the numbers of a
@@ -23,7 +24,7 @@ from __future__ import annotations
 import math
 import statistics
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal
 
 from .hashing import sha256_json
 
@@ -41,8 +42,6 @@ class Entry:
     value: float
     n: int
     std: float | None            # sample standard deviation; None with fewer than two runs
-    minimum: float
-    maximum: float
     metric_ids: tuple[str, ...]
     missing_seeds: tuple[int, ...] = ()
 
@@ -122,38 +121,53 @@ def build(rows: list[dict], metric: str, *, aggregate: str = "mean_over_seeds", 
         value = row["value"]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise TableError(f"metric row {row['metric_id']} holds a value that is not a number")
-        runs = groups.setdefault((row["cell"], row["model"]), {})
-        if row["seed"] in runs:
+        by_seed = groups.setdefault((row["cell"], row["model"]), {})
+        if row["seed"] in by_seed:
             raise TableError(f"two rows of '{metric}' for {row['model']} on {row['cell']}, seed {row['seed']}: "
-                             f"{runs[row['seed']]['metric_id']} and {row['metric_id']}")
-        runs[row["seed"]] = row
+                             f"{by_seed[row['seed']]['metric_id']} and {row['metric_id']}")
+        by_seed[row["seed"]] = row
     wanted: dict[tuple[str, str], list] = {}
     for run in planned or []:
         wanted.setdefault((run["cell"], run["model"]), []).append(run["seed"])
     if planned is not None:
-        for (cell, model), runs in groups.items():
-            extra = [seed for seed in runs if seed not in wanted.get((cell, model), [])]
+        for (cell, model), by_seed in groups.items():
+            extra = [seed for seed in by_seed if seed not in wanted.get((cell, model), [])]
             if extra:
                 raise TableError(f"{model} on {cell} has a run that was not planned (seed {extra[0]})")
     keys = list(wanted) if planned is not None else list(groups)
     entries = {}
     for key in keys:
-        runs = groups.get(key)
-        if not runs:
+        by_seed = groups.get(key)
+        if not by_seed:
             continue
-        ordered = [runs[seed] for seed in sorted(runs, key=lambda seed: (seed is None, seed))]
+        # A deterministic model has one run, of seed None. The sort key puts None after every
+        # integer seed, so that None is never compared with one. None is never listed as a
+        # missing seed: when that one run is absent there is no entry at all, and the cell is
+        # printed as having no run.
+        ordered = [by_seed[seed] for seed in sorted(by_seed, key=lambda seed: (seed is None, seed))]
         values = [float(row["value"]) for row in ordered]
         entries[key] = Entry(
             key[0], key[1], center(values, aggregate), len(values), spread(values),
-            min(values), max(values), tuple(row["metric_id"] for row in ordered),
-            tuple(sorted(seed for seed in wanted.get(key, []) if seed not in runs and seed is not None)))
+            tuple(row["metric_id"] for row in ordered),
+            tuple(sorted(seed for seed in wanted.get(key, []) if seed not in by_seed and seed is not None)))
     return Table(metric, scales[0], aggregate, lower_is_better, _ordered(key[0] for key in keys),
                  _ordered(key[1] for key in keys), entries)
 
 
+# The largest finite float has 309 digits before the point. The default decimal context holds
+# 28 digits, too few from 1e25 on at three decimals; a context of 309 + digits holds any float.
+_FLOAT_INTEGER_DIGITS = 309
+
+
 def shown(value: float, digits: int) -> str:
-    """The value at ``digits`` decimals, rounded half to even on its decimal expansion."""
-    return str(Decimal(repr(float(value))).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_EVEN))
+    """The value at ``digits`` decimals, rounded half to even on the shortest decimal that reads
+    back as the float (its repr).
+
+    Every finite float can be shown, however large: the long number is printed in full.
+    """
+    context = Context(prec=_FLOAT_INTEGER_DIGITS + max(digits, 1))
+    return str(Decimal(repr(float(value))).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_EVEN,
+                                                    context=context))
 
 
 def best(table: Table, cell: str, digits: int) -> tuple[str, ...]:
@@ -167,12 +181,12 @@ def best(table: Table, cell: str, digits: int) -> tuple[str, ...]:
     return tuple(model for model, value in printed.items() if value == target)
 
 
-def _text(table: Table, cell: str, model: str, digits: int, spread: bool) -> tuple[str, bool]:
+def _text(table: Table, cell: str, model: str, digits: int, with_spread: bool) -> tuple[str, bool]:
     entry = table.entry(cell, model)
     if entry is None:
         return "", False
     text = shown(entry.value, digits)
-    if spread and entry.std is not None:
+    if with_spread and entry.std is not None:
         text += " +/- " + shown(entry.std, digits)
     return text, not entry.complete
 
@@ -190,26 +204,26 @@ def _notes(table: Table) -> list[str]:
     return notes
 
 
-def to_markdown(table: Table, *, digits: int = 3, spread: bool = True) -> str:
+def to_markdown(table: Table, *, digits: int = 3, with_spread: bool = True) -> str:
     """The table as Markdown. `*` marks an entry with fewer runs than planned; `n/a` no run at all."""
     lines = ["| " + " | ".join(["cell", *table.models]) + " |", "|" + " --- |" * (len(table.models) + 1)]
     for cell in table.cells:
         marked = best(table, cell, digits)
         row = [cell]
         for model in table.models:
-            text, partial = _text(table, cell, model, digits, spread)
+            text, partial = _text(table, cell, model, digits, with_spread)
             text = (f"**{text}**" if model in marked else text) + ("*" if partial else "") if text else "n/a"
             row.append(text)
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
     lines.append(f"{table.metric} ({table.scale} scale), {table.aggregate.replace('_', ' ')}"
-                 f"{', +/- sample standard deviation' if spread else ''}; best per cell in bold among complete "
+                 f"{', +/- sample standard deviation' if with_spread else ''}; best per cell in bold among complete "
                  f"entries. Table {table.sha256[:16]}.")
     lines += [f"* {note}" for note in _notes(table)]
     return "\n".join(lines) + "\n"
 
 
-def to_latex(table: Table, *, digits: int = 3, spread: bool = True) -> str:
+def to_latex(table: Table, *, digits: int = 3, with_spread: bool = True) -> str:
     """The table body as LaTeX (booktabs). `$^{*}$` marks fewer runs than planned; `--` no run."""
     def clean(text: str) -> str:
         return text.replace("_", r"\_").replace("%", r"\%").replace("&", r"\&")
@@ -219,7 +233,7 @@ def to_latex(table: Table, *, digits: int = 3, spread: bool = True) -> str:
         marked = best(table, cell, digits)
         row = [clean(cell)]
         for model in table.models:
-            text, partial = _text(table, cell, model, digits, spread)
+            text, partial = _text(table, cell, model, digits, with_spread)
             if not text:
                 row.append("--")
                 continue
@@ -231,8 +245,3 @@ def to_latex(table: Table, *, digits: int = 3, spread: bool = True) -> str:
     lines += [f"% * {note}" for note in _notes(table)]
     return "\n".join(lines) + "\n"
 
-
-def sources(table: Table) -> list[dict]:
-    """For every number of the table, the metric rows it was computed from."""
-    return [{"cell": entry.cell, "model": entry.model, "metric": table.metric, "runs": entry.n,
-             "metric_ids": list(entry.metric_ids)} for _, entry in sorted(table.entries.items())]

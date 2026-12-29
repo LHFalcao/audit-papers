@@ -10,11 +10,13 @@
 order, what each one is to say, whose each one is, and the open list of what only the owner can
 supply. A statement is recorded only in a section of the outline approved last. An outline is
 never edited: a change is a new version, approved again. A section keeps its key and its role
-(introduction, methods, results, discussion, other) from the first outline that names it.
+(introduction, methods, results, discussion, other) from the first outline that names it, even when the owner
+rejects that version: the sections are recorded with the version, so a key recorded with the wrong role is
+replaced by a new key.
 
 **Statements.** A statement holds a result macro (`\\res{<key>}`) or a citation only when every
 key in it has a binding; a binding is given with the statement, or taken from another current
-statement of the manuscript that binds the same key, and checked again either way. A key means
+statement of the manuscript, not stale, that binds the same key, and checked again either way. A key means
 the same record in every current statement that holds it; a citation key names one paper, and a
 paper has one key. The text is read by `manuscript_text` (a closed list of commands) and by the
 manuscript check (`manuscript_lint`): what the build would refuse is refused here, when the
@@ -38,7 +40,8 @@ takes its place; a withdrawal supersedes it with the reason.
 invalidated (`invalidation.propagate`), the statement is marked stale, and a build that holds
 it fails until the statement is revised or withdrawn (`to_revise`).
 
-Nothing here formats a number or writes LaTeX: that is the build (`manuscript_build`).
+Nothing here formats a number or writes LaTeX: that is the build (`manuscript_build`), with the
+rule of how a value is printed in `manuscript_text.format_value`, which a binding is checked with.
 """
 
 from __future__ import annotations
@@ -47,7 +50,17 @@ import json
 import math
 from typing import Any
 
-from . import approvals, charter, literature, manuscript_lint, manuscript_text, review_report, store
+from . import (
+    approvals,
+    charter,
+    conclusions,
+    literature,
+    manuscript_lint,
+    manuscript_text,
+    review_conclusions,
+    review_report,
+    store,
+)
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
@@ -111,7 +124,7 @@ def outline_problems(body: Any) -> list[str]:
     """What is wrong with the body of an outline; an empty list when nothing is."""
     if not isinstance(body, dict):
         return ["an outline is a mapping with 'sections' and 'open'"]
-    wrong = [f"an outline has no field '{name}'" for name in sorted(set(body) - {"sections", "open"})]
+    wrong = [f"an outline has no field '{name}'" for name in sorted(map(str, set(body) - {"sections", "open"}))]
     sections, open_list = body.get("sections"), body.get("open")
     if not isinstance(sections, list) or not sections:
         wrong.append("an outline lists its sections, in order")
@@ -124,7 +137,7 @@ def outline_problems(body: Any) -> list[str]:
             wrong.append(f"section {number} is not a mapping")
             continue
         wrong += [f"section {number} has no field '{name}'"
-                  for name in sorted(set(section) - {"key", "title", "role", "says"})]
+                  for name in sorted(map(str, set(section) - {"key", "title", "role", "says"}))]
         key, title, role, says = (section.get(name) for name in ("key", "title", "role", "says"))
         if not isinstance(key, str) or not manuscript_text.is_key(key):
             wrong.append(f"section {number}: '{key}' is not a key a section can have")
@@ -140,6 +153,8 @@ def outline_problems(body: Any) -> list[str]:
                 wrong.append(f"section {number}: a title holds no result and no citation")
             wrong += [f"section {number}, title: {problem}" for problem in reading.problems]
             if not reading.problems:
+                # Without the keep-out list: an outline is checked on its own, and is given none. A kept-out
+                # term in a title is found later, by the build, whose check reads the whole text, titles included.
                 wrong += [f"section {number}, title: {finding}" for finding in lint_statement(title, reading)]
         if role not in ROLES:
             wrong.append(f"section {number}: the role is one of {', '.join(ROLES)}")
@@ -158,7 +173,8 @@ def record_outline(db: Database, project_id: str, manuscript_id: str, body: dict
     """Record a version of the outline and send it to gate 1, where the owner approves it.
 
     Returns the outline's id, its version, the sections it names for the first time, and the
-    id of the approval request.
+    id of the approval request. The sections are recorded with the version, not when it is
+    approved: a version the owner rejects still fixes the role of each section it named.
     """
     _not_an_agent(prov, "the outline")
     with db.tx():
@@ -167,7 +183,7 @@ def record_outline(db: Database, project_id: str, manuscript_id: str, body: dict
         known = {row["key"]: row for row in db.query(
             "SELECT key, role FROM manuscript_section WHERE manuscript_id = ?", (manuscript_id,))}
         if not wrong:
-            wrong += [f"the section '{section['key']}' is a {known[section['key']]['role']} section: its role stays; "
+            wrong += [f"the section '{section['key']}' has the role {known[section['key']]['role']}: its role stays; "
                       "give a new key to a section of another role"
                       for section in body["sections"]
                       if section["key"] in known and known[section["key"]]["role"] != section["role"]]
@@ -266,27 +282,35 @@ def chain(db: Database, project_id: str, statement_id: str) -> list[dict]:
     return list(reversed(found))
 
 
-def _current_keys(db: Database, project_id: str, manuscript_id: str, leaving: str | None) -> dict:
-    """``{key: [binding, ...]}`` over the current statements that are not stale, but ``leaving``."""
-    rows = db.query(
+def bindings_in_force(db: Database, project_id: str, manuscript_id: str) -> list[dict]:
+    """The bindings of the current statements that are not stale, in the order they were written.
+
+    Each row: ``key``, ``kind``, ``record_id``, ``field`` and ``statement_id``.
+    """
+    return db.query(
         "SELECT b.key, b.kind, b.record_id, b.field, b.statement_id FROM binding b JOIN statement s "  # nosec B608 - only the constant _CURRENT is inserted
         f"ON s.id = b.statement_id WHERE b.project_id = ? AND b.manuscript_id = ? AND {_CURRENT} AND s.stale = 0 "
         "ORDER BY b.created_at, b.id", (project_id, manuscript_id))
+
+
+def _current_keys(db: Database, project_id: str, manuscript_id: str, leaving: str | None) -> dict:
+    """``{key: [binding, ...]}`` over the current statements that are not stale, but ``leaving``."""
     found: dict[str, list[dict]] = {}
-    for row in rows:
+    for row in bindings_in_force(db, project_id, manuscript_id):
         if row["statement_id"] != leaving:
             found.setdefault(row["key"], []).append(row)
     return found
 
 
-def _bound_once(db: Database, project_id: str, manuscript_id: str, key: str) -> bool:
+def _ever_bound(db: Database, project_id: str, manuscript_id: str, key: str) -> bool:
+    """Whether the key was bound at least once in the manuscript, in a statement of any state."""
     return db.one("SELECT 1 AS found FROM binding WHERE project_id = ? AND manuscript_id = ? AND key = ?",
                   (project_id, manuscript_id, key)) is not None
 
 
 # -- what a record must be to be bound -----------------------------------------------------------
 
-def test_value(result: dict, field: str) -> float | None:
+def analysis_value(result: dict, field: str) -> float | None:
     """The number ``field`` of a recorded test, or None when the test has none."""
     for path in FIELDS.get(field, ()):
         value: Any = result
@@ -300,12 +324,11 @@ def test_value(result: dict, field: str) -> float | None:
 
 
 def _unprintable(value: Any, field: str) -> str | None:
-    """Why the build could not print this value truthfully; None when it can. One rule, the build's."""
-    from .manuscript_build import BuildError, format_value  # the build imports this module
-
+    """Why the build could not print this value truthfully; None when it can. The build prints
+    with the same rule (`manuscript_text.format_value`)."""
     try:
-        format_value(value, field)
-    except BuildError as error:
+        manuscript_text.format_value(value, field)
+    except manuscript_text.Unprintable as error:
         return str(error)
     return None
 
@@ -328,16 +351,24 @@ def citation_verified(db: Database, project_id: str, claim_passage_id: str) -> b
 
 
 def paper_of(db: Database, project_id: str, claim_passage_id: str) -> str | None:
+    """The id of the paper a citation quotes (through its passage and document), or None when it is not one."""
     row = db.one("SELECT d.paper_id FROM claim_passage cp JOIN passage p ON p.id = cp.passage_id "
                  "JOIN document d ON d.id = p.document_id WHERE cp.project_id = ? AND cp.id = ?",
                  (project_id, claim_passage_id))
     return row["paper_id"] if row else None
 
 
-def record_problem(db: Database, project_id: str, kind: str, record: str, field: str | None = None) -> str | None:
-    """Why a statement may not be bound to this record now; None when it may."""
+def _kind_problem(kind: str) -> str | None:
+    """The sentence for a kind of record a statement cannot be bound to; None for a known kind."""
     if kind not in KINDS:
         return f"'{kind}' is not a kind of record a statement is bound to ({', '.join(KINDS)})"
+    return None
+
+
+def record_problem(db: Database, project_id: str, kind: str, record: str, field: str | None = None) -> str | None:
+    """Why a statement may not be bound to this record now; None when it may."""
+    if problem := _kind_problem(kind):
+        return problem
     if not isinstance(record, str) or not record:
         return "a binding names its record"
     if kind != "analysis" and field is not None:
@@ -361,7 +392,7 @@ def record_problem(db: Database, project_id: str, kind: str, record: str, field:
             return f"{record} is not a recorded test of a hypothesis ({row['test']})"
         if field not in FIELDS:
             return f"a test prints one of its numbers: name the field ({', '.join(FIELDS)})"
-        value = test_value(json.loads(row["result_json"]), field)
+        value = analysis_value(json.loads(row["result_json"]), field)
         if value is None:
             return f"the test {record} has no {field}: it could not be computed, or it does not give one"
         problem = _unprintable(value, field)
@@ -372,10 +403,8 @@ def record_problem(db: Database, project_id: str, kind: str, record: str, field:
             return f"{record} is not a claim of this project"
         if row["stale"]:
             return f"the claim {record} is stale"
-        if row["assessment"] == "proposed":
+        if row["assessment"] == conclusions.UNJUDGED:
             return f"the claim {record} was not judged"
-        from . import review_conclusions  # it imports the synthesis and the gates
-
         return review_conclusions.current_problem(db, project_id, record)
     if kind == "count":
         return review_report.count_problem(db, project_id, record)
@@ -458,7 +487,7 @@ def _check_bindings(db: Database, project_id: str, manuscript_id: str, reading, 
             continue
         others = current.get(key, [])
         if not others:
-            if _bound_once(db, project_id, manuscript_id, key):
+            if _ever_bound(db, project_id, manuscript_id, key):
                 wrong.append(f"'{key}' is bound only in statements that are stale, revised or withdrawn: bind it "
                              "again, to the record that holds now")
             elif key in reading.results:
@@ -473,7 +502,7 @@ def _check_bindings(db: Database, project_id: str, manuscript_id: str, reading, 
             usable[key] = binding
     papers: dict[str, str] = {}
     for key, binding in usable.items():
-        problem = ((record_problem(db, project_id, binding["kind"], "-") if binding["kind"] not in KINDS else None)
+        problem = (_kind_problem(binding["kind"])
                    or _uses(binding["kind"], key, reading.results, reading.cited)
                    or record_problem(db, project_id, binding["kind"], binding["record"], binding["field"])
                    or _consistency(db, project_id, key, binding, current.get(key, [])))

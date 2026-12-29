@@ -9,9 +9,9 @@ look at the inputs and the scaler; this looks at the whole training loop.
 import unittest
 
 import numpy as np
+from _ett import ETTH_ROWS, etth_split
 from _util import ROOT  # noqa: F401
 
-from auditpapers.data.ett import ETTH_ROWS, etth_split
 from auditpapers.data.synthetic import make_series
 from auditpapers.data.windows import prepare, proportional_split
 from auditpapers.models.dlinear import DLinear

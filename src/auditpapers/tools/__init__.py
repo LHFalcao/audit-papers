@@ -2,14 +2,17 @@
 
 A tool is a name, a description, a JSON Schema for its input, the roles that may call
 it and a function. `call` is the single entry point, whatever transport carries the
-request (MCP over standard input and output, a test, a future HTTP bridge):
+request (MCP over standard input and output in tools/mcp_stdio.py, MCP over HTTP in
+session/service.py, the agents' workers, the red-team battery, a test):
 
   1. an unknown tool is a protocol error, raised to the transport;
   2. a role that may not use the tool, or a guard of the tool that says no, is a
      blocked attempt: recorded with its rule and answered with a refusal;
-  3. an input that does not satisfy the schema is refused with what to fix;
-  4. the function runs; whatever it raises becomes a refusal, never a traceback;
-  5. the call is recorded in `tool_call` (decision before, result after).
+  3. the decision `allowed` is recorded in `tool_call`;
+  4. an input that does not satisfy the schema is refused with what to fix (an invalid input is
+     an allowed call whose result is `error`);
+  5. the function runs; whatever it raises becomes a refusal, never a traceback;
+  6. the result is recorded in `tool_call`.
 
 Every answer has the shape of the `tool_answer` contract (see answers.py).
 
@@ -63,6 +66,14 @@ class Tool:
     # Returns the name of the rule that forbids this call, or None. Runs before anything
     # else, so that an attempt against a rule is recorded as blocked.
     guard: Callable[[Session, dict], str | None] | None = None
+
+
+class Refusal(Exception):
+    """Raised by a tool function to refuse with a cause, a way to retry and a stop rule."""
+
+    def __init__(self, summary: str, *, cause: str, stop: str, retry: str | None = None):
+        super().__init__(summary)
+        self.summary, self.cause, self.stop, self.retry = summary, cause, stop, retry
 
 
 @dataclass
@@ -132,7 +143,7 @@ class Registry:
             return answers.refused(refusal.summary, cause=refusal.cause, retry=refusal.retry,
                                    stop=refusal.stop)
         except Exception as error:  # noqa: BLE001 - a tool never shows a traceback to an agent
-            # Read from its start only: a long error is not redacted whole (security-P7). When a secret
+            # Read from its start only: a long error is not redacted whole. When a secret
             # runs past what is read, the cause ends at its placeholder and the words after it are lost.
             return answers.refused(
                 f"{tool.name} failed inside the tool.",
@@ -144,14 +155,6 @@ class Registry:
                 cause="a fault of the tool, not of the request",
                 stop="Stop: leave the item for the owner.")
         return answer
-
-
-class Refusal(Exception):
-    """Raised by a tool function to refuse with a cause, a way to retry and a stop rule."""
-
-    def __init__(self, summary: str, *, cause: str, stop: str, retry: str | None = None):
-        super().__init__(summary)
-        self.summary, self.cause, self.stop, self.retry = summary, cause, stop, retry
 
 
 def trim(value):

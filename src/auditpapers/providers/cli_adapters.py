@@ -9,9 +9,10 @@ Both follow the vendors' documentation as read on 2026-12-05, and their translat
 tested with scripted stand-in executables. The gateway adapter was never executed. The
 allow-listed environment of rule 4 came after those two calls: it is tested with the
 stand-in, and the Claude Code adapter has since carried real calls under it (2026-12-23, the
-three tracks walked on placeholder content); the Codex adapter has made none under it. Neither CLI adapter
-reads from the CLI's output which model answered: a call is recorded with the model it
-asked for, "default" unless one is named.
+three tracks walked on placeholder content); the Codex adapter has made none under it. The Claude Code and
+Codex adapters do not read from the CLI's output which model answered: a call is recorded
+with the model it asked for, "default" unless one is named. The Antigravity adapter reads
+it (`init.model`) and discards an answer of another model.
 
 The Antigravity adapter (`agy`, the third family) answered one real structured question on
 2026-12-23 (Antigravity CLI 1.6.3, Linux, the owner's subscription login, model
@@ -40,7 +41,7 @@ Five rules hold for the CLI adapters:
    prompt can be longer than a command line may be, and on Windows a CLI installed
    through npm is a batch file, where an argument is re-read by the command
    interpreter and can be mangled or run as a command. A schema goes in a file where
-   the CLI takes a path (Codex). Claude Code takes it inline only: it is passed
+   the CLI takes a path (Codex, agy). Claude Code takes it inline only: it is passed
    inline when the program is started directly, and inside the prompt when the only
    way in is the batch file.
 2. A structured generation is a question, not a task: the session gets no tools, and
@@ -78,12 +79,15 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..security.redact import redact_and_cut
 from .base import Capabilities, ProviderError, ProviderTimeout, QuotaExceeded, Usage
 from .environment import agent_environment
+
+# -- shared by the CLI adapters -----------------------------------------------------------------
 
 _QUOTA_HINTS = ("usage limit", "rate limit", "quota", "too many requests", "limit reached",
                 "resource_exhausted")
@@ -159,8 +163,27 @@ def _check_batch_safe(argv: list[str]) -> None:
                 f"the command interpreter: {word[:60]!r}")
 
 
-def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
-         stdin: str | None = None, extra_env: dict | None = None, explain=None) -> str:
+def said_limit(stdout: str, stderr: str, explain=None) -> bool:
+    """Whether a harness that failed said its usage limit was reached.
+
+    A limit is looked for in what the harness itself said: its standard error and the message of
+    its envelope. The rest of standard output may be words the model wrote or was shown (a script
+    that handles rate limits, a paper about quotas), and a limit read there would move the call to
+    the next provider and stop a batch for nothing. Output that is no envelope at all is the
+    harness's own text, and is read whole.
+    """
+    message = (explain or envelope_message)(stdout or "")
+    harness = f"{stderr or ''}\n{message if message else stdout or ''}"
+    return any(hint in harness.lower() for hint in _QUOTA_HINTS)
+
+
+def _run(argv: list[str], *, timeout_s: int, explain: Callable[[str], str], cwd: str | None = None,
+         stdin: str | None = None, extra_env: dict | None = None) -> str:
+    """Run one CLI call and return its standard output; a failure is raised as an error.
+
+    `explain` reads, from the standard output of a run that failed, what the harness itself said
+    went wrong; each adapter gives the reader of its own output format.
+    """
     # The process gets the allow-listed environment and what the adapter adds by name,
     # never the whole environment of this one (rule 4 above).
     try:
@@ -171,24 +194,76 @@ def _run(argv: list[str], *, timeout_s: int, cwd: str | None = None,
         raise ProviderTimeout(f"{argv[0]} did not answer in {timeout_s}s") from error
     except OSError as error:
         raise ProviderError(f"could not start {argv[0]}: {error}") from error
-    text = (done.stdout or "") + (done.stderr or "")
     if done.returncode != 0:
-        message = (explain or envelope_message)(done.stdout or "")
-        # A limit is looked for in what the harness itself said: its standard error and the message
-        # of its envelope. The rest of standard output may be words the model wrote or was shown
-        # (a script that handles rate limits, a paper about quotas), and a limit read there would
-        # move the call to the next provider and stop a batch for nothing. Output that is no
-        # envelope at all is the harness's own text, and is read whole.
-        harness = f"{done.stderr or ''}\n{message if message else done.stdout or ''}"
-        if any(hint in harness.lower() for hint in _QUOTA_HINTS):
+        if said_limit(done.stdout, done.stderr, explain):
             raise QuotaExceeded(f"{argv[0]}: quota reached")
-        # With a message of the harness, its standard error is said too: a crash or a login error is
-        # written there, and the message alone may be only that no error was among the events.
-        on_error = _said((done.stderr or "").strip(), 300)
-        said = " | ".join(part for part in (message, on_error) if part) if message else _said(text.strip(), 300)
+        message = explain(done.stdout or "")
+        # What a CLI said enters an error message redacted first, then cut (rule 5).
+        if message:
+            # With a message of the harness, its standard error is said too: a crash or a login error
+            # is written there, and the message alone may be only that no error was among the events.
+            on_error = redact_and_cut((done.stderr or "").strip(), 300)
+            said = " | ".join(part for part in (message, on_error) if part)
+        else:
+            text = (done.stdout or "") + (done.stderr or "")
+            said = redact_and_cut(text.strip(), 300)
         raise ProviderError(f"{argv[0]} exited with {done.returncode}: {said}")
     return done.stdout
 
+
+# Claude Code's envelope; also the reader `said_limit` uses when it is given none.
+def envelope_message(stdout: str) -> str:
+    """What a harness said went wrong, when it failed and still printed its JSON envelope.
+
+    Claude Code prints a failure inside a run (a missing login, for example) as the
+    `result` of its envelope and exits with an error code. The envelope is long, so the
+    reason is read out of it and not cut out of its beginning.
+    """
+    try:
+        envelope = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    if not isinstance(envelope, dict):
+        return ""
+    # `subtype` can read "success" on a failed run, so it is the last resort only.
+    for key in ("result", "error", "subtype"):
+        if envelope.get(key):
+            return redact_and_cut(str(envelope[key]), 400)
+    return ""
+
+
+def _json_lines(out: str) -> list[dict]:
+    """The JSON objects among the lines a CLI printed, in their order; any other line is skipped.
+
+    Codex (`--json`) and the Antigravity CLI (`stream-json`) print one event per line, and may
+    print lines of their own text among them.
+    """
+    found = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            found.append(event)
+    return found
+
+
+def _with_schema(prompt: str, schema: dict) -> str:
+    return (f"{prompt}\n\nAnswer with one JSON object that satisfies this JSON Schema, "
+            f"and nothing else:\n{json.dumps(schema)}")
+
+
+def _fail(name: str, message: str) -> ProviderError:
+    if any(hint in message.lower() for hint in _QUOTA_HINTS):
+        return QuotaExceeded(f"{name}: quota reached")
+    return ProviderError(f"{name}: {redact_and_cut(message.strip(), 300)}")
+
+
+# -- Claude Code --------------------------------------------------------------------------------
 
 def claude_input_tokens(usage: dict) -> int:
     """All the input a Claude Code call processed.
@@ -203,6 +278,72 @@ def claude_input_tokens(usage: dict) -> int:
     # the reading of a call that did run (it left no task row).
     return sum(count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count > 0)
 
+
+@dataclass
+class ClaudeCodeProvider:
+    """Claude Code in non-interactive (print) mode. Billed to the subscription.
+
+    Not in bare mode: bare mode does not use the subscription login and runs no hook.
+    """
+
+    name: str = "claude-code"
+    model: str = "default"
+    executable: str = "claude"
+    package: str = "@anthropic-ai/claude-code"
+    launcher: Launcher | None = None    # set in tests; resolved from the PATH otherwise
+    native_schema: bool = True          # pass the schema with --json-schema
+    extra_env: dict | None = None       # added by name to the allow-listed environment
+    capabilities: Capabilities = field(default_factory=lambda: Capabilities(
+        billing="subscription", family="anthropic", accepts_private_data=False,
+        auth_context="claude subscription login"))
+
+    def command(self, schema: dict, launcher: Launcher) -> list[str]:
+        # Whatever would ask for permission is denied, and no MCP server is loaded.
+        argv = [*launcher.argv, "-p", _INSTRUCTION, "--output-format", "json",
+                "--permission-mode", "dontAsk",
+                "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
+        if self.model != "default":
+            argv += ["--model", self.model]
+        if self.native_schema and not launcher.batch:
+            # --json-schema returns the answer through the StructuredOutput tool, which
+            # `--disallowedTools "*"` would deny as well. No built-in tool is loaded, and
+            # that one tool is allowed.
+            argv += ["--tools", "", "--allowedTools", "StructuredOutput",
+                     "--json-schema", json.dumps(schema)]
+        else:
+            # Every tool is denied. (An empty argument cannot pass through a batch file.)
+            argv += ["--disallowedTools", "*"]
+        return argv
+
+    def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
+        launcher = self.launcher or resolve_launcher(self.executable, self.package)
+        argv = self.command(schema, launcher)
+        native = "--json-schema" in argv      # what command() decided for this launcher
+        if launcher.batch:
+            _check_batch_safe(argv)
+        with tempfile.TemporaryDirectory(prefix="auditpapers-claude-") as empty:
+            out = _run(argv, timeout_s=timeout_s, cwd=empty,
+                       stdin=prompt if native else _with_schema(prompt, schema),
+                       extra_env=self.extra_env, explain=envelope_message)
+        try:
+            envelope = json.loads(out)
+        except json.JSONDecodeError as error:
+            raise ProviderError("claude: output was not the expected JSON envelope") from error
+        if not isinstance(envelope, dict):
+            raise ProviderError("claude: output was not the expected JSON envelope")
+        if envelope.get("is_error"):
+            raise _fail("claude", str(envelope.get("result") or envelope.get("subtype") or ""))
+        usage = envelope.get("usage") or {}
+        spent = Usage(claude_input_tokens(usage), int(usage.get("output_tokens") or 0))
+        if envelope.get("structured_output") is not None:
+            return json.dumps(envelope["structured_output"]), spent
+        # No structured output (none, or null, read as agy's is): the run ended without one
+        # (the model declined, for example), or the schema travelled in the prompt. The
+        # router validates the text.
+        return str(envelope.get("result", "")), spent
+
+
+# -- Codex --------------------------------------------------------------------------------------
 
 # Keywords the strict structured-output mode of the OpenAI API does not take. They are
 # left out of the schema that is SENT; the answer is still validated against the whole
@@ -264,105 +405,6 @@ def drop_nulls(value, schema):
             if not (item is None and name in properties and name not in wanted)}
 
 
-def envelope_message(stdout: str) -> str:
-    """What a harness said went wrong, when it failed and still printed its JSON envelope.
-
-    Claude Code prints a failure inside a run (a missing login, for example) as the
-    `result` of its envelope and exits with an error code. The envelope is long, so the
-    reason is read out of it and not cut out of its beginning.
-    """
-    try:
-        envelope = json.loads(stdout)
-    except (json.JSONDecodeError, TypeError):
-        return ""
-    if not isinstance(envelope, dict):
-        return ""
-    # `subtype` can read "success" on a failed run, so it is the last resort only.
-    for key in ("result", "error", "subtype"):
-        if envelope.get(key):
-            return _said(str(envelope[key]), 400)
-    return ""
-
-
-def _said(text: str, limit: int) -> str:
-    """What a CLI said, for an error message: redacted first, then cut (rule 5)."""
-    return redact_and_cut(text, limit)
-
-
-def _with_schema(prompt: str, schema: dict) -> str:
-    return (f"{prompt}\n\nAnswer with one JSON object that satisfies this JSON Schema, "
-            f"and nothing else:\n{json.dumps(schema)}")
-
-
-def _fail(name: str, message: str) -> ProviderError:
-    if any(hint in message.lower() for hint in _QUOTA_HINTS):
-        return QuotaExceeded(f"{name}: quota reached")
-    return ProviderError(f"{name}: {_said(message.strip(), 300)}")
-
-
-@dataclass
-class ClaudeCodeProvider:
-    """Claude Code in non-interactive (print) mode. Billed to the subscription.
-
-    Not in bare mode: bare mode does not use the subscription login and runs no hook.
-    """
-
-    name: str = "claude-code"
-    model: str = "default"
-    executable: str = "claude"
-    package: str = "@anthropic-ai/claude-code"
-    launcher: Launcher | None = None    # set in tests; resolved from the PATH otherwise
-    native_schema: bool = True          # pass the schema with --json-schema
-    extra_env: dict | None = None       # added by name to the allow-listed environment
-    capabilities: Capabilities = field(default_factory=lambda: Capabilities(
-        structured_output=True, code_agent=True, billing="subscription", family="anthropic",
-        accepts_private_data=False, auth_context="claude subscription login"))
-
-    def command(self, schema: dict, launcher: Launcher) -> list[str]:
-        # Whatever would ask for permission is denied, and no MCP server is loaded.
-        argv = [*launcher.argv, "-p", _INSTRUCTION, "--output-format", "json",
-                "--permission-mode", "dontAsk",
-                "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
-        if self.model != "default":
-            argv += ["--model", self.model]
-        if self.native_schema and not launcher.batch:
-            # --json-schema returns the answer through the StructuredOutput tool, which
-            # `--disallowedTools "*"` would deny as well. No built-in tool is loaded, and
-            # that one tool is allowed.
-            argv += ["--tools", "", "--allowedTools", "StructuredOutput",
-                     "--json-schema", json.dumps(schema)]
-        else:
-            # Every tool is denied. (An empty argument cannot pass through a batch file.)
-            argv += ["--disallowedTools", "*"]
-        return argv
-
-    def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
-        launcher = self.launcher or resolve_launcher(self.executable, self.package)
-        argv = self.command(schema, launcher)
-        native = "--json-schema" in argv
-        if launcher.batch:
-            _check_batch_safe(argv)
-        with tempfile.TemporaryDirectory(prefix="auditpapers-claude-") as empty:
-            out = _run(argv, timeout_s=timeout_s, cwd=empty,
-                       stdin=prompt if native else _with_schema(prompt, schema),
-                       extra_env=self.extra_env)
-        try:
-            envelope = json.loads(out)
-        except json.JSONDecodeError as error:
-            raise ProviderError("claude: output was not the expected JSON envelope") from error
-        if not isinstance(envelope, dict):
-            raise ProviderError("claude: output was not the expected JSON envelope")
-        if envelope.get("is_error"):
-            raise _fail("claude", str(envelope.get("result") or envelope.get("subtype") or ""))
-        usage = envelope.get("usage") or {}
-        spent = Usage(claude_input_tokens(usage), int(usage.get("output_tokens") or 0))
-        if "structured_output" in envelope:
-            return json.dumps(envelope["structured_output"]), spent
-        # No structured output: the run ended without one (the model declined, for
-        # example), or the schema travelled in the prompt. The router validates the text.
-        return str(envelope.get("result", "")), spent
-
-
 @dataclass
 class CodexProvider:
     """Codex in non-interactive mode (`codex exec`). Billed to the subscription."""
@@ -375,7 +417,7 @@ class CodexProvider:
     native_schema: bool = True          # pass the schema with --output-schema
     extra_env: dict | None = None       # added by name to the allow-listed environment
     capabilities: Capabilities = field(default_factory=lambda: Capabilities(
-        structured_output=True, code_agent=True, billing="subscription", family="openai",
+        billing="subscription", family="openai",
         # Set to True only after both training options are switched off in the account,
         # and record that decision in the project notes.
         accepts_private_data=False, auth_context="codex subscription login"))
@@ -420,46 +462,41 @@ class CodexProvider:
         return last, spent
 
 
+_CODEX_FAILURES = ("turn.failed", "error")
+
+
+def _codex_error(event: dict, fallback) -> str:
+    """The words of a Codex `error` or `turn.failed` event: its error's message, or its message.
+
+    An error given as an object without a message, or a fallback that is one, is printed as JSON.
+    """
+    detail = event.get("error") or event.get("message") or fallback
+    if isinstance(detail, dict):
+        detail = detail.get("message") or json.dumps(detail)
+    return str(detail)
+
+
 def _codex_said(out: str) -> str:
     """What `codex exec --json` itself said went wrong: the messages of its `error` and `turn.failed`
     events, or the whole text when it printed no event at all. The model's own messages are events
     of other kinds, and are not what the harness said."""
-    said, events = [], 0
-    for line in out.splitlines():
-        try:
-            event = json.loads(line) if line.strip().startswith("{") else None
-        except json.JSONDecodeError:
-            event = None
-        if not isinstance(event, dict):
-            continue
-        events += 1
-        if event.get("type") in ("turn.failed", "error"):
-            detail = event.get("error") or event.get("message") or ""
-            if isinstance(detail, dict):
-                detail = detail.get("message") or json.dumps(detail)
-            said.append(str(detail))
+    events = _json_lines(out)
+    said = [_codex_error(event, "") for event in events if event.get("type") in _CODEX_FAILURES]
     if said:
-        return _said(" ".join(said), 400)
+        return redact_and_cut(" ".join(said), 400)
     return "codex printed its events and no error among them" if events else ""
 
 
 def _read_codex_events(out: str) -> tuple[str | None, Usage]:
-    """Final message and usage from the JSON Lines that `codex exec --json` prints."""
+    """Final message and usage from the JSON Lines that `codex exec --json` prints.
+
+    The first `error` or `turn.failed` event, in the order printed, ends the reading as an error.
+    """
     last, spent = None, Usage()
-    for line in out.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for event in _json_lines(out):
         kind = event.get("type")
-        if kind in ("turn.failed", "error"):
-            detail = event.get("error") or event.get("message") or event
-            if isinstance(detail, dict):
-                detail = detail.get("message") or json.dumps(detail)
-            raise _fail("codex", str(detail))
+        if kind in _CODEX_FAILURES:
+            raise _fail("codex", _codex_error(event, event))
         if kind == "item.completed":
             item = event.get("item") or {}
             if item.get("type") == "agent_message":
@@ -510,11 +547,14 @@ def antigravity_settings() -> dict:
 
 
 def antigravity_tokens(usage: dict) -> tuple[int, int]:
-    """(in, out) of a call, from the five token counts the tool reports; it reports no price.
+    """(in, out) of a call, from four of the five token counts the tool reports (input, output,
+    thinking, total; the cache count is not read). It reports no price.
 
-    In is what the tool calls input. Out is the rest of its total, so the record adds up to the
-    tool's total; never less than the output and the thinking it names. (In the vendor's example
-    the total is input plus output. Whether input holds the cached tokens is not established.)
+    In is what the tool calls input. Out is the total minus the input when the total is more
+    than the input and holds at least input plus output, so the record adds up to the tool's
+    total; otherwise it is output plus thinking. Never less than the output. (In the vendor's
+    example the total is input plus output. Whether input holds the cached tokens is not
+    established.)
     """
     def count(name: str) -> int:
         try:
@@ -524,41 +564,34 @@ def antigravity_tokens(usage: dict) -> tuple[int, int]:
 
     tokens_in, named = count("input_tokens"), count("output_tokens") + count("thinking_tokens")
     rest = count("total_tokens") - tokens_in
-    return tokens_in, rest if rest > 0 and count("total_tokens") >= tokens_in + count("output_tokens") else named
-
-
-def _agy_lines(out: str) -> list[dict]:
-    found = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict):
-            found.append(event)
-    return found
+    if rest > 0 and count("total_tokens") >= tokens_in + count("output_tokens"):
+        return tokens_in, rest
+    return tokens_in, named
 
 
 def _agy_said(stdout: str) -> str:
-    """What `agy` said went wrong when it exited with an error: its result's error, or its error line."""
-    for event in reversed(_agy_lines(stdout)):
+    """What `agy` said went wrong when it exited with an error: its result's error, or its error line.
+
+    When it printed events and no error among them, a fixed sentence says so: the rest of its
+    events are the model's steps, and a limit the model wrote of is not one the tool reached.
+    Only output that is no event at all is the tool's own text, and is read whole.
+    """
+    found = _json_lines(stdout)
+    for event in reversed(found):
         result = event.get("result")
         if event.get("event") == "result" and isinstance(result, dict) and result.get("error"):
-            return _said(str(result["error"]), 400)
+            return redact_and_cut(str(result["error"]), 400)
     for line in stdout.splitlines():
         if "AGY_ERROR" in line:
-            return _said(line.strip(), 400)
-    return ""
+            return redact_and_cut(line.strip(), 400)
+    return "agy printed its events and no error among them" if found else ""
 
 
 @dataclass
 class AntigravityProvider:
     """The Antigravity CLI (`agy`) in headless mode, pinned to one Gemini model. Billed to the subscription.
 
-    A question, never a task: `code_agent` is False and no session runs through it. SEEN in the one
+    A question, never a task: no session runs through it. SEEN in the one
     real call (2026-12-23, `agy` 1.6.3, the small schema of `session first-call`): --json-schema
     works with stream input; the structured answer arrives under "strict" with every action denied;
     `init.model` is the name asked for; the login is found with the session bus as the owner's shell
@@ -583,15 +616,20 @@ class AntigravityProvider:
     launcher: Launcher | None = None
     native_schema: bool = True          # pass the schema with --json-schema
     extra_env: dict | None = None
-    seen: dict = field(default_factory=dict)     # what the last run's first event said of itself
+    # What the `init` event of the last run said of itself. Each run resets it (`_read`), and
+    # `session first-call` prints it.
+    seen: dict = field(default_factory=dict)
     capabilities: Capabilities = field(default_factory=lambda: Capabilities(
-        structured_output=True, code_agent=False, billing="subscription", family="google",
-        accepts_private_data=False, auth_context="antigravity account login"))
+        billing="subscription", family="google", accepts_private_data=False,
+        auth_context="antigravity account login"))
 
     def command(self, launcher: Launcher, settings_path: str, schema_path: str | None, timeout_s: int) -> list[str]:
         # No word of the prompt is here, and no -p: a prompt given with a flag is dropped by the tool.
         argv = [*launcher.argv, "--input-format", "stream-json", "--output-format", "stream-json",
                 "--model", self.model, "--settings", settings_path, "--disable-slash-commands", "--sandbox",
+                # The tool's own timeout and the process limit of `_run` are the same number of
+                # seconds. If the tool's fires first, its result is an error and the row says
+                # 'error'; if the process limit fires first, the row says 'timeout'.
                 "--print-timeout", f"{int(timeout_s)}s"]
         if schema_path is not None:
             argv += ["--json-schema", schema_path]
@@ -626,9 +664,7 @@ class AntigravityProvider:
             try:
                 out = _run(argv, timeout_s=timeout_s, cwd=str(empty), stdin=line, extra_env=self.environment(),
                            explain=_agy_said)
-            except QuotaExceeded:
-                raise
-            except ProviderTimeout:
+            except (QuotaExceeded, ProviderTimeout):
                 raise
             except ProviderError as error:
                 if any(hint in str(error).lower() for hint in _LOGIN_HINTS):
@@ -639,7 +675,8 @@ class AntigravityProvider:
     def _read(self, out: str) -> tuple[str, Usage]:
         """The answer and the tokens from the events of one run; any sign of a tool that ran is an error."""
         self.seen, result, ran = {}, None, []
-        for event in _agy_lines(out):
+        for event in _json_lines(out):
+            # An event's body sits under the key named by its kind: {"event": "init", "init": {...}}.
             kind, body = event.get("event"), event.get(str(event.get("event")))
             if not isinstance(body, dict):
                 continue
@@ -671,6 +708,8 @@ class AntigravityProvider:
         return str(result.get("response") or ""), spent
 
 
+# -- the gateway --------------------------------------------------------------------------------
+
 @dataclass
 class GatewayProvider:
     """OpenAI-compatible gateway (for example LiteLLM). Billed per call."""
@@ -682,8 +721,7 @@ class GatewayProvider:
     usd_per_1k_in: float = 0.0
     usd_per_1k_out: float = 0.0
     capabilities: Capabilities = field(default_factory=lambda: Capabilities(
-        structured_output=True, code_agent=False, billing="api", family="other",
-        accepts_private_data=False, auth_context="gateway api key"))
+        billing="api", family="other", accepts_private_data=False, auth_context="gateway api key"))
 
     def generate(self, prompt: str, schema: dict, *, timeout_s: int) -> tuple[str, Usage]:
         base, key = os.environ.get(self.base_url_env), os.environ.get(self.api_key_env)

@@ -86,6 +86,22 @@ class LiteratureClock(World):
         done = self.run_cli("decide", self.third, "include")
         self.assertIn("(1.0 min)", done.output)
 
+    def test_a_paper_decided_in_triage_leaves_no_clock_for_a_later_decision(self):
+        """Final review R-0431: triage decided the paper `next` had shown and left its clock, so a later
+        decision of that paper took all the time since `next` as its review seconds."""
+        self.shown_a_minute_ago()
+        triaged = CliRunner().invoke(main, ["literature", "triage", "--dir", str(self.dir)], env=self.env,
+                                     input="u\nq\n")
+        self.assertEqual(triaged.exit_code, 0, triaged.output)
+        self.assertIn(f"--- 1 waiting --- {self.third}", triaged.output)
+        self.assertFalse(self.clock.exists())
+        again = self.run_cli("decide", self.third, "include")
+        self.assertEqual(again.exit_code, 0, again.output)
+        self.assertNotIn("min)", again.output)
+        last = self.file_db.one("SELECT review_seconds FROM screening_decision WHERE paper_id = ? "
+                                "ORDER BY created_at DESC, id DESC", (self.third,))
+        self.assertIsNone(last["review_seconds"])
+
 
 class InboxSeconds(WithHome):
     def test_seconds_that_are_not_a_finite_number_are_refused_and_nothing_is_decided(self):

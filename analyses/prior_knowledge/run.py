@@ -44,6 +44,9 @@ GRID_MAX_EPOCHS, GRID_PATIENCE = 20, 3
 
 
 def fractions(n_rows: int, train: float, val: float) -> Split:
+    # Floating-point products: 0.7 + 0.1 is 0.7999..., so 70/10/20 of 17,420 rows ends
+    # validation at 13,935, not 13,936. data.windows.proportional_split is the exact version;
+    # this one stays because the runs in results.jsonl were cut with it (section C of RESULTS.md).
     a, b = int(n_rows * train), int(n_rows * (train + val))
     return Split((0, a), (a, b), (b, n_rows))
 
@@ -66,7 +69,7 @@ def train_and_score(prepared, *, seed, learning_rate, batch_size, lr_decay, max_
             "seconds": round(time.time() - started, 1)}
 
 
-def planned(proto, n_rows: int) -> list[dict]:
+def planned(proto) -> list[dict]:
     training = proto.body["training"]
     kernel = proto.body["model"]["moving_average_kernel"]
     registered = {"learning_rate": training["learning_rate"], "batch_size": training["batch_size"], "lr_decay": 0.5,
@@ -108,7 +111,7 @@ def main() -> None:
     done = set()
     if RESULTS.exists():
         done = {json.loads(line)["key"] for line in RESULTS.read_text(encoding="utf-8").splitlines() if line.strip()}
-    jobs = [job for job in planned(proto, len(values)) if job["key"] not in done]
+    jobs = [job for job in planned(proto) if job["key"] not in done]
     print(f"{len(done)} runs recorded, {len(jobs)} to go", flush=True)
 
     started = time.time()

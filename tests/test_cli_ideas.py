@@ -232,6 +232,16 @@ class TheGate(Article):
         self.assertEqual((found["approved"]["id"], found["approved"]["others"]), (first, [second]))
 
 
+    def test_the_json_listing_escapes_the_words_of_an_agent(self):
+        """Final review R-0404: `article ideas --json` printed a direction override and a C1 control of the ideator as they are."""
+        words = "A patch decomposition \u202elowers\u009b the error on long horizons"
+        self.ideate(proposal(words))
+        printed = self.ok("article", "ideas", "--project", self.name, "--json")
+        self.assertNotIn("\u202e", printed)
+        self.assertNotIn("\u009b", printed)
+        self.assertEqual([item["contribution"] for item in json.loads(printed)["ideas"]], [words])
+
+
 class AStudyOfTheIdea(Article):
     def a_study(self, idea, name="the-study"):
         return _study.write(Path(self._tmp.name) / name, _study.body() | {"id": name, "article": self.name, "idea": idea})

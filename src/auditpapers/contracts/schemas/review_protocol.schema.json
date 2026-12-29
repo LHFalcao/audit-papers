@@ -44,7 +44,8 @@
       "minLength": 1
     },
     "scope_note": {
-      "type": "string"
+      "type": "string",
+      "description": "Recorded and signed; no code reads it."
     },
     "review_kind": {
       "enum": [
@@ -125,7 +126,8 @@
       "items": {
         "type": "string",
         "minLength": 1
-      }
+      },
+      "description": "Recorded and signed; no code reads it."
     },
     "inclusion_criteria": {
       "type": "array",
@@ -194,12 +196,14 @@
         "human_sample_fraction": {
           "type": "number",
           "minimum": 0,
-          "maximum": 1
+          "maximum": 1,
+          "description": "Recorded and signed; no code reads it."
         },
         "unsure_goes_to": {
           "enum": [
             "human"
-          ]
+          ],
+          "description": "Recorded and signed; no code reads it."
         }
       }
     },

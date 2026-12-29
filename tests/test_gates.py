@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import unittest
 from pathlib import Path
@@ -338,6 +339,61 @@ class Execution(unittest.TestCase):
         submission = run(self.db, executor, self.approval_id)
         with temp_home() as tmp, self.assertRaises(RuntimeError):
             execution.collect(self.db, executor, submission["id"], Path(tmp), EXEC)
+
+    def test_collect_of_a_submission_cancelled_before_it_was_sent_says_it_is_not_completed(self):
+        """Final review R-0554: collect asked the executor again for the status of a job that was never sent,
+        with no job id, and failed on that instead of saying the submission was not completed."""
+        from unittest.mock import patch
+
+        executor = FakeExecutor()
+        with patch.object(executor, "submit", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            run(self.db, executor, self.approval_id)
+        row = self.db.one("SELECT id FROM submission")
+        cancelled = execution.cancel(self.db, executor, row["id"], EXEC)
+        self.assertEqual((cancelled["state"], cancelled["remote_job_id"]), ("cancelled", None))
+        with temp_home() as tmp, self.assertRaisesRegex(RuntimeError, r"job is not completed \(state: cancelled\)"):
+            execution.collect(self.db, executor, row["id"], Path(tmp), EXEC)
+
+    def test_a_finished_job_whose_approval_was_closed_is_collected_and_recorded(self):
+        """Final review R-0555: collect moved an approval closed by another path to 'completed', the move was
+        refused, and the collected result was rolled back at every call."""
+        executor = FakeExecutor(outputs={"predictions.csv": b"a,b\n1,2\n"})
+        submission = run(self.db, executor, self.approval_id)
+        approvals.transition(self.db, self.approval_id, "cancelled", EXEC, "closed by another path")
+        executor.finish(submission["remote_job_id"])
+        with temp_home() as tmp:
+            result = execution.collect(self.db, executor, submission["id"], Path(tmp), EXEC,
+                                       expected_outputs=SPEC.expected_outputs)
+        self.assertEqual(json.loads(execution.get(self.db, submission["id"])["result_json"]), result)
+        self.assertEqual(approvals.get(self.db, self.approval_id)["state"], "cancelled")
+        self.assertIn("submission:collected", [entry["action"] for entry in audit.tail(self.db, 50)])
+
+    def test_missing_outputs_of_a_job_whose_approval_was_closed_fail_the_submission_with_an_entry(self):
+        """Final review R-0555: collect wrote 'failed' in one commit and then moved an approval that was already
+        closed, so it raised a refused transition instead of naming the missing outputs, and logged nothing."""
+        executor = FakeExecutor(outputs={"other.txt": b"x"})
+        submission = run(self.db, executor, self.approval_id)
+        approvals.transition(self.db, self.approval_id, "cancelled", EXEC, "closed by another path")
+        executor.finish(submission["remote_job_id"])
+        with temp_home() as tmp, self.assertRaisesRegex(RuntimeError, "expected outputs"):
+            execution.collect(self.db, executor, submission["id"], Path(tmp), EXEC,
+                              expected_outputs=SPEC.expected_outputs)
+        self.assertEqual(execution.get(self.db, submission["id"])["state"], "failed")
+        self.assertEqual(approvals.get(self.db, self.approval_id)["state"], "cancelled")
+        details = [entry["details"] for entry in audit.tail(self.db, 50) if entry["action"] == "submission:state"]
+        self.assertIn({"from": "completed", "to": "failed", "missing": ["predictions.csv"]}, details)
+
+    def test_cancel_of_a_job_whose_approval_was_closed_cancels_the_submission(self):
+        """Final review R-0555: cancel moved an approval already closed by another path, the move was refused,
+        and the submission stayed open while its remote job had been cancelled."""
+        executor = FakeExecutor()
+        submission = run(self.db, executor, self.approval_id)
+        approvals.transition(self.db, self.approval_id, "failed", EXEC, "closed by another path")
+        cancelled = execution.cancel(self.db, executor, submission["id"], EXEC)
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(approvals.get(self.db, self.approval_id)["state_reason"], "closed by another path")
+        details = [entry["details"] for entry in audit.tail(self.db, 50) if entry["action"] == "submission:state"]
+        self.assertIn({"from": "running", "to": "cancelled"}, details)
 
     def test_executor_without_cancel_says_so(self):
         executor = FakeExecutor(capabilities=Capabilities(cancel=False))

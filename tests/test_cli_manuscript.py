@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import HUMAN, no_real_provider, temp_home
+from _util import HUMAN, temp_home
 from click.testing import CliRunner
 from test_manuscript import OUTLINE, a_metric
 
@@ -33,7 +33,6 @@ class Rehearsal(unittest.TestCase):
         self.project = store.ensure_project(self.db, "alpha", HUMAN)
         self.metric = a_metric(self.db, self.project)
         self.runner = CliRunner()
-        no_real_provider(self)
 
     def run_ok(self, *words):
         done = self.runner.invoke(main, ["manuscript", *words])

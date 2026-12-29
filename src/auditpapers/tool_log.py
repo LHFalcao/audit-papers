@@ -46,6 +46,7 @@ _SUMMARY_LIMIT = 400
 _VALUE_LIMIT = 80
 _LONG_VALUES = 5            # how many values of one input are read past their cut
 _CUT = "..."                # how a shortened value ends
+_SEPARATOR = "; "          # between the parts of a summary
 
 
 def summarize_input(tool_input) -> tuple[str, str]:
@@ -60,7 +61,8 @@ def summarize_input(tool_input) -> tuple[str, str]:
         digest = sha256_bytes(repr(tool_input).encode("utf-8"))
     if not isinstance(tool_input, dict):
         return _clean(_cut(_flat(tool_input), _SUMMARY_LIMIT), _SUMMARY_LIMIT), digest
-    parts, size, left_out, long_values = [], -2, False, 0    # size: of the parts once joined
+    # size: the length of the parts once joined (the first part has no separator before it)
+    parts, size, left_out, long_values = [], -len(_SEPARATOR), False, 0
     for name, value in tool_input.items():
         if size > _SUMMARY_LIMIT:
             # The summary is cut at its limit: what comes after is in the hash only, and is
@@ -78,8 +80,10 @@ def summarize_input(tool_input) -> tuple[str, str]:
             not_read = len(text) > _VALUE_LIMIT and long_values > _LONG_VALUES
             shown = _CUT if not_read else _cut(text, _VALUE_LIMIT)
         parts.append(f"{name}={shown}")
-        size += len(parts[-1]) + 2
-    summary = _clean("; ".join(parts), _SUMMARY_LIMIT)
+        size += len(parts[-1]) + len(_SEPARATOR)
+    summary = _clean(_SEPARATOR.join(parts), _SUMMARY_LIMIT)
+    # Both endings are the same three dots on purpose: a last value that was cut and fields that
+    # were left out both mean "the record ends here", and the judges read them alike.
     if left_out and not summary.endswith(_CUT):
         summary = summary[: _SUMMARY_LIMIT - len(_CUT)] + _CUT
     return summary, digest

@@ -465,11 +465,31 @@ class OtherSyntax(unittest.TestCase):
             "np.random.permutation(len(x))", "self.rng.permutation(len(x))")
         self.assertEqual(found(in_epochs), [])
 
+    def test_a_shuffle_inside_a_while_loop_over_epochs_orders_the_batches(self):
+        """Final review R-0861: only a `for` loop was read as a loop over epochs, so the same
+        shuffle inside `while epoch < 10:` was a random split (TS002)."""
+        code = ("import numpy as np\n\nnp.random.seed(0)\nx = np.load('x.npy')\nepoch = 0\n"
+                "while epoch < 10:\n    order = np.random.permutation(len(x))\n    epoch += 1\n")
+        self.assertEqual(found(code), [])
+        self.assertEqual(found(code.replace("while epoch < 10:", "for epoch in range(10):")), [])
+        other_loop = code.replace("epoch", "step")
+        self.assertEqual(found(other_loop), [("TS002", 7)])       # a loop that is not over epochs
+
     def test_a_scaler_fitted_on_training_and_test_rows_stacked(self):
         c01 = case("c01_clean_sklearn.py")
         self.assertIn("StandardScaler().fit(train_raw)", c01)
         stacked = c01.replace("StandardScaler().fit(train_raw)", "StandardScaler().fit(np.vstack([train_raw, test_raw]))")
         self.assertEqual([rule for rule, _ in found(stacked)], ["TS001"])
+
+    def test_a_scaler_fitted_by_keyword(self):
+        """Final review R-0864: a fit with its data given as `X=` was never read, so a scaler fitted
+        on every row, or on training and test rows stacked, gave no TS001."""
+        head = "import numpy as np\nfrom sklearn.preprocessing import StandardScaler\nscaler = StandardScaler()\n"
+        stacked = checklist.review(head + "z = scaler.fit_transform(X=np.vstack([train, test]))\n", None)
+        self.assertEqual([(f.rule, f.line) for f in stacked], [("TS001", 4)])
+        self.assertIn("holds test rows", stacked[0].message)
+        self.assertEqual(found(head + "scaler.fit(X=values)\n", {}), [("TS001", 4)])
+        self.assertEqual(found(head + "scaler.fit(X=train_values)\n", {}), [])
 
 
 class WhatAFitArgumentHolds(unittest.TestCase):
@@ -494,6 +514,19 @@ class WhatAFitArgumentHolds(unittest.TestCase):
                 self.assertEqual([(rule, line) for rule, line, _ in self.fitted(argument)], [("TS001", 3)])
                 self.assertIn("holds test rows", self.fitted(argument)[0][2])
 
+    def test_test_rows_behind_a_method_call_are_held(self):
+        """Final review R-0860: the object a method is called on was not read as a value, so
+        test rows behind `.to_numpy()` or `.reshape()` gave no finding."""
+        stacked = self.fitted("np.vstack([train_raw, test_raw.to_numpy()])")
+        self.assertEqual([(rule, line) for rule, line, _ in stacked], [("TS001", 3)])
+        self.assertIn("holds test rows", stacked[0][2])
+        for in_fit in ("self.scaler = StandardScaler().fit(x_test.reshape(-1, 3))",
+                       "self.mean = np.mean(x_test.reshape(-1, 3), axis=0)"):
+            with self.subTest(in_fit=in_fit):
+                code = PER_WINDOW.replace("self.mean = x.mean(axis=(0, 1))", in_fit)
+                self.assertNotEqual(code, PER_WINDOW)
+                self.assertIn(("TS001", 11), found(code))       # a test array named inside fit
+
     def test_a_statistic_of_data_named_with_score_or_metric_is_still_a_scaling_statistic(self):
         for receiver in ("scores_df", "metric_values", "score"):
             code = f"import numpy as np\nmean = {receiver}.mean(axis=0)\nx = {receiver} - mean\n"
@@ -505,10 +538,86 @@ class WhatAFitArgumentHolds(unittest.TestCase):
                 self.assertEqual(found(code, {}), [])
 
 
+class WhatAStatisticIsTakenOver(unittest.TestCase):
+    """A statistic assigned to a name: the rows it is taken over, read before the names."""
+
+    def stat(self, line: str) -> list[tuple[str, int, str]]:
+        return [(f.rule, f.line, f.message) for f in checklist.review(f"import numpy as np\n{line}\n", None)]
+
+    def test_a_statistic_of_training_and_test_rows_stacked_is_a_leak(self):
+        """Final review R-0862: the text of the stacked rows holds 'train', so the training-name
+        exemption let a statistic over training and test rows pass with no TS001."""
+        for line in ("mean = np.concatenate([train, test]).mean(axis=0)",
+                     "mu = np.mean(np.vstack([train_x, test_x]))",
+                     "train_mean = np.concatenate([train, test]).mean()"):
+            with self.subTest(line=line):
+                findings = self.stat(line)
+                self.assertEqual([(rule, number) for rule, number, _ in findings], [("TS001", 2)])
+                self.assertIn("holds test rows", findings[0][2])
+        self.assertEqual(self.stat("mean = train_data[:-n_test].mean()"), [])
+        self.assertEqual(self.stat("mean_error = np.mean(np.abs(model.predict(x_test) - y_test))"), [])
+
+    def test_a_variance_is_a_scaling_statistic_like_a_spread(self):
+        """Final review R-0862: the methods read were a list of their own without `var`, so a
+        variance over every row gave no TS001."""
+        self.assertEqual([(rule, number) for rule, number, _ in self.stat("sigma = values.var()")], [("TS001", 2)])
+        self.assertEqual(self.stat("sigma = train_values.var()"), [])
+
+
+class WordsOfANameNotItsLetters(unittest.TestCase):
+    """A name is read by its words: `latest` holds no word "test", `multiplier` no word "mu"."""
+
+    def rules_of(self, code: str) -> list[tuple[str, int]]:
+        return [(f.rule, f.line) for f in checklist.review(code, None)]
+
+    def test_a_name_that_only_contains_test_does_not_select_on_the_test_set(self):
+        """Final review R-0198: "test" was looked for as letters, so `latest_loss < best_loss` and
+        `monitor='latest'` gave TS005, a test-set selection that is not there."""
+        compare = "if {} < best_loss:\n    best_loss = 0\n"
+        self.assertEqual(self.rules_of(compare.format("latest_loss")), [])
+        for name in ("test_loss", "x_test", "testloss"):
+            with self.subTest(name=name):
+                self.assertEqual(self.rules_of(compare.format(name)), [("TS005", 1)])
+        monitored = "stop = EarlyStopping(monitor={!r})\n"
+        self.assertEqual(self.rules_of(monitored.format("latest")), [])
+        self.assertEqual(self.rules_of(monitored.format("test_loss")), [("TS005", 1)])
+
+    def test_a_name_that_only_contains_mu_is_not_a_scaling_statistic(self):
+        """Final review R-0198: a statistic's name was looked for as letters, so `multiplier`,
+        `simulated` and `cumulative` were read as a mean `mu` and gave TS001 (critical)."""
+        for line in ("multiplier = values.max()", "simulated = values.mean()", "cumulative = values.max()"):
+            with self.subTest(line=line):
+                self.assertEqual(self.rules_of(f"import numpy as np\n{line}\n"), [])
+        for line in ("means = x.mean(0)", "stdev = values.std()", "mu = values.mean()", "x_scale = values.max()"):
+            with self.subTest(line=line):
+                self.assertEqual(self.rules_of(f"import numpy as np\n{line}\n"), [("TS001", 2)])
+
+
+class InlineStandardization(unittest.TestCase):
+    """`(x - m) / s` written on one line: the rows its statistics are taken over decide."""
+
+    def rules_of(self, line: str) -> list[tuple[str, int]]:
+        return [(f.rule, f.line) for f in checklist.review(f"import numpy as np\n{line}\n", None)]
+
+    def test_training_rows_standardized_with_statistics_of_every_row_are_a_leak(self):
+        """Final review R-0868: the standardized name alone exempted the line, so training rows
+        scaled with the mean and spread of the whole series gave no TS001."""
+        findings = checklist.review("import numpy as np\ntrain_x = (train_x - values.mean()) / values.std()\n", None)
+        self.assertEqual([(f.rule, f.line) for f in findings], [("TS001", 2)])
+        self.assertIn("values.mean()", findings[0].message)
+        self.assertIn("not restricted to the training rows", findings[0].message)
+        self.assertEqual(self.rules_of("z = (values - values.mean()) / values.std()"), [("TS001", 2)])
+        for line in ("train_x = (train_x - train_x.mean()) / train_x.std()",
+                     "z = (test - train.mean()) / train.std()",
+                     "z = (x - stats.mean(train)) / stats.std(train)"):
+            with self.subTest(line=line):
+                self.assertEqual(self.rules_of(line), [])
+
+
 class TheBenchmarkStillHolds(unittest.TestCase):
     def test_the_development_split_is_found_whole_with_no_false_alarm_and_no_regression(self):
         report = benchmark.evaluate(benchmark.checklist_reviewer)
-        dev = report["per_split"]["dev"]
+        dev = report["dev"]
         self.assertEqual((dev["recall"], dev["critical_misses"], dev["false_positives_on_clean"]), (1.0, [], 0))
         self.assertEqual(benchmark.compare_with_baseline(report, benchmark.load_baseline()), [])
 

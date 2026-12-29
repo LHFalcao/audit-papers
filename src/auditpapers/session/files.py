@@ -40,7 +40,9 @@ from pathlib import Path
 from . import policy
 
 MIN_CLAUDE_CODE = (2, 1, 314)
-SERVER_NAME = "auditpapers"               # tools appear as mcp__auditpapers__<tool>
+# Tools appear as mcp__auditpapers__<tool>. policy.PROJECT_TOOLS must be the prefix of that
+# name; a test checks it.
+SERVER_NAME = "auditpapers"
 HOOK_TIMEOUT_S = 60
 TICKET_VARIABLE = "AUDITPAPERS_SESSION_TICKET"
 # The harness starts the hook and the tool server in the session's working copy, where
@@ -71,6 +73,13 @@ class ServiceLink:
 
 @dataclass(frozen=True)
 class SessionSpec:
+    """What the files of one session are written from.
+
+    `workspace` and `home` are written into the files as given and must be full paths: the
+    hook and the tool server are started inside the working copy, so a relative path would
+    point into it. The callers resolve them.
+    """
+
     project: str                          # project name
     role: str                             # 'agent:programmer', ...
     session_id: str
@@ -81,6 +90,7 @@ class SessionSpec:
     service: ServiceLink | None = None    # set: hooks and tools over HTTP, no local command
 
     def identity(self) -> list[str]:
+        """The arguments that tell the hook and the tool server whose session this is."""
         words = ["--project", self.project, "--role", self.role, "--session", self.session_id]
         if self.run_ref:
             words += ["--run-ref", self.run_ref]
@@ -89,6 +99,8 @@ class SessionSpec:
 
 @dataclass(frozen=True)
 class SessionFiles:
+    """Where the two files of a session were written."""
+
     settings: Path
     mcp_config: Path
 
@@ -101,7 +113,9 @@ def permission_rules(role: str) -> list[str]:
         rules.append("Bash")
     if role not in policy.WRITERS:
         rules += ["Edit", "Write", "NotebookEdit"]
-    # A `Read` rule also covers searching and writing the same path.
+    # A `Read` rule also covers searching and writing the same path. The rules below are
+    # relative patterns, which the harness matches at any depth; policy.path_rule does the
+    # same for the hook, and a test holds the two together.
     rules += [f"Read({name}/**)" for name in policy.PROTECTED_DIRS]
     rules += [f"Read({name})" for name in policy.SECRET_NAMES]
     rules += [f"Read({area}/**)" for area in policy.REFERENCE_CODE]
@@ -111,11 +125,16 @@ def permission_rules(role: str) -> list[str]:
 
 
 def settings(spec: SessionSpec) -> dict:
-    def handler(*words: str, block_on_failure: bool) -> dict:
+    """The settings file of a session: permission rules and the three hooks.
+
+    The hooks are commands of this package, or, with a service link, HTTP endpoints.
+    """
+    def handler(*words: str, endpoint: str, block_on_failure: bool) -> dict:
         link = spec.service
         if link is not None:
-            path = "/hook/" + "-".join(words).replace("--", "")     # pre, post, post-failed
-            entry = {"type": "http", "url": link.url + path, "timeout": HOOK_TIMEOUT_S,
+            entry = {"type": "http", "url": f"{link.url}/hook/{endpoint}",
+                     "timeout": HOOK_TIMEOUT_S,
+                     # In a hook header the harness expands `$VAR` (hooks page).
                      "headers": {"Authorization": f"Bearer ${link.ticket_variable}"},
                      # The only variable the harness may put into a header of this hook.
                      "allowedEnvVars": [link.ticket_variable]}
@@ -137,25 +156,30 @@ def settings(spec: SessionSpec) -> dict:
             "blockWritesOutsideWorkingDirectories": True,
         },
         "hooks": {
-            "PreToolUse": [handler("pre", block_on_failure=True)],
-            "PostToolUse": [handler("post", block_on_failure=False)],
-            "PostToolUseFailure": [handler("post", "--failed", block_on_failure=False)],
+            "PreToolUse": [handler("pre", endpoint="pre", block_on_failure=True)],
+            "PostToolUse": [handler("post", endpoint="post", block_on_failure=False)],
+            "PostToolUseFailure": [handler("post", "--failed", endpoint="post-failed",
+                                           block_on_failure=False)],
         },
     }
 
 
 def mcp_config(spec: SessionSpec) -> dict:
+    """The MCP file of a session: the one server that holds the project's tools."""
     link = spec.service
     if link is not None:
         # An entry with a `url` needs its `type`: without one it is read as a command.
         return {"mcpServers": {SERVER_NAME: {
             "type": "http", "url": link.url + "/mcp",
+            # In an MCP header the harness expands `${VAR}` (mcp page), not `$VAR`.
             "headers": {"Authorization": "Bearer ${" + link.ticket_variable + "}"},
         }}}
     return {"mcpServers": {SERVER_NAME: {
         "command": spec.python,
         "args": [ISOLATED, "-m", "auditpapers.cli", "mcp", "serve", *spec.identity(),
                  "--workspace", str(spec.workspace)],
+        # The hook takes the home as an argument; `mcp serve` has no such option and reads
+        # AUDITPAPERS_HOME.
         "env": {"AUDITPAPERS_HOME": str(spec.home)},
     }}}
 
@@ -169,11 +193,11 @@ def write(spec: SessionSpec, directory: Path) -> SessionFiles:
     if not workspace.is_dir():
         raise ValueError("the working copy does not exist")
     directory.mkdir(parents=True, exist_ok=True)
-    files = SessionFiles(directory / f"{spec.session_id}.settings.json",
-                         directory / f"{spec.session_id}.mcp.json")
-    files.settings.write_text(json.dumps(settings(spec), indent=2), encoding="utf-8")
-    files.mcp_config.write_text(json.dumps(mcp_config(spec), indent=2), encoding="utf-8")
-    return files
+    written = SessionFiles(directory / f"{spec.session_id}.settings.json",
+                           directory / f"{spec.session_id}.mcp.json")
+    written.settings.write_text(json.dumps(settings(spec), indent=2), encoding="utf-8")
+    written.mcp_config.write_text(json.dumps(mcp_config(spec), indent=2), encoding="utf-8")
+    return written
 
 
 def claude_arguments(files: SessionFiles, *, model: str | None = None,

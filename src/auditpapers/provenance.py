@@ -22,8 +22,25 @@ class PermissionDenied(PermissionError):
     """The actor is not allowed to perform this operation."""
 
 
+def _kind(actor: str) -> str:
+    """The kind of ``actor`` (human, agent or tool), or PermissionDenied for a string that is no actor.
+
+    The checks below are given a bare string, not a validated Provenance: a read names its reader
+    this way. A string of the wrong shape ('human', 'tool:', a name with a newline) is refused
+    rather than taken for the kind before its colon.
+    """
+    if not isinstance(actor, str) or not _ACTOR.fullmatch(actor):
+        raise PermissionDenied(f"not an actor: {actor!r}")
+    return actor.split(":", 1)[0]
+
+
 @dataclass(frozen=True)
 class Provenance:
+    """Who wrote (``actor``), from what (``source``), in which execution (``run_ref``) and when (``at``).
+
+    ``validate`` refuses a write that lacks any of them: an agent or a tool must name its run.
+    """
+
     actor: str
     source: str
     run_ref: str | None = None
@@ -44,7 +61,7 @@ class Provenance:
 
     @property
     def kind(self) -> str:
-        return self.actor.split(":", 1)[0]
+        return _kind(self.actor)
 
     def columns(self) -> dict:
         return {
@@ -56,9 +73,12 @@ class Provenance:
 
 
 # --- least privilege -------------------------------------------------------
-# Tables an actor may write. Anything not listed is denied.
+# Tables a tool may write (_TOOL_WRITES) and tables each agent may write (_AGENT_WRITES): anything
+# not listed is denied to them. check_write lets a human through for every table; what a person may
+# not write is refused by the store (an unknown table, an outcome at birth) and by the guards of
+# the database.
 
-_EVIDENCE_TABLES = frozenset(
+_TOOL_WRITES = frozenset(
     {
         "project", "dataset", "protocol", "experiment", "model", "run", "artifact", "metric",
         "claim", "claim_evidence", "relation", "observation", "consolidation", "dependency",
@@ -97,6 +117,7 @@ _AGENT_WRITES = {
     "agent:planner": frozenset({"observation", "artifact", "approval", "cost_entry"}),
     "agent:programmer": frozenset({"observation", "artifact", "approval", "cost_entry"}),
     "agent:reviewer": frozenset({"observation", "artifact", "claim", "cost_entry"}),
+    # No role contract has this name (P-33): the grant serves the tests of the literature layer.
     # The librarian proposes: which papers to keep, what each one reports, what follows from
     # them. It cannot create a paper, a passage or a citation link. A paper it remembers
     # or finds mentioned is a lead: code asks a registry whether it exists.
@@ -149,6 +170,7 @@ _AGENT_READS = {
     "agent:study-planner": frozenset({"project"}),
     # The challenger is given one statement and one passage, and reads nothing else.
     "agent:challenger": frozenset({"project"}),
+    # No role contract has this name (P-33): the grant serves the tests of the literature layer.
     # Screening is blind: the librarian does not read earlier decisions or extractions.
     "agent:librarian": frozenset(
         {"project", "protocol", "paper", "search_run", "search_hit", "document", "passage"}
@@ -169,7 +191,7 @@ _AGENT_ARTIFACT_KINDS = {
 
 def check_artifact_kind(actor: str, kind: object) -> None:
     """Refuse an agent's artifact of a kind that is not its proposal. Tools and humans write any kind."""
-    if actor.split(":", 1)[0] != "agent":
+    if _kind(actor) != "agent":
         return
     if kind not in _AGENT_ARTIFACT_KINDS.get(actor, frozenset()):
         raise PermissionDenied(f"agent '{actor}' may not write an artifact of kind '{kind}': agents propose, "
@@ -185,17 +207,18 @@ _AGENT_ROWS = {"lesson": "status = 'approved' AND in_conflict = 0"}
 
 def agent_rows(actor: str, table: str) -> str | None:
     """The SQL condition an agent's read of ``table`` must also meet, or None."""
-    return _AGENT_ROWS.get(table) if actor.split(":", 1)[0] == "agent" else None
+    return _AGENT_ROWS.get(table) if _kind(actor) == "agent" else None
 
 
 def check_write(actor: str, table: str) -> None:
-    kind = actor.split(":", 1)[0]
+    """Raise PermissionDenied unless ``actor`` may write ``table``. A human passes for every table."""
+    kind = _kind(actor)
     if kind == "human":
         return
     if table in _HUMAN_ONLY:
         raise PermissionDenied(f"only a human may write to '{table}' (actor: {actor})")
     if kind == "tool":
-        if table in _EVIDENCE_TABLES:
+        if table in _TOOL_WRITES:
             return
         raise PermissionDenied(f"tool '{actor}' may not write to '{table}'")
     if kind == "agent":
@@ -206,7 +229,8 @@ def check_write(actor: str, table: str) -> None:
 
 
 def check_read(actor: str, table: str) -> None:
-    kind = actor.split(":", 1)[0]
+    """Raise PermissionDenied unless ``actor`` may read ``table``. A human or a tool reads any table."""
+    kind = _kind(actor)
     if kind in ("human", "tool"):
         return
     if kind == "agent" and table in _AGENT_READS.get(actor, frozenset()):

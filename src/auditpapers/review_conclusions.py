@@ -2,7 +2,7 @@
 
     grade(citations) -> the grade the fixed rule gives a statement, with the reasons
     conclude(db, project_id, protocol_id, prov) -> grades the statements of the newest synthesis
-    regrade(db, project_id, claim_id, prov, cause=...) -> lowers a grade that no longer holds
+    regrade(db, project_id, claim_id, prov, cause=...) -> gives a graded statement the grade the rule gives now (a refusal lowers it)
     problems / submit / refusal / shown / state -> the request of gate 4, like gate 6's two
 
 **The rule.** Code grades a statement from the owner's judgments; no model does. Read on the
@@ -119,6 +119,8 @@ def grade(citations: list[dict]) -> dict:
     unusable = [link for link in citations if not link["usable"]]
     if unusable:
         reasons = [reason for link in unusable for reason in _why_not(link)]
+        # Reached when nothing above explains it: today, the stored words of the citation are no
+        # longer in its stored passage (literature.citation_status; a restored or edited database).
         return {"grade": UNGRADED, "reasons": reasons or [
             f"the citation {link['claim_passage_id']} is not usable" for link in unusable]}
     relations = {link["relation"] for link in citations}
@@ -190,7 +192,11 @@ def _set(db: Database, project_id: str, protocol_id: str, claim_id: str, was: st
             "project_id": project_id, "observed_at": grader.at,
             "text": f"grade of the review statement {claim_id}: {_named(found['grade'])} (was {_named(was)}), {cause}"
                     + (": " + " | ".join(found["reasons"]) if found["reasons"] else "")}, grader)
-        # A first grade reaches nothing: no statement of a manuscript binds a claim that holds none.
+        # A statement that held no grade (a first grade, or one that fell and is given again) reaches
+        # nothing: a manuscript binds no claim without a grade, and what was bound before the fall
+        # is stale already. The preview `reach` leaves the same cases out.
+        if was == UNGRADED:
+            return []
         return invalidation.propagate(
             db, project_id, "claim", claim_id,
             f"the grade of the review statement {claim_id} went from {_named(was)} to {_named(found['grade'])}, "

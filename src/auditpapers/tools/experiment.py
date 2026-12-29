@@ -19,6 +19,7 @@ registry with both sets.
 from __future__ import annotations
 
 import json
+import re
 
 from .. import answers, flow, metrics, store
 from ..hashing import sha256_file
@@ -28,11 +29,14 @@ from ..tables import read_table
 from . import MAX_ROWS, Refusal, Registry, Session, Tool, proposals, trim
 
 EVERY_ROLE = frozenset({"agent:planner", "agent:programmer", "agent:reviewer"})
-# The reviewer is blind to results and to the author's requests.
+# The reviewer reads no metric, no test and no request itself (metrics_compute, stats_dm,
+# approval_status and flow_status are the authors'); project_status tells every role how many
+# runs and requests there are and which wait.
 AUTHORS = frozenset({"agent:planner", "agent:programmer"})
 
 _ID = {"type": "string", "minLength": 1, "maxLength": 80}
-_TABLE = {"type": "string", "pattern": "^[a-z_]{1,40}$"}
+_TABLE_NAME = re.compile(r"[a-z_]{1,40}")
+_TABLE = {"type": "string", "pattern": f"^{_TABLE_NAME.pattern}$"}
 _SCALAR = {"type": ["string", "number", "integer", "boolean"]}
 
 
@@ -41,15 +45,16 @@ _SCALAR = {"type": ["string", "number", "integer", "boolean"]}
 # proposed lesson waits for the owner, and a rejected one may be what the owner turned away.
 _NOT_THROUGH_READ_TOOLS = frozenset({"lesson"})
 # The subject of a request no session is told of: an idea of an article is the owner's to choose, and
-# the reason he gives when he rejects one says what the idea was (`ideas.SUBJECT`; G12 of the proposal
-# of 2026-12-21). The tools that show approvals leave these requests out, and count them nowhere.
+# the reason he gives when he rejects one says what the idea was (`ideas.SUBJECT`). The tools that show approvals leave these requests out, and count them nowhere.
 _NOT_TOLD = "idea"
 
 
 def _read_rule(session: Session, arguments: dict) -> str | None:
     table = arguments.get("table")
-    if not isinstance(table, str) or not table.replace("_", "").isalpha():
-        return None                      # not a table name: the schema check refuses it
+    if not isinstance(table, str) or not _TABLE_NAME.fullmatch(table):
+        # Not a name the schema accepts: the schema check refuses it. (A name that ends in a
+        # line break passes the schema's `$`; the store's own check_read refuses it.)
+        return None
     if table in _NOT_THROUGH_READ_TOOLS:
         return f"read:{table}"
     try:
@@ -96,8 +101,13 @@ def _flow_status(session: Session, arguments: dict) -> dict:
     summary = f"Phase {found.phase}; next move: {found.next}. {found.what}"
     if found.blocked:
         summary += f" Blocked: {found.blocked}."
-    return answers.ok(summary, ids={"approval": sorted(found.ids.values())},
-                      next_steps=steps, data=found.to_dict())
+    # flow.position names each id by its step: every step's id is an approval, in the order of the
+    # flow, except the review's, which is the artifact of the review.
+    ids = {"approval": [found.ids[step] for step in ("plan", "code", "execution", "conclusions")
+                        if step in found.ids]}
+    if "review" in found.ids:
+        ids["artifact"] = [found.ids["review"]]
+    return answers.ok(summary, ids=ids, next_steps=steps, data=found.to_dict())
 
 
 def _store_get(session: Session, arguments: dict) -> dict:
@@ -126,7 +136,11 @@ def _store_list(session: Session, arguments: dict) -> dict:
                             actor=session.role, where=arguments.get("where"), order_by="id")
     except PermissionDenied:
         raise
-    except Exception as error:   # an unknown column is the caller's mistake, not a fault
+    except Exception as error:
+        # With a filter given, an unknown column is the caller's mistake, not a fault; with
+        # none, the fault is the tool's, and Registry._run answers it as such.
+        if not arguments.get("where"):
+            raise
         raise Refusal(f"{table} could not be listed with that filter.",
                       cause=f"{type(error).__name__}: {error}"[:200],
                       retry="Filter only by columns the table has; read one row with "
@@ -269,8 +283,8 @@ def register(registry: Registry | None = None) -> Registry:
     registry.add(Tool(
         "flow_status",
         "The phase of this project's experiment (plan, code, review, execution, conclusions, "
-        "done), whose move is next, what is waiting and what is blocked. Read from the "
-        "records: a session that starts with no memory of earlier ones calls this first.",
+        "done; study for the project of a study), whose move is next, what is waiting and what is blocked. Read from the "
+        "records. A session that starts with no memory of earlier ones calls this after project_status.",
         {"type": "object", "additionalProperties": False}, AUTHORS, _flow_status))
     registry.add(Tool(
         "project_status",
@@ -279,7 +293,8 @@ def register(registry: Registry | None = None) -> Registry:
         {"type": "object", "additionalProperties": False}, EVERY_ROLE, _project_status))
     registry.add(Tool(
         "store_get",
-        "Read one row by id from a table your role may read. Returns the row as stored.",
+        "Read one row by id from a table your role may read. A long text in the row is cut, "
+        "and the cut says so.",
         {"type": "object", "additionalProperties": False, "required": ["table", "id"],
          "properties": {"table": _TABLE, "id": _ID}},
         EVERY_ROLE, _store_get, guard=_read_rule))
@@ -314,7 +329,9 @@ def register(registry: Registry | None = None) -> Registry:
     registry.add(Tool(
         "stats_dm",
         "Diebold-Mariano test of equal predictive accuracy between two completed runs "
-        "evaluated on the same forecast origins. Returns statistic, p-value and details.",
+        "evaluated on the same forecast origins. Returns statistic, p-value and details. "
+        "The horizon is read from the two runs; a horizon given is only checked against it, "
+        "and a different one is refused.",
         {"type": "object", "additionalProperties": False, "required": ["run_a", "run_b"],
          "properties": {"run_a": _ID, "run_b": _ID,
                         "loss": {"enum": ["squared_error", "absolute_error"]},

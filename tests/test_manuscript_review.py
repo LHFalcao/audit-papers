@@ -113,6 +113,10 @@ class AReading(Reviewing):
                                       comment("run", run), comment("section", "introduction")))
         self.assertEqual((len(found["comments"]), found["refused"]), (4, []))
 
+    def test_what_a_comment_may_point_at_is_known_for_every_kind_the_contract_lists(self):
+        """Final review R-0723: the kinds of targets() were spelled apart from TARGETS, which the answers read."""
+        self.assertEqual(set(review.targets(self.db, self.alpha, self.build)), set(review.TARGETS))
+
     def test_a_citation_is_pointed_at_by_its_key(self):
         link = self.citation()
         self.state(r"Linear models were compared before \citep{zeng2023}.", [self.bound("zeng2023", link, "citation")])

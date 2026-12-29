@@ -71,6 +71,10 @@ Why the margin is not wide:
 | 60 / 20 / 20 % of all rows | 3,389 | 1.6559 | 0.8454 | no | 0.4239 / 0.4391 |
 | 80 / 10 / 10 % of all rows | 1,647 | 1.5881 | 0.8682 | no | 0.3679 / 0.4154 |
 
+The 70 / 10 / 20 row was cut with floating-point products, so its validation range ends at
+row 13,935 and not 13,936: the test range has one row more, 3,390 windows against 3,389. The
+reading below does not turn on it.
+
 With any other split Repeat is off by 23 to 28%, far outside its tolerance, and the
 pilot's rule would have returned `inconclusive` instead of a verdict on DLinear. So the
 split had to be right, and the system would have said so if it were not.

@@ -81,7 +81,8 @@
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "description": "Recorded and signed; no code reads it."
         }
       }
     },
@@ -320,7 +321,8 @@
       }
     },
     "variability": {
-      "type": "object"
+      "type": "object",
+      "description": "Recorded and signed; no code reads it."
     },
     "confirmatory_analysis": {
       "type": "object",
@@ -371,7 +373,8 @@
       "enum": [
         "evaluation",
         "assisted"
-      ]
+      ],
+      "description": "Recorded and signed; no code reads it."
     },
     "stopping_rule": {
       "type": "string"

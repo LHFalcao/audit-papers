@@ -9,6 +9,7 @@ import datetime
 import sqlite3
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 from _util import HUMAN, agent, temp_home, tool
@@ -20,6 +21,21 @@ from auditpapers import charter, invalidation, keepout, signing, submission
 from auditpapers.submission import FAILED, OWNERS, PASSED, SubmissionError
 
 TODAY = datetime.date.today().isoformat()
+
+
+class FailingCommit:
+    """A connection whose COMMIT fails, as SQLite's does when a reader holds the file past the busy timeout."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, *args):
+        if sql == "COMMIT":
+            raise sqlite3.OperationalError("database is locked")
+        return self.conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
 
 
 class Submitting(Reviewing):
@@ -151,7 +167,8 @@ class TheBundle(Submitting):
         self.assertEqual(self.home / row["uri"], folder)
         self.assertEqual(submission.bundle_hash(folder), found["sha256"])
         self.assertEqual((found["build"], found["already"]), (self.build, False))
-        self.assertEqual(submission.build_of(self.db, self.alpha, found["bundle"]), self.build)
+        self.assertEqual([listed["build"] for listed in submission.bundles(self.db, self.alpha)
+                          if listed["bundle"] == found["bundle"]], [self.build])
 
     def test_a_second_export_of_the_same_build_gives_the_same_bundle(self):
         first, again = self.bundle(), self.bundle()
@@ -164,6 +181,17 @@ class TheBundle(Submitting):
             self.bundle()
         self.assertEqual(self.packages(), 0)
         self.assertFalse((self.home / submission.FOLDER).exists())
+
+    def test_a_failed_commit_removes_the_new_folder_and_keeps_the_earlier_bundle(self):
+        """Final review R-0823: a bundle whose COMMIT failed left its folder on disk, named by no row."""
+        earlier = Path(self.bundle()["folder"])
+        (earlier / "notes.txt").write_text("added later\n", encoding="utf-8")   # it no longer holds: a new one is made
+        with mock.patch.object(self.db, "_conn", FailingCommit(self.db._conn)), \
+                self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            self.bundle()
+        self.assertEqual(self.packages(), 1)
+        self.assertEqual(sorted(earlier.parent.iterdir()), [earlier])
+        self.assertTrue((earlier / "main.tex").is_file())
 
     def test_a_keep_out_term_or_a_hygiene_finding_in_a_file_stops_it(self):
         self.list_terms("error")

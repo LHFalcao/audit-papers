@@ -38,6 +38,9 @@ ACTOR = "tool:pilot"
 _ALLOWED_OVERRIDES = {"lookback", "horizon", "max_epochs", "seeds"}
 COMPONENT = "trend decomposition"   # what names the paper's model; the Linear ablation removes it
 SEASON = 24   # hourly data: one day
+# The factor DLinear.fit multiplies the learning rate by after each epoch, by the name a protocol gives
+# its schedule (training.lr_schedule.kind). A schedule not named here is one the pilot cannot train with.
+LR_DECAY_BY_SCHEDULE = {"halve_each_epoch": 0.5}
 
 
 class PilotError(RuntimeError):
@@ -46,6 +49,16 @@ class PilotError(RuntimeError):
 
 @dataclass
 class PilotOutcome:
+    """What one pilot run did: the rows it wrote, its numbers against the targets, and its two results.
+
+    ``runs`` holds one entry per model and seed run (the extra runs carry ``exploratory`` true);
+    ``targets`` one entry per registered target, with the mean obtained and whether it is within the
+    tolerance; ``claims`` the ids of the claims written. ``deviations`` lists every way the run departs
+    from the signed protocol. The two results are kept apart: ``system_ok`` with ``system_notes`` says
+    whether the pipeline kept its evidence and chain intact, ``classification`` what it found about the
+    paper. ``extras`` is the summary of the extra runs, or None when none were asked for.
+    """
+
     pipeline_id: str
     project_id: str
     experiment_id: str
@@ -79,37 +92,60 @@ def _get_or_create(db: Database, table: str, match: dict, row: dict, prov: Prove
     return store.insert(db, table, {**match, **row}, prov)
 
 
-def _classification(outcome: PilotOutcome, leakage_passed: bool, deviations: list[str]) -> str:
+def _classification(outcome: PilotOutcome, leakage_passed: bool) -> str:
     central = [t for t in outcome.targets if t["central"]]
     repeat = [t for t in outcome.targets if t["model"] == "Repeat"]
-    if not outcome.system_ok or not leakage_passed or deviations or not central or not repeat:
+    if not outcome.system_ok or not leakage_passed or outcome.deviations or not central or not repeat:
         return "inconclusive"
+    # run_pilot also records a Repeat outside its tolerance as a deviation, so on a pilot the
+    # line above returns first; the rule stays here so that it holds for any outcome.
     if not all(t["within"] for t in repeat):
         return "inconclusive"
-    elif all(t["within"] for t in central):
+    if all(t["within"] for t in central):
         return "reproduced"
-    elif any(t["within"] for t in central):
+    if any(t["within"] for t in central):
         return "partial"
-    else:
-        return "not reproduced"
+    return "not reproduced"
 
 
 def _runs_as_written(body: dict) -> None:
     """Refuse, before any run, a protocol the pilot does not run as it is written.
 
-    The pilot runs DLinear against Repeat and nothing else: the contract of a protocol lets a
-    target, a baseline and a comparison name any model, and a protocol that names another would
-    have every run made and recorded before failing with no claim, no analysis and no report.
+    The pilot runs DLinear against the one baseline Repeat and nothing else: the contract of a
+    protocol lets the model, a target, a baseline and a comparison name any model, and lets a
+    target read a metric the protocol does not compute. A protocol that does would either have
+    every run made and recorded before failing with no claim, no analysis and no report, or be
+    run as something else under its hash. It trains with the schedules of
+    ``LR_DECAY_BY_SCHEDULE`` and always shuffles the training batches: the contract accepts any
+    schedule and either order, and a protocol that registers another would be trained otherwise
+    than it says and recorded under its hash.
+
+    ``body`` has been validated by `protocol.load`: the contract requires the fields read here.
     """
-    models = sorted({target["model"] for target in body.get("targets", [])} - {"DLinear", "Repeat"})
+    if body["model"]["name"] != "DLinear":
+        raise PilotError(f"the pilot trains DLinear; the protocol registers the model {body['model']['name']!r}")
+    models = sorted({target["model"] for target in body["targets"]} - {"DLinear", "Repeat"})
     if models:
         raise PilotError(f"the pilot runs DLinear and Repeat only; the protocol has a target of {', '.join(models)}")
-    baseline = (body.get("baselines") or [{}])[0].get("name")
-    if baseline != "Repeat":
-        raise PilotError(f"the pilot's baseline is Repeat; the protocol registers {baseline!r}")
-    comparison = (body.get("confirmatory_analysis") or {}).get("comparison")
-    if comparison is not None and list(comparison) != ["DLinear", "Repeat"]:
+    unlisted = sorted({target["metric"] for target in body["targets"]} - set(body["metrics"]))
+    if unlisted:
+        raise PilotError(f"a target names {', '.join(unlisted)}, which the protocol's metrics do not list")
+    baselines = [item["name"] for item in body["baselines"]]
+    if baselines[0] != "Repeat":
+        raise PilotError(f"the pilot's baseline is Repeat; the protocol registers {baselines[0]!r}")
+    if len(baselines) > 1:
+        raise PilotError(f"the pilot runs one baseline, Repeat; the protocol registers {len(baselines)}: "
+                         f"{', '.join(map(str, baselines))}")
+    comparison = body["confirmatory_analysis"]["comparison"]
+    if list(comparison) != ["DLinear", "Repeat"]:
         raise PilotError(f"the pilot compares DLinear with Repeat; the protocol registers {list(comparison)}")
+    schedule = body["training"]["lr_schedule"].get("kind")
+    if schedule not in LR_DECAY_BY_SCHEDULE:
+        raise PilotError(f"the pilot trains with the learning-rate schedule {', '.join(sorted(LR_DECAY_BY_SCHEDULE))}; "
+                         f"the protocol registers {schedule!r}")
+    if body["training"]["shuffle_train"] is not True:
+        raise PilotError("the pilot shuffles the training batches every epoch; the protocol's shuffle_train is "
+                         f"{body['training']['shuffle_train']}")
 
 
 def run_pilot(
@@ -125,6 +161,23 @@ def run_pilot(
     repo_root: str | Path | None = None,
     log=None,
 ) -> PilotOutcome:
+    """Run the protocol in ``protocol_dir`` once, record every step, and return what it did.
+
+    The phases run in this order: refuse a protocol the pilot does not run as written; load the data
+    (the pinned dataset from the bronze layer, or a synthetic series); register the project, dataset,
+    protocol, experiment and models; run the leakage checks on the pipeline; run Repeat and DLinear for
+    every seed; run the extra models; set each target against its mean; write the claims with their
+    evidence; run the confirmatory test; decide the two results (system, then science); and write the
+    report as an artifact that depends on every claim.
+
+    ``data`` is "real" or "synthetic"; real data needs a signed protocol and human-verified targets.
+    ``leak`` plants a named temporal leak in the preparation, to see the detector fire. ``overrides``
+    changes lookback, horizon, max_epochs or seeds, on synthetic data only, and is recorded as a
+    deviation. ``extras`` adds the runs outside the protocol (the Linear ablation, and SeasonalNaive
+    when the lookback holds a season); they are exploratory and are never the evidence of a claim.
+    ``repo_root`` is the source tree whose commit and clean state are recorded (the package's own
+    tree when None). ``log`` is called with one line after each run.
+    """
     log = log or (lambda message: None)
     home = Path(home)
     protocol_dir = Path(protocol_dir)
@@ -181,6 +234,9 @@ def run_pilot(
     training["max_epochs"] = int(overrides.get("max_epochs", training["max_epochs"]))
     seeds = [int(s) for s in overrides.get("seeds", body["seeds"])]
     kernel = int(body["model"].get("moving_average_kernel", 25))
+    if kernel < 1 or kernel % 2 == 0:
+        raise PilotError(f"model.moving_average_kernel is {kernel}: the moving average needs a positive odd "
+                         "width. Nothing is run.")
     if overrides:
         deviations.append(f"parameters changed from the protocol: {json.dumps(overrides, sort_keys=True)}")
     if not proto.signed:
@@ -211,6 +267,8 @@ def run_pilot(
             "Repeat": _get_or_create(db, "model", {"project_id": project_id, "name": "Repeat"},
                                      {"role": "baseline", "config_json": body["baselines"][0]}, prov),
         }
+    # `outcome.deviations` is the same list as the local `deviations`: the deviation appended below when
+    # Repeat misses its tolerance reaches the outcome, the classification and the report through it.
     outcome = PilotOutcome(pipeline_id, project_id, experiment_id, data, proto.sha256, proto.signed,
                            dataset_sha, code, leak_variant=leak, deviations=deviations)
 
@@ -258,7 +316,8 @@ def run_pilot(
             history = model.fit(
                 prepared, max_epochs=training["max_epochs"], batch_size=training["batch_size"],
                 learning_rate=training["learning_rate"], patience=training["early_stopping_patience"],
-                seed=seed, drop_last=training["drop_last_train"],
+                seed=seed, lr_decay=LR_DECAY_BY_SCHEDULE[training["lr_schedule"]["kind"]],
+                drop_last=training["drop_last_train"],
             )
             return model.predict(x_test), {"best_epoch": history.best_epoch,
                                            "best_val_loss": history.best_val_loss,
@@ -273,6 +332,7 @@ def run_pilot(
     # -- extra runs outside the protocol: always exploratory, never the evidence of a claim.
     # The mechanism claim of ADR-038 is judged against the ablation and depends on it. ------
     if extras:
+        # `execute` reads `model_ids` when it is called, so the extra models added here can be run by it.
         with db.tx():
             if lookback >= SEASON:
                 model_ids["SeasonalNaive"] = _get_or_create(
@@ -301,6 +361,7 @@ def run_pilot(
             "result_json": summary, "protocol_sha256": proto.sha256,
             "deviation": "runs outside the pre-registered protocol (ablation without decomposition, seasonal-naive baseline)",
         }, prov)
+        # Set before the claims are written: the mechanism claim reads the ablation's mean from here.
         outcome.extras = summary
 
     outcome.leak = leak_report.to_dict()
@@ -322,6 +383,7 @@ def run_pilot(
         entry = {
             "cell_id": target["cell_id"], "model": target["model"], "metric": target["metric"],
             "published": target["published"], "tolerance": target["tolerance"], "central": target["central"],
+            # Population standard deviation (ddof=0), as in the exploratory summary above; the report says so.
             "obtained": obtained, "std": float(np.std(values_)) if len(values_) > 1 else 0.0,
             "min": float(np.min(values_)), "max": float(np.max(values_)), "n_runs": len(values_),
             "comparable": data == "real",
@@ -422,31 +484,34 @@ def run_pilot(
     if not leak_report.passed:
         analysis_deviations.append("leakage detected in the pipeline")
     confirmatory = not analysis_deviations and "error" not in stat
+    deviation = None if confirmatory else ("; ".join(analysis_deviations) or stat.get("error", "unspecified"))
     store.insert(db, "analysis", {
         "project_id": project_id, "experiment_id": experiment_id,
         "kind": "confirmatory" if confirmatory else "exploratory",
         "test": plan["test"], "design_json": design.to_dict(), "result_json": stat,
         "protocol_sha256": proto.sha256,
-        "deviation": None if confirmatory else ("; ".join(analysis_deviations) or stat.get("error", "unspecified")),
+        "deviation": deviation,
     }, prov)
-    outcome.analysis = {**stat, "kind": "confirmatory" if confirmatory else "exploratory"}
+    outcome.analysis = {**stat, "kind": "confirmatory" if confirmatory else "exploratory", "deviation": deviation}
 
     # -- the two results ----------------------------------------------------
-    notes = []
+    # A failure means the system cannot be trusted; a warning is reported and leaves it accepted.
+    failures = []
     for claim_id in outcome.claims:
         problems = lineage.verify(db, claim_id, project_id=project_id, home=home)
-        notes += [f"lineage of {claim_id}: {p}" for p in problems]
+        failures += [f"lineage of {claim_id}: {p}" for p in problems]
     chain_ok, broken = audit.verify(db)
     if not chain_ok:
-        notes.append(f"audit log chain broken at entry {broken}")
+        failures.append(f"audit log chain broken at entry {broken}")
     if leak and leak_report.passed:
-        notes.append(f"the planted leak '{leak}' was NOT detected")
+        failures.append(f"the planted leak '{leak}' was NOT detected")
+    warnings = []
     if code["dirty"]:
-        notes.append("no clean commit: results are tied to the source-tree hash only")
-    outcome.system_notes = notes
-    outcome.system_ok = not [n for n in notes if not n.startswith("no clean commit")]
+        warnings.append("no clean commit: results are tied to the source-tree hash only")
+    outcome.system_notes = failures + warnings
+    outcome.system_ok = not failures
 
-    outcome.classification = _classification(outcome, leak_report.passed, deviations)
+    outcome.classification = _classification(outcome, leak_report.passed)
 
     # -- report -------------------------------------------------------------
     text = report.pilot_report(outcome, body, dataset_row["name"], lookback, horizon)

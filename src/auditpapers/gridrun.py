@@ -113,6 +113,8 @@ TAKES = {"DLinear": ("moving_average_kernel", *_TRAINING), "Linear": _TRAINING, 
 PACKAGED = ("PatchTST",)
 # A study names roles the model table does not have: the study's own word stays in the model's entry.
 _ROLE = {"studied": "paper", "baseline": "baseline", "ablation": "ablation", "reference": "baseline"}
+PHASE = 5     # execution, in charter.PHASES
+SEGMENTS = ("train", "val", "test")    # the ranges of a dataset's split, in the order of its rows
 
 
 class GridError(RuntimeError):
@@ -144,7 +146,7 @@ def _load(home: Path, directory: Path, entry: dict) -> tuple[str | None, _Data |
 
 
 def _series(home: Path, entry: dict, manifest: dict) -> _Data | str:
-    split = Split.from_dict({name: manifest["split"][name] for name in ("train", "val", "test")})
+    split = Split.from_dict({name: manifest["split"][name] for name in SEGMENTS})
     if manifest["kind"] == "synthetic":
         values = make_series(manifest["shape"]["rows"], manifest["shape"]["variables"], seed=0)
         if sha256_bytes(np.ascontiguousarray(values).tobytes()) != manifest["sha256"]:
@@ -172,9 +174,6 @@ def pipeline_findings(data: _Data, cell: design.Cell) -> list[leakage.LeakFindin
     return leakage.run_all(data.values, prepare_fn, data.split, list(data.manifest["columns"])).findings
 
 
-SEGMENTS = ("train", "val", "test")
-
-
 def _manifests(body: dict, directory: Path) -> tuple[dict[str, dict], list[str]]:
     """The dataset manifests of the study, read as `run` reads them, and the ones that cannot be read."""
     found, said = {}, []
@@ -186,14 +185,28 @@ def _manifests(body: dict, directory: Path) -> tuple[dict[str, dict], list[str]]
     return found, said
 
 
+def _whole_above_zero(value) -> bool:
+    """A batch size a run can train with: a whole number above 0 (a bool is not one)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _batch_sizes(model: dict) -> list:
+    """The batch sizes a run of a model may be trained with, as written: its configuration's and the
+    listed values of its space (a space value that is not a list is `design._space_problems`'s to say)."""
+    written = [model["configuration"]["batch_size"]] if "batch_size" in (model.get("configuration") or {}) else []
+    listed = (model["tuning"].get("space") or {}).get("batch_size")
+    return written + (listed if isinstance(listed, list) else [])
+
+
 def _smallest_batch(model: dict) -> int:
-    """The fewest training windows any run of a model trained here needs, whatever point it is run with:
-    one batch when the last short batch is dropped (`DLinear.fit`), one window otherwise."""
+    """The fewest training windows any run of a model trained here needs, over the points its tuning runs
+    are made at (`design.points`, the configuration alone when there is none): one batch when the last
+    short batch is dropped (`DLinear.fit`), one window otherwise. A batch size that is not a whole number
+    above 0 is left out: `static_problems` says it."""
     has = model.get("configuration") or {}
-    space = (model["tuning"].get("space") or {}) if model["tuning"]["budget_runs"] else {}
-    batches = space.get("batch_size") or [has.get("batch_size", 1)]
-    dropped = space.get("drop_last_train") or [has.get("drop_last_train", True)]
-    return min(batches) if all(dropped) else 1
+    needs = [merged.get("batch_size", 1) if merged.get("drop_last_train", True) else 1
+             for merged in ({**has, **point} for point in design.points(model) or [{}])]
+    return min((need for need in needs if _whole_above_zero(need)), default=1)
 
 
 def _windows(rows: int, split: Split, cell: design.Cell) -> dict[str, int]:
@@ -208,7 +221,7 @@ def _range_problems(body: dict, manifests: dict[str, dict]) -> list[str]:
     study, which needs one training batch and one validation window (`DLinear.fit`)."""
     said = []
     batches = {model["name"]: _smallest_batch(model) for model in body["models"]
-               if _local(model) and model["origin"]["kind"] != design.AGENT
+               if _local(model) and not design.by_agent(model)
                and "batch_size" in TAKES.get(model["name"], ())}
     for name, manifest in manifests.items():
         rows = manifest["shape"]["rows"]
@@ -249,7 +262,7 @@ def static_problems(body: dict, directory: str | Path | None = None, *, packaged
         if not _local(model):
             continue
         name, has = model["name"], model.get("configuration") or {}
-        if model["origin"]["kind"] == design.AGENT:
+        if design.by_agent(model):
             continue
         if name not in TAKES:
             said.append(f"models.{name}: '{name}' is not a model that runs here ({', '.join(TAKES)}); "
@@ -260,6 +273,10 @@ def static_problems(body: dict, directory: str | Path | None = None, *, packaged
                  for value in has if value not in TAKES[name]]
         said += [f"models.{name}: tuning.space names {value}, which its configuration does not have"
                  for value in (model["tuning"].get("space") or {}) if value not in has]
+        wrong = [value for value in _batch_sizes(model) if not _whole_above_zero(value)]
+        if wrong and "batch_size" in TAKES[name]:
+            said.append(f"models.{name}: batch_size must be a whole number above 0, not "
+                        + ", ".join(repr(value) for value in wrong))
     for model in body["models"]:
         # A run trained elsewhere is packaged only under a signed study: unsigned, it is counted and left.
         if _local(model) or not packaged:
@@ -295,11 +312,6 @@ def problems(found: protocol_mod.Protocol, kinds_of: dict[str, str | None],
     if not found.signed and "real" in kinds_of.values():
         said.append("the study is not signed: real data are run only under a signed study protocol")
     return said + [item for item in data.values() if isinstance(item, str)]
-
-
-def _unit(body: dict, model: dict, cell: design.Cell) -> str:
-    """What the tuning budget of a model is counted per, for one cell: the name `design.tuning` gives it."""
-    return design.tuning_unit(body, model, cell)
 
 
 def _validation_loss(db: Database, home: Path, run_id: str) -> float:
@@ -345,6 +357,9 @@ def _selection(db: Database, home: Path, found: protocol_mod.Protocol, model: di
                                "run_id": run["id"], "best_val_loss": _validation_loss(db, home, run["id"])})
     chosen = min(candidates, key=lambda item: (item["best_val_loss"], item["index"])) if candidates else None
     # No experiment on the row: the analyses of an experiment are read as tests of it (`conclusions`).
+    # The row records a rule applied, not a test of a hypothesis. It has no deviation, and the table lets
+    # only a confirmatory row have none (the CHECK on analysis in 001_core.sql); with no experiment, no
+    # reader of tests takes it.
     analysis_id = store.insert(db, "analysis", {
         "project_id": project["id"], "experiment_id": None, "kind": "confirmatory", "test": SELECTION,
         "design_json": {"study": body["id"], "model": model["name"], "unit": unit, "rule": RULE,
@@ -403,8 +418,11 @@ def _predictor(name: str, configuration: dict, ready, x_test: np.ndarray, cell: 
     if name == "Repeat":
         return lambda: (repeat_last(x_test, cell.horizon), None)
 
+    # Linear takes no kernel (TAKES): it is DLinear with a width of 1.
+    kernel = configuration["moving_average_kernel"] if name == "DLinear" else 1
+
     def train_and_predict():
-        model = DLinear(cell.lookback, cell.horizon, kernel=configuration.get("moving_average_kernel", 1), seed=seed)
+        model = DLinear(cell.lookback, cell.horizon, kernel=kernel, seed=seed)
         history = model.fit(
             ready, max_epochs=configuration["max_epochs"], batch_size=configuration["batch_size"],
             learning_rate=configuration["learning_rate"], patience=configuration["early_stopping_patience"],
@@ -575,7 +593,7 @@ def _package(home: Path, found: protocol_mod.Protocol, row, item, model: dict, p
                 plan={"study": found.body["id"], "key": row.key, "kind": row.kind, "tuning_point": point,
                       "selection": selection_id, "protocol_sha256": found.sha256})
             staged = manual_executor.build_package(spec, row.key, work)["staged_dir"]
-        except (ExecutorError, third_party.ThirdPartyError) as error:
+        except (ExecutorError, third_party.ThirdPartyError, fetch.HashMismatch) as error:
             raise GridError(f"{row.key} cannot be packaged: {error}") from error
         said["new"] = True
     return {**said, "archive": str(staged / f"{kaggle.slug(row.key)}.zip")}
@@ -608,7 +626,7 @@ def record(db: Database, home: str | Path, directory: str | Path, *, plan_key: s
     file and code), a return of another package. What is recorded is what `deeprun.record`
     records: the run, its prediction table, the metrics computed here, a failed run when the
     check fails. A return is recorded whether or not the study's phase is still in the article's
-    track: what was trained is evidence either way (sweep S-153, a proposal with the owner).
+    track: what was trained is evidence either way.
     """
     home, directory = Path(home), Path(directory)
     found, _ = _checked(home, directory)
@@ -645,7 +663,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
         runner_name: str = "local-job") -> dict:
     """Make the local runs of the study in ``directory`` that the database lacks.
 
-    ``limit`` is how many planned runs this call may take up. Returns what was made (one
+    ``limit`` is how many local runs this call may make; packaged runs are not counted. Returns what was made (one
     entry per attempt), how many planned runs ended completed and failed, and what was
     left: ``left`` for another call, ``waiting`` for the tuning runs of their model,
     ``unchosen`` because no tuning run of their model completed, ``stopped`` by the
@@ -653,14 +671,14 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
     (``new`` when this call wrote it); ``remote`` counts those left unpackaged because the
     study is not signed. ``runner`` says why the runs of models written by an agent were left
     (the runner could not start a job, its image holds another harness, or a job failed
-    outside its model), None otherwise.
+    outside its model), None otherwise. ``leak_findings`` lists what the leak checks of each cell find.
     ``download`` fetches third-party code in tests.
     """
     log = log or (lambda message: None)
     home, directory = Path(home), Path(directory)
     found, data = _checked(home, directory)
     body = found.body
-    refused = charter.outside_track(db, store.project_name(body), 5)
+    refused = charter.outside_track(db, store.project_name(body), PHASE)
     if refused:
         raise GridError(f"this study is not run: {refused}")
     if design.agent_models(body) and runner is None:
@@ -695,9 +713,10 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
     chosen: dict[tuple[str, str], dict | None] = {}
 
     def selection(model: dict, cell: design.Cell) -> dict | None:
-        unit = (model["name"], _unit(body, model, cell))
+        unit = (model["name"], design.tuning_unit(body, model, cell))
         if chosen.get(unit) is None:
-            # Something is written only if a tuning run exists, and then the project does too.
+            # _selection writes only when every tuning run of the unit is finished; it needs the project, and the
+            # protocol and experiment rows are written as soon as the project exists.
             ready = db.one("SELECT 1 AS yes FROM project WHERE name = ?", (store.project_name(body),)) is not None
             chosen[unit] = _selection(db, home, found, model, unit[1], registered()["prov"] if ready else None)
         return chosen[unit]
@@ -755,17 +774,17 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             if local and limit is not None and taken >= limit:
                 result["left"] += 1
                 continue
-            if model["origin"]["kind"] == design.AGENT and not probed:
+            if design.by_agent(model) and not probed:
                 probed = True                   # once per call, before the first job: can the runner start one?
                 said, image = _cannot_start(home / "jobs" / "study" / body["id"] / PROBE, runner)
                 if said is not None:
                     result["runner"] = said
                     log(result["runner"] + "; the runs of models written by an agent are left for another call")
-            if model["origin"]["kind"] == design.AGENT and result["runner"] is not None:
+            if design.by_agent(model) and result["runner"] is not None:
                 result["left"] += 1             # the runner cannot run it in this call: the next call takes it up
                 continue
             # A point is chosen only when a final run is about to use it.
-            point, selection_id = getattr(item, "point", None), None
+            point, selection_id = (item.point if row.kind == "tuning" else None), None
             if row.kind == "final" and model["tuning"]["budget_runs"]:
                 picked = selection(model, item.cell)
                 if picked is None or picked["chosen"] is None:
@@ -779,15 +798,16 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
             taken += 1
             configuration = {**(model.get("configuration") or {}), **(point or {})}
             shared, x_test = setting(item.cell)
-            project_id, prov = ids["project_id"], ids["prov"]
+            known = registered()
+            project_id, prov = known["project_id"], known["prov"]
             model_id = _get_or_create(db, "model", {"project_id": project_id, "name": model["name"]},
                                       {"role": _ROLE[model["role"]], "config_json": model}, prov)
             seed = 0 if item.seed is None else item.seed
             config = {"study": body["id"], "kind": row.kind, "model": model["name"], "dataset": item.cell.dataset,
                       "lookback": item.cell.lookback, "horizon": item.cell.horizon, "seed": item.seed,
                       "configuration": configuration, "tuning_point": point, "selection": selection_id}
-            written = model["origin"]["kind"] == design.AGENT
-            if written:
+            by_agent = design.by_agent(model)
+            if by_agent:
                 config |= {"origin": design.AGENT, "code_sha256": model["origin"]["sha256"]}
                 predict = _agent_predictor(
                     home / "jobs" / "study" / body["id"] / row.key, found.directory / model["origin"]["file"],
@@ -804,13 +824,13 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
                 try:
                     made = localrun.execute(
                         db, shared, model_name=model["name"], model_id=model_id, seed=seed, config=config,
-                        predict=predict, plan_key=row.key, **({"executor": runner_name} if written else {}))
+                        predict=predict, plan_key=row.key, **({"executor": runner_name} if by_agent else {}))
                 # The run is kept as failed by `localrun.execute`; whatever broke it, the others go on.
                 except Exception as error:  # noqa: BLE001
                     entry["error"] = f"{type(error).__name__}: {error}"
                     log(f"{row.key}  {row.kind}  {item.cell.id}  {model['name']}: failed: {entry['error']}")
                     # A job that failed outside its model says nothing of the model: no second attempt now,
-                    # and no other job of a written model in this call. The attempt stays failed (P5 proposal).
+                    # and no other job of a written model in this call. The attempt stays failed.
                     if isinstance(error, ContainerFailed):
                         result["runner"] = f"the job of {model['name']} failed in its container: {error}"
                         log(result["runner"] + "; the runs of models written by an agent are left for another call")

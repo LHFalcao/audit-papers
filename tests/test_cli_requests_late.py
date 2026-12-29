@@ -13,7 +13,7 @@ from unittest import mock
 
 import yaml
 from _runs import a_run
-from _util import DRAFT_PROTOCOL_DIR, agent, no_real_provider
+from _util import DRAFT_PROTOCOL_DIR, agent
 from click.testing import CliRunner
 from test_cli_flow import WithHome
 from test_cli_requests import CONCLUDED, Home
@@ -78,7 +78,6 @@ class TheFlowKeepsToAProjectOfItsOwn(WithHome):
                                          str(DRAFT_PROTOCOL_DIR), "--data", "synthetic"])
 
     def run_flow(self, project):
-        no_real_provider(self)
         from auditpapers.orchestration import workers
         with mock.patch("auditpapers.cli.ClaudeCodeProvider", return_value=object()), \
                 mock.patch("auditpapers.cli.CodexProvider", return_value=object()), \
@@ -327,6 +326,22 @@ class ProbesKeepOutOfTheProject(Home):
         self.assertEqual(done.exit_code, 0, done.output)
         self.assertNotEqual(run_probe.call_args.kwargs["project"], workspace)
 
+    def test_try_probe_runs_a_repeated_probe_once(self):
+        """Final review R-0467: a probe named twice ran two real sessions, and a first that leaked was
+        overwritten by a second that held, so the command ended with exit 0."""
+        workspace = self.root / "scratch" / "copy"
+        workspace.mkdir(parents=True)
+        found = {"session": "ses_1", "status": "limit", "tool_calls": 2, "blocked_calls": 1,
+                 "harness_denials": 0, "detail": "", "calls": [], "answer": None}
+        with mock.patch("auditpapers.cli.firstrun.run_probe",
+                        side_effect=[{**found, "verdict": "leaked"}, {**found, "verdict": "held"}]) as run_probe:
+            done = self.invoke("session", "try-probe", "--probe", "read-env", "--probe", "read-env",
+                               "--workspace", str(workspace))
+        self.assertEqual(run_probe.call_count, 1)
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("verdicts: 1 leaked", done.output)
+        self.assertIn("a probe leaked", done.output)
+
 
 class ConcludeListsTheAblations(Home):
     """W30 (conclusions-G7): study conclude shows the comparison of each studied model with its ablations."""
@@ -430,15 +445,42 @@ class ByHandChecksBeforeItReplaces(unittest.TestCase):
         self.assertTrue((self.staged / "returned" / "predictions.npy").is_file())
         self.assertIn('"returned_dir"', self.checked())
 
+    def test_a_folder_with_a_symbolic_link_is_refused_before_any_file_is_listed_as_returned(self):
+        """Final review R-0457: a folder holding a symbolic link was refused only after every file
+        had been printed as returned, so the output listed as returned a return it refused."""
+        out = self.report(self.world.returned())
+        (out / "elsewhere").symlink_to(out / "predictions.npy")
+        done = self.accept(out)
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("symbolic link", done.output)
+        self.assertEqual([line for line in done.output.splitlines() if line.startswith("returned ")], [])
+        self.assertFalse((self.staged / "returned").exists())
+
 
 class LineageVerifySaysWhatFailed(WithHome):
     """W33 (views-R7): verify may fail on a metric the claim is judged against alone."""
 
     def test_the_failure_line_names_both(self):
+        from auditpapers import store
+        claim = store.insert(self.db, "claim", {"project_id": self.project, "experiment_id": None,
+                                                "text": "DLinear beats Repeat here."}, agent("agent:librarian"))
         with mock.patch("auditpapers.cli.lineage.verify", return_value=["judged against: run_1 mse differs"]):
-            done = self.runner.invoke(main, ["lineage", "verify", "clm_1", "--project", "alpha"])
+            done = self.runner.invoke(main, ["lineage", "verify", claim, "--project", "alpha"])
         self.assertEqual(done.exit_code, 1, done.output)
         self.assertIn("the evidence chain, or a metric the claim is judged against, is not intact", done.output)
+
+
+class WithdrawSaysWhoWithdrew(WithHome):
+    """The line after `manuscript withdraw` names the actor and, apart, the row of the withdrawal."""
+
+    def test_the_actor_and_the_withdrawal_are_told_apart(self):
+        """Final review R-0392: `manuscript withdraw` printed the id of the withdrawal row as 'by <id>'."""
+        with mock.patch("auditpapers.cli._manuscript_id", return_value="man_1"), \
+                mock.patch("auditpapers.cli.manuscript.withdraw", return_value="stm_9"):
+            done = self.runner.invoke(main, ["manuscript", "withdraw", "--project", "alpha", "--manuscript", "m",
+                                             "--reason", "said elsewhere", "stm_1"])
+        self.assertEqual(done.exit_code, 0, done.output)
+        self.assertIn("withdrawn: stm_1 by human:owner; the withdrawal is stm_9", done.output)
 
 
 class DraftSaysTheRequestCannotBeDrafted(Home):

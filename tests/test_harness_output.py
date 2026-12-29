@@ -77,7 +77,7 @@ class TheReader(unittest.TestCase):
     def test_a_reader_that_fails_with_odd_bytes_says_why(self):
         with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.object(extraction, "command", return_value=local(ODD_BYTES + "sys.exit(3)\n")):
-            said = extraction.docker_reader(timeout_s=60)(Path(folder), Path(folder))
+            said = extraction.docker_reader(deadline_s=60)(Path(folder), Path(folder))
         self.assertIn("started", said)
         self.assertIn("\ufffd", said)
 

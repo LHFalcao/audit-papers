@@ -11,7 +11,7 @@ the host writes the test inputs to the job's standard input, one window at a tim
 order, and reads each prediction from the job's standard output before it writes the next
 window. When the host says there is nothing more, the job says what the training said, on the
 same stream, and ends; a job that cannot go on says why, on the stream too. The job writes no
-file for the host: nothing it leaves in a folder is read (security-M1, G2, G7). One job is one
+file for the host: nothing it leaves in a folder is read. One job is one
 seed: each seed of an experiment is a process of its own.
 
 Before it loads the model's file the harness says so on the stream (READY). A process that ends
@@ -36,10 +36,9 @@ The model has no test target before it has answered for that window. The job's p
 holds the rows of training and validation, and the test window it is asked about; the next
 window, whose input reaches one row further, is written only after the answer to this one
 was read. A model can remember the windows it was shown, which are the past of the window it
-is asked about, and learn from them as it goes; whether that is allowed is not decided (the
-reference models are frozen after fit; see the proposal online-adaptation-within-a-seed of the
-review of 2026-12-14). It cannot keep them for the next seed,
-which is another process (in the container; `agentrun.in_process`, for tests, is a thread of
+is asked about, and learn from them as it goes within one seed; the reference models do not
+(they are frozen after fit), and whether the agent's model may is not decided. It cannot keep
+them for the next seed, which is another process (in the container; `agentrun.in_process`, for tests, is a thread of
 the host). Through its arguments the model gets scaled windows only, never the unscaled rows,
 the split or a path;
 its code can read the job's data folder, which holds the rows of training and validation and
@@ -59,16 +58,14 @@ synthetic data says nothing about a model.
 
 This module imports nothing that reads the network or the database.
 
-STATUS: tested with the job in a thread of the test process (`agentrun.in_process`) and in a
-child process started the way the container starts it (`agentrun.process_runner`), with
-models that try to reach the test targets through the batch, the harness's frames, the data
-folder, the seeds of one job, the stream itself and any array of the process, and with a
-series changed after a window (the answers before it do not change). Tried by hand on
-2026-12-15 in a real container of `docker_runner`'s command, with the python:3.12-slim image
-and this source mounted read-only: the stream, the last words, the folder in memory full,
-the time limit and the memory limit. Not run in the project's image: it must be rebuilt to
-carry this harness (`docker build -t auditpapers-cpu:1 .`), and nothing records which
-harness an image holds.
+Tests: the job runs in a thread of the test process (`agentrun.in_process`) and in a child
+process started the way the container starts it (`agentrun.process_runner`), with models that
+try to reach the test targets through the batch, the harness's frames, the data folder, the
+seeds of one job, the stream itself and any array of the process, and with a series changed
+after a window (the answers before it do not change). tests/test_agentrun_image.py runs it in
+the project's image. `study run` asks the image for the hash of this file and of
+`data/windows.py` and refuses a mismatch; `flow run` and `measure cell` do not, so an image
+built before a change of this file has to be rebuilt by hand.
 """
 
 from __future__ import annotations
@@ -256,20 +253,20 @@ class Feed:
         for index, window in enumerate(self._windows):
             if not self._send(to_job, from_job, WINDOW, window):
                 return
-            tag, said = self._read(from_job, (PREDICTION, FAILED), shape)
+            tag, said = self._next_frame(from_job, (PREDICTION, FAILED), shape)
             if tag == FAILED:
                 self.failed = said
                 return
             self.predicted[index] = said
             self.answered = index + 1
         if self._send(to_job, from_job, END):
-            tag, said = self._read(from_job, (INFO, FAILED))
+            tag, said = self._next_frame(from_job, (INFO, FAILED))
             if tag == FAILED:
                 self.failed = said
             else:
                 self.info = said
 
-    def _read(self, from_job, tags: tuple[bytes, ...], shape: tuple[int, ...] = ()) -> tuple[bytes, object]:
+    def _next_frame(self, from_job, tags: tuple[bytes, ...], shape: tuple[int, ...] = ()) -> tuple[bytes, object]:
         """The job's next frame. Its first may be the harness's READY, which is noted (``started``)
         before the frame after it is read."""
         if self.started:
@@ -288,7 +285,7 @@ class Feed:
             return True
         except OSError as error:
             try:
-                _, self.failed = self._read(from_job, (FAILED,))
+                _, self.failed = self._next_frame(from_job, (FAILED,))
             except StreamError:
                 raise error from None
             return False
@@ -328,13 +325,12 @@ def _plain(value):
     return json.loads(text)
 
 
-def serve(code_dir: Path, data_dir: Path, out_dir: Path, reader, writer) -> dict:
+def serve(code_dir: Path, data_dir: Path, reader, writer) -> dict:
     """Fit the model, then answer the host's windows until it says there is nothing more.
 
     Returns what it said last on the stream: the windows it saw and what the training said.
-    ``out_dir`` is the job's working folder; nothing is written there for the host.
     """
-    code_dir, data_dir, out_dir = Path(code_dir), Path(data_dir), Path(out_dir)
+    code_dir, data_dir = Path(code_dir), Path(data_dir)
     job = json.loads((data_dir / JOB_FILE).read_text(encoding="utf-8"))
     values = np.load(data_dir / VALUES_FILE, allow_pickle=False)
     lookback, horizon, seed = int(job["lookback"]), int(job["horizon"]), int(job["seed"])
@@ -393,13 +389,12 @@ def _words(error: BaseException, code_dir: str | Path) -> dict:
                 "where": "unknown", "interface": False}
 
 
-def answer(code_dir: str | Path, data_dir: str | Path, out_dir: str | Path, reader,
-           writer) -> dict | None:
+def answer(code_dir: str | Path, data_dir: str | Path, reader, writer) -> dict | None:
     """Serve one job on a stream. Returns None when it answered every window and said its last
     word; otherwise why it stopped, which it also sent on the stream when it still could. Both
     ends of the stream are closed when it returns."""
     try:
-        serve(Path(code_dir), Path(data_dir), Path(out_dir), reader, writer)
+        serve(Path(code_dir), Path(data_dir), reader, writer)
     except BaseException as error:  # noqa: BLE001 - whatever the model raises, the job says why
         words = _words(error, code_dir)
         with contextlib.suppress(Exception):
@@ -427,6 +422,9 @@ def main(code_dir: str = "/work/code", data_dir: str = "/work/data",
          out_dir: str = "/work/out") -> int:
     """The job's process: 0 when every window the host sent was answered, 1 otherwise.
 
+    ``out_dir`` is the job's working folder; the harness writes nothing there. It stays an
+    argument because the command of a job gives the three folders.
+
     The stream keeps the standard input and output the process was started with. Those two
     are then moved away from the model: what it prints goes to standard error, and what it
     reads from standard input is empty. A job that stops says why on the stream and, last,
@@ -439,7 +437,7 @@ def main(code_dir: str = "/work/code", data_dir: str = "/work/data",
     with open(os.devnull, "rb") as nothing:
         os.dup2(nothing.fileno(), 0)
     sys.meta_path.insert(0, _ProjectCodeRefused())
-    said = answer(code_dir, data_dir, out_dir, reader, writer)
+    said = answer(code_dir, data_dir, reader, writer)
     if said is None:
         return 0
     with contextlib.suppress(Exception):

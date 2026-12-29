@@ -169,6 +169,92 @@ class Recording(WithExecution):
         self.assertEqual(again, gate)                                # nothing written twice
         self.assertEqual(len(self.db.query("SELECT id FROM claim")), len(claims))
 
+    def concluded_as_real(self, published, reference=None):
+        """The claims of an execution concluded as if its series were real, each target given the
+        ``published`` value of its cell: 0.5 with a tolerance of 1000 is met by any number, 100.0
+        with a tolerance of 0.001 by none on this series. ``reference`` is what the reference
+        project is said to have obtained. The numbers obtained are masked: these texts are about
+        the words around them."""
+        import copy
+        import dataclasses
+        import re
+        approval_id = self.approved()
+        self.execute(approval_id)
+        body = copy.deepcopy(self.inputs.body)
+        for target in body["targets"]:
+            target["published"] = published[target["cell_id"]]
+            target["tolerance"] = {"kind": "absolute", "value": 1000 if target["published"] == 0.5 else 0.001}
+        inputs = dataclasses.replace(self.inputs, body=body, data_kind="real")
+        with mock.patch.object(agentrun, "reference_value", return_value=reference) as asked:
+            agentrun.conclude(self.db, self.home, self.project, approval_id, inputs,
+                              reference_project="pilot" if reference else None)
+        if reference:
+            # Asked of the reference project for every target whose ending quotes it.
+            self.assertEqual(sorted(call.args[1:] for call in asked.call_args_list),
+                             sorted(("pilot", t["model"], t["metric"]) for t in body["targets"]))
+        rows = self.db.query("SELECT cell_id, kind, text FROM claim WHERE project_id = ?", (self.project,))
+        return {(row["cell_id"], row["kind"]): re.sub(r"\b\d+\.\d{4}\b", "N", row["text"]) for row in rows}
+
+    AGENT = "AgentModel (a model written by an agent for the DLinear specification; assisted, exploratory)"
+    NAIVE = "Repeat (the naive baseline, run by the project's code)"
+    WHERE = "on synthetic-800, horizon 12, lookback 24."
+
+    def test_the_claims_on_real_data_say_whether_each_result_is_within_its_tolerance(self):
+        """Final review R-0297: the texts of the claims on real data were run by no test, so a change
+        of their words would have gone unseen; these pin them as they are."""
+        texts = self.concluded_as_real({
+            "T2-ETTh1-96-DLinear-MSE": 0.5, "T2-ETTh1-96-DLinear-MAE": 100.0,
+            "T2-ETTh1-96-Repeat-MSE": 0.5, "T2-ETTh1-96-Repeat-MAE": 0.5},
+            reference={"mean": 0.25, "runs": 3, "metric_ids": []})
+        within = "Published: 0.5. Tolerance: ±1000 (-999.5 to 1000.5). Result within the tolerance."
+        outside = "Published: 100.0. Tolerance: ±0.001 (99.999 to 100.001). Result outside the tolerance."
+        self.assertEqual(texts, {
+            ("T2-ETTh1-96-DLinear-MSE", "reproduction"):
+                f"{self.AGENT}: MSE = N (mean of 2 run(s), std N) {self.WHERE} {within} "
+                f"The pilot's in-tree DLinear obtained N (mean of 3 run(s)).",
+            ("T2-ETTh1-96-DLinear-MSE", "mechanism"):
+                f"{self.AGENT}: the component that names the DLinear specification explains the MSE of "
+                f"N (mean of 2 run(s)) {self.WHERE} No ablation was run.",
+            ("T2-ETTh1-96-DLinear-MAE", "reproduction"):
+                f"{self.AGENT}: MAE = N (mean of 2 run(s), std N) {self.WHERE} {outside} "
+                f"The pilot's in-tree DLinear obtained N (mean of 3 run(s)).",
+            ("T2-ETTh1-96-DLinear-MAE", "mechanism"):
+                f"{self.AGENT}: the component that names the DLinear specification explains the MAE of "
+                f"N (mean of 2 run(s)) {self.WHERE} No ablation was run.",
+            ("T2-ETTh1-96-Repeat-MSE", "reproduction"):
+                f"{self.NAIVE}: MSE = N (mean of 1 run(s), std N) {self.WHERE} {within} "
+                f"The pilot's in-tree Repeat obtained N (mean of 3 run(s)).",
+            ("T2-ETTh1-96-Repeat-MAE", "reproduction"):
+                f"{self.NAIVE}: MAE = N (mean of 1 run(s), std N) {self.WHERE} {within} "
+                f"The pilot's in-tree Repeat obtained N (mean of 3 run(s)).",
+        })
+
+    def test_the_claims_of_the_model_on_real_data_cannot_be_read_when_the_baseline_missed(self):
+        """Final review R-0297: the texts of a baseline that missed its tolerance were run by no test;
+        these pin them as they are."""
+        texts = self.concluded_as_real({
+            "T2-ETTh1-96-DLinear-MSE": 0.5, "T2-ETTh1-96-DLinear-MAE": 0.5,
+            "T2-ETTh1-96-Repeat-MSE": 100.0, "T2-ETTh1-96-Repeat-MAE": 0.5})
+        missed = "Repeat missed its registered tolerance; this target cannot be interpreted."
+        within = "Published: 0.5. Tolerance: ±1000 (-999.5 to 1000.5). Result within the tolerance."
+        outside = "Published: 100.0. Tolerance: ±0.001 (99.999 to 100.001). Result outside the tolerance."
+        self.assertEqual(texts, {
+            ("T2-ETTh1-96-DLinear-MSE", "reproduction"):
+                f"{self.AGENT}: MSE = N (mean of 2 run(s), std N) {self.WHERE} {missed}",
+            ("T2-ETTh1-96-DLinear-MSE", "mechanism"):
+                f"{self.AGENT}: the component that names the DLinear specification explains the MSE of "
+                f"N (mean of 2 run(s)) {self.WHERE} No ablation was run. {missed}",
+            ("T2-ETTh1-96-DLinear-MAE", "reproduction"):
+                f"{self.AGENT}: MAE = N (mean of 2 run(s), std N) {self.WHERE} {missed}",
+            ("T2-ETTh1-96-DLinear-MAE", "mechanism"):
+                f"{self.AGENT}: the component that names the DLinear specification explains the MAE of "
+                f"N (mean of 2 run(s)) {self.WHERE} No ablation was run. {missed}",
+            ("T2-ETTh1-96-Repeat-MSE", "reproduction"):
+                f"{self.NAIVE}: MSE = N (mean of 1 run(s), std N) {self.WHERE} {outside}",
+            ("T2-ETTh1-96-Repeat-MAE", "reproduction"):
+                f"{self.NAIVE}: MAE = N (mean of 1 run(s), std N) {self.WHERE} {within}",
+        })
+
     def renamed(self, name, targets=True):
         """The same inputs under a protocol whose model has another name (an article of a new method)."""
         import copy
@@ -202,6 +288,22 @@ class Recording(WithExecution):
         with self.assertRaisesRegex(agentrun.AgentRunError, "no target of the model NewNet"):
             agentrun.conclude(self.db, self.home, self.project, approval_id, self.renamed("NewNet", targets=False))
         self.assertEqual(self.db.query("SELECT id FROM claim WHERE project_id = ?", (self.project,)), [])
+
+    def test_a_seed_that_fails_after_its_numbers_were_computed_leaves_no_metric_behind(self):
+        """Final review R-0005: the agents' recorder wrote the metric rows before the manifest and the
+        leak check, the defect S-012 had removed from localrun; a failed run kept them as current."""
+        def breaks(*args, **kwargs):
+            raise RuntimeError("the leak check broke")
+
+        approval_id = self.approved()
+        with mock.patch.object(agentrun.leakage, "check_predictions", breaks), \
+                self.assertRaisesRegex(RuntimeError, "the leak check broke"):
+            self.execute(approval_id)
+        (run,) = self.db.query("SELECT id, status FROM run")
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(self.db.query("SELECT id FROM metric"), [])
+        self.assertEqual(self.db.query("SELECT id FROM artifact WHERE run_id = ?", (run["id"],)), [])
+        self.assertEqual(audit.verify(self.db), (True, None))
 
     def test_a_metric_of_a_run_traces_back_to_its_saved_predictions(self):
         summary = self.execute(self.approved())
@@ -333,6 +435,36 @@ class Refusing(WithExecution):
         approval = approvals.get(self.db, approval_id)
         self.assertEqual(approval["state"], "failed")
         self.assertIn("interrupted", approval["state_reason"])
+
+    def test_a_job_that_fails_after_the_owner_closed_its_execution_raises_its_own_error(self):
+        """Final review R-0289: the execution moved an approval the owner had already closed to 'failed',
+        and the refused transition replaced the job's own error and left no agentrun:failed entry."""
+        def closed_then_fails(code_dir, data_dir, out_dir, talk):
+            agentrun.retry_execution(self.db, self.project, by=HUMAN, reason="it died", not_running=True)
+            raise RuntimeError("the job broke")
+
+        approval_id = self.approved()
+        with self.assertRaisesRegex(RuntimeError, "the job broke"):
+            self.execute(approval_id, closed_then_fails)
+        approval = approvals.get(self.db, approval_id)
+        self.assertEqual(approval["state"], "failed")
+        self.assertIn("closed by the owner", approval["state_reason"])
+        (logged,) = self.db.query("SELECT details_json FROM audit_log WHERE action = 'agentrun:failed'")
+        self.assertEqual(json.loads(logged["details_json"])["reason"], "RuntimeError: the job broke")
+
+    def test_an_error_with_no_message_is_named_alike_by_the_execution_and_its_run(self):
+        """Final review R-0288: the execution worded its failure by a rule of its own, and called an error
+        with no message (a MemoryError) an interruption while the run's entry named the error."""
+        def breaks(*args, **kwargs):
+            raise MemoryError()
+
+        approval_id = self.approved()
+        with mock.patch.object(agentrun.leakage, "check_predictions", breaks), self.assertRaises(MemoryError):
+            self.execute(approval_id)
+        said = {entry["action"]: json.loads(entry["details_json"])["reason"] for entry in self.db.query(
+            "SELECT action, details_json FROM audit_log WHERE action IN ('run:failed', 'agentrun:failed')")}
+        self.assertEqual(said, {"run:failed": "MemoryError", "agentrun:failed": "MemoryError"})
+        self.assertEqual(approvals.get(self.db, approval_id)["state_reason"], "MemoryError")
 
     def test_the_owner_can_ask_again_for_an_execution_that_did_not_complete(self):
         first = self.approved()

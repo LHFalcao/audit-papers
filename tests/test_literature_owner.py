@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest import mock
 
-from _util import HUMAN, agent, no_real_provider
+from _util import HUMAN, agent
 from click.testing import CliRunner
 from test_literature import World
 from test_synthesis import ZENG_MSE, build, provider, statement
@@ -31,7 +31,6 @@ class Owner(World):
         self.pid, self.zeng, self.nie = build(self.file_db, self.project, self.proto())
 
     def run_cli(self, *args, claude=None):
-        no_real_provider(self)
         with mock.patch.object(cli, "ClaudeCodeProvider", lambda: claude):
             return CliRunner().invoke(main, ["literature", *args, "--dir", str(self.dir)], env=self.env)
 
@@ -92,6 +91,23 @@ class Owner(World):
                                "ORDER BY id DESC")
         self.assertEqual((row["verdict"], row["criterion"], row["actor"]), ("exclude", "E2", "human:owner"))
         self.assertIsNotNone(row["review_seconds"])
+
+    def test_triage_says_what_a_screener_had_proposed_after_the_answer(self):
+        """Final review R-0432: the lines of triage that say what a screener had proposed were run by no test;
+        they are printed after the answer, indented under its line."""
+        third = lit.register_paper(self.file_db, self.project, {
+            "registry": "manual", "title": "A paper not yet decided", "authors": ["Someone"], "year": 2024,
+            "abstract": "We forecast long horizons.", "retrieved_at": "2026-12-07T00:00:00.000Z"}, HUMAN)
+        lit.screen(self.file_db, project_id=self.project, protocol_id=self.pid, paper_id=third,
+                   stage="title_abstract", verdict="exclude", criterion="E2",
+                   prov=Provenance("agent:screener", screening._source("claude-code", "default"),
+                                   run_ref="run_test"))
+        out = CliRunner().invoke(main, ["literature", "triage", "--dir", str(self.dir)], env=self.env,
+                                 input="i\nq\n")
+        self.assertEqual(out.exit_code, 0, out.output)
+        before, after = out.output.split("recorded ", 1)
+        self.assertNotIn("had proposed", before)
+        self.assertIn("\n    claude-code/default had proposed: exclude (E2)\n", after)
 
     def test_a_script_stands_in_for_the_owner_only_in_a_scratch_home_and_says_so(self):
         third = lit.register_paper(self.file_db, self.project, {

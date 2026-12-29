@@ -54,24 +54,28 @@ def temp_home() -> tempfile.TemporaryDirectory:
     return tempfile.TemporaryDirectory(prefix="auditpapers-test-")
 
 
-def no_real_provider(test) -> None:
-    """Replace the three real adapters the command line builds, for the length of one test.
+PROVIDER_ADAPTERS = ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider")
 
-    A CLI test that reaches a provider by mistake (an edit, a mutation check that flips a branch)
-    starts no program of a vendor: building the adapter raises AssertionError. Under `CliRunner`
-    that error is caught, so the command ends with exit code 1 and the error on the result: a test
-    of a refusal must check the refusal's words (or that the exception is a SystemExit), not only
-    a non-zero exit. Call it in the setUp of a CLI test base, or first in a helper that scripts a
-    provider (the helper's own stand-in is then put over it).
+
+def _refuse_real_providers() -> None:
+    """Make the three real adapters of the command line fail any test that builds one.
+
+    Done once, when this module is imported, so it holds for every test of the suite: each test
+    module imports these helpers, directly or through another one (tests/test_hygiene.py checks
+    that). A test that reaches a provider by mistake (an edit, a mutation check that flips a
+    branch) starts no program of a vendor: building the adapter raises AssertionError. Under
+    `CliRunner` that error is caught, so the command ends with exit code 1 and the error on the
+    result: a test of a refusal checks the refusal's words, not only a non-zero exit. A test that
+    scripts a provider puts its own stand-in over this one with `mock.patch.object(cli, ...)`, and
+    the guard comes back when that patch ends.
     """
-    from unittest import mock
-
     from auditpapers import cli
 
     def never(*args, **kwargs):
         raise AssertionError("a real provider was about to be built in a test")
 
-    for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
-        patcher = mock.patch.object(cli, name, never)
-        patcher.start()
-        test.addCleanup(patcher.stop)
+    for name in PROVIDER_ADAPTERS:
+        setattr(cli, name, never)
+
+
+_refuse_real_providers()

@@ -122,11 +122,13 @@
                   "cell",
                   "dataset",
                   "study"
-                ]
+                ],
+                "description": "The unit the budget is counted for."
               },
               "space": {
                 "type": "object",
-                "minProperties": 1
+                "minProperties": 1,
+                "description": "The hyperparameters that may be searched, by name."
               },
               "selection": {
                 "const": "validation",
@@ -263,7 +265,8 @@
           "enum": [
             "report_as_failed",
             "retry_once_then_report"
-          ]
+          ],
+          "description": "report_as_failed: a run that fails is reported and not tried again. retry_once_then_report: it is tried once more, then reported."
         }
       }
     },

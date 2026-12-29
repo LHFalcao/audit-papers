@@ -6,12 +6,13 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _util import HUMAN, temp_home, world
 from test_manuscript import OUTLINE
 
 from auditpapers import answers, approvals, audit, manuscript, store
-from auditpapers.tools import Session
+from auditpapers.tools import Session, proposals
 from auditpapers.tools.experiment import register
 
 PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
@@ -242,6 +243,16 @@ class ProposingCode(WithProject):
         self.assertTrue(answer["refusal"]["retry"]["possible"])
         self.assertEqual(self.count("approval"), 1)
 
+    def test_a_changed_file_that_is_not_utf8_is_refused_as_the_agent_s_to_fix(self):
+        """Final review R-1038: one Latin-1 byte passed the static checks, then failed as a fault of the tool."""
+        self.approve_plan()
+        (self.workspace / "analyses" / "experiment.py").write_bytes(b"# caf\xe9\n" + GOOD.encode("utf-8"))
+        answer = self.propose()
+        self.assertEqual(answer["status"], "refused", answer)
+        self.assertIn("analyses/experiment.py: not UTF-8 text", answer["refusal"]["cause"])
+        self.assertTrue(answer["refusal"]["retry"]["possible"])
+        self.assertEqual(self.count("approval"), 1)
+
     def test_nothing_written_or_a_file_of_the_project_itself_is_refused(self):
         self.approve_plan()
         self.assertEqual(self.propose()["status"], "refused")       # nothing changed
@@ -251,6 +262,17 @@ class ProposingCode(WithProject):
         self.assertEqual(answer["status"], "refused")
         self.assertIn("tests/test_old.py", answer["refusal"]["cause"])
         self.assertFalse(answer["refusal"]["retry"]["possible"])
+        self.assertEqual(self.count("approval"), 1)
+
+    def test_a_changed_file_under_semgrep_is_a_file_of_the_project_itself(self):
+        """Final review R-1033: the copy of the policy's read-only areas had left out .semgrep/."""
+        self.approve_plan()
+        self.write(".semgrep/rules.py", "z = 1\n")
+        self.write("analyses/experiment.py", GOOD)
+        answer = self.propose()
+        self.assertEqual(answer["status"], "refused", answer)
+        self.assertEqual(answer["summary"], "Files of the project itself were changed.")
+        self.assertIn(".semgrep/rules.py", answer["refusal"]["cause"])
         self.assertEqual(self.count("approval"), 1)
 
     def test_only_the_programmer_proposes_code_and_only_with_a_working_copy(self):
@@ -264,6 +286,16 @@ class ProposingCode(WithProject):
         for branch in ("", "-x", "a b", "a;rm"):
             self.assertEqual(self.propose(branch=branch)["status"], "refused", branch)
         self.assertEqual(self.count("approval"), 1)
+
+
+class TheChangedFiles(unittest.TestCase):
+    def test_a_rename_in_either_column_is_one_path_and_its_old_name_is_not_read_as_an_entry(self):
+        """Final review R-1037: a rename in the work-tree column was read as two entries, the old name cut short."""
+        said = b" R model/b.py\0model/a.py\0R  model/d.py\0model/c.py\0 M model/e.py\0?? model/f.py\0"
+        with mock.patch.object(proposals.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, said, b"")):
+            found = proposals._changed_files(Path("copy"))
+        self.assertEqual(found, ["model/b.py", "model/d.py", "model/e.py", "model/f.py"])
 
 
 if __name__ == "__main__":

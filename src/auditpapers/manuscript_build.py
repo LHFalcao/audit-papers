@@ -6,16 +6,23 @@
 
 What the build does, in order, inside one transaction:
 
+0. reads the keep-out list on record (an article with none, or with a copy that cannot be read, is not built);
 1. checks the whole manuscript again, over the records as they are now
    (`manuscript.problems`): an approved outline, no stale statement, every key bound to a
    record that may be bound, one meaning per key, the manuscript check on each statement;
-2. fills in each value from its record, formatted here and nowhere else, and defines it in
-   the preamble: the body of the text holds no number that code did not write;
+2. fills in each value from its record, formatted by `manuscript_text.format_value` (the rule
+   the binding of a record was checked with), and defines it in the preamble: the body of the
+   text holds no number that code did not write;
 3. writes the statement of the use of AI from who wrote each wording of each statement;
 4. writes the bibliography from the records of the cited papers;
 5. runs the manuscript check (`manuscript_lint`) on the whole text, and fails on any finding;
+   then searches each entry of the reference list for the terms of the keep-out list;
 6. writes the two files under the home, records the build, what it printed for each
-   binding and that it depends on each statement, and asks for approval at gate 4.
+   binding and that it depends on each statement, and asks for approval at gate 4. The record
+   of what the build was made from (`made_from_json`) holds each statement with its bindings,
+   each binding as the list [kind, record, field, printed]; it is read by
+   `manuscript_review.targets`, `agents/manuscript_reviewer.shown`, `response.compare` and the
+   release.
 
 A build that holds a statement that goes stale goes stale with it (`invalidation.propagate`),
 and its approval is cancelled. No PDF is made: compiling the text is the owner's step.
@@ -24,27 +31,23 @@ and its approval is cancelled. No PDF is made: compiling the text is the owner's
 from __future__ import annotations
 
 import json
-import math
-import re
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import approvals, keepout, manuscript, manuscript_lint, store
 from .db import Database
 from .hashing import sha256_bytes, sha256_json
 from .ids import new_id
+from .manuscript_text import Unprintable, format_value
 from .provenance import Provenance
 
 ACTOR = manuscript.ACTOR
 GATE = 4
 SUBJECT = "manuscript_build"
 FOLDER = "manuscripts"
-# How many decimals a value keeps. Below the smallest or above the largest of FIXED, a value is
-# written in scientific notation with SIGNIFICANT digits. A p-value keeps three decimals down
-# to 0.001, and two significant digits below.
-DECIMALS = {"metric": 3, "mean_difference": 3, "statistic": 2, "p_value": 3, "adjusted_p_value": 3}
-FIXED = (1e-4, 1e6)
-SIGNIFICANT = 3
 _LATEX_SPECIAL = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#", "_": r"\_",
                   "{": r"\{", "}": r"\}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
 
@@ -55,47 +58,17 @@ class BuildError(ValueError):
 
 # -- values ---------------------------------------------------------------------------------
 
-def _scientific(value: float, digits: int) -> str:
-    mantissa, exponent = f"{value:.{digits - 1}e}".split("e")
-    return rf"{mantissa}\times 10^{{{int(exponent)}}}"
-
-
-def format_value(value: float, field: str) -> str:
-    """The LaTeX of one value, as the text prints it. ``field``: 'metric' or the number of a test.
-
-    A value that cannot be printed truthfully (not finite; a p-value of exactly zero, which is
-    below what the computation resolves; a count that is not whole) is refused.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise BuildError(f"{value!r} is not a finite number")
-    if field == "n":
-        if float(value) != int(value) or value < 0:
-            raise BuildError(f"a count is a whole number, not {value}")
-        return str(int(value))
-    if field == "alpha":
-        return f"{value:g}"
-    if field in ("p_value", "adjusted_p_value"):
-        if not 0 < value <= 1:
-            raise BuildError(f"a p-value of {value!r} cannot be printed truthfully: print the statistic instead")
-        return f"{value:.3f}" if value >= 0.001 else _scientific(value, 2)
-    if value == 0:
-        return "0"
-    if not FIXED[0] <= abs(value) < FIXED[1]:
-        return _scientific(value, SIGNIFICANT)
-    places = max(DECIMALS[field], SIGNIFICANT - 1 - math.floor(math.log10(abs(value))))
-    return f"{value:.{places}f}"
-
-
 def value_of(db: Database, project_id: str, binding: dict) -> str | None:
     """What a binding prints, as LaTeX; None for a binding that prints nothing (a claim, a citation).
-    A count of a review prints as the whole number it is."""
+    A count of a review prints as the whole number it is. A value that cannot be printed
+    truthfully raises manuscript_text.Unprintable."""
     if binding["kind"] == "metric":
         row = db.one("SELECT value FROM metric WHERE project_id = ? AND id = ?", (project_id, binding["record"]))
         return format_value(row["value"], "metric")
     if binding["kind"] == "analysis":
         row = db.one("SELECT result_json FROM analysis WHERE project_id = ? AND id = ?",
                      (project_id, binding["record"]))
-        return format_value(manuscript.test_value(json.loads(row["result_json"]), binding["field"]),
+        return format_value(manuscript.analysis_value(json.loads(row["result_json"]), binding["field"]),
                             binding["field"])
     if binding["kind"] == "count":
         row = db.one("SELECT value FROM review_count WHERE project_id = ? AND id = ?", (project_id, binding["record"]))
@@ -110,7 +83,8 @@ def escape(text: str) -> str:
     return "".join(_LATEX_SPECIAL.get(char, char) for char in text)
 
 
-def _wordings(db: Database, project_id: str, statement_id: str) -> list[str]:
+def _authors_of_wordings(db: Database, project_id: str, statement_id: str) -> list[str]:
+    """Who wrote each wording of a statement, the first wording first."""
     return [row["actor"] for row in manuscript.chain(db, project_id, statement_id)]
 
 
@@ -134,6 +108,8 @@ def ai_statement(sections: list[dict], authorship: dict[str, list[list[str]]]) -
         chains = authorship.get(section["key"], [])
         if not chains:
             continue
+        # A chain with an agent anywhere was first drafted by one: an agent revises only an agent's wording
+        # (manuscript._place), so the wordings of an agent always open a chain.
         drafted = [chain for chain in chains if any(actor.startswith("agent:") for actor in chain)]
         current = [chain for chain in drafted if chain[-1].startswith("agent:")]
         title = section["title"]
@@ -228,6 +204,65 @@ def _paper(db: Database, project_id: str, claim_passage_id: str) -> dict:
                   "WHERE cp.project_id = ? AND cp.id = ?", (project_id, claim_passage_id))
 
 
+@dataclass
+class _Gathered:
+    """What the statements of a build give, read once from their bindings and wordings."""
+
+    values: dict[str, str] = field(default_factory=dict)            # key -> the LaTeX of its value
+    papers: dict[str, dict] = field(default_factory=dict)           # citation key -> paper row
+    printed: list[tuple[str, str | None]] = field(default_factory=list)   # (binding id, what it prints)
+    made_from: list[dict] = field(default_factory=list)             # one item per statement, for the record
+    authorship: dict[str, list[list[str]]] = field(default_factory=dict)  # section -> actors of each wording
+
+
+def _gather(db: Database, project_id: str, rows: list[dict]) -> _Gathered:
+    """The values, the cited papers, what each binding prints, and who wrote each statement.
+
+    ``rows``: the current statements, in the order of the text. A value that cannot be printed
+    is a BuildError that names the statement and the key.
+    """
+    found = _Gathered()
+    for row in rows:
+        bound = manuscript.bindings(db, project_id, row["id"])
+        for key, binding in sorted(bound.items()):
+            try:
+                value = value_of(db, project_id, binding)
+            except Unprintable as error:
+                raise BuildError(f"the manuscript was not built: {row['id']}, '{key}': {error}") from None
+            if value is not None:
+                found.values[key] = value
+            if binding["kind"] == "citation":
+                found.papers[key] = _paper(db, project_id, binding["record"])
+            found.printed.append((binding["binding"], value))
+        wordings = _authors_of_wordings(db, project_id, row["id"])
+        found.authorship.setdefault(row["section"], []).append(wordings)
+        # Each binding is stored as the list [kind, record, field, printed], by position; old builds hold
+        # it so and their hash covers it. Read by manuscript_review.targets, the reviewer's shown,
+        # response.compare and the release's made_from.json.
+        found.made_from.append({"statement": row["id"], "section": row["section"], "wordings": wordings,
+                                "text_sha256": sha256_bytes(row["text"].encode("utf-8")),
+                                "bindings": {key: [b["kind"], b["record"], b["field"], found.values.get(key)]
+                                             for key, b in sorted(bound.items())}})
+    return found
+
+
+@contextmanager
+def _removed_on_failure() -> Iterator[list[Path]]:
+    """A list for the folders a build makes: each is removed if the block fails.
+
+    It is entered before ``db.tx()``, so it also sees an error of the commit itself, which
+    ``db.tx()`` raises after the body: a failed commit leaves no folder that no row names. Inside
+    an outer transaction the commit is that one's, later, and is not covered here.
+    """
+    made: list[Path] = []
+    try:
+        yield made
+    except BaseException:
+        for folder in made:
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
 def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, prov: Provenance) -> dict:
     """Build the manuscript as its records stand, or refuse and write nothing. See the module docstring.
 
@@ -241,7 +276,7 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
     if prov.actor.startswith("agent:"):
         raise BuildError("a build is asked for by a person or a tool: an agent proposes statements only")
     home = Path(home)
-    with db.tx():
+    with _removed_on_failure() as made, db.tx():
         try:
             keep_out, listed = keepout.terms(db, project_id, home)
         except keepout.KeepOutError as error:
@@ -253,32 +288,12 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
         if wrong:
             raise BuildError("the manuscript was not built: " + "; ".join(wrong))
         outline = manuscript.outline(db, project_id, manuscript_id)
-        rows = [row for row in manuscript.statements(db, project_id, manuscript_id) if row["in_outline"]]
-        values: dict[str, str] = {}
-        papers: dict[str, dict] = {}
-        printed: list[tuple[str, str | None]] = []
-        made_from = []
-        authorship: dict[str, list[list[str]]] = {}
-        for row in rows:
-            bound = manuscript.bindings(db, project_id, row["id"])
-            for key, binding in sorted(bound.items()):
-                try:
-                    value = value_of(db, project_id, binding)
-                except BuildError as error:
-                    raise BuildError(f"the manuscript was not built: {row['id']}, '{key}': {error}") from None
-                if value is not None:
-                    values[key] = value
-                if binding["kind"] == "citation":
-                    papers[key] = _paper(db, project_id, binding["record"])
-                printed.append((binding["binding"], value))
-            wordings = _wordings(db, project_id, row["id"])
-            authorship.setdefault(row["section"], []).append(wordings)
-            made_from.append({"statement": row["id"], "section": row["section"], "wordings": wordings,
-                              "text_sha256": sha256_bytes(row["text"].encode("utf-8")),
-                              "bindings": {key: [b["kind"], b["record"], b["field"], values.get(key)]
-                                           for key, b in sorted(bound.items())}})
+        # Every statement is in the outline: problems() refused any whose section it no longer has.
+        rows = manuscript.statements(db, project_id, manuscript_id)
+        gathered = _gather(db, project_id, rows)
+        values, papers = gathered.values, gathered.papers
         build_id = new_id(store._PREFIX[SUBJECT])
-        ai_use = ai_statement(outline["sections"], authorship)
+        ai_use = ai_statement(outline["sections"], gathered.authorship)
         tex = document(outline["sections"], rows, values, ai_use, bool(papers),
                        f"manuscript {manuscript_id}, outline version {outline['version']}")
         bib = bibliography(papers)
@@ -288,7 +303,8 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
             raise BuildError("the manuscript was not built: the manuscript check found "
                              + "; ".join(f"{f.rule} at line {f.line}: {f.message}" for f in findings))
         # The reference list is part of what is built and sent: a title, a venue or an author of a
-        # cited paper may hold a term the texts must not hold. The key is named, never the term.
+        # cited paper may hold a term the texts must not hold. This refusal names the key of the entry and not the term,
+        # unlike the finding of the manuscript check above, which names the term.
         held = sorted(key for key in papers
                       if any(manuscript_lint.term_hits(bibliography({key: papers[key]}), term) for term in keep_out))
         if held:
@@ -296,40 +312,37 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
                              f"list in the entry of {', '.join(held)}")
         record = {"outline": {"id": outline["id"], "version": outline["version"],
                               "body_sha256": outline["body_sha256"]},
-                  "statements": made_from, "keep_out_sha256": sha256_json(sorted(keep_out)),
+                  "statements": gathered.made_from, "keep_out_sha256": sha256_json(sorted(keep_out)),
                   "keep_out": listed and {"record": listed["id"], "sha256": listed["sha256"]}}
         folder = home / FOLDER / manuscript_id / build_id
         folder.mkdir(parents=True, exist_ok=False)
-        try:
-            tex_bytes, bib_bytes = tex.encode("utf-8"), bib.encode("utf-8")
-            (folder / "main.tex").write_bytes(tex_bytes)
-            (folder / "references.bib").write_bytes(bib_bytes)
-            builder = Provenance(ACTOR, f"build of {manuscript_id} asked by {prov.actor}",
-                                 run_ref=prov.run_ref or build_id)
-            relative = folder.relative_to(home).as_posix()
-            store.insert(db, SUBJECT, {
-                "id": build_id, "project_id": project_id, "manuscript_id": manuscript_id,
-                "outline_id": outline["id"], "tex_uri": f"{relative}/main.tex",
-                "tex_sha256": sha256_bytes(tex_bytes), "bib_uri": f"{relative}/references.bib",
-                "bib_sha256": sha256_bytes(bib_bytes), "made_from_json": record,
-                "made_from_sha256": sha256_json(record)}, builder)
-            for binding_id, value in printed:
-                store.insert(db, "manuscript_build_binding", {
-                    "project_id": project_id, "manuscript_id": manuscript_id, "build_id": build_id,
-                    "binding_id": binding_id, "printed": value}, builder)
-            for row in rows:
-                store.insert(db, "dependency", {"project_id": project_id, "dependent_type": SUBJECT,
-                                                "dependent_id": build_id, "depends_on_type": "statement",
-                                                "depends_on_id": row["id"]}, builder)
-            approval = approvals.request(
-                db, project_id=project_id, gate=GATE, action="approve_build", subject_type=SUBJECT,
-                subject_id=build_id,
-                bundle={"code": sha256_bytes(tex_bytes), "data": sha256_json(record),
-                        "config": sha256_bytes(bib_bytes)},
-                max_budget_usd=0.0, protocol_sha256=manuscript._protocol_of(db, project_id), prov=builder)
-        except BaseException:
-            shutil.rmtree(folder, ignore_errors=True)
-            raise
+        made.append(folder)
+        tex_bytes, bib_bytes = tex.encode("utf-8"), bib.encode("utf-8")
+        (folder / "main.tex").write_bytes(tex_bytes)
+        (folder / "references.bib").write_bytes(bib_bytes)
+        builder = Provenance(ACTOR, f"build of {manuscript_id} asked by {prov.actor}",
+                             run_ref=prov.run_ref or build_id)
+        relative = folder.relative_to(home).as_posix()
+        store.insert(db, SUBJECT, {
+            "id": build_id, "project_id": project_id, "manuscript_id": manuscript_id,
+            "outline_id": outline["id"], "tex_uri": f"{relative}/main.tex",
+            "tex_sha256": sha256_bytes(tex_bytes), "bib_uri": f"{relative}/references.bib",
+            "bib_sha256": sha256_bytes(bib_bytes), "made_from_json": record,
+            "made_from_sha256": sha256_json(record)}, builder)
+        for binding_id, value in gathered.printed:
+            store.insert(db, "manuscript_build_binding", {
+                "project_id": project_id, "manuscript_id": manuscript_id, "build_id": build_id,
+                "binding_id": binding_id, "printed": value}, builder)
+        for row in rows:
+            store.insert(db, "dependency", {"project_id": project_id, "dependent_type": SUBJECT,
+                                            "dependent_id": build_id, "depends_on_type": "statement",
+                                            "depends_on_id": row["id"]}, builder)
+        approval = approvals.request(
+            db, project_id=project_id, gate=GATE, action="approve_build", subject_type=SUBJECT,
+            subject_id=build_id,
+            bundle={"code": sha256_bytes(tex_bytes), "data": sha256_json(record),
+                    "config": sha256_bytes(bib_bytes)},
+            max_budget_usd=0.0, protocol_sha256=manuscript._protocol_of(db, project_id), prov=builder)
     return {"build": build_id, "tex": folder / "main.tex", "bib": folder / "references.bib",
             "tex_sha256": sha256_bytes(tex_bytes), "approval": approval, "values": values}
 
@@ -360,11 +373,3 @@ def verify(db: Database, project_id: str, build_id: str, home: str | Path) -> li
         elif current["stale"]:
             wrong.append(f"statement {item['statement']} is stale: {current['stale_reason']}")
     return wrong
-
-
-_KEY_IN_DEF = re.compile(r"^\\expandafter\\def\\csname res@([^\\]+)\\endcsname", re.MULTILINE)
-
-
-def printed_keys(tex: str) -> list[str]:
-    """The keys whose values a built text defines, in its preamble."""
-    return _KEY_IN_DEF.findall(tex)

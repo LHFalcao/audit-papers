@@ -32,6 +32,7 @@ class DoiResolver:
         self._transport = transport or _http_get
 
     def exists(self, doi: str) -> bool:
+        # the slash of the DOI is kept: the handle address is /api/handles/<prefix>/<suffix>
         url = f"{API}/{urllib.parse.quote(normalize_doi(doi), safe='/')}"
         try:
             raw = self._transport(url, {"User-Agent": USER_AGENT, "Accept": "application/json"})

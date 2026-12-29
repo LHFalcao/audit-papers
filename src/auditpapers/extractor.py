@@ -41,12 +41,12 @@ import json
 import tempfile
 from pathlib import Path
 
-from . import callguard, literature, roles, store
+from . import callguard, ledger, literature, roles, store
 from .data.fetch import store_bronze
 from .db import Database
 from .hashing import canonical_json
 from .provenance import Provenance
-from .providers.base import QuotaExceeded, RunContext, StructuredProvider
+from .providers.base import ProviderError, QuotaExceeded, RunContext, StructuredProvider
 from .security.prompts import scan_injection
 
 ROLE = "agent:extractor"
@@ -65,6 +65,8 @@ _TYPES = {"string": str, "number": (int, float), "boolean": bool, "list": list}
 
 
 def _source(provider: str, model: str) -> str:
+    """Who answered: the provider, the model, the version of the extractor's contract and of the
+    checks its answers passed (``c<CHECKS>``)."""
     return f"{_SOURCE}{provider}/{model}@{roles.load('extractor').sha256[:12]}c{CHECKS}"
 
 
@@ -74,6 +76,7 @@ def label(provider: StructuredProvider) -> str:
 
 
 def family(source: str) -> str:
+    """The extractor without the versions of contract and checks: ``extractor:<provider>/<model>``."""
     return source.split("@", 1)[0]
 
 
@@ -106,8 +109,9 @@ def told(why: str) -> str:
     """What the extractor is told of a failed check: the check, never words the model wrote.
 
     The second attempt reads it as trusted context, outside the UNTRUSTED-DATA block. Every
-    reason ``check`` gives is written by code except the items a list check missed, which the
-    model wrote: the report keeps them, the prompt names the check only.
+    reason ``check`` gives is written by code except the items a list check missed and the
+    passage number the model gave (an integer or null by the schema), which the model wrote:
+    the report keeps them, the prompt names the check only.
     """
     if why.startswith(f"{_NOT_IN_QUOTE}:"):
         return f"an item of the list is {_NOT_IN_QUOTE} as whole words"
@@ -155,7 +159,17 @@ def extract_paper(
     db: Database, project_id: str, protocol_id: str, paper_id: str, *,
     providers: list[StructuredProvider], run_ref: str, home: str | Path | None = None,
 ) -> dict:
-    """Ask an extractor about one paper, check every answer and record what passes."""
+    """Ask an extractor about one paper, check every answer and record what passes.
+
+    An error of the first call, or of a second call when the first passed nothing, leaves the
+    function before anything is written: the paper still waits. When the second call fails (it
+    cannot be given, the provider fails, a budget or call limit refuses it) after the first passed
+    some answers, those answers are recorded and the report says why under ``stopped``. The paper
+    then no longer waits for this extractor, and its other fields are left for the owner
+    (`literature field`), so that the same first call is not paid again. The error is raised
+    again after the report when it ends the run (``_ends_the_run``), so that ``extract_waiting``
+    stops there.
+    """
     _, body = literature._review_protocol(db, project_id, protocol_id)
     literature._require(db, "paper", paper_id, project_id)
     document, passages = _document(db, project_id, paper_id)
@@ -168,17 +182,28 @@ def extract_paper(
     defects: list[dict] = []
     calls, source, waiting_fields = [], None, list(kinds)
     claimed: set[str] = set()                     # fields the extractor gave a value for
+    stopped, kept = None, None                    # why a second call was not answered, and its error
     for round_no in range(1, MAX_ROUNDS + 1):
         ctx = RunContext(db=db, run_id=run_ref, project_id=project_id, agent=ROLE)
-        generation, _ = roles.run_structured(ctx, providers, contract, inputs, attempt_no=round_no,
-                                             cycle=f"extract:{paper_id}")
+        try:
+            generation, _ = roles.run_structured(ctx, providers, contract, inputs, attempt_no=round_no,
+                                                 cycle=f"extract:{paper_id}")
+        except (roles.ContractViolation, ProviderError, ledger.BudgetExceeded) as error:
+            if not accepted:                      # the first call, or a first call that passed nothing
+                raise
+            stopped = (f"not asked again: {error}" if isinstance(error, roles.ContractViolation)
+                       else f"the call of round {round_no} failed: {type(error).__name__}: {error}")[:300]
+            defects += [{"round": round_no, "field": name, "why": stopped, "answer": None}
+                        for name in waiting_fields]
+            kept = error
+            break
         calls.append(generation.call_id)
         source = _source(generation.provider, generation.model)
         failed: dict[str, str] = {}
         seen: set[str] = set()
         for answer in generation.data["fields"]:
             name = answer["field"]
-            if name in seen or name in accepted or (name in kinds and name not in waiting_fields):
+            if name in seen or name in accepted:
                 continue                              # the first answer for a field is the one checked
             seen.add(name)
             row, why = check(answer, kinds, by_ordinal, flagged)
@@ -200,7 +225,7 @@ def extract_paper(
             break
         inputs = dict(inputs, earlier_defects="\n".join(
             ["Answer only these fields again. Your first answer for each failed the check named:"]
-            + [f"  {name}: {told(failed.get(name, 'no usable answer'))}" for name in waiting_fields]
+            + [f"  {name}: {told(failed[name])}" for name in waiting_fields]
             + ["Look for words in the passages that pass the check. Copy them exactly."]))
     prov = Provenance(ROLE, source, run_ref=run_ref)
     recorded = []
@@ -217,7 +242,7 @@ def extract_paper(
               "rounds": len(calls), "calls": calls, "fields": len(kinds),
               "reported": sum(1 for row in recorded if row["reported"]),
               "not_reported": sum(1 for row in recorded if not row["reported"]),
-              "unresolved": waiting_fields, "defects": defects,
+              "unresolved": waiting_fields, "defects": defects, "stopped": stopped,
               "passages_with_instruction_like_text": sorted(flagged)}
     if home is not None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -231,7 +256,16 @@ def extract_paper(
         }, Provenance("tool:extraction-check", _report_source(paper_id, source, protocol_id, document["id"]), run_ref=run_ref))
         report["report_uri"] = stored.relative_to(Path(home)).as_posix()
     report["recorded"] = recorded
+    if kept is not None and _ends_the_run(kept):
+        raise kept
     return report
+
+
+def _ends_the_run(error: Exception) -> bool:
+    """Whether an error of a call ends a run over many papers: a usage limit, or a call limit that
+    holds every call that would follow (``callguard``). Read by ``extract_paper`` and ``extract_waiting``."""
+    return isinstance(error, QuotaExceeded) or (
+        isinstance(error, callguard.CallLimitReached) and error.holds_the_run)
 
 
 def waiting(db: Database, project_id: str, protocol_id: str, extractor: str) -> list[str]:
@@ -280,16 +314,12 @@ def extract_waiting(
         try:
             out.append(extract_paper(db, project_id, protocol_id, paper_id, providers=providers,
                                      run_ref=run_ref, home=home))
-        except QuotaExceeded as error:
-            out.append({"paper_id": paper_id, "error": f"usage limit reached, stopped here: {error}"[:300],
-                        "stopped": True})
-            break
-        except callguard.CallLimitReached as error:
-            if not error.holds_the_run:
+        except (QuotaExceeded, callguard.CallLimitReached) as error:
+            if not _ends_the_run(error):
                 out.append({"paper_id": paper_id, "error": f"{type(error).__name__}: {error}"[:300]})
                 continue
-            out.append({"paper_id": paper_id, "error": f"a call limit was reached, stopped here: {error}"[:300],
-                        "stopped": True})
+            what = "usage limit reached" if isinstance(error, QuotaExceeded) else "a call limit was reached"
+            out.append({"paper_id": paper_id, "error": f"{what}, stopped here: {error}"[:300], "stopped": True})
             break
         except (literature.LiteratureError, RuntimeError, ValueError) as error:
             out.append({"paper_id": paper_id, "error": f"{type(error).__name__}: {error}"[:300]})

@@ -40,8 +40,8 @@ have made earlier.
 Nothing here asks a model: `agents/manuscript_reviewer.py` does, and gives the answer to
 `record_round`. Nothing here approves anything.
 
-STATUS: tested on scratch databases with answers written by the tests. No real model has read a
-build as a reviewer.
+STATUS: tested on scratch databases with answers written by the tests; what real models have read
+through the reviewer is said in `agents/manuscript_reviewer.py`.
 """
 
 from __future__ import annotations
@@ -84,7 +84,8 @@ BOARD = "board"
 REQUIRED = ("statistician", "results_auditor", "reproducibility_assessor", "devils_advocate", BOARD)
 BOARD_FAMILIES = 2        # ADR-047: two judges of two families, neither the writer's
 MAX_READINGS = 3          # of one judge, over the builds of one manuscript that are not stale
-SEVERITIES = ("critical", "major", "minor")
+# The refusals of judge_problem and state, and the module docstring, say these two numbers in words.
+# What a comment may point at: the target_kind of the contract review_comments, and the keys of targets().
 TARGETS = ("statement", "claim", "run", "section", "citation")
 RESOLUTIONS = ("fix", "limitation", "rejected")
 # The family of the providers whose calls code can name. A provider that is not here (a stand-in,
@@ -154,18 +155,20 @@ def targets(db: Database, project_id: str, build_id: str) -> dict[str, set[str]]
     record = json.loads(build["made_from_json"])
     outline = db.one("SELECT body_json FROM manuscript_outline WHERE project_id = ? AND id = ?",
                      (project_id, build["outline_id"]))
-    bound = [binding for item in record["statements"] for binding in item["bindings"].items()]
-    metrics = sorted({binding[1] for _, binding in bound if binding[0] == "metric"})
+    # Each binding of the build's record is the list [kind, record, field, printed] (manuscript_build).
+    bound = [(key, kind, record_id) for item in record["statements"]
+             for key, (kind, record_id, _field, _printed) in item["bindings"].items()]
+    metrics = sorted({record_id for _, kind, record_id in bound if kind == "metric"})
     runs = set()
     for metric_id in metrics:
         row = db.one("SELECT run_id FROM metric WHERE project_id = ? AND id = ?", (project_id, metric_id))
         if row and row["run_id"]:
             runs.add(row["run_id"])
     return {"statement": {item["statement"] for item in record["statements"]},
-            "claim": {binding[1] for _, binding in bound if binding[0] == "claim"},
+            "claim": {record_id for _, kind, record_id in bound if kind == "claim"},
             "run": runs,
             "section": {section["key"] for section in json.loads(outline["body_json"])["sections"]},
-            "citation": {key for key, binding in bound if binding[0] == "citation"}}
+            "citation": {key for key, kind, _ in bound if kind == "citation"}}
 
 
 def judge_problem(db: Database, project_id: str, build_id: str, profile: str, *, provider: str,
@@ -230,7 +233,7 @@ def record_round(db: Database, project_id: str, build_id: str, profile: str, *, 
         review_id = store.insert(db, "manuscript_review", {
             "project_id": project_id, "manuscript_id": build["manuscript_id"], "build_id": build_id,
             "profile": profile, "provider": provider, "model": model, "family": family,
-            "summary": answer["summary"].strip(), "refused_json": json.dumps(left_out, ensure_ascii=False)},
+            "summary": answer["summary"].strip(), "refused_json": left_out},
             Provenance(ACTOR, source, run_ref=run_ref))
         comments = [store.insert(db, "review_comment", {
             "project_id": project_id, "manuscript_id": build["manuscript_id"], "build_id": build_id,

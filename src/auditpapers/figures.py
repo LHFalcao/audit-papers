@@ -27,7 +27,7 @@ ACTOR = "tool:figures"
 
 
 class FiguresUnavailable(RuntimeError):
-    pass
+    """matplotlib, an optional extra, is not installed, so no figure can be drawn."""
 
 
 def _pyplot():
@@ -62,28 +62,28 @@ def _save(plt, fig, folder: Path, stem: str) -> tuple[Path, bool]:
     return path, new
 
 
-def _register(db: Database, project_id: str, home: Path, path: Path, depends_on: list[tuple[str, str]],
-              prov: Provenance, *, new: bool = False) -> str:
+def _record_figure(db: Database, project_id: str, home: Path, path: Path, depends_on: list[tuple[str, str]],
+                   prov: Provenance, *, new: bool) -> str:
+    """Record the figure at `path` and one dependency per row it shows, in one transaction.
+
+    If the record fails and `new` says `_save` has just written the file, the file is removed:
+    no row names it, so it is not left behind.
+    """
     try:
-        return _recorded(db, project_id, home, path, depends_on, prov)
+        with db.tx():
+            artifact_id = store.insert(db, "artifact", {
+                "project_id": project_id, "run_id": None, "kind": "figure",
+                "uri": path.relative_to(home).as_posix(), "sha256": sha256_file(path), "format": "png",
+                "bytes": path.stat().st_size,
+            }, prov)
+            for kind, row_id in depends_on:
+                store.insert(db, "dependency", {
+                    "project_id": project_id, "dependent_type": "artifact", "dependent_id": artifact_id,
+                    "depends_on_type": kind, "depends_on_id": row_id}, prov)
     except BaseException:
         if new:
-            path.unlink(missing_ok=True)        # no record names it: it is not left behind
+            path.unlink(missing_ok=True)
         raise
-
-
-def _recorded(db: Database, project_id: str, home: Path, path: Path, depends_on: list[tuple[str, str]],
-              prov: Provenance) -> str:
-    with db.tx():
-        artifact_id = store.insert(db, "artifact", {
-            "project_id": project_id, "run_id": None, "kind": "figure",
-            "uri": path.relative_to(home).as_posix(), "sha256": sha256_file(path), "format": "png",
-            "bytes": path.stat().st_size,
-        }, prov)
-        for kind, row_id in depends_on:
-            store.insert(db, "dependency", {
-                "project_id": project_id, "dependent_type": "artifact", "dependent_id": artifact_id,
-                "depends_on_type": kind, "depends_on_id": row_id}, prov)
     return artifact_id
 
 
@@ -112,7 +112,7 @@ def metric_by_run(db: Database, project_id: str, experiment_id: str, home: str |
     ax.grid(axis="y", linewidth=0.4)
     path, new = _save(plt, fig, home / "figures" / experiment_id, f"{metric}_by_run")
     prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=experiment_id)
-    artifact_id = _register(db, project_id, home, path, [("metric", r["metric_id"]) for r in rows], prov, new=new)
+    artifact_id = _record_figure(db, project_id, home, path, [("metric", r["metric_id"]) for r in rows], prov, new=new)
     return {"artifact_id": artifact_id, "path": path.as_posix(), "metric_ids": [r["metric_id"] for r in rows]}
 
 
@@ -126,9 +126,12 @@ def forecast_example(db: Database, project_id: str, run_id: str, home: str | Pat
     if row is None:
         raise ValueError(f"run {run_id} has no prediction table in this project")
     table_path = home / row["uri"]
+    if not table_path.is_file():
+        raise RuntimeError("prediction table is no longer in the home: the figure is not drawn")
     if sha256_file(table_path) != row["sha256"]:
         raise RuntimeError("prediction table no longer matches its recorded hash: the figure is not drawn")
     frame = read_table(table_path)
+    # With no channel: that of the table's last row, the last channel of the run (OT for an ETT file).
     channel = channel or str(frame["channel"].iloc[-1])
     origin = int(frame["t0"].min()) if origin is None else int(origin)
     part = frame[(frame["channel"] == channel) & (frame["t0"] == origin)].sort_values("step")
@@ -144,5 +147,5 @@ def forecast_example(db: Database, project_id: str, run_id: str, home: str | Pat
     ax.grid(linewidth=0.4)
     path, new = _save(plt, fig, home / "figures" / run_id, f"forecast_{channel}_{origin}")
     prov = Provenance(ACTOR, f"run:{run_id}", run_ref=run_id)
-    artifact_id = _register(db, project_id, home, path, [("artifact", row["id"])], prov, new=new)
+    artifact_id = _record_figure(db, project_id, home, path, [("artifact", row["id"])], prov, new=new)
     return {"artifact_id": artifact_id, "path": path.as_posix(), "predictions_artifact_id": row["id"]}

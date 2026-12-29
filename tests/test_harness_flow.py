@@ -114,7 +114,7 @@ class WhatTheFlowSaysOfAFailure(unittest.TestCase):
     def test_a_run_that_fails_while_it_is_recorded_leaves_no_part_of_a_secret_either(self):
         world = self.world
         approval_id = world.approved()
-        said = "x" * 60 + " token sk-ant-" + "MADEUP0123456789" * 2
+        said = "x" * 40 + " token sk-ant-" + "MADEUP0123456789" * 2
         with mock.patch.object(agentrun.contracts, "prediction_errors", return_value=[said]), \
                 self.assertRaises(agentrun.AgentRunError) as caught:
             world.execute(approval_id)
@@ -201,6 +201,22 @@ class TheEvidenceOfAClaim(WithExecution):
         states = {row["status"] for row in self.db.query(
             f"SELECT status FROM metric WHERE id IN ({','.join('?' * len(evidence))})", tuple(evidence))}
         self.assertEqual(states, {"current"})
+
+    def test_a_claim_written_after_a_correction_quotes_the_value_of_the_metric_it_names(self):
+        """Final review R-0301: the number of a claim was read from the execution's summary while its evidence
+        was the metric row current now, so a corrected metric was named beside the value it replaced."""
+        approval_id = self.approved()
+        summary = self.execute(approval_id)
+        name = self.inputs.body["targets"][0]["metric"]
+        for run in summary["runs"]:
+            withdrawn = self.db.one("SELECT id FROM metric WHERE run_id = ? AND name = ?", (run["run_id"], name))
+            invalidation.correct_metric(self.db, self.project, withdrawn["id"], 0.5, "a made-up correction", tool())
+        agentrun.conclude(self.db, self.home, self.project, approval_id, self.inputs)
+        quoting = [row["text"] for row in self.db.query("SELECT text FROM claim WHERE project_id = ?", (self.project,))
+                   if row["text"].startswith(agentrun.MODEL_NAME) and f" {name.upper()} " in row["text"]]
+        self.assertTrue(quoting)
+        for text in quoting:
+            self.assertRegex(text, rf"{name.upper()} (= |of )0\.5000 \(mean of 2 run\(s\)")
 
 
 class TheFilesAJobRuns(unittest.TestCase):

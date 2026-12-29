@@ -8,7 +8,7 @@ inputs:
     - name: branch
       what: The name of the branch the work belongs to.
     - name: findings
-      what: The reviewer's findings on the previous attempt, when this is a fix.
+      what: The reviewer's findings on the previous attempt, when this is a fix; or, when the model failed when the harness ran it, one finding RUN with what the harness said.
       optional: true
   reference:
     - name: specification

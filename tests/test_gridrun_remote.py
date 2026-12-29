@@ -15,7 +15,7 @@ from _training_world import github
 from _util import ROOT, memory_db
 from click.testing import CliRunner
 
-from auditpapers import design, grid, gridrun, hypotheses, pilot, protocol
+from auditpapers import design, grid, gridrun, hypotheses, pilot, protocol, third_party
 from auditpapers.cli import main
 from auditpapers.data.ett import load_ett
 from auditpapers.data.fetch import locate
@@ -190,6 +190,18 @@ class NotPackaged(RemoteStudy):
         (self.directory / "protocol.yaml").write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
         protocol.sign(self.directory, "human:owner", "study_protocol")
         self.refused("models.Informer: 'Informer' is not a model this code packages")
+
+    def test_pinned_code_whose_files_differ_from_the_lock(self):
+        """Final review R-0084: a file of the pinned code that no longer matched its lock ended `study run` in a
+        traceback instead of the sentence that the run cannot be packaged."""
+        self.study()
+        lock = self.root / "third_party" / "somemodel" / third_party.LOCK
+        lock.write_text(json.dumps({"name": "somemodel", "commit": "b" * 40, "archive_sha256": "0" * 64,
+                                    "files": {"LICENSE": "0" * 64, "pkg/models/PatchTST.py": "0" * 64}}),
+                        encoding="utf-8")
+        with self.assertRaisesRegex(gridrun.GridError, "cannot be packaged: files of somemodel differ from the "
+                                                       "pinned ones: LICENSE, pkg/models/PatchTST.py"):
+            self.run_grid()
 
 
 class AReturn(RemoteStudy):

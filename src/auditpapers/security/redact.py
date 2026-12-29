@@ -1,4 +1,4 @@
-"""Secret and personal-data redaction for logs and prompts.
+"""Secret and personal-data redaction for what is kept, shown or handed on.
 
 Two kinds of rule:
 
@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import re
 
-_PLACEHOLDER = r"(?![$<{\[]|change[_-]?me\b)"      # a reference, a template, CHANGE_ME, [REDACTED]
+_PLACEHOLDER = r"(?![$<{\[]|change[_-]?me\b)"      # a reference, a template, [REDACTED], CHANGE_ME
 
 # (name, pattern). A pattern with a group keeps that group as written and drops the rest
 # of the match; one without a group is replaced whole by [REDACTED:<name>].
@@ -85,7 +85,8 @@ _PATTERNS = [
     (
         "assignment",
         re.compile(
-            # Passwords/passphrases may be quoted strings containing spaces.
+            # Passwords/passphrases may be quoted strings containing spaces. It shares the name
+            # "assignment" with the entry above on purpose: both are a value after a credential's name.
             r"(?i)\b([A-Z0-9_]*(?:passwd|password|pwd)\\*['\"]?"
             r"[ \t]*[:=][ \t]*)(\\*['\"])(?!\$)[^'\"\r\n]{6,}\2"
         ),
@@ -131,4 +132,5 @@ def redact_and_cut(text: str, limit: int) -> str:
 
 
 def contains_secret(text: str) -> bool:
+    """True when any rule fires, the e-mail one included."""
     return bool(redact(text)[1])

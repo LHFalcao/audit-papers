@@ -10,6 +10,9 @@ Three things are kept apart (``literature.py`` holds the third):
    (authors, year, venue) is never stored as the work's record.
 3. *Truth* is the text of the paper, checked passage by passage.
 
+Today only ``literature add`` writes leads, in the owner's channel; the other channels are
+written by the library and have no command.
+
 A lead that resolves becomes a paper, written by the resolving tool from the registry's
 answer. A lead that does not resolve stays a lead, with the reason. From a model, a lead
 that names nothing is a detected fabrication, and the count of them per channel is a
@@ -34,8 +37,11 @@ from .db import Database
 from .hashing import canonical_json
 from .ids import utcnow
 from .literature import (
+    ARXIV_DOI_PREFIX,
     LiteratureError,
+    _require,
     dedup_key,
+    join_arxiv_id,
     normalize_arxiv_id,
     normalize_doi,
     register_paper,
@@ -44,16 +50,15 @@ from .literature import (
 from .provenance import Provenance, check_write
 from .registries.base import RegistryError
 
-KINDS = ("doi", "arxiv", "url", "title")
 OWNER_CHANNEL = "owner"
 MIN_TITLE_CHARS = 12
 _CHANNEL = re.compile(r"^[a-z][a-z0-9_.:-]{0,79}$")
-_ARXIV_DOI = "10.48550/arxiv."
 _DOI_IN_URL = re.compile(r"^https?://(?:dx\.)?doi\.org/(.+)$", re.IGNORECASE)
 _ARXIV_IN_URL = re.compile(r"^https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/(.+?)(?:\.pdf)?/?$",
                            re.IGNORECASE)
 
-# Reasons a lead stays a lead. The first word is what a report counts.
+# Reasons a lead stays a lead. Each is written "<kind>: <details>"; the kind is what a report
+# counts and what decides whether a lead is asked about again (``reason_kind``).
 NOT_FOUND = "not-found"                   # the issuer has no such identifier
 NO_TITLE_MATCH = "no-exact-title-match"   # no work with exactly this title
 SEVERAL_TITLE_MATCHES = "several-exact-title-matches"  # real works, more than one with this title
@@ -61,6 +66,11 @@ UNSUPPORTED = "unsupported"               # a link nobody can resolve to an iden
 OTHER_AGENCY = "other-agency"             # a real DOI whose record no client here can read
 NO_CLIENT = "no-client"                   # no registry client for this kind of identifier
 REGISTRY_ERROR = "registry-error"         # the registry could not be asked; try again later
+
+
+def reason_kind(reason: str) -> str:
+    """The kind of an unresolved lead's reason: the text before its first colon."""
+    return reason.split(":", 1)[0]
 
 
 def parse(given: str) -> tuple[str, str]:
@@ -75,20 +85,17 @@ def parse(given: str) -> tuple[str, str]:
         raise LiteratureError("a lead needs an identifier, a link or a title")
     url = _ARXIV_IN_URL.match(text)
     if url or text.lower().startswith("arxiv:"):
-        base, version = normalize_arxiv_id(url.group(1) if url else text)
-        return "arxiv", f"{base}v{version}" if version else base
+        return "arxiv", join_arxiv_id(*normalize_arxiv_id(url.group(1) if url else text))
     url = _DOI_IN_URL.match(text)
     if url or text.lower().startswith(("doi:", "10.")):
         doi = normalize_doi(urllib.parse.unquote(url.group(1)) if url else text)
-        if doi.startswith(_ARXIV_DOI):
-            base, version = normalize_arxiv_id(doi[len(_ARXIV_DOI):])
-            return "arxiv", f"{base}v{version}" if version else base
+        if doi.startswith(ARXIV_DOI_PREFIX):
+            return "arxiv", join_arxiv_id(*normalize_arxiv_id(doi[len(ARXIV_DOI_PREFIX):]))
         return "doi", doi
     if re.match(r"^https?://", text, re.IGNORECASE):
         return "url", text
     try:
-        base, version = normalize_arxiv_id(text)
-        return "arxiv", f"{base}v{version}" if version else base
+        return "arxiv", join_arxiv_id(*normalize_arxiv_id(text))
     except LiteratureError:
         pass
     if len(title_key(text)) < MIN_TITLE_CHARS:
@@ -130,15 +137,18 @@ def _ask(lead: dict, clients: dict, retrieved_at: str, answers: list):
         asked = [clients[name] for name in ("arxiv", "crossref") if name in clients]
         if not asked:
             return None, f"{NO_CLIENT}: no registry client to search a title in"
+        # The first registry that holds several works with this exact title ends the search:
+        # one work found in the next registry would not make the title name one work.
         for client in asked:
-            answers.append(client.find_title(lead["given"], retrieved_at=retrieved_at))
-            if answers[-1].record is not None:
-                return answers[-1], None
+            found = client.find_title(lead["given"], retrieved_at=retrieved_at)
+            answers.append(found)
+            if found.record is not None:
+                return found, None
+            if (found.matches or 0) > 1:
+                names = ", ".join(answer.registry for answer in answers)
+                return found, (f"{SEVERAL_TITLE_MATCHES}: {found.registry} carries this exact title "
+                               f"more than once (asked {names}); give the DOI or the arXiv identifier")
         names = ", ".join(client.name for client in asked)
-        several = sorted({found.registry for found in answers if (found.matches or 0) > 1})
-        if several:
-            return answers[-1], (f"{SEVERAL_TITLE_MATCHES}: {' and '.join(several)} carry this exact title "
-                                 f"more than once (asked {names}); give the DOI or the arXiv identifier")
         return answers[-1], f"{NO_TITLE_MATCH}: asked {names}"
     issuer = "arxiv" if lead["kind"] == "arxiv" else "crossref"
     if issuer not in clients:
@@ -157,6 +167,9 @@ def _keep(home: str | Path | None, answers: list) -> tuple[str | None, str | Non
 
     One answer is stored as it came. Several (a title asked of more than one registry, or
     more than once) are stored together, in the order asked, each with its request.
+
+    An empty answer is not stored: Crossref's 404 and the yes or no of doi.org leave no
+    file, so a lead resolved from them has no response hash and its reason is the record.
     """
     parts = []
     for found in answers:
@@ -200,13 +213,12 @@ def resolve(
 
     ``clients`` maps a registry name to its client. A resolved lead registers the paper from
     the registry's record (or finds the row already there); nothing the channel said about
-    the work is used. Resolving again writes a new row: the earlier answer stays.
+    the work is used. Resolving again writes a new row: the earlier answer stays. A lead
+    that no registry answered with bytes has no stored response, only its reason.
     """
     if prov.kind == "agent":
         raise LiteratureError("a lead is resolved by a tool that asked a registry, never by an agent")
-    lead = db.one("SELECT * FROM lead WHERE id = ? AND project_id = ?", (lead_id, project_id))
-    if not lead:
-        raise LiteratureError(f"no lead {lead_id} in this project")
+    lead = _require(db, "lead", lead_id, project_id)
     answers: list = []
     try:
         found, reason = _ask(lead, clients, utcnow(), answers)
@@ -244,7 +256,7 @@ def pending(db: Database, project_id: str) -> list[str]:
     """Leads worth asking about now: never asked, or the registry could not be reached."""
     return [row["id"] for row in latest(db, project_id)
             if row["outcome"] is None
-            or (row["outcome"] == "unresolved" and row["reason"].startswith((REGISTRY_ERROR, NO_CLIENT)))]
+            or (row["outcome"] == "unresolved" and reason_kind(row["reason"]) in (REGISTRY_ERROR, NO_CLIENT))]
 
 
 def channel_report(db: Database, project_id: str) -> list[dict]:
@@ -272,7 +284,7 @@ def channel_report(db: Database, project_id: str) -> list[dict]:
     for channel in sorted({row["channel"] for row in rows}):
         own = [row for row in rows if row["channel"] == channel]
         papers = {row["paper_id"] for row in own if row["outcome"] == "resolved"}
-        unresolved = [row["reason"].split(":", 1)[0] for row in own if row["outcome"] == "unresolved"]
+        unresolved = [reason_kind(row["reason"]) for row in own if row["outcome"] == "unresolved"]
         report.append({
             "channel": channel,
             "leads": len(own),

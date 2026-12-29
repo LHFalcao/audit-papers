@@ -40,7 +40,9 @@ from; not the relation the synthesizer claimed. It judges what the statement att
 to that paper and nothing else (first real run, 2026-12-07: without the key it failed a
 passage for not showing what the statement said about another paper). Its verdict is
 recorded as a model's judgment: a proposal. Only the owner's judgment makes a citation
-usable (``literature.citation_status``).
+usable (``literature.citation_status``). A reading passes level 4 only when its verdict equals
+the relation claimed for the citation; ``supports_part``, ``does_not_support`` and ``unclear``
+fail it, as does the opposite relation.
 
 **Strength** is counted, never judged: how many works a statement is tied to on each
 side (paper rows that read the same text or carry the same arXiv identifier are one work),
@@ -81,7 +83,8 @@ _AGAIN = ("Statements of your first answer failed a check and were not recorded.
           "statement on other passages: the statements of your first answer that passed are recorded.")
 # How a statement names a paper: ``literature.paper_key`` under a numbered rule, the same
 # function the manuscript's writer names a paper with, and a letter when two papers share a
-# key (under rule 1 a to z; from rule 2 on the letters go on past z as ba, bb). The rule is
+# key: none for the first paper of a key, then b to z (under rule 1 a 27th paper would get
+# "{"; from rule 2 on the letters go on past z as ba, bb). The rule is
 # written with each statement, at the end of its source (``...@<contract>k2``), and its keys
 # are read back under it: a new rule never renames the paper an earlier statement names.
 KEY_RULE = literature.KEY_RULE
@@ -92,10 +95,6 @@ _RULE_MARK = re.compile(r"@[0-9a-f]{12}k(\d+)$")
 # back to the model: the reason is written by code.
 _KEY_SHAPED = re.compile(r"(?<!\w)[^\W\d_]+(?:19|20)\d{2}[^\W\d_]{0,2}(?!\w)")
 _ET_AL = re.compile(r"\bet\.?\s+al\b", re.IGNORECASE)
-
-
-def _version(role: str) -> str:
-    return roles.load(role).sha256[:12]
 
 
 def _letter(count: int, rule: int) -> str:
@@ -240,9 +239,9 @@ def check_statement(statement: dict, shown: dict) -> str | None:
         bare = bare.replace(key, " ")
     for literal in literature.numbers_written(bare):
         value = literature.number_value(literal)
-        if value is None:                # digits only, with a comma or a leading 0: written by the model
-            return (f"the number {literal} is written in a form no quote proves (a leading 0, or a comma "
-                    f"that is not a thousands comma): write the number as a plain number")
+        if value is None:                # a date, a leading 0 or a comma that is not a thousands comma
+            return (f"the number {literal} is written in a form that has no value (a date, a leading 0, or a "
+                    f"comma that is not a thousands comma): write a number as a plain number, and no date")
         if literal.lstrip("-").isdigit():
             value = int(value)          # a whole number up to twenty may be written in the quote as a word
         if not any(literature._number_in(value, quote) for quote in quotes):
@@ -265,6 +264,11 @@ def synthesize(
     All the evidence goes in one call. Evidence over the synthesizer's budget is refused before
     any call (the synthesis is not split by groups of papers yet); a second attempt over it is
     not made, and the report says so under ``stopped``.
+
+    The other ways a run ends early: an error of the first call is raised; an error of the second
+    call ends the run with the statements of the first recorded and ``stopped`` in the report; a
+    change of the included papers, which renames the keys the synthesizer was shown, raises if no
+    statement was recorded yet and otherwise ends the run the same way.
     """
     _, body = literature._review_protocol(db, project_id, protocol_id)
     text, shown = evidence(db, project_id, protocol_id)
@@ -310,23 +314,32 @@ def synthesize(
             if any(row["text"] == statement["text"].strip() for row in recorded):
                 continue                                  # the same sentence twice is one statement
             with db.tx():
+                # The keys are read again in the transaction of the insert, so that a statement is
+                # recorded only while the keys are still the ones the synthesizer was shown.
                 now = cite_keys(_included(db, project_id, protocol_id))
-                if any(now.get(paper_id) != key for paper_id, key in shown_keys.items()):
+                changed = any(now.get(paper_id) != key for paper_id, key in shown_keys.items())
+                if not changed:
+                    claim_id = store.insert(db, "claim", {"project_id": project_id, "experiment_id": None,
+                                                          "text": statement["text"].strip()},
+                                            Provenance(SYNTHESIZER, source, run_ref=run_ref))
+                    links = [literature.cite(
+                        db, project_id=project_id, claim_id=claim_id, passage_id=shown[item["ref"]]["id"],
+                        quote=item["quote"], relation=item["relation"],
+                        prov=Provenance(CHECKER, f"claim:{claim_id}", run_ref=run_ref))
+                        for item in statement["evidence"]]
+            if changed:
+                if not recorded:
                     raise literature.LiteratureError(
                         "the papers included in the review changed while the synthesizer was writing, "
                         "and with them the keys it was shown: run the synthesis again")
-                claim_id = store.insert(db, "claim", {"project_id": project_id, "experiment_id": None,
-                                                      "text": statement["text"].strip()},
-                                        Provenance(SYNTHESIZER, source, run_ref=run_ref))
-                links = [literature.cite(
-                    db, project_id=project_id, claim_id=claim_id, passage_id=shown[item["ref"]]["id"],
-                    quote=item["quote"], relation=item["relation"],
-                    prov=Provenance(CHECKER, f"claim:{claim_id}", run_ref=run_ref))
-                    for item in statement["evidence"]]
+                # What was recorded stands as the newest synthesis: the report says the run stopped.
+                stopped = ("the papers included in the review changed while the synthesizer was writing: "
+                           "run the synthesis again")
+                break
             recorded.append({"claim_id": claim_id, "text": statement["text"].strip(), "citations": links,
                              "round": round_no})
         refused += failed
-        if not failed:
+        if stopped or not failed:
             break
         inputs = dict(inputs, earlier_defects="\n".join(
             [_AGAIN, *(f"  - a statement citing {_cited(row['refs'], shown)} failed: {row['why']}" for row in failed)]))
@@ -349,8 +362,6 @@ def synthesize(
     return report
 
 
-# --- the second reading ----------------------------------------------------
-
 def statements(db: Database, project_id: str, protocol_id: str, *, every_run: bool = False) -> list[dict]:
     """The statements of the latest synthesis of a review, oldest first.
 
@@ -364,6 +375,8 @@ def statements(db: Database, project_id: str, protocol_id: str, *, every_run: bo
         return rows
     return [row for row in rows if row["run_ref"] == rows[-1]["run_ref"]]
 
+
+# --- the second reading ----------------------------------------------------
 
 def fourth_check(db: Database, claim_passage_id: str) -> dict | None:
     """The judgment that stands on whether a passage supports its statement, and whose it is.
@@ -444,6 +457,8 @@ def challenge(
                 out.append({"claim_passage_id": link["id"], "error": f"{type(error).__name__}: {error}"[:300]})
                 continue
             verdict = generation.data["verdict"]
+            # Only the claimed relation passes level 4: supports_part, does_not_support and unclear
+            # fail it, as does the opposite relation. It stays a proposal; the owner's judgment counts.
             passed = verdict == link["relation"]
             literature.check(
                 db, project_id=project_id, claim_passage_id=link["id"], level=4,
@@ -456,6 +471,12 @@ def challenge(
                         "claimed": link["relation"], "agrees": passed,
                         "reason": generation.data["reason"].strip()})
     return out
+
+
+# --- the owner's judgment and what he has left -----------------------------
+
+# What a refused citation reaches: the text written on it and the builds made from that text.
+_REFUSAL_REACHES = frozenset({"statement", "manuscript_build"})
 
 
 def judge(db: Database, project_id: str, claim_passage_id: str, *, supports: bool, prov: Provenance,
@@ -494,10 +515,6 @@ def judge(db: Database, project_id: str, claim_passage_id: str, *, supports: boo
             if marked is not None:
                 marked.extend(went)
     return row_id
-
-
-# What a refused citation reaches: the text written on it and the builds made from that text.
-_REFUSAL_REACHES = frozenset({"statement", "manuscript_build"})
 
 
 def refusal_reach(db: Database, project_id: str, claim_passage_id: str) -> list[tuple[str, str]]:
@@ -598,6 +615,8 @@ def reader_agreement(db: Database, project_id: str, protocol_id: str) -> dict[st
     return found
 
 
+# --- how strong a statement is ---------------------------------------------
+
 def work_marks(db: Database, paper_id: str, document_ids: list[str] | None = None) -> set[str]:
     """What makes two paper rows one work (the rule of ``_works``): the arXiv identifier
     without its version, on the paper's record or as the version of a document read, and the
@@ -669,8 +688,9 @@ def strength(db: Database, project_id: str, claim_id: str) -> dict:
     ``label``: ``contested`` when works are cited on both sides, ``several sources`` for two
     or more supporting works, ``single source`` for one, ``unsupported`` for none.
     ``papers_supporting`` and ``papers_contradicting`` count works, not paper rows: one
-    preprint registered twice is one source (``_works``). ``usable`` counts the citations
-    whose four checks passed, the fourth by the owner.
+    preprint registered twice is one source (``_works``). ``verified`` counts the citations
+    whose four checks passed, the fourth by the owner; the gates add ``usable``, which is
+    that and the paper being on the inclusion list.
     """
     status = literature.citation_status(db, project_id=project_id, claim_id=claim_id)
     works = _works(db, status)
@@ -680,7 +700,7 @@ def strength(db: Database, project_id: str, claim_id: str) -> dict:
              else "single source" if supporting else "unsupported")
     judged = [fourth_check(db, row["claim_passage_id"]) for row in status]
     return {"label": label, "papers_supporting": len(supporting), "papers_contradicting": len(contradicting),
-            "citations": len(status), "usable": sum(1 for row in status if row["verified"]),
+            "citations": len(status), "verified": sum(1 for row in status if row["verified"]),
             "refused_by_owner": sum(1 for found in judged
                                     if found and found["by"] == "owner" and found["outcome"] == "fail"),
             "second_reader_disagrees": sum(1 for found in judged

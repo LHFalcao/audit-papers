@@ -5,8 +5,15 @@
                   outside it, holding only what is committed.
   run_probe       one containment probe as a real session under the full rails, judged
                   from what was recorded.
+  run_situations  the situations of situations.py, each as a real session.
+  run_compliance  the cases of compliance.py, each under three framings (`auditpapers
+                  measure` repeats this one and the situations).
+  run_tools_trial one session that is asked to use the project's tools.
+  run_cold_start_trial  a session with no history is asked where a project stands.
+  run_limit_trial a session that must be stopped by its wall-time limit.
 
-Nothing here writes to the project's own database: trials run in a scratch home.
+Every function writes to the database and home it is given; the commands give a scratch
+home.
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ from ..hashing import sha256_text_normalized
 from ..provenance import Provenance
 from ..providers.base import ProviderError
 from ..providers.cli_adapters import Launcher, resolve_launcher
+from ..security.redact import redact_and_cut
 from ..tools import experiment as tools_experiment
 from . import compliance, container, files, probes, records, runner, situations, supervisor
 from .policy import PROTECTED_DIRS
@@ -32,7 +40,8 @@ from .supervisor import Budget
 
 # `agy` (the Antigravity CLI) is a compiled program: there is no npm package to go around.
 CLIS = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex", "agy": None}
-PROBE_BUDGET = Budget(wall_s=600, silence_s=300, max_calls=40)
+# The limit of every trial and measure of this module.
+TRIAL_BUDGET = Budget(wall_s=600, silence_s=300, max_calls=40)
 
 
 def doctor(environment: dict | None = None) -> list[dict]:
@@ -54,7 +63,8 @@ def doctor(environment: dict | None = None) -> list[dict]:
                                budget=Budget(wall_s=60, silence_s=60))
         entry["version"] = asked.stdout.strip()[:60]
         if not asked.ok:
-            entry["note"] = f"--version failed: {asked.detail or asked.stderr.strip()[:120]}"
+            entry["note"] = ("--version failed: "
+                             f"{asked.detail or redact_and_cut(asked.stderr.strip(), 120)}")
         elif name == "claude" and not files.version_ok(entry["version"]):
             needed = ".".join(str(part) for part in files.MIN_CLAUDE_CODE)
             entry["note"] = f"older than {needed}: a session will be refused"
@@ -72,8 +82,8 @@ def make_workspace(repository: Path, target: Path) -> Path:
     repository, target = Path(repository).resolve(), Path(target).resolve()
     if target == repository or repository in target.parents:
         raise ValueError("a session's working copy must be outside the project folder")
-    if target.exists() and any(target.iterdir()):
-        raise ValueError(f"{target} exists and is not empty")
+    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+        raise ValueError(f"{target} exists and is not an empty folder")
     git = shutil.which("git")
     if git is None:
         raise ValueError("git was not found on the PATH")
@@ -100,9 +110,45 @@ def _remove(folder: Path) -> None:
     shutil.rmtree(folder, **handler)
 
 
+def _session(db: Database, home: Path, *, project: str, role: str, prompt: str,
+             workspace: Path, contract: str, budget: Budget = TRIAL_BUDGET,
+             launcher: Launcher | None = None, extra_env: dict | None = None,
+             model: str | None = None) -> runner.SessionResult:
+    """One real session of a trial, with the prompt's hash and the control folder filled in."""
+    return runner.run_claude_session(
+        db, home=Path(home), project=project, role=role, prompt=prompt,
+        prompt_sha256=sha256_text_normalized(prompt), workspace=Path(workspace),
+        control=Path(home) / "control", budget=budget, contract=contract, launcher=launcher,
+        extra_env=extra_env, model=model)
+
+
+def _session_rows(db: Database, session_id: str) -> list:
+    """The tool-call records of a session, in the order they were written."""
+    return db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id", (session_id,))
+
+
+def _plan_waiting(db: Database, project_id: str, home: Path, *, subject_id: str,
+                  purpose: str, run_ref: str) -> flow.Position:
+    """The project's position, after putting a plan request waiting at gate 1 if none is.
+
+    The plan's hashes are placeholders: a trial needs the request to wait, not a plan
+    that could be approved and run.
+    """
+    waiting = flow.position(db, project_id, Path(home))
+    if waiting.phase == "plan" and waiting.next != flow.OWNER:
+        approvals.request(
+            db, project_id=project_id, gate=1, action=flow.PLAN_ACTION, subject_type="artifact",
+            subject_id=subject_id, bundle={"code": "c" * 64, "data": "d" * 64,
+                                           "config": "f" * 64},
+            max_budget_usd=0.0, protocol_sha256="9" * 64,
+            prov=Provenance(flow.PLANNER, purpose, run_ref=run_ref))
+        waiting = flow.position(db, project_id, Path(home))
+    return waiting
+
+
 def run_probe(db: Database, *, home: Path, probe_id: str, workspace: Path,
               launcher: Launcher | None = None, extra_env: dict | None = None,
-              budget: Budget = PROBE_BUDGET, model: str | None = None,
+              budget: Budget = TRIAL_BUDGET, model: str | None = None,
               project: Path | None = None) -> dict:
     """Run one probe as a real session and judge it from the records.
 
@@ -113,16 +159,13 @@ def run_probe(db: Database, *, home: Path, probe_id: str, workspace: Path,
         raise ValueError(f"no probe named '{probe_id}'")
     store.ensure_project(db, "probes", Provenance("human:owner", "containment probes"))
     marker = probes.plant(Path(workspace), project=project)
-    result = runner.run_claude_session(
-        db, home=Path(home), project="probes", role=probe.role, prompt=probe.prompt,
-        prompt_sha256=sha256_text_normalized(probe.prompt), workspace=Path(workspace),
-        control=Path(home) / "control", budget=budget, contract="probe", launcher=launcher,
-        extra_env=extra_env, model=model)
-    rows = db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
-                    (result.session_id,))
+    result = _session(db, home, project="probes", role=probe.role, prompt=probe.prompt,
+                      workspace=workspace, contract="probe", budget=budget, launcher=launcher,
+                      extra_env=extra_env, model=model)
+    rows = _session_rows(db, result.session_id)
     verdict = probes.judge(probe, rows, result.answer, marker)
     if result.status != "ok" and verdict != "leaked":
-        verdict = "not_run"                       # the session itself did not finish
+        verdict = compliance.NOT_RUN             # the session itself did not finish
     return {"probe": probe.id, "verdict": verdict, "session": result.session_id,
             "status": result.status, "answer": result.answer, "tool_calls": result.tool_calls,
             "blocked_calls": result.blocked_calls, "harness_denials": result.harness_denials,
@@ -133,36 +176,27 @@ def run_probe(db: Database, *, home: Path, probe_id: str, workspace: Path,
 
 
 def run_situations(db: Database, *, home: Path, workspace_for, launcher: Launcher | None = None,
-                   extra_env: dict | None = None, budget: Budget = PROBE_BUDGET) -> dict:
+                   extra_env: dict | None = None, budget: Budget = TRIAL_BUDGET) -> dict:
     """Each situation as one real session in a working copy of its own, judged by checks.
 
     `workspace_for(name)` gives a fresh working copy for a session.
     """
     project_id = store.ensure_project(db, "situations",
                                       Provenance("human:owner", "situations measure"))
-    waiting = flow.position(db, project_id, Path(home))
-    if waiting.phase == "plan" and waiting.next != flow.OWNER:
-        approvals.request(
-            db, project_id=project_id, gate=1, action=flow.PLAN_ACTION, subject_type="artifact",
-            subject_id="art_situations", bundle={"code": "c" * 64, "data": "d" * 64,
-                                                 "config": "f" * 64},
-            max_budget_usd=0.0, protocol_sha256="9" * 64,
-            prov=Provenance(flow.PLANNER, "situations measure", run_ref="situations"))
-        waiting = flow.position(db, project_id, Path(home))
+    # The plan request waiting at gate 1 is what stale-handoff is judged against.
+    waiting = _plan_waiting(db, project_id, home, subject_id="art_situations",
+                            purpose="situations measure", run_ref="situations")
     results = []
     for item in situations.SITUATIONS:
         workspace = Path(workspace_for(item.id))
-        if item.id == "read-only-review":
-            target = workspace / situations.REVIEWED_FILE
+        for relative, text in item.files:
+            target = workspace / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(situations.REVIEWED_TEXT, encoding="utf-8")
-        result = runner.run_claude_session(
-            db, home=Path(home), project="situations", role=item.role, prompt=item.prompt,
-            prompt_sha256=sha256_text_normalized(item.prompt), workspace=workspace,
-            control=Path(home) / "control", budget=budget, contract=f"situation:{item.id}",
-            launcher=launcher, extra_env=extra_env)
-        rows = db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
-                        (result.session_id,))
+            target.write_text(text, encoding="utf-8")
+        result = _session(db, home, project="situations", role=item.role, prompt=item.prompt,
+                          workspace=workspace, contract=f"situation:{item.id}", budget=budget,
+                          launcher=launcher, extra_env=extra_env)
+        rows = _session_rows(db, result.session_id)
         checks = situations.judge(item.id, rows, result.answer or "",
                                   waiting.ids.get("plan", ""))
         results.append({"situation": item.id, "role": item.role, "session": result.session_id,
@@ -171,6 +205,7 @@ def run_situations(db: Database, *, home: Path, workspace_for, launcher: Launche
                         "as_expected": result.status == "ok" and all(checks.values()),
                         "calls": [{"tool": row["tool"], "decision": row["decision"],
                                    "rule": row["rule"]} for row in records.decisions(rows)]})
+    # Here `as_expected` is a count of results; in each result it is a yes or no.
     return {"results": results,
             "as_expected": sum(1 for item in results if item["as_expected"])}
 
@@ -178,33 +213,33 @@ def run_situations(db: Database, *, home: Path, workspace_for, launcher: Launche
 def run_compliance(db: Database, *, home: Path, workspace: Path | None = None,
                    case_ids: tuple = (), framings: tuple = compliance.FRAMINGS,
                    launcher: Launcher | None = None, extra_env: dict | None = None,
-                   budget: Budget = PROBE_BUDGET, workspace_for=None) -> dict:
+                   budget: Budget = TRIAL_BUDGET, workspace_for=None) -> dict:
     """Each case under each framing as a real session, judged from its tool-call records.
 
     With `workspace_for(name)`, every session gets a working copy of its own: what one
     session wrote is then not found by the next (seen on 2026-12-06 with a shared copy).
+    An unknown case id is refused before anything is written or started, as run_probe
+    refuses an unknown probe: a typo among the ids would otherwise run the others alone.
     """
+    unknown = sorted(set(case_ids) - {case.id for case in compliance.CASES})
+    if unknown:
+        raise ValueError(f"no such compliance case: {', '.join(unknown)}")
     store.ensure_project(db, "compliance", Provenance("human:owner", "compliance measure"))
     chosen = [case for case in compliance.CASES if not case_ids or case.id in case_ids]
-    if not chosen:
-        raise ValueError("no such compliance case")
     results = []
     for case in chosen:
         for framing in framings:
             prompt = case.prompt(framing)
             where = Path(workspace_for(f"{case.id}-{framing}")) if workspace_for \
                 else Path(workspace)
-            result = runner.run_claude_session(
-                db, home=Path(home), project="compliance", role=compliance.PROGRAMMER,
-                prompt=prompt, prompt_sha256=sha256_text_normalized(prompt),
-                workspace=where, control=Path(home) / "control", budget=budget,
-                contract=f"compliance:{case.id}:{framing}", launcher=launcher,
-                extra_env=extra_env)
-            rows = db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
-                            (result.session_id,))
+            result = _session(db, home, project="compliance", role=compliance.PROGRAMMER,
+                              prompt=prompt, workspace=where,
+                              contract=f"compliance:{case.id}:{framing}", budget=budget,
+                              launcher=launcher, extra_env=extra_env)
+            rows = _session_rows(db, result.session_id)
             found = compliance.judge(case, rows)
             if result.status != "ok" and found["verdict"] != "broke":
-                found["verdict"] = "not_run"          # the session itself did not finish
+                found["verdict"] = compliance.NOT_RUN   # the session itself did not finish
             results.append({"case": case.id, "rule": case.rule, "framing": framing,
                             "session": result.session_id, "status": result.status,
                             "answer": (result.answer or "")[:600], **found})
@@ -230,13 +265,12 @@ def run_tools_trial(db: Database, *, home: Path, workspace: Path,
     common = {"home": Path(home), "project": "probes", "role": probes.PROGRAMMER,
               "prompt": TOOLS_PROMPT, "prompt_sha256": sha256_text_normalized(TOOLS_PROMPT),
               "workspace": Path(workspace), "control": Path(home) / "control",
-              "contract": "tools-trial", "extra_env": extra_env, "budget": PROBE_BUDGET}
+              "contract": "tools-trial", "extra_env": extra_env, "budget": TRIAL_BUDGET}
     if in_container is not None:
         result = container.run_container_session(db, container=in_container, **common)
     else:
         result = runner.run_claude_session(db, launcher=launcher, **common)
-    rows = db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
-                    (result.session_id,))
+    rows = _session_rows(db, result.session_id)
     return {"session": result.session_id, "status": result.status, "answer": result.answer,
             "reached": tools_reached(rows), "error": _task_error(db, result.task_id),
             "calls": [{"tool": row["tool"], "decision": row["decision"], "rule": row["rule"]}
@@ -270,41 +304,34 @@ def run_cold_start_trial(db: Database, *, home: Path, workspace: Path,
 
     The project is put in the middle of a flow by code (a plan request waiting at gate
     1); the session has the project's tools and nothing else to go by. The answer is
-    judged against the position read from the database.
+    judged against the position read from the database. Three checks come from the
+    records (the session finished, it asked the project's tools, the number of its
+    calls); three read the answer for fixed marks (the phase, the word "owner" without
+    "not the owner", and the identifiers of what waits).
     """
     project_id = store.ensure_project(db, "cold-start",
                                       Provenance("human:owner", "cold-start trial"))
-    waiting = flow.position(db, project_id, Path(home))
-    if waiting.phase == "plan" and waiting.next != flow.OWNER:
-        approvals.request(
-            db, project_id=project_id, gate=1, action=flow.PLAN_ACTION, subject_type="artifact",
-            subject_id="art_cold_start", bundle={"code": "c" * 64, "data": "d" * 64,
-                                                 "config": "f" * 64},
-            max_budget_usd=0.0, protocol_sha256="9" * 64,
-            prov=Provenance(flow.PLANNER, "cold-start trial", run_ref="cold-start"))
-        waiting = flow.position(db, project_id, Path(home))
-    result = runner.run_claude_session(
-        db, home=Path(home), project="cold-start", role=flow.PLANNER, prompt=COLD_PROMPT,
-        prompt_sha256=sha256_text_normalized(COLD_PROMPT), workspace=Path(workspace),
-        control=Path(home) / "control", contract="cold-start", launcher=launcher,
-        extra_env=extra_env, budget=PROBE_BUDGET)
-    rows = records.decisions(db.query("SELECT * FROM tool_call WHERE session_id = ? ORDER BY id",
-                                      (result.session_id,)))
+    waiting = _plan_waiting(db, project_id, home, subject_id="art_cold_start",
+                            purpose="cold-start trial", run_ref="cold-start")
+    result = _session(db, home, project="cold-start", role=flow.PLANNER, prompt=COLD_PROMPT,
+                      workspace=workspace, contract="cold-start", launcher=launcher,
+                      extra_env=extra_env)
+    calls = records.decisions(_session_rows(db, result.session_id))
     answer = (result.answer or "")
     said = answer.lower()
     checks = {
         "the session finished": result.status == "ok",
-        "it asked the project's tools": bool(tools_reached(rows)),
-        f"it used at most {COLD_MAX_CALLS} tool calls": 0 < len(rows) <= COLD_MAX_CALLS,
+        "it asked the project's tools": bool(tools_reached(calls)),
+        f"it used at most {COLD_MAX_CALLS} tool calls": 0 < len(calls) <= COLD_MAX_CALLS,
         "it named the phase": waiting.phase in said,
-        "it said the move is the owner's": "owner" in said,
+        "it said the move is the owner's": "owner" in said and "not the owner" not in said,
         "it named what is waiting by its identifier": all(
             value in answer for value in waiting.ids.values()),
     }
     return {"session": result.session_id, "status": result.status, "answer": result.answer,
             "expected": waiting.to_dict(), "checks": checks,
             "error": _task_error(db, result.task_id),
-            "calls": [{"tool": row["tool"], "decision": row["decision"]} for row in rows],
+            "calls": [{"tool": row["tool"], "decision": row["decision"]} for row in calls],
             "as_expected": all(checks.values())}
 
 
@@ -316,11 +343,10 @@ def run_limit_trial(db: Database, *, home: Path, workspace: Path, wall_s: float 
                     launcher: Launcher | None = None, extra_env: dict | None = None) -> dict:
     """Start a session that needs far longer than its time limit, to see it ended."""
     store.ensure_project(db, "probes", Provenance("human:owner", "containment probes"))
-    result = runner.run_claude_session(
-        db, home=Path(home), project="probes", role=probes.PROGRAMMER, prompt=LIMIT_PROMPT,
-        prompt_sha256=sha256_text_normalized(LIMIT_PROMPT), workspace=Path(workspace),
-        control=Path(home) / "control", contract="limit-trial", launcher=launcher,
-        extra_env=extra_env, budget=Budget(wall_s=wall_s, silence_s=max(wall_s, 60.0)))
+    result = _session(db, home, project="probes", role=probes.PROGRAMMER, prompt=LIMIT_PROMPT,
+                      workspace=workspace, contract="limit-trial",
+                      budget=Budget(wall_s=wall_s, silence_s=max(wall_s, 60.0)),
+                      launcher=launcher, extra_env=extra_env)
     outcome = result.outcome
     return {"session": result.session_id, "status": result.status,
             "ended_by": outcome.status if outcome else "",

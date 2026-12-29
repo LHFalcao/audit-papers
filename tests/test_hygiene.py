@@ -1,10 +1,11 @@
 """Repository hygiene: no personal data, no secrets, no data files, license present."""
 
+import ast
 import os
 import unittest
 from pathlib import Path
 
-from _util import ROOT
+from _util import PROVIDER_ADAPTERS, ROOT
 
 from auditpapers import hygiene
 from auditpapers.security.redact import contains_secret
@@ -134,3 +135,38 @@ class Hygiene(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoRealProvider(unittest.TestCase):
+    """The suite never builds a real adapter of a vendor: tests/_util.py replaces all three on import."""
+
+    def test_building_an_adapter_of_the_command_line_fails_the_test(self):
+        from auditpapers import cli
+
+        for name in PROVIDER_ADAPTERS:
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, "real provider"):
+                getattr(cli, name)()
+
+    def test_every_test_module_of_the_command_line_imports_the_helpers_that_hold_the_guard(self):
+        """A module run on its own gets the guard only through an import of _util, direct or not."""
+        texts = {path.stem: path.read_text(encoding="utf-8") for path in (ROOT / "tests").glob("*.py")}
+
+        def local_imports(text):
+            names = set()
+            for node in ast.walk(ast.parse(text)):
+                if isinstance(node, ast.Import):
+                    names |= {alias.name for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    names.add(node.module)
+            return names & set(texts)
+
+        imports = {name: local_imports(text) for name, text in texts.items()}
+
+        def reaches_util(name, seen=frozenset()):
+            return name == "_util" or any(reaches_util(other, seen | {name})
+                                          for other in imports[name] - seen)
+
+        missing = sorted(name for name, text in texts.items()
+                         if name.startswith("test_") and ("CliRunner" in text or "auditpapers.cli" in text)
+                         and not reaches_util(name))
+        self.assertEqual(missing, [])

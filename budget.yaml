@@ -11,10 +11,10 @@ currency: USD
 global:
   api: 16.00           # incremental spend through paid APIs (see the note above)
   gpu: 0.00            # paid compute (Modal and similar)
-  subscription: null   # flat fees already paid; fill in to enable cost apportioning
+  subscription: null   # a flat fee is not a ceiling; a value here is reported by `auditpapers budget apply` as not applied
 per_project:
   dlinear-etth1-h96:
     api: 0.00
     gpu: 0.00
-active_projects_limit: 2   # 1 during the pilot, 2 afterwards; the pilot closed on 2026-12-05
-decided_by: human:owner           # human:<id> once the owner sets real ceilings
+active_projects_limit: 2   # checked for its form and reported as not applied: the ledger has no place for it
+decided_by: human:owner           # the ledger records who applies the file, not this name

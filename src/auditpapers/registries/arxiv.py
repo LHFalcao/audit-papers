@@ -28,7 +28,13 @@ import urllib.parse
 import xml.etree.ElementTree as ET  # nosec B405 - a DTD or an entity is refused before parsing
 from collections.abc import Callable
 
-from ..literature import LiteratureError, normalize_arxiv_id, normalize_doi, title_key
+from ..literature import (
+    LiteratureError,
+    join_arxiv_id,
+    normalize_arxiv_id,
+    normalize_doi,
+    title_key,
+)
 from .base import USER_AGENT, Lookup, RegistryError, SearchResult, Transport, http_get, short_note
 
 NAME = "arxiv"
@@ -40,6 +46,7 @@ TITLE_WORD_CHARS = 4
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV = "{http://arxiv.org/schemas/atom}"
 _SEARCH = "{http://a9.com/-/spec/opensearch/1.1/}"
+# arXiv has no keywords field: title_abstract_keywords searches the same fields as title_abstract
 _SCOPES = {"all": ("all",), "title_abstract": ("ti", "abs"), "title_abstract_keywords": ("ti", "abs")}
 _OWN_SYNTAX = re.compile(r"\b(?:ti|abs|au|cat|all|co|jr|rn|id|submittedDate):")
 _CATEGORY = re.compile(r"^[a-z-]+(?:\.[A-Za-z-]+)?$")
@@ -98,7 +105,7 @@ def to_record(entry: ET.Element, retrieved_at: str) -> dict | None:
         "year": int(published) if published.isdigit() else None,
         "venue": _text(entry, f"{_ARXIV}journal_ref"),
         "doi": doi,
-        "arxiv_id": f"{base}v{version}" if version else base,
+        "arxiv_id": join_arxiv_id(base, version),
         "openalex_id": None,
         "abstract": _text(entry, f"{_ATOM}summary"),
         "license": None,
@@ -115,7 +122,8 @@ def to_record(entry: ET.Element, retrieved_at: str) -> dict | None:
 def search_text(query: str, scope: str, filters: dict | None, window: dict | None) -> str:
     """The ``search_query`` for one planned query.
 
-    A query that already uses arXiv's field prefixes is sent as written. Plain words are
+    A query that already uses arXiv's field prefixes is sent as written: it carries its own
+    fields, and the scope is checked but not added. Plain words are
     each required in the scope's fields. The only filter is ``cat`` (a category such as
     ``cs.LG``); the protocol's window bounds the first submission date.
     """
@@ -157,7 +165,7 @@ class Arxiv:
     def lookup(self, arxiv_id: str, *, retrieved_at: str) -> Lookup:
         """The work an arXiv identifier names, with or without a version."""
         base, version = normalize_arxiv_id(arxiv_id)
-        asked = f"{base}v{version}" if version else base
+        asked = join_arxiv_id(base, version)
         url, raw = self._get({"id_list": asked, "max_results": "1"})
         _, entries = parse_feed(raw)
         record = to_record(entries[0], retrieved_at) if entries else None
@@ -170,7 +178,9 @@ class Arxiv:
 
         Asked twice at most: the title as a phrase, then its longer words all required (short
         words may not be indexed, and one of them required would then match nothing). Either
-        way the answer counts only if exactly one returned title equals the one asked for.
+        way the answer counts only if exactly one returned title equals the one asked for. An
+        answer in which several works carry the title ends the search with no record: a later
+        answer that shows only one of them does not make the title name one work.
         """
         words = _WORD.findall(title)
         if not words:
@@ -179,7 +189,6 @@ class Arxiv:
         queries = ['ti:"' + " ".join(words) + '"', " AND ".join(f"ti:{word}" for word in longer)]
         wanted = title_key(title)
         earlier: list[tuple[str, bytes]] = []
-        most = 0                                   # the most works with exactly this title in one answer
         for number, query in enumerate(queries):
             if number:
                 self._sleep(PAUSE_S)
@@ -187,11 +196,9 @@ class Arxiv:
             _, entries = parse_feed(raw)
             records = [to_record(entry, retrieved_at) for entry in entries]
             exact = [record for record in records if record and title_key(record["title"]) == wanted]
-            most = max(most, len(exact))
-            if len(exact) == 1 or number == len(queries) - 1:
+            if exact or number == len(queries) - 1:
                 return Lookup(registry=NAME, url=url, raw=raw, earlier=earlier,
-                              record=exact[0] if len(exact) == 1 else None,
-                              matches=len(exact) if len(exact) == 1 else most)
+                              record=exact[0] if len(exact) == 1 else None, matches=len(exact))
             earlier.append((url, raw))
         raise AssertionError("unreachable")
 

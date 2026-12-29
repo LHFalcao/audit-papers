@@ -30,21 +30,21 @@ session leaves only its `task` row, which has no call id and is always a subscri
 (it starts without any API key). The count adds those two and nothing is in both.
 
 A refusal is a `CallLimitReached` (a kind of `BudgetExceeded`): the callers that already
-treat a budget stop as a stop treat it the same way, and `failures.decide` never retries
-or routes around it. Cached answers cost nothing and are never refused. Its `lock` says
+treat a budget stop as a stop treat it the same way. `failures.decide`, which nothing calls
+yet, names a budget stop as never retried; what holds today is those callers. Cached answers cost nothing and are never refused. Its `lock` says
 which of the three was reached, because a loop over many items acts on them differently:
 the same-call lock holds that one input only, and the loop goes on with the next; the run
 and day locks hold every call that would follow (`holds_the_run`), and the loop stops at
 the first one, as it stops at a provider's usage limit. The flow (orchestration) records
 any of them as a stop for the owner and asks nothing again.
 
-The numbers were decided by the owner (ADR-040). A caller may ask for tighter ones and
-never for looser ones, and nothing in the environment changes them: to raise a limit,
-record the owner's decision and edit the number below, so that the history shows both.
+The numbers were decided by the owner (ADR-040, which also holds the figures of the
+incident that led to them). A caller may ask for tighter ones and never for looser ones,
+and nothing in the environment changes them: to raise a limit, record the owner's decision
+and edit the number below, so that the history shows both.
 
 What this does not hold. The count is of one database: scratch homes have their own, and
-together they went past the token limit before it existed (2026-12-07: 12.3 million in a
-day over three of them, 7.4 million in 24 hours in one). The call that crosses a limit is
+together they can go past the token limit (ADR-040 has the case that showed it). The call that crosses a limit is
 finished, and calls started at the same moment do not see each other. A session that ran
 out of time or of tool calls reports no tokens.
 
@@ -99,6 +99,13 @@ class CallLimitReached(BudgetExceeded):
 
 @dataclass(frozen=True)
 class CallLimits:
+    """The numbers of the three locks. A caller may tighten them, never loosen them.
+
+    `window_hours` is the window of the same-call and the token locks: 24 hours unless a
+    caller lengthens it, so `tokens_per_day` is the limit of that window, not always of a
+    calendar day.
+    """
+
     same_call_failures: int = SAME_CALL_FAILURES
     calls_per_run: int = CALLS_PER_RUN
     tokens_per_day: int = TOKENS_PER_DAY
@@ -122,7 +129,13 @@ def _stamp(moment: datetime) -> str:
 def counts(db: Database, *, project_id: str, role: str, contract: str, prompt_sha256: str,
            input_sha256: str, run_ref: str | None, limits: CallLimits | None = None,
            now: datetime | None = None) -> dict:
-    """What has been spent so far, for the three locks."""
+    """What has been spent so far, for the three locks (rows of the last `window_hours`).
+
+    same_call_failures  task rows with this key, 'fresh' and failed (`FAILED`);
+    calls_in_run        fresh task rows of this run reference that are not 'blocked';
+    tokens_in_window    subscription tokens of every project: the `cost_entry` rows, plus
+                        the task rows without a call id, which are sessions.
+    """
     limits = limits or CallLimits()
     since = _stamp((now or datetime.now(timezone.utc)) - timedelta(hours=limits.window_hours))
     marks = ", ".join("?" for _ in FAILED)
@@ -193,15 +206,18 @@ def recorded_refusal(text: str | None) -> CallLimitReached | None:
 
 
 def already_refused(db: Database, *, project_id: str, role: str, contract: str, prompt_sha256: str,
-                    input_sha256: str, run_ref: str | None) -> bool:
-    """Was a refusal of this call already written in this run? One row says it; a caller that
-    keeps asking does not fill the table."""
-    # The pattern and the run go as PostgreSQL takes them too: its driver reads a literal `%` as a
-    # placeholder, and only SQLite compares a parameter with IS.
-    same_run, run = ("run_ref IS NULL", ()) if run_ref is None else ("run_ref = ?", (run_ref,))
+                    input_sha256: str, run_ref: str) -> bool:
+    """Was a refusal of this call already written in this run?
+
+    `calls.dispatch`, the one caller, writes a 'blocked' row only when none is there, so a
+    caller that keeps asking does not fill the table. The session runners do not ask: they
+    write a 'blocked' row at every refused start, because their caller reads the refusal
+    back from that row (`recorded_refusal`).
+    """
+    # The pattern goes as a parameter: PostgreSQL's driver reads a literal `%` as a placeholder.
     row = db.one(
         "SELECT COUNT(*) AS n FROM task WHERE project_id = ? AND role = ? AND contract = ? "
-        f"AND prompt_sha256 = ? AND input_sha256 = ? AND status = 'blocked' AND {same_run} "  # nosec B608
+        "AND prompt_sha256 = ? AND input_sha256 = ? AND status = 'blocked' AND run_ref = ? "
         "AND error LIKE ?",
-        (project_id, role, contract, prompt_sha256, input_sha256, *run, "CallLimitReached:%"))
+        (project_id, role, contract, prompt_sha256, input_sha256, run_ref, "CallLimitReached:%"))
     return int(row["n"]) > 0

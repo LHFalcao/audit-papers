@@ -28,9 +28,10 @@ project's provider layer and session runner.
 The four rules of the architecture, as they are kept here:
 
   1. The database is the record. The graph state holds the project id, counters, the
-     last step's note and whether a limit refused it, and a copy of the last position
-     (phase, whose move, ids): identifiers and nothing else. Every routing decision is
-     made from a position read again from the database.
+     conductor's last choice, the last step's note and whether a limit refused it, and a
+     copy of the last position (phase, whose move, ids, the reason of a block): identifiers,
+     counters and short texts, never evidence. Every routing decision is made from a
+     position read again from the database.
   2. A gate is an approval row. `wait` interrupts and, when resumed, does nothing with
      the value it is given: the flow goes back to `look`, which reads the approval's
      state. Resuming without a decision in the database interrupts again at the same
@@ -58,7 +59,7 @@ from .. import audit, flow
 from ..db import Database
 from ..flow import OWNER, RUN
 from . import ACTOR, Workers, advance
-from .conductor import PROCEED, needs_choice, options
+from .conductor import NO_RETRY_LEFT, PROCEED, needs_choice, options
 
 MAX_STEPS = 40
 
@@ -108,7 +109,7 @@ def build(db: Database, home: Path, workers: Workers, *, checkpointer,
         stalls = state.get("stalls", 0)
         refused = False
         if PROCEED not in options(found, stalls):
-            decision, reason, asked = "escalate", "no further retry is allowed here", False
+            decision, reason, asked = "escalate", NO_RETRY_LEFT, False
         else:
             choice = conductor(found, state.get("note"), stalls)
             # Anything but a plain "proceed" stops the flow: there is no other edge.
@@ -139,11 +140,9 @@ def build(db: Database, home: Path, workers: Workers, *, checkpointer,
                 "refused": step.refused_by_limit}
 
     def after_work(state: FlowState) -> str:
-        if state.get("note"):
-            # A limit's refusal is never retried, and the conductor is not asked about it.
-            if state.get("refused") or conductor is None:
-                return "wait"
-            return "look"
+        # A limit's refusal is never retried, and the conductor is not asked about it.
+        if state.get("note") and (state.get("refused") or conductor is None):
+            return "wait"
         return "look"
 
     def wait(state: FlowState) -> dict:

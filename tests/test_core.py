@@ -122,6 +122,21 @@ class LeastPrivilege(unittest.TestCase):
             store.get(db, "observation", note, project_id=a, actor="agent:intruder")
         self.assertEqual(store.get(db, "observation", note, project_id=a, actor="human:owner")["id"], note)
 
+    def test_a_read_by_a_string_that_is_not_an_actor_is_refused(self):
+        """Final review R-0782: a read took any string whose part before ':' was 'human' or 'tool' for that kind of actor."""
+        db, a, _ = world()
+        note = store.insert(db, "observation", {"project_id": a, "text": "x", "observed_at": "t"}, tool())
+        for actor in ("human", "tool", "human:", HUMAN.actor + "\n", None):
+            with self.subTest(actor=actor):
+                with self.assertRaises(PermissionDenied):
+                    store.get(db, "observation", note, project_id=a, actor=actor)
+                with self.assertRaises(PermissionDenied):
+                    store.select(db, "observation", project_id=a, actor=actor)
+        for actor in ("human:owner", "tool:lessons"):
+            with self.subTest(actor=actor):
+                self.assertEqual(store.get(db, "observation", note, project_id=a, actor=actor)["id"], note)
+                self.assertEqual(len(store.select(db, "observation", project_id=a, actor=actor)), 1)
+
     def test_reads_never_cross_projects(self):
         db, a, b = world()
         note = store.insert(db, "observation", {"project_id": b, "text": "beta", "observed_at": "t"}, tool())
@@ -415,6 +430,18 @@ class Transactions(unittest.TestCase):
             finally:
                 check.close()
             self.assertEqual(texts, ["kept"])
+
+    def test_the_error_of_the_body_is_raised_when_the_transaction_ended_already(self):
+        """Final review R-0071: the ROLLBACK of a transaction SQLite had already ended raised its own error in place of the body's."""
+        db = memory_db()
+        project = store.ensure_project(db, "alpha", HUMAN)
+        with self.assertRaises(ValueError), db.tx():
+            db._conn.execute("ROLLBACK")   # as SQLite does by itself on a full disk or an I/O error
+            raise ValueError("the body's own error")
+        self.assertEqual(db._depth, 0)
+        self.assertFalse(db._conn.in_transaction)
+        store.insert(db, "observation", {"project_id": project, "text": "kept", "observed_at": "t"}, tool())
+        db.close()
 
 
 if __name__ == "__main__":

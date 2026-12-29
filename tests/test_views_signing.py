@@ -177,6 +177,28 @@ class TheOwnersAct(Folder):
         self.assertFalse(self.load("protocol").signed)
         self.assertEqual((self.decisions(), self.projects()), ([], []))
 
+    def test_a_charter_body_on_record_is_not_signed_again_whatever_its_lock_says(self):
+        """Final review R-0028: a charter whose body the database holds as signed, its lock gone or holding another body, ended in sqlite3.IntegrityError."""
+        folder, path = self.folders["charter"], self.folders["charter"] / charter.FILE_NAME
+        first = path.read_bytes()
+        signing().sign(self.db, folder, OWNER, shown_sha256=self.load("charter").sha256, contract="charter")
+        self.lock("charter").unlink()                           # the lock was deleted, or never committed
+        with self.assertRaisesRegex(signing().SigningError,
+                                    r"already on record as signed.*lock file charter\.lock\.json is missing"
+                                    r".*nothing was signed"):
+            signing().sign(self.db, folder, OWNER, shown_sha256=self.load("charter").sha256, contract="charter")
+        self.assertFalse(self.lock("charter").exists())
+        self.assertEqual(len(self.decisions()), 1)
+        self.edit("charter")                                    # a second body signed, then the file edited back
+        signing().sign(self.db, folder, OWNER, shown_sha256=self.load("charter").sha256, contract="charter")
+        second = self.lock("charter").read_bytes()
+        path.write_bytes(first)
+        with self.assertRaisesRegex(signing().SigningError, "already on record as signed") as refused:
+            signing().sign(self.db, folder, OWNER, shown_sha256=self.load("charter").sha256, contract="charter")
+        self.assertNotIn("missing", str(refused.exception))
+        self.assertEqual(self.lock("charter").read_bytes(), second)
+        self.assertEqual(len(self.decisions()), 2)
+
     def test_only_a_human_signs_and_a_refusal_records_nothing(self):
         shown = self.load("charter").sha256
         with self.assertRaises(PermissionError):

@@ -9,7 +9,9 @@ first time, the hash of every file used is written to ``manifest.lock.json`` bes
 manifest (trust on first use); from then on a file whose content differs is refused. The
 archive's own hash is recorded too, but not required to match: GitHub builds these
 archives on request and does not promise the same bytes forever, while the files inside,
-at a commit, cannot change.
+at a commit, cannot change. The lock's archive hash is therefore that of the first
+download; an archive built differently later is kept under its own hash and found again
+by its files.
 
 ``unpack`` copies the files used, and nothing else, into a job's code folder.
 """
@@ -21,11 +23,12 @@ import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
 from .contracts import load_yaml
-from .data.fetch import HashMismatch, bronze_path, store_bronze
+from .data.fetch import HashMismatch, received, store_bronze
 from .hashing import sha256_bytes, sha256_file
 from .ids import utcnow
 
@@ -42,7 +45,12 @@ class ThirdPartyError(ValueError):
 
 
 def load(manifest_path: str | Path) -> dict:
-    return load_yaml(Path(manifest_path), "third_party_manifest")
+    """The manifest, checked against its schema and against the rule the schema cannot say:
+    the licence file is one of the files used (else ``ThirdPartyError``, before any download)."""
+    manifest = load_yaml(Path(manifest_path), "third_party_manifest")
+    if manifest["license"]["file"] not in manifest["used_files"]:
+        raise ThirdPartyError("the licence file must be one of the files used")
+    return manifest
 
 
 def archive_url(manifest: dict) -> str:
@@ -59,15 +67,11 @@ def _http_download(url: str, target: Path, timeout: int = 300) -> None:
     with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:  # nosec B310
         if not _from_github(response.geturl()):
             raise ThirdPartyError(f"the download was redirected off GitHub: {response.geturl()}")
-        taken = 0
-        while True:
-            chunk = response.read(1 << 16)
-            if not chunk:
-                break
-            taken += len(chunk)
-            if taken > MAX_ARCHIVE_BYTES:
-                raise ThirdPartyError(f"the archive is over {MAX_ARCHIVE_BYTES} bytes")
-            out.write(chunk)
+        # The loop of every download: a ceiling, and a body shorter than announced is refused.
+        try:
+            received(response, out, MAX_ARCHIVE_BYTES)
+        except ValueError as error:
+            raise ThirdPartyError(f"the archive could not be taken whole: {error}") from error
 
 
 def _members(archive: Path, manifest: dict) -> dict[str, bytes]:
@@ -87,9 +91,32 @@ def _members(archive: Path, manifest: dict) -> dict[str, bytes]:
                     raise ThirdPartyError(f"{wanted} is not in the archive of this commit") from error
     except zipfile.BadZipFile as error:
         raise ThirdPartyError("what was downloaded is not a zip archive") from error
-    if manifest["license"]["file"] not in found:
-        raise ThirdPartyError("the licence file must be one of the files used")
     return found
+
+
+def _file_hashes(archive: Path, manifest: dict) -> dict[str, str]:
+    return {path: sha256_bytes(content) for path, content in _members(archive, manifest).items()}
+
+
+def _stored_archive(home: str | Path, name: str, manifest: dict, lock: dict) -> tuple[Path, dict] | None:
+    """An archive of this name already in bronze whose files used are the pinned ones, or None.
+
+    Returns the archive, filed under its own hash, and the hash of every file used. Every
+    stored object of the name is a candidate, not only the one under the lock's hash. One
+    whose bytes do not match the hash it is filed under, that is not a usable archive, or
+    whose files differ from the lock is passed over: what is downloaded instead is checked
+    against the lock as usual, so a changed file is still refused there.
+    """
+    for candidate in sorted((Path(home) / "bronze" / "sha256").glob(f"*/*/{name}")):
+        if sha256_file(candidate) != candidate.parent.name:
+            continue
+        try:
+            files = _file_hashes(candidate, manifest)
+        except ThirdPartyError:
+            continue
+        if files == lock["files"]:
+            return candidate, files
+    return None
 
 
 def fetch(manifest_path: str | Path, home: str | Path, *, download: Download | None = None) -> dict:
@@ -105,16 +132,18 @@ def fetch(manifest_path: str | Path, home: str | Path, *, download: Download | N
         raise ThirdPartyError("the lock was written for another commit: a new commit is a new decision; "
                               "remove the lock on purpose to pin it again")
     name = f"{manifest['name']}-{manifest['origin']['commit'][:12]}.zip"
-    stored = bronze_path(home, lock["archive_sha256"], name) if lock else None
-    if stored is None or not stored.is_file() or sha256_file(stored) != lock["archive_sha256"]:
-        url = archive_url(manifest)
-        if not _from_github(url):
-            raise ThirdPartyError("third-party code is fetched from GitHub over https only")
-        with tempfile.TemporaryDirectory() as tmp:
-            staged = Path(tmp) / name
-            (download or _http_download)(url, staged)
-            stored, _ = store_bronze(home, staged, name)
-    files = {path: sha256_bytes(content) for path, content in _members(stored, manifest).items()}
+    found = _stored_archive(home, name, manifest, lock) if lock else None
+    if found:
+        stored, files = found
+        return {"archive": stored, "archive_sha256": stored.parent.name, "files": files, "pinned_now": False}
+    url = archive_url(manifest)
+    if not _from_github(url):
+        raise ThirdPartyError("third-party code is fetched from GitHub over https only")
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / name
+        (download or _http_download)(url, staged)
+        stored, digest = store_bronze(home, staged, name)
+    files = _file_hashes(stored, manifest)
     if lock:
         changed = sorted(path for path in files if lock["files"].get(path) != files[path])
         if changed or set(lock["files"]) != set(files):
@@ -123,9 +152,9 @@ def fetch(manifest_path: str | Path, home: str | Path, *, download: Download | N
     else:
         lock_path.write_text(json.dumps({
             "name": manifest["name"], "commit": manifest["origin"]["commit"],
-            "archive_sha256": sha256_file(stored), "files": files, "pinned_at": utcnow(),
+            "archive_sha256": digest, "files": files, "pinned_at": utcnow(),
         }, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
-    return {"archive": stored, "archive_sha256": sha256_file(stored), "files": files, "pinned_now": lock is None}
+    return {"archive": stored, "archive_sha256": digest, "files": files, "pinned_now": lock is None}
 
 
 def unpack(manifest_path: str | Path, home: str | Path, destination: str | Path, *,
@@ -133,15 +162,22 @@ def unpack(manifest_path: str | Path, home: str | Path, destination: str | Path,
     """Copy the files used into ``destination/<name>/``, as pinned. Returns ``{path: sha256}``.
 
     Paths keep their place under the manifest's ``import_root`` when it has one, so the
-    code's own imports work with that folder on the path; the licence file goes at the top.
+    code's own imports work with that folder on the path; every file outside it (the
+    licence file, or every file when there is no import root) goes at the top by its name.
+    Two files used that would land on one place are refused before anything is fetched.
     """
     manifest = load(manifest_path)
-    fetched = fetch(manifest_path, home, download=download)
     root = (manifest.get("import_root") or "").strip("/")
+    places = {path: path[len(root) + 1:] if root and path.startswith(root + "/") else Path(path).name
+              for path in manifest["used_files"]}
+    clashes = sorted(relative for relative, count in Counter(places.values()).items() if count > 1)
+    if clashes:
+        raise ThirdPartyError(f"files used of {manifest['name']} would land on one place: {', '.join(clashes)}")
+    fetched = fetch(manifest_path, home, download=download)
     target = Path(destination) / manifest["name"]
     written = {}
     for path, content in _members(fetched["archive"], manifest).items():
-        relative = path[len(root) + 1:] if root and path.startswith(root + "/") else Path(path).name
+        relative = places[path]
         place = target / relative
         place.parent.mkdir(parents=True, exist_ok=True)
         place.write_bytes(content)

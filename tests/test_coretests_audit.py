@@ -99,5 +99,15 @@ class RandomChains(unittest.TestCase):
                 self.assertEqual(redact(once)[0], once)
 
 
+class AsWords(unittest.TestCase):
+    def test_a_short_text_ending_in_a_bracket_is_kept_whole(self):
+        """Final review R-0353: a text shorter than the limit lost a last '[' or a start of '[REDACTED', though nothing was cut."""
+        for said in ("see x[", "list [RED", "a [", "[REDACTED"):
+            with self.subTest(said=said):
+                kept = audit.as_words(said)
+                self.assertEqual(kept, said)
+                self.assertEqual(audit._minimize(kept), kept)
+
+
 if __name__ == "__main__":
     unittest.main()

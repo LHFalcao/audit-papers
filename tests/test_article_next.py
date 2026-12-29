@@ -26,6 +26,7 @@ from auditpapers import (
     article_acts,
     flow,
     ideas,
+    invalidation,
     keepout,
     ledger,
     lessons,
@@ -288,6 +289,19 @@ class Literature(Next):
         self.approve(asked)
         self.assertEqual(self.act().phase, 3)
 
+    def test_the_folder_given_is_printed_only_for_the_review_its_protocol_names(self):
+        """Final review R-0342: with two reviews, the folder given for one was printed in the command of the other."""
+        self.literature_closed()
+        other = self.root / "another"
+        other.mkdir()
+        (other / "protocol.yaml").write_text(yaml.safe_dump(dict(REVIEW, id="another-review")), encoding="utf-8")
+        lit.register_protocol(self.db, self.project_id, protocol.sign(other, "human:owner", "review_protocol"), OWNER)
+        act = self.act(review=str(self.root / "review"))              # the folder of the review that is closed
+        self.assertEqual(act.phase, 1)
+        self.assertIn("another-review", act.what)
+        self.assertTrue(act.command.endswith("--dir <folder of the review another-review>"), act.command)
+        self.assertIn(f"--dir {other}", self.act(review=str(other)).command)
+
     def test_included_papers_with_no_extraction_go_to_the_extractor(self):
         self.charter()
         self.a_review()
@@ -377,6 +391,34 @@ class AStudy(Next):
                          rationale="a stand-in owner decides in a test")
         self.assertEqual(self.act().phase, 8)
 
+    def test_a_request_cancelled_with_no_claim_standing_is_to_be_concluded_again(self):
+        """Final review R-0150: after a stale claim cancelled the request on the conclusions, the act
+        was `study submit`, which refuses when no claim stands."""
+        self.literature_closed()
+        folder = self.a_study()
+        self.run_grid(folder)
+        experiment = self.db.one("SELECT id FROM experiment WHERE project_id = ?", (self.project_id,))["id"]
+        claim = store.insert(self.db, "claim", {"project_id": self.project_id, "experiment_id": experiment,
+                                                "text": "A placeholder claim."}, TOOL)
+        asked = approvals.request(
+            self.db, project_id=self.project_id, gate=4, action="approve_conclusions", subject_type="experiment",
+            subject_id=experiment, bundle={"code": "d" * 64, "data": "d" * 64, "config": "d" * 64},
+            estimated_cost_usd=0.0, max_budget_usd=0.0, protocol_sha256="e" * 64, prov=TOOL)
+        metric = self.db.one("SELECT id, value FROM metric WHERE project_id = ? LIMIT 1", (self.project_id,))
+        store.insert(self.db, "claim_evidence", {"project_id": self.project_id, "claim_id": claim,
+                                                 "metric_id": metric["id"], "relation": "supports"}, TOOL)
+        invalidation.correct_metric(self.db, self.project_id, metric["id"], metric["value"] + 1.0,
+                                    "a stand-in correction", OWNER)
+        self.assertEqual(self.db.one("SELECT state FROM approval WHERE id = ?", (asked,))["state"], "cancelled")
+        act = self.act(studies=(str(folder),))
+        self.assertEqual((act.phase, act.name, act.command),
+                         (7, "study.conclude", f"auditpapers study conclude {folder}"))
+        self.assertIn("was cancelled and no claim stands", act.what)
+        # A claim that stands beside the cancelled request is sent again.
+        store.insert(self.db, "claim", {"project_id": self.project_id, "experiment_id": experiment,
+                                        "text": "Another placeholder claim."}, TOOL)
+        self.assertEqual(self.key(), (7, "study.submit", "code"))
+
     def test_a_signed_study_is_not_to_be_signed_again_beside_one_that_is_not(self):
         self.literature_closed()
         self.a_study("a-first-study")
@@ -394,11 +436,41 @@ class AStudy(Next):
 
 
 class TheAgentsFlow(Next):
-    def at(self, phase, mover, ids, what="said by the flow"):
+    def at(self, phase, mover, ids, what="said by the flow", blocked=None):
         if not hasattr(self, "project_id"):
             self.literature_closed()
-        with mock.patch.object(flow, "position", return_value=flow.Position(phase, mover, what, ids, None)):
+        with mock.patch.object(flow, "position", return_value=flow.Position(phase, mover, what, ids, blocked)):
             return self.act()
+
+    def code_request(self):
+        """A request at gate 2 on code of the experiment, waiting."""
+        return approvals.request(
+            self.db, project_id=self.project_id, gate=2, action="approve_code", subject_type="artifact",
+            subject_id="art_code", bundle={"code": "d" * 64, "data": "d" * 64, "config": "d" * 64},
+            estimated_cost_usd=0.0, max_budget_usd=0.0, protocol_sha256="e" * 64, prov=TOOL)
+
+    def test_a_running_execution_is_passed_over_with_the_flow_s_sentence(self):
+        """Final review R-0346: a running execution was a `flow run` act, which calls no worker while it runs."""
+        self.literature_closed()
+        ids = {"plan": "apr_plan", "code": "apr_code", "execution": "apr_run"}
+        with mock.patch.object(flow, "position", return_value=flow.Position(
+                "execution", flow.RUN, "The execution is running.", ids, None)):
+            found = self.found()
+        self.assertNotEqual(found.act.name, "flow.step")
+        (running,) = [phase for phase in found.passed if phase["number"] == 5]
+        self.assertIn("The execution is running.", running["what"])
+        self.assertEqual((found.act.phase, found.act.name), (8, "manuscript.create"))
+
+    def test_a_request_of_the_flow_that_waits_keeps_what_blocks_the_flow(self):
+        """Final review R-0345: the gate act of an agents' experiment dropped the flow's sentence, and
+        with it that the cap was reached."""
+        self.literature_closed()
+        asked = self.code_request()
+        act = self.at("review", flow.OWNER, {"plan": "apr_plan", "code": asked}, "The review of the code failed.",
+                      blocked="the cap of 3 code proposals was reached")
+        self.assertEqual((act.name, act.kind, act.ids), ("flow.gate", "gate", (asked,)))
+        self.assertIn("The review of the code failed. Blocked: the cap of 3 code proposals was reached.", act.what)
+        self.assertIn(f"The request at gate 2 waits for you ({asked})", act.what)
 
     def test_a_step_of_an_agent_is_a_cell_and_names_flow_run(self):
         act = self.at("code", flow.PROGRAMMER, {"plan": "apr_plan"}, "The plan is approved; no code yet.")
@@ -508,7 +580,7 @@ class TheManuscript(Next):
         made = self.built()
         stale = [{"manuscript_id": self.manuscript_id, "id": made["build"], "stale": 1, "approval_id": made["approval"],
                   "state": "approved"}]
-        with mock.patch.object(base.article, "_builds", return_value=stale):
+        with mock.patch.object(base.article, "newest_builds", return_value=stale):
             act = self.act()
         self.assertEqual((act.phase, act.name), (8, "manuscript.build"))
         self.assertIn("a newest build that is stale", act.what)
@@ -556,6 +628,49 @@ class TheInternalReview(Next):
         approvals.decide(self.db, again["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
         act = self.act()
         self.assertEqual((act.name, act.kind, act.ids), ("review.reread", "model", (comment,)))
+
+    def test_a_reading_names_a_provider_of_a_family_that_neither_wrote_nor_read(self):
+        """Final review R-0008: the command of a reading named codex also when codex's family had read or written."""
+        self.survey_closed()
+        build = self.built()["build"]
+        self.assertIn("--provider claude", self.act().command)
+        with mock.patch.object(review, "writers", return_value={"providers": ["claude-code"],
+                                                                 "families": ["anthropic"], "unknown": []}):
+            self.assertIn("--provider codex", self.act().command)
+        for profile in review.REQUIRED:
+            self.read(build, profile)                               # the board's first family is openai
+        self.assertIn("--provider claude", self.act().command)
+        with mock.patch.object(review, "writers", return_value={"providers": ["claude-code"],
+                                                                 "families": ["anthropic"], "unknown": []}):
+            act = self.act()
+        self.assertIn("--profile board --provider <a judge of another family>", act.command)
+        self.assertIn("neither Claude Code nor Codex can read this build", act.what)
+
+    def test_a_reread_names_the_provider_of_the_family_that_is_to_read_again(self):
+        """Final review R-0008: the command of a re-read named codex whatever the family that was to read again."""
+        self.survey_closed()
+        build = self.built()["build"]
+        said = {"severity": "minor", "target_kind": "statement", "target": self.statement, "comment": "Unclear.",
+                "resolve_by": "Say it plainly.", "failure_scenario": "A reader takes it two ways."}
+        for profile in review.REQUIRED[:-1]:
+            self.read(build, profile)
+        self.read(build, "board", "anthropic", comments=[said])
+        self.read(build, "board", "google", comments=[said])
+        first, second = self.act().ids
+        review.resolve(self.db, self.project_id, first, "fix", "Said plainly in the next build.", OWNER)
+        review.resolve(self.db, self.project_id, second, "fix", "Said plainly in the next build.", OWNER)
+        manuscript.add_statement(self.db, self.project_id, self.manuscript_id, "results", "Said plainly.", [], OWNER,
+                                 supersedes=self.statement)
+        again = manuscript_build.build(self.db, self.project_id, self.manuscript_id, self.home, OWNER)
+        approvals.decide(self.db, again["approval"], verdict="approved", prov=OWNER, review_seconds=1.0)
+        act = self.act()
+        self.assertEqual((act.name, act.ids), ("review.reread", (first,)))
+        self.assertIn("--profile board --provider claude", act.command)
+        self.read(again["build"], "board", "anthropic")
+        act = self.act()
+        self.assertEqual((act.name, act.ids), ("review.reread", (second,)))
+        self.assertIn("--profile board --provider <the judge of the family google>", act.command)
+        self.assertNotIn("antigravity", act.command)
 
     def test_a_build_that_is_not_approved_is_not_read(self):
         self.survey_closed()

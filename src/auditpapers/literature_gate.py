@@ -6,6 +6,11 @@
     refusal(db, approval row) -> why an approval is refused now, or None
     state(db, project_id) -> per review of the project, its two requests and whether both hold
 
+Read by other modules too: `part_of` (which part a request is about), `citations`, `links_of`
+and `hashed_links` (the statements of a review with their links and the hash of them),
+`reviews` (the newest signed version of each review) and `version_problems` (why a version
+gets no request). `bundle` and `changed` are what a request hashes and compares; tests call them.
+
 Two requests per review, both at gate 6, told apart by their action (P-32):
 
   inclusion   `approve_inclusion`   the inclusion list: `literature.inclusion`, the owner's
@@ -172,7 +177,9 @@ def problems(db: Database, project_id: str, protocol_id: str, part: str) -> list
 
 
 def version_problems(db: Database, project_id: str, row: dict) -> list[str]:
-    """Why no request is made for this version of a review: it is not signed, or a newer one is."""
+    """Why no request is made for this version of a review: it is not signed, or another signed
+    version of the review was recorded after it (``reviews``: the newest is the one recorded
+    last, whatever the version numbers say)."""
     if not row["signed"]:
         return [f"version {row['version']} of the review protocol {row['name']} is not signed"]
     newest = next((review for review in reviews(db, project_id) if review["name"] == row["name"]), row)
@@ -197,7 +204,9 @@ def submit(db: Database, project_id: str, protocol_id: str, part: str, prov: Pro
     if not prov.actor.startswith("human:"):
         raise GateError("the owner asks for gate 6: a request is not made by an agent or a tool")
     action, subject = PARTS[part]
-    with db.tx():                       # what is checked is what is hashed
+    # problems, bundle and changed each read the records again; inside this one transaction the
+    # three readings are one state, so what is checked is what is hashed.
+    with db.tx():
         stopped = problems(db, project_id, protocol_id, part)
         if stopped:
             raise GateError(f"the request for {NOUN[part]} cannot be made: " + "; ".join(stopped), stopped)
@@ -229,6 +238,9 @@ def changed(db: Database, row: dict) -> list[str]:
     part = part_of(row)
     if part is None:
         return []
+    # the row comes with its bundle parsed (``approvals.get``: ``approvals.decide`` through
+    # ``refusal``, and ``shown`` from the command line) or with ``bundle_json`` only (``db.one``
+    # in ``_newest``: ``submit`` and ``_part``)
     kept = row["bundle"] if "bundle" in row else json.loads(row["bundle_json"])
     now = bundle(db, row["project_id"], row["subject_id"], part)
     return [name for key, name in _HASHED[part].items() if kept.get(key) != now[key]]
@@ -268,6 +280,8 @@ def shown(db: Database, row: dict) -> dict:
     if part is None:
         raise GateError(f"{row['id']} is not a request of gate 6 on a review")
     project_id, protocol_id = row["project_id"], row["subject_id"]
+    # changed, problems and the list or citations below each read the records as they stand now;
+    # shown is a display and takes no transaction.
     different = changed(db, row)
     said = {"part": part, "same": not different, "changed": different,
             "problems": problems(db, project_id, protocol_id, part)}

@@ -43,6 +43,18 @@ class TrainingLoop(unittest.TestCase):
         self.assertEqual(rules(dropped), ["TS010"])
         self.assertIn("drop_last=True", CLEAN, "the training loader may drop its last batch")
 
+    def test_a_loader_of_values_is_not_an_evaluation_loader(self):
+        """Final review R-0198: "val" was looked for as letters, so a loader over `values` or an
+        `interval` was read as a validation loader and gave TS010."""
+        loader = "{} = DataLoader(make({}), batch_size=32, drop_last=True)\n"
+        for target, data in (("loader", "values"), ("loader", "interval")):
+            with self.subTest(data=data):
+                self.assertEqual(rules(loader.format(target, data)), [])
+        for target, data in (("loader", "valset"), ("valloader", "windows"), ("loader", "valid_raw"),
+                             ("eval_loader", "windows"), ("loader", "x_test")):
+            with self.subTest(target=target, data=data):
+                self.assertEqual(rules(loader.format(target, data)), ["TS010"])
+
     def test_timed_algorithm_choice_is_reported_and_does_not_fail_the_review(self):
         found = checklist.review(CLEAN + "\ntorch.backends.cudnn.benchmark = True\n")
         self.assertEqual([(f.rule, f.severity) for f in found], [("TS011", "minor")])

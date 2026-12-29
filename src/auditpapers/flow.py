@@ -18,8 +18,10 @@ provenance (`plan:<approval id>`), an execution request (gate 3) names its code 
 (`code:<approval id>`), and a review is an artifact whose provenance names the code hash
 it read (`code:<sha256>`). A review is read from its file after checking the file's hash.
 
-The owner sees a code proposal only once a review of that exact code has passed: until
-then the next move is the reviewer's, or the programmer's again when the review failed.
+The position gives the owner the move on a code proposal only once a review of that exact
+code has passed: until then the move is the reviewer's, or the programmer's again when the
+review failed. The request is in the inbox from the moment it is made, marked as not reviewed,
+and an approval given before the review is not refused.
 A model that fails when it is run (its own error, a broken interface) also goes back to
 the programmer, with the failure as the finding; an execution that could not run for
 another reason stays with the owner. The number of code proposals for one plan is the
@@ -74,12 +76,28 @@ OWNER, CODE, RUN = "human:owner", "code", "run"
 PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
 STUDY = "study"                     # the phase of a study's project, which this flow does not run
 STUDY_SIGNED = RATIONALE["study_protocol"]   # the rationale of the decision `study sign` records
-_PASSED = ("approved", "executing", "completed")
 _CLOSED = ("rejected", "cancelled", "failed")
 
 
 @dataclass(frozen=True)
 class Position:
+    """One answer of ``position``: the phase, whose move it is, and what is blocked.
+
+    ``ids`` holds the id of the newest record of each step that has one: ``plan``, ``code``,
+    ``review``, ``execution``, ``conclusions``. A key is there only once that step has a record, and
+    other modules read its presence:
+
+      - ``review`` is there only while the newest code request waits and has been reviewed; phase
+        ``code`` with ``review`` present and the programmer to move means the review failed
+        (`conductor.needs_choice`).
+      - ``execution`` is there from the moment an execution was asked for. With the programmer to
+        move it means the model failed when run (`workers._program`); with code to move in phase
+        ``execution`` it means approved and not started, and absent it means not yet asked for
+        (`orchestration.worker_for`).
+      - ``conclusions`` may name a request other than the one made for this execution: when that one
+        was cancelled, the newest request on the same experiment replaces it.
+    """
+
     phase: str                 # plan | code | review | execution | conclusions | done | study
     next: str                  # whose move it is: an agent role, human:owner, code, run
     what: str                  # one sentence, for a person or a cold session
@@ -91,13 +109,24 @@ class Position:
                 "blocked": self.blocked}
 
 
-def _latest(db: Database, project_id: str, gate: int, source: str | None = None) -> dict | None:
+def latest_request(db: Database, project_id: str, gate: int, source: str | None = None) -> dict | None:
+    """The newest request of the project at ``gate`` (and of that ``source``, when given), or None."""
     sql = "SELECT * FROM approval WHERE project_id = ? AND gate = ?"
     params: list = [project_id, gate]
     if source is not None:
         sql += " AND source = ?"
         params.append(source)
     return db.one(sql + " ORDER BY created_at DESC, id DESC LIMIT 1", params)
+
+
+def rounds_of_code(db: Database, project_id: str, plan_id: str) -> int:
+    """How many code proposals the plan has had: its gate-2 requests, whatever their state.
+
+    A code proposal names its plan in its source (`plan:<approval id>`). The position compares
+    this number with the cap, and the programmer's session is numbered after it.
+    """
+    return db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 2 "
+                  "AND source = ?", (project_id, f"plan:{plan_id}"))["n"]
 
 
 def _plan(db: Database, project_id: str) -> dict | None:
@@ -150,6 +179,8 @@ def latest_review(db: Database, project_id: str, home: Path, code_sha256: str) -
 
 def plan_at_gate(db: Database, row: dict, home: Path) -> dict | None:
     """The plan a request of gate 1 was made for, read from its file in the home.
+
+    ``row`` is a row as ``approvals.get`` or ``approvals.pending`` returns it (it has ``bundle``).
 
     None: the request is not for a plan a planner stored (`plan_propose` stores one as an artifact
     of kind `spec`). Otherwise the artifact, where its file is, and either the plan (``spec``) or why
@@ -226,9 +257,8 @@ def position(db: Database, project_id: str, home: Path) -> Position:
                         f"{_why(plan)}; a new plan is needed.", ids)
 
     source = f"plan:{plan['id']}"
-    rounds = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 2 "
-                    "AND source = ?", (project_id, source))["n"]
-    code = _latest(db, project_id, 2, source)
+    rounds = rounds_of_code(db, project_id, plan["id"])
+    code = latest_request(db, project_id, 2, source)
     if code is None:
         return Position("code", PROGRAMMER, "The plan is approved; no code has been proposed.",
                         ids)
@@ -260,7 +290,7 @@ def position(db: Database, project_id: str, home: Path) -> Position:
         return Position("code", PROGRAMMER,
                         f"The last code proposal was {code['state']}{_why(code)}.", ids)
 
-    run = _latest(db, project_id, 3, f"code:{code['id']}")
+    run = latest_request(db, project_id, 3, f"code:{code['id']}")
     if run is None:
         return Position("execution", CODE,
                         "The code is approved; the execution has not been asked for.", ids)
@@ -288,7 +318,7 @@ def position(db: Database, project_id: str, home: Path) -> Position:
                         blocked="an execution that ended without completing is the owner's "
                                 "to look at before anything is run again")
 
-    conclusion = _latest(db, project_id, 4, f"execution:{run['id']}")
+    conclusion = latest_request(db, project_id, 4, f"execution:{run['id']}")
     if conclusion is None:
         return Position("conclusions", CODE,
                         "The execution is complete; its conclusions have not been proposed.", ids)
@@ -382,15 +412,16 @@ def measures(db: Database, project_id: str, home: Path, reference: str | None = 
         "SELECT id, gate, state, requested_by, decided_by, review_seconds FROM approval "
         "WHERE project_id = ? ORDER BY created_at, id", (project_id,))
     plan = _plan(db, project_id)
-    rounds = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 2 "
-                    "AND source = ?", (project_id, f"plan:{plan['id']}"))["n"] if plan else 0
+    rounds = rounds_of_code(db, project_id, plan["id"]) if plan else 0
 
     def results(project: str | None) -> list[dict]:
         return results_mod.summary(results_mod.final_metrics(db, project, real_only=True)) if project else []
 
     named = db.one("SELECT id FROM project WHERE name = ?", (reference,)) if reference else None
-    # A review time of zero means the timer was never started (`inbox show` was not
-    # used), not that the review took no time.
+    # A decision that was not timed has no time (NULL) and is left out. A time of zero is left
+    # out too: a release before the untimed decision was stored as NULL wrote it as 0, and a
+    # script that decides a gate in a scratch home writes 0 (measure.cell_run); neither is a
+    # review that took no time.
     timed = [gate for gate in gates if gate["review_seconds"]]
     return {
         "position": position(db, project_id, home).to_dict(),

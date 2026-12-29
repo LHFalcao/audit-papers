@@ -14,7 +14,7 @@ from unittest import mock
 import jsonschema
 from _util import DRAFT_PROTOCOL_DIR, HUMAN, ROOT, SMOKE, memory_db, temp_home, world
 
-from auditpapers import answers, approvals, lessons, pilot, store
+from auditpapers import answers, approvals, flow, lessons, pilot, store
 from auditpapers.provenance import Provenance
 from auditpapers.tools import (
     MAX_ROWS,
@@ -270,6 +270,16 @@ class Reading(WithPilot):
             self.assertEqual(answer["status"], "refused")
         self.assertGreater(self.db.one("SELECT COUNT(*) AS n FROM run")["n"], 0)
 
+    def test_a_table_name_the_schema_accepts_meets_the_read_guard(self):
+        """Final review R-1026: '___' passed the schema but not the guard's own test, so it was recorded allowed."""
+        for name, arguments in (("store_get", {"table": "___", "id": "x"}), ("store_list", {"table": "___"})):
+            self.assertEqual(self.call(name, arguments)["status"], "refused")
+            (row,) = self.last_rows(1)
+            self.assertEqual((row["decision"], row["rule"]), ("blocked", "read:___"))
+        self.assertEqual(self.call("store_list", {"table": "RUN"})["status"], "refused")
+        decision, _result = self.last_rows(2)
+        self.assertEqual(decision["decision"], "allowed")
+
     def test_a_list_is_filtered_capped_and_says_when_rows_were_left_out(self):
         everything = self.call("store_list", {"table": "artifact"})
         total = everything["data"]["total"]
@@ -288,6 +298,16 @@ class Reading(WithPilot):
                           {"table": "artifact", "where": {"kind = kind OR 1": 1}},
                           {"table": "project"}):
             self.assertEqual(self.call("store_list", arguments)["status"], "refused", arguments)
+
+    def test_a_failed_list_with_no_filter_is_a_fault_of_the_tool_not_of_a_filter(self):
+        """Final review R-1027: a list with no filter that failed blamed a filter nobody gave."""
+        with mock.patch.object(store, "select", side_effect=RuntimeError("the file is gone")):
+            bare = self.call("store_list", {"table": "artifact"})
+            filtered = self.call("store_list", {"table": "artifact", "where": {"kind": "predictions"}})
+        self.assertEqual((bare["status"], bare["summary"]),
+                         ("refused", "store_list failed inside the tool."))
+        self.assertEqual((filtered["status"], filtered["summary"]),
+                         ("refused", "artifact could not be listed with that filter."))
 
     def test_approval_status_reads_and_is_closed_to_the_reviewer(self):
         approval = approvals.request(
@@ -426,6 +446,14 @@ class FlowStatus(WithPilot):
         self.assertEqual(self.call("flow_status", role=PROGRAMMER)["data"], answer["data"])
         self.assertEqual(self.call("flow_status", role=REVIEWER)["status"], "refused")
         self.assertEqual(self.call("flow_status", {"project": "other"})["status"], "refused")
+
+    def test_the_review_of_a_proposal_is_given_as_an_artifact_and_not_as_an_approval(self):
+        """Final review R-0223: the review's artifact id was listed, sorted, among the approval ids."""
+        reviewed = flow.Position("code", "human:owner", "Reviewed code waits for the owner at gate 2.",
+                                 {"plan": "apr_z_plan", "code": "apr_a_code", "review": "art_review"})
+        with mock.patch.object(experiment.flow, "position", return_value=reviewed):
+            answer = self.call("flow_status", role=PLANNER)
+        self.assertEqual(answer["ids"], {"approval": ["apr_z_plan", "apr_a_code"], "artifact": ["art_review"]})
 
 
 class Lessons(unittest.TestCase):

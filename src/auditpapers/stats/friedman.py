@@ -18,17 +18,20 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 from . import checked
-from .checked import chi2_sf, f_sf
 
 # Critical values q_alpha for the two-tailed Nemenyi test (Demsar 2006, Table 5a).
 _Q = {
     0.05: {2: 1.960, 3: 2.343, 4: 2.569, 5: 2.728, 6: 2.850, 7: 2.949, 8: 3.031, 9: 3.102, 10: 3.164},
     0.10: {2: 1.645, 3: 2.052, 4: 2.291, 5: 2.459, 6: 2.589, 7: 2.693, 8: 2.780, 9: 2.855, 10: 2.920},
 }
+# The most models the table holds: both of its columns end at the same number of models.
+MAX_MODELS = max(_Q[0.05])
 
 
 @dataclass(frozen=True)
 class FriedmanResult:
+    """The Friedman test of ``n_datasets`` datasets and ``n_models`` models, with the Iman-Davenport F."""
+
     n_datasets: int
     n_models: int
     mean_ranks: list[float]
@@ -75,19 +78,22 @@ def _chi2(ranks: list[float], n: int, tie_factor: float) -> float:
 # The chi-square of datasets that all rank the models alike is n(k-1), its maximum, and the
 # Iman-Davenport denominator n(k-1) - chi2 is zero; computed, it can be a few units in the last
 # place off either way (SciPy's gives 34.99999999999997 for n = 7, k = 6). A denominator within
-# this share of n(k-1) is that zero, and the chi-square is recorded as its maximum. The next value below the maximum (one dataset swapping two
-# neighbours) is 24 / (n^2 k (k^2 - 1)) of it below, still 1.9e-14 at n = 100,000 and k = 50.
+# this share of n(k-1) is that zero, and the chi-square is recorded as its maximum. The next value
+# below the maximum (one dataset swapping two neighbours) is 24 (n - 1) / (n^2 k (k^2 - 1)) of it
+# below (a tie of the two, a quarter of that): 1.9e-9 at n = 100,000 and k = 50, far above this
+# threshold of 1.4e-14.
 _AT_MAXIMUM = 64.0 * 2.0**-52
 
 
 def _result(ranks: list[float], n: int, chi2: float) -> FriedmanResult:
+    """The Friedman result of a chi-square statistic: its tail, and the Iman-Davenport F with its tail."""
     k = len(ranks)
     denominator = n * (k - 1) - chi2
     if abs(denominator) <= _AT_MAXIMUM * n * (k - 1):
         chi2, denominator = float(n * (k - 1)), 0.0
     f_statistic = math.inf if denominator <= 0 else (n - 1) * chi2 / denominator
-    p_f = 0.0 if math.isinf(f_statistic) else f_sf(f_statistic, k - 1, (k - 1) * (n - 1))
-    return FriedmanResult(n, k, ranks, float(chi2), chi2_sf(chi2, k - 1), float(f_statistic), float(p_f))
+    p_f = 0.0 if math.isinf(f_statistic) else checked.f_sf(f_statistic, k - 1, (k - 1) * (n - 1))
+    return FriedmanResult(n, k, ranks, float(chi2), checked.chi2_sf(chi2, k - 1), float(f_statistic), float(p_f))
 
 
 def friedman_from_mean_ranks(mean_ranks, n_datasets: int, *, tie_factor: float = 1.0) -> FriedmanResult:
@@ -96,10 +102,19 @@ def friedman_from_mean_ranks(mean_ranks, n_datasets: int, *, tie_factor: float =
     k, n = len(ranks), int(n_datasets)
     if k < 2 or n < 2:
         raise ValueError("need at least 2 models and 2 datasets")
+    # No data gives a mean rank outside [1, k], and a rank rounded for print stays inside it (1 and
+    # k are printed exactly at any number of decimals), so this check needs no tolerance.
+    if not all(1.0 <= r <= k for r in ranks):
+        raise ValueError(f"a mean rank of {k} models lies between 1 and k: {ranks}")
     return _result(ranks, n, _chi2(ranks, n, tie_factor))
 
 
 def friedman(scores, *, higher_is_better: bool = False) -> FriedmanResult:
+    """The Friedman test of a datasets x models score matrix (ADR-042).
+
+    SciPy's statistic is used, confirmed by the own one, from three models on when the ranks do not
+    all tie; otherwise the own statistic stands alone.
+    """
     ranks = rank_rows(np.asarray(scores), higher_is_better=higher_is_better)
     n, k = ranks.shape
     if n < 2 or k < 2:
@@ -127,7 +142,11 @@ def nemenyi_critical_difference(n_models: int, n_datasets: int, alpha: float = 0
 
 
 def nemenyi(scores, names: list[str], *, alpha: float = 0.05, higher_is_better: bool = False) -> dict:
-    """Pairs whose mean ranks differ by at least the critical difference."""
+    """Every pair, its rank difference and whether it reaches the critical difference.
+
+    The flag does not look at the Friedman test: read it only when p_f is below alpha (``run`` of
+    contract.py reports that as reject_h0).
+    """
     result = friedman(scores, higher_is_better=higher_is_better)
     if len(names) != result.n_models:
         raise ValueError("one name per model is required")

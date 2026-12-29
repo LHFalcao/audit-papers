@@ -22,8 +22,7 @@ value, kept in memory only), sent by the harness as a bearer header. Nothing abo
 identity is read from the event.
 
 Fail closed, in the terms of an HTTP hook: a 2xx answer with an empty body means
-"go ahead" to the harness, so `/hook/pre` never answers 2xx unless it decided and
-recorded. A request it cannot authenticate, read, decide or record gets a 4xx or 5xx,
+"go ahead" to the harness, so `/hook/pre` never answers 2xx unless it decided and, for a call the tool layer does not record itself, recorded. A request it cannot authenticate, read, decide or record gets a 4xx or 5xx,
 and the session's settings mark the hook so that such an answer blocks the call.
 
 STATUS: tested with scripted requests over a local socket. No harness has called it:
@@ -39,7 +38,6 @@ import sys
 import threading
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -56,10 +54,12 @@ from ..tools.mcp_stdio import (
     UNSUPPORTED_VERSION,
     Server,
 )
+from .hook import ALLOW_REASON, allowed_at, elapsed_ms, refusal_words
 from .policy import Policy
 
 MAX_BODY = 1_000_000
-ALLOW_REASON = "allowed by the session policy"
+# The most of an unread body taken off the wire before answering (see `_drain`).
+MAX_DRAIN = 16 * MAX_BODY
 HEADER_MISMATCH = -32020
 _VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 _BASE64 = ("=?base64?", "?=")
@@ -229,6 +229,8 @@ class SessionService:
             raise _Refused(411, "a request needs its length") from error
         if length < 0 or length > MAX_BODY:
             raise _Refused(413, "the request is too large")
+        # The handler object lives for one request, so it carries the note that the body
+        # was read, which `_drain` looks for.
         request.body_taken = True
         try:
             return json.loads(request.rfile.read(length).decode("utf-8"))
@@ -261,10 +263,7 @@ class SessionService:
         if decision.allowed:
             verdict, reason = "allow", ALLOW_REASON
         else:
-            verdict = "deny"
-            reason = (f"audit.papers: this call is not allowed in this session ({decision.rule}). "
-                      f"Do not try another way to do the same thing; continue with what you may "
-                      f"do or report that you are blocked.")
+            verdict, reason = "deny", refusal_words(decision.rule)
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                        "permissionDecision": verdict,
                                        "permissionDecisionReason": reason}}
@@ -272,15 +271,12 @@ class SessionService:
     def _post(self, served: Served, event: dict, *, failed: bool) -> dict:
         db = connect(self.db_url)
         try:
-            decided = db.one(
-                "SELECT created_at FROM tool_call WHERE project_id = ? AND session_id = ? "
-                "AND call_ref = ? AND phase = 'decision' AND decision = 'allowed'",
-                (served.project_id, served.session_id, event["tool_use_id"]))
+            decided = allowed_at(db, served.project_id, served.session_id, event["tool_use_id"])
             if decided is not None:
                 tool_log.record_tool_result(
                     db, call_ref=event["tool_use_id"], tool=event["tool_name"],
                     tool_input=event["tool_input"], outcome="error" if failed else "ok",
-                    duration_ms=_elapsed_ms(decided["created_at"], utcnow()), **served.fields())
+                    duration_ms=elapsed_ms(decided, utcnow()), **served.fields())
         finally:
             db.close()
         return {}
@@ -298,7 +294,7 @@ def _drain(request: BaseHTTPRequestHandler) -> None:
         return
     request.body_taken = True
     try:
-        left = min(max(int(request.headers.get("Content-Length", "0")), 0), 16 * MAX_BODY)
+        left = min(max(int(request.headers.get("Content-Length", "0")), 0), MAX_DRAIN)
     except ValueError:
         return
     while left > 0:
@@ -346,12 +342,3 @@ def _decoded(value: str | None) -> str | None:
         return base64.b64decode(value[len(_BASE64[0]):-len(_BASE64[1])]).decode("utf-8")
     except (ValueError, UnicodeDecodeError):
         return None
-
-
-def _elapsed_ms(start: str, end: str) -> int | None:
-    try:
-        begin = datetime.fromisoformat(start.replace("Z", "+00:00"))
-        finish = datetime.fromisoformat(end.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return max(0, int((finish - begin).total_seconds() * 1000))

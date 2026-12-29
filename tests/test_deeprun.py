@@ -202,6 +202,23 @@ class Recording(TrainingWorld, unittest.TestCase):
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM metric")["n"], 0)
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM artifact WHERE kind = 'predictions'")["n"], 0)
 
+    def test_a_return_whose_end_cannot_be_written_keeps_no_metric_either(self):
+        """Final review R-0532: the metrics and the 'completed' status were two transactions, so a busy
+        database between them left a run 'running' with current metrics."""
+        real = deeprun.localrun.end_run
+
+        def busy_at_the_end(db, run_id, status, **more):
+            if status == "completed":
+                raise RuntimeError("the database is busy")
+            return real(db, run_id, status, **more)
+
+        with mock.patch.object(deeprun.localrun, "end_run", busy_at_the_end), \
+                self.assertRaisesRegex(RuntimeError, "the database is busy"):
+            self.record(self.returned())
+        self.assertEqual(self.db.one("SELECT status FROM run")["status"], "failed")
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM metric")["n"], 0)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM artifact WHERE kind = 'predictions'")["n"], 0)
+
     def test_a_return_with_no_files_is_a_failed_run_too(self):
         empty = self.root / "nothing"
         empty.mkdir()

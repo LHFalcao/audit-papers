@@ -19,12 +19,16 @@ near 1 (1e-8). Below the smallest normal double SciPy gives 0 where the own code
 subnormal number, hence the floor. A difference of 1e-4 of a p-value changes no printed
 digit that matters and no decision.
 
-SciPy is imported at the first call, so that only the tests need it. Without it they stop
+SciPy is imported at the first call, so that only the statistical tests need it. Without it they stop
 with an ImportError that names ADR-042, never with a number from the own code alone.
 
 STATUS: tested in tests/test_stats.py against SciPy 1.18.1, including a disagreement on
 either side (each mocked) and an import of SciPy that fails (mocked). Not run on a machine
 without SciPy.
+
+The figures above were measured at SciPy 1.18.1, the version uv.lock gives from Python 3.12 on.
+The lock gives 1.15.3 on Python 3.10, where the hosted CI also runs tests/test_stats.py, and
+1.17.1 on Python 3.11, which no job runs; the measured gaps were not measured again on those two.
 """
 
 from __future__ import annotations
@@ -50,24 +54,24 @@ def scipy_stats():
     return stats
 
 
-def agree(computed: float, own: float, *, scale: float = 0.0) -> bool:
+def agree(scipy_value: float, own: float, *, scale: float = 0.0) -> bool:
     """Within `RELATIVE` of the larger of the two (and of ``scale``), or both below `FLOOR`."""
-    if computed == own:
+    if scipy_value == own:
         return True
-    larger = max(abs(computed), abs(own))
-    return larger < FLOOR or abs(computed - own) <= RELATIVE * max(larger, scale)
+    larger = max(abs(scipy_value), abs(own))
+    return larger < FLOOR or abs(scipy_value - own) <= RELATIVE * max(larger, scale)
 
 
-def confirm(name: str, arguments: tuple, computed, own: float, *, scale: float = 0.0) -> float:
+def confirm(name: str, arguments: tuple, scipy_value, own: float, *, scale: float = 0.0) -> float:
     """SciPy's number, once the own code gave the same. ``scale`` is for a statistic that can be 0:
     the Friedman chi-square is compared on the scale of a chi-square variable, at least 1."""
-    computed = float(computed)
-    if not agree(computed, own, scale=scale):
+    scipy_value = float(scipy_value)
+    if not agree(scipy_value, own, scale=scale):
         shown = ", ".join(repr(value) for value in arguments)
         raise Disagreement(
-            f"SciPy and the project's own code disagree on {name}({shown}): {computed!r} against "
+            f"SciPy and the project's own code disagree on {name}({shown}): {scipy_value!r} against "
             f"{own!r} (ADR-042: the test is not computed)")
-    return computed
+    return scipy_value
 
 
 def norm_sf(x: float) -> float:

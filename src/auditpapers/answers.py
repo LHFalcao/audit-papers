@@ -8,11 +8,12 @@ An agent should never have to guess from an error text. Every tool answers with:
   next      what the agent can do now (may be empty)
   data      the payload, when there is one
 
-and a refusal also carries:
+and a refusal also carries one more key, `refusal`:
 
-  cause     why it was refused
-  retry     whether trying again can work, and how
-  stop      when to stop and leave the item for the owner
+  refusal   {cause, retry: {possible, how}, stop}
+              cause  why it was refused
+              retry  whether trying again can work, and how
+              stop   when to stop and leave the item for the owner
 
 The builders below are the only way a tool makes an answer, and each validates what it
 built against the `tool_answer` contract: a tool that produces a malformed answer fails
@@ -24,6 +25,7 @@ from __future__ import annotations
 from . import contracts
 
 CONTRACT = "tool_answer"
+# The `maxLength` of `summary` in tool_answer.schema.json: a longer line would not validate.
 _SUMMARY_LIMIT = 300
 
 
@@ -78,4 +80,5 @@ def refused(summary: str, *, cause: str, stop: str, retry: str | None = None,
 
 
 def is_answer(payload) -> bool:
+    """True when the payload is a valid tool answer, whoever built it."""
     return not contracts.errors_for(CONTRACT, payload)

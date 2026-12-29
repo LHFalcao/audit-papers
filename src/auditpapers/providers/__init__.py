@@ -1,1 +1,4 @@
-"""Provider layer: structured generation and code agents behind one set of rules."""
+"""Structured generation by a language model, behind the rules of router.py.
+
+An agent with tools is a session, not a provider.
+"""

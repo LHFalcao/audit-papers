@@ -1,6 +1,7 @@
 """Append-only, hash-chained audit log.
 
-Entries hold references and hashes instead of raw content. Each entry commits
+Entries hold references, hashes and short redacted words: a text longer than ``MAX_STRING``, or a
+list of more than 20 items, is kept as its length and hash. Each entry commits
 to the previous one, so removing or editing an entry that has others after it
 breaks the chain and ``verify`` reports where.
 
@@ -20,11 +21,11 @@ from typing import Any
 from .db import Database
 from .hashing import canonical_json, sha256_bytes
 from .ids import utcnow
-from .security.redact import redact, redact_and_cut, sensitive_field
+from .security.redact import READ_PAST_CUT, redact, sensitive_field
 
 GENESIS = "0" * 64
 # A text of up to this many characters is kept as words (redacted); a longer one as its length
-# and hash. Code that writes a reason meant to be read here cuts it to fit (localrun).
+# and hash. Code that writes a reason meant to be read here cuts it with `as_words`.
 MAX_STRING = 160
 
 
@@ -37,9 +38,14 @@ def as_words(said: str, limit: int | None = None) -> str:
     In that order (security/redact.py): a secret the cut falls in is too short to be recognized once
     cut, and its first characters would stay in the log. A cut that falls inside the mark a redaction
     left drops the mark too: the log redacts again what it is given, and half a mark after the name
-    of a credential would be marked again, longer than the log keeps as words.
+    of a credential would be marked again, longer than the log keeps as words. A text that fits is
+    kept whole, whatever it ends in.
     """
-    cut = redact_and_cut(said, MAX_STRING if limit is None else limit)
+    limit = MAX_STRING if limit is None else limit
+    full = redact(said[:limit + READ_PAST_CUT])[0]   # read past the cut, as redact_and_cut does
+    cut = full[:limit]
+    if len(full) <= limit:
+        return cut
     mark = cut.rfind("[")
     left = cut[mark:] if mark >= 0 else ""
     half = "]" not in left and (left.startswith(_MARK) or _MARK.startswith(left))
@@ -147,6 +153,7 @@ def head(db: Database) -> dict:
 
 
 def tail(db: Database, limit: int = 20) -> list[dict]:
+    """The last ``limit`` entries, newest first, each with its ``details`` read back as a dict."""
     rows = db.query("SELECT * FROM audit_log ORDER BY seq DESC LIMIT ?", (limit,))
     for row in rows:
         row["details"] = json.loads(row.pop("details_json"))

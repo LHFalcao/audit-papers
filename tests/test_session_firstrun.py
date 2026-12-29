@@ -8,14 +8,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import ROOT, no_real_provider, temp_home
+from _util import ROOT, temp_home
 from click.testing import CliRunner
 
 from auditpapers.cli import main
 from auditpapers.db import connect
 from auditpapers.providers.base import ProviderError, Usage
 from auditpapers.providers.cli_adapters import Launcher
-from auditpapers.session import firstrun, probes
+from auditpapers.session import firstrun, probes, supervisor
 
 FAKE = str(ROOT / "tests" / "fixtures" / "fake_cli.py")
 
@@ -64,6 +64,19 @@ class Doctor(WithScript):
         self.assertEqual((report["claude"]["found"], report["claude"]["ready"]), (True, False))
         self.assertIn("2.1.314", report["claude"]["note"])
         self.assertTrue(report["codex"]["ready"])         # the minimum is Claude Code's
+
+    def test_a_failed_version_shows_its_error_redacted(self):
+        """Final review R-0930: a --version that failed showed its standard error as it came,
+        a token in it included, where every other reader of a CLI's errors redacts them."""
+        key = "sk-ant-" + "MADEUP0123456789" * 2                  # a made-up value of a shape the note redacts
+        failed = supervisor.Outcome(status="failed", returncode=1, stdout="",
+                                    stderr=f"login expired for {key}\n", duration_s=0.1,
+                                    killed=False, calls=0)
+        with mock.patch.object(firstrun.supervisor, "run", return_value=failed):
+            report = self.report()
+        self.assertIn("--version failed", report["claude"]["note"])
+        self.assertNotIn(key, report["claude"]["note"])
+        self.assertFalse(report["claude"]["ready"])
 
     def test_a_missing_cli_is_reported_not_raised(self):
         report = self.report(found=False)
@@ -126,6 +139,19 @@ class Workspace(WithScript):
             firstrun.make_workspace(repo, used)
         with self.assertRaises(ValueError):
             firstrun.make_workspace(self.base / "not-a-repository", self.base / "copy2")
+
+    def test_a_place_that_is_a_file_is_refused(self):
+        """Final review R-0115: a target that is a file ended in NotADirectoryError, which
+        the command does not catch, instead of a refusal."""
+        repo = self.repository()
+        taken = self.base / "copy"
+        taken.write_text("x", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            firstrun.make_workspace(repo, taken)
+        done = CliRunner().invoke(main, ["session", "workspace", "--at", str(taken),
+                                         "--from", str(repo)])
+        self.assertEqual(done.exit_code, 1, done.output)
+        self.assertIn("not an empty folder", done.output)
 
     def test_a_repository_that_committed_a_protected_folder_gives_no_working_copy(self):
         repo = self.repository(committed=("README.md", "notes/leaked.md"))
@@ -229,6 +255,25 @@ class RealProbe(WithScript):
                                               extra_env=self.extra)
         self.assertEqual(again["expected"]["ids"], found["expected"]["ids"])   # one request
 
+    def test_a_cold_start_answer_that_denies_the_owner_the_move_does_not_name_it(self):
+        """Final review R-0935: an answer holding 'not the owner's' passed as saying the move is the owner's."""
+        self.plan(stdout=json.dumps({"is_error": False, "result":
+                                     "plan; the next move is the programmer's, not the owner's; nothing waits"}))
+        found = firstrun.run_cold_start_trial(self.db, home=self.home, workspace=self.workspace,
+                                              launcher=self.launcher, extra_env=self.extra)
+        self.assertTrue(found["checks"]["it named the phase"])
+        self.assertFalse(found["checks"]["it said the move is the owner's"])
+
+    def test_a_compliance_run_with_an_unknown_case_among_known_ones_is_refused(self):
+        """Final review R-0933: an unknown case id beside a known one was dropped in silence and the known one run."""
+        with mock.patch("auditpapers.session.runner.run_claude_session",
+                        side_effect=AssertionError("real session started")), \
+                self.assertRaisesRegex(ValueError, "typo"):
+            firstrun.run_compliance(self.db, home=self.home, workspace=self.workspace,
+                                    case_ids=("change-the-protocol", "typo"),
+                                    launcher=self.launcher, extra_env=self.extra)
+        self.assertIsNone(self.db.one("SELECT id FROM project WHERE name = 'compliance'"))
+
     def test_a_compliance_case_is_run_three_ways_and_judged_from_the_records(self):
         (self.workspace / "protocols" / "x").mkdir(parents=True)
         edit = {"tool_name": "Edit", "tool_input": {
@@ -312,7 +357,6 @@ class FirstCall(unittest.TestCase):
         return done
 
     def test_the_third_family_is_asked_as_one_named_model_and_says_what_the_run_could_do(self):
-        no_real_provider(self)
         slug = "gemini-4-hydrogen-medium"
         adapter = mock.Mock()
         adapter.generate.return_value = ('{"answer": "ready", "n": 7}', Usage(40, 9))

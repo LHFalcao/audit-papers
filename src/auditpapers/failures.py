@@ -16,7 +16,8 @@ provider's limit lets another provider take over by default, because an answer f
 another family is a different answer. A role that fails several times in a row is
 stopped instead of being asked again.
 
-STATUS: nothing calls `decide` yet. The callers still do what they did (one bounded
+STATUS: no module of src imports this one yet, so `decide`, `report`, `kind_of` and `Policy`
+are reached by tests only. The callers still do what they did (one bounded
 second attempt, a batch stopped at the first usage limit). Wiring it in, declaring the
 policy in each role's contract and injecting each failure into a whole run are the next
 parts (notes: backlog B-01). One rule of ADR-046 is kept without it: when the reviewer

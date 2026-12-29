@@ -10,8 +10,8 @@ type. It reads what the phase modules already read and decides nothing of its ow
 walked). In the first phase that is not closed and has an act whose condition holds, take the
 first such act. A phase that is not closed and has no act is passed over and listed, with the
 sentence the position gives for it: a phase no record can close (the analysis; the code of a
-study), a phase that waits for someone outside (a venue's review), a phase whose missing thing
-belongs to an earlier phase.
+study), a phase that waits for someone outside (a venue's review) or for an execution that is
+running, a phase whose missing thing belongs to an earlier phase.
 
 **The kinds.** They say who or what would do the act; none is done here.
 
@@ -47,6 +47,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+
+import yaml
 
 from . import (
     article,
@@ -128,12 +130,23 @@ def _gate(phase: int, name: str, what: str, approval_id: str) -> Act:
 
 
 # ------------------------------------------------------------------ phase 1
-def _review_dir(given: Given) -> str:
-    return given.review or REVIEW_DIR
+def _review_dir(given: Given, name: str | None) -> str:
+    """The folder given, unless the id its protocol file states is another review's than `name`: then a
+    placeholder that names the review. A folder that cannot be read is printed as given."""
+    if not given.review:
+        return REVIEW_DIR
+    if name is None:
+        return given.review
+    try:
+        stated = protocol.load(Path(given.review), "review_protocol").body.get("id")
+    except Exception:  # noqa: BLE001 - a folder that cannot be read is not known to be another review's
+        return given.review
+    return given.review if stated == name else f"<folder of the review {name}>"
 
 
-def _lit(given: Given, *words: str) -> str:
-    return _ap("literature", *words, "--dir", _review_dir(given))
+def _lit(given: Given, *words: str, review: str | None = None) -> str:
+    """A command of `literature` with its `--dir`: the folder given, checked against the review the act names."""
+    return _ap("literature", *words, "--dir", _review_dir(given, review))
 
 
 def _with_text(db: Database, project_id: str, papers: list[str]) -> list[str]:
@@ -143,12 +156,13 @@ def _with_text(db: Database, project_id: str, papers: list[str]) -> list[str]:
 
 def _inclusion_act(db: Database, project_id: str, review: dict, given: Given) -> Act:
     name, protocol_id = review["review"], review["protocol_id"]
+    # The review is the newest signed version of its name (`literature_gate.state`): nothing of its
+    # version is among what is missing, only papers that wait and an empty list.
     missing = literature_gate.problems(db, project_id, protocol_id, "inclusion")
     if not missing:
         return Act(1, "literature.submit-inclusion", OWNER,
-                   f"the inclusion list of {name} can be sent to gate 6", _lit(given, "submit", "--part", "inclusion"))
-    if missing[0].startswith("version "):
-        return Act(1, "literature.sign", OWNER, missing[0], _lit(given, "sign"))
+                   f"the inclusion list of {name} can be sent to gate 6",
+                   _lit(given, "submit", "--part", "inclusion", review=name))
     listed = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)
     if listed["waiting"]:
         proposed = db.one("SELECT COUNT(*) AS n FROM screening_decision WHERE project_id = ? AND protocol_id = ? "
@@ -160,17 +174,18 @@ def _inclusion_act(db: Database, project_id: str, review: dict, given: Given) ->
             return Act(1, "literature.screen", MODEL,
                        f"{len(first)} paper(s) of {name} wait for your first decision and no screener has read any: a model "
                        "may screen them first (your decisions stay blind to what it says)",
-                       _lit(given, "screen", "--provider", "claude"))
+                       _lit(given, "screen", "--provider", "claude", review=name))
         # P-58: his decision is made before he sees a proposal; `triage` and `next` show none.
         return Act(1, "literature.triage", OWNER, f"{count} paper(s) of {name} wait for your decision: "
-                                                  f"{listed['waiting'][0]['why']}", _lit(given, "triage"))
+                                                  f"{listed['waiting'][0]['why']}", _lit(given, "triage", review=name))
     if listed["not_retrieved"] and not listed["included"]:
         return Act(1, "literature.texts", OWNER,
                    f"{len(listed['not_retrieved'])} paper(s) of {name} reached the full text and no text is stored: "
-                   "fetch, read or add one (`literature fetch-pdf`, `read`, `add-pdf`)", _lit(given, "fetch-pdf"),
-                   look=(_lit(given, "status"),))
+                   "fetch, read or add one (`literature fetch-pdf`, `read`, `add-pdf`)",
+                   _lit(given, "fetch-pdf", review=name),
+                   look=(_lit(given, "status", review=name),))
     return Act(1, "literature.inclusion-missing", OWNER, f"the inclusion list of {name} cannot be sent: {missing[0]}",
-               _lit(given, "status"))
+               _lit(given, "status", review=name))
 
 
 def _citations_act(db: Database, project_id: str, review: dict, given: Given) -> Act:
@@ -181,7 +196,7 @@ def _citations_act(db: Database, project_id: str, review: dict, given: Given) ->
         if not stored:
             return Act(1, "literature.texts", OWNER,
                        f"no included paper of {name} has a text stored: fetch, read or add one "
-                       "(`literature fetch-pdf`, `read`, `add-pdf`)", _lit(given, "fetch-pdf"))
+                       "(`literature fetch-pdf`, `read`, `add-pdf`)", _lit(given, "fetch-pdf", review=name))
         answered = {row["paper_id"] for row in db.query(
             "SELECT DISTINCT paper_id FROM extraction WHERE project_id = ? AND protocol_id = ? AND actor = ?",
             (project_id, protocol_id, extractor.ROLE))}
@@ -189,25 +204,26 @@ def _citations_act(db: Database, project_id: str, review: dict, given: Given) ->
         if left:
             return Act(1, "literature.extract", MODEL,
                        f"{len(left)} included paper(s) of {name} have a text and no extraction",
-                       _lit(given, "extract", "--provider", "claude"))
+                       _lit(given, "extract", "--provider", "claude", review=name))
         return Act(1, "literature.synthesize", MODEL, f"no statement of a synthesis is recorded for {name}",
-                   _lit(given, "synthesize", "--provider", "claude"))
+                   _lit(given, "synthesize", "--provider", "claude", review=name))
     missing = literature_gate.problems(db, project_id, protocol_id, "citations")
     unjudged = [line for line in missing if line.endswith("has no judgment of the owner")]
     if unjudged and not synthesis.reader_agreement(db, project_id, protocol_id):
         return Act(1, "literature.challenge", MODEL,
                    f"{len(unjudged)} citation(s) of {name} wait for your judgment and no second reader has read any: "
                    "a model of another family may read them first (your judgment stays blind to it)",
-                   _lit(given, "challenge", "--provider", "codex"))
+                   _lit(given, "challenge", "--provider", "codex", review=name))
     if unjudged:
         # P-58: `literature claims` prints the second reader's verdict; it is not advised while he judges.
         return Act(1, "literature.judge", OWNER, f"{len(unjudged)} citation(s) of {name} wait for your judgment "
-                                                 "(`literature judge` records each)", _lit(given, "next", "--citations"))
+                                                 "(`literature judge` records each)",
+                   _lit(given, "next", "--citations", review=name))
     if missing:
         return Act(1, "literature.citations-missing", OWNER, f"the citations of {name} cannot be sent: {missing[0]}",
-                   _lit(given, "claims"))
+                   _lit(given, "claims", review=name))
     return Act(1, "literature.submit-citations", OWNER, f"the citations of {name} can be sent to gate 6",
-               _lit(given, "submit", "--part", "citations"))
+               _lit(given, "submit", "--part", "citations", review=name))
 
 
 def _literature(db: Database, project_id: str, given: Given) -> Act | None:
@@ -256,7 +272,7 @@ def _study_dir(given: Given, name: str) -> str:
         try:
             if protocol.load(Path(folder), "study_protocol").body.get("id") == name:
                 return folder
-        except Exception:  # noqa: BLE001, S112 - a folder that cannot be read is not this study's  # nosec B112
+        except (OSError, ValueError, yaml.YAMLError):  # a folder that cannot be read is not this study's
             continue
     return f"<folder of the study {name}>"
 
@@ -264,15 +280,17 @@ def _study_dir(given: Given, name: str) -> str:
 def _flow_act(db: Database, project_id: str, project: str, number: int, phase: article.Phase) -> Act | None:
     if not phase.next:                              # only the stage the flow stands at names a mover
         return None
+    if phase.next == flow.RUN:                      # an execution runs: no worker of `flow run` acts until it ends
+        return None
     if phase.next == flow.OWNER:
         # The request is the flow's own: another request of the same gate may wait in the project
         # (an outline at gate 1, a study's conclusions or a build at gate 4).
-        own = [one for one in phase.ids if isinstance(one, str)]
         waiting = [row for row in db.query(
             "SELECT id FROM approval WHERE project_id = ? AND gate = ? AND state = 'waiting' "
-            "ORDER BY created_at, id", (project_id, _FLOW_GATE[number])) if row["id"] in own]
+            "ORDER BY created_at, id", (project_id, _FLOW_GATE[number])) if row["id"] in phase.ids]
         if waiting:
-            return _gate(number, "flow.gate", f"a request of the agents' experiment at gate {_FLOW_GATE[number]}",
+            # The flow's sentence comes first: it says what blocks the flow, when something does.
+            return _gate(number, "flow.gate", f"{phase.what} The request at gate {_FLOW_GATE[number]}",
                          waiting[0]["id"])
         return Act(number, "flow.owner", OWNER, phase.what, _ap("flow", "status", "--project", project))
     return Act(number, "flow.step", CELL, f"{phase.what} (the next step is {phase.next}'s; `flow run` may ask a model)",
@@ -292,23 +310,28 @@ def _study_act(db: Database, number: int, name: str, phase: article.Phase, folde
                    _ap("study", "run", folder), phase.ids, (_ap("study", "status", folder),))
     if number != 7 or not phase.next:
         return None
-    asked = phase.ids and db.one("SELECT state FROM approval WHERE id = ?", (phase.ids[0],))
+    # The request on the conclusions, with the claims of its experiment that still stand: `study submit`
+    # sends only those, and refuses when there is none.
+    asked = phase.ids and db.one(
+        "SELECT a.state, (SELECT COUNT(*) FROM claim c WHERE c.project_id = a.project_id AND c.experiment_id = "
+        "a.subject_id AND c.stale = 0) AS standing FROM approval a WHERE a.id = ?", (phase.ids[0],))
     if asked and asked["state"] == "waiting":
         return _gate(7, "study.gate", f"the conclusions of the study {name}", phase.ids[0])
-    if asked or "not sent to gate 4" in phase.what:   # written and not sent, or the request was cancelled
+    # Written and not sent, or the request was cancelled and a claim still stands.
+    if (asked and asked["standing"]) or (not asked and "not sent to gate 4" in phase.what):
         return Act(7, "study.submit", CODE, phase.what, _ap("study", "submit", folder))
     return Act(7, "study.conclude", CODE, phase.what, _ap("study", "conclude", folder))
 
 
 def _experiment(db: Database, project_id: str, project: str, home: Path, given: Given, number: int) -> Act | None:
-    agents = article._flow_line(flow.position(db, project_id, home))
+    agents = article.flow_line(flow.position(db, project_id, home))
     if agents:
         act = _flow_act(db, project_id, project, number, agents[number])
         if act:
             return act
-    studies = sorted(article._studies(db, project_id).items())
+    studies = sorted(article.studies(db, project_id).items())
     for name, study in studies:
-        act = _study_act(db, number, name, article._study_line(db, project_id, name, study)[number],
+        act = _study_act(db, number, name, article.study_line(db, project_id, name, study)[number],
                          _study_dir(given, name))
         if act:
             return act
@@ -331,12 +354,12 @@ def _survey(db: Database, project_id: str, given: Given) -> Act | None:
         missing = review_conclusions.problems(db, project_id, review["protocol_id"])
         if not missing:
             return Act(7, "survey.submit", OWNER, f"the conclusions of {name} can be sent to gate 4",
-                       _lit(given, "submit", "--part", review_conclusions.PART))
+                       _lit(given, "submit", "--part", review_conclusions.PART, review=name))
         for ending, key in (("run `literature conclude`", "conclude"), ("run `literature report`", "report"),
                             ("run `literature report` again", "report")):
             said = [line for line in missing if line.endswith(ending)]
             if said:
-                return Act(7, f"survey.{key}", CODE, f"{name}: {said[0]}", _lit(given, key))
+                return Act(7, f"survey.{key}", CODE, f"{name}: {said[0]}", _lit(given, key, review=name))
     return None
 
 
@@ -346,11 +369,11 @@ def _on(project: str, name: str) -> tuple[str, ...]:
 
 
 def _manuscript(db: Database, project_id: str, project: str) -> Act | None:
-    rows = article._texts(db, project_id)
+    rows = article.texts(db, project_id)
     if not rows:
         return Act(8, "manuscript.create", OWNER, "no manuscript of this article is open",
                    _ap("manuscript", "create", "--project", project, "<name>"))
-    builds = {build["manuscript_id"]: build for build in article._builds(db, project_id)}
+    builds = {build["manuscript_id"]: build for build in article.newest_builds(db, project_id)}
     for row in rows:
         build, on = builds.get(row["id"]), _on(project, row["name"])
         if build and build["state"] == "approved" and not build["stale"]:
@@ -359,7 +382,8 @@ def _manuscript(db: Database, project_id: str, project: str) -> Act | None:
             return _gate(8, "manuscript.gate-build", f"the newest build of the manuscript '{row['name']}'",
                          build["approval_id"])
         show = _ap("manuscript", "show", *on)
-        if manuscript.outline(db, project_id, row["id"]) is None:
+        current = manuscript.outline(db, project_id, row["id"])
+        if current is None:
             asked = db.one(
                 "SELECT a.id FROM approval a JOIN manuscript_outline o ON o.id = a.subject_id AND o.project_id = "
                 "a.project_id WHERE a.project_id = ? AND a.subject_type = ? AND a.state = 'waiting' AND "
@@ -369,7 +393,6 @@ def _manuscript(db: Database, project_id: str, project: str) -> Act | None:
                 return _gate(8, "manuscript.gate-outline", f"the outline of the manuscript '{row['name']}'", asked["id"])
             return Act(8, "manuscript.outline", OWNER, f"the manuscript '{row['name']}' has no approved outline",
                        _ap("manuscript", "outline", *on, "<outline.yaml>"), (row["id"],))
-        current = manuscript.outline(db, project_id, row["id"])
         written = {item["section"] for item in manuscript.statements(db, project_id, row["id"])}
         empty = [section["key"] for section in current["sections"] if section["key"] not in written]
         if empty:
@@ -377,16 +400,32 @@ def _manuscript(db: Database, project_id: str, project: str) -> Act | None:
                        f"the manuscript '{row['name']}' has no statement in: {', '.join(empty)} (`manuscript write` "
                        "asks an agent for a draft of a section from the records you name)",
                        _ap("manuscript", "state", *on, "--section", empty[0], "<the sentence>"), (row["id"],), (show,))
+        if build is None:
+            has = "no build"
+        elif build["stale"]:
+            has = "a newest build that is stale"
+        else:
+            has = "a newest build that is " + (build["state"] or "not at gate 4")
         return Act(8, "manuscript.build", OWNER,
-                   f"the manuscript '{row['name']}' has " + ("no build" if build is None else "a newest build that is "
-                   + ("stale" if build["stale"] else build["state"] or "not at gate 4")) + ": build it (a build that "
-                   "passes its checks is sent to gate 4)", _ap("manuscript", "build", *on), (row["id"],),
-                   (_ap("manuscript", "check", *on), show))
+                   f"the manuscript '{row['name']}' has {has}: build it (a build that passes its checks is sent to "
+                   "gate 4)", _ap("manuscript", "build", *on), (row["id"],), (_ap("manuscript", "check", *on), show))
     return None
 
 
+# The value of `manuscript review --provider` for the family each adapter reads as. Only these two
+# are advised: whether the next act may send a manuscript build to the third family (antigravity)
+# is the owner's practice (ADR-064), so a re-read owed by another family prints a placeholder.
+_JUDGES = (("claude", "anthropic"), ("codex", "openai"))
+_ANOTHER_JUDGE = "<a judge of another family>"
+
+
+def _judge_of(family: str) -> str:
+    """The `--provider` value of a judge of this family, or a placeholder naming the family."""
+    return next((option for option, of in _JUDGES if of == family), f"<the judge of the family {family}>")
+
+
 def _internal_review(db: Database, project_id: str, project: str) -> Act | None:
-    for row in article._texts(db, project_id):
+    for row in article.texts(db, project_id):
         found, on = manuscript_review.state(db, project_id, row["id"]), _on(project, row["name"])
         if found["build"] is None:
             continue
@@ -399,11 +438,17 @@ def _internal_review(db: Database, project_id: str, project: str) -> Act | None:
             lacking = [manuscript_review.BOARD]
         if lacking:
             second = lacking[0] == manuscript_review.BOARD and bool(found["readers"][manuscript_review.BOARD])
+            # A judge of the writer's family is refused, and so is a family that already read for this profile.
+            barred = {*manuscript_review.writers(db, project_id, found["build"])["families"],
+                      *found["readers"][lacking[0]]}
+            judge = next((option for option, family in _JUDGES if family not in barred), None)
             return Act(9, "review.read", MODEL,
                        f"the build {found['build']} of '{row['name']}' lacks a reading by: {', '.join(lacking)}"
                        + (" (a second family for the board)" if second else "")
-                       + "; a judge of the family that wrote the text is refused",
-                       _ap("manuscript", "review", *on, "--profile", lacking[0], "--provider", "codex"),
+                       + "; a judge of the family that wrote the text is refused"
+                       + ("" if judge else "; neither Claude Code nor Codex can read this build (the writer's "
+                                           "family, or it already read)"),
+                       _ap("manuscript", "review", *on, "--profile", lacking[0], "--provider", judge or _ANOTHER_JUDGE),
                        (found["build"],), (comments,))
         if found["open"]:
             return Act(9, "review.resolve", OWNER,
@@ -423,7 +468,8 @@ def _internal_review(db: Database, project_id: str, project: str) -> Act | None:
             return Act(9, "review.reread", MODEL,
                        f"the {again['profile']} ({again['family']}) is to read a build of '{row['name']}' made after "
                        f"your answer to {again['comment']}: the newest build is one",
-                       _ap("manuscript", "review", *on, "--profile", again["profile"], "--provider", "codex"),
+                       _ap("manuscript", "review", *on, "--profile", again["profile"], "--provider",
+                           _judge_of(again["family"])),
                        (again["comment"],), (comments,))
     return None
 
@@ -434,7 +480,7 @@ def _fresh_bundle(db: Database, project_id: str, build_id: str) -> dict | None:
 
 
 def _submission(db: Database, project_id: str, project: str, home: Path) -> Act | None:
-    for row in article._texts(db, project_id):
+    for row in article.texts(db, project_id):
         on = _on(project, row["name"])
         found = submission.checklist(db, project_id, row["id"], home)
         if found["build"] is None or {"build", "review"} & set(found["failed"]):
@@ -485,8 +531,7 @@ def _response(db: Database, project_id: str, project: str) -> Act | None:
             return Act(11, "response.revise", OWNER, f"{first}: revise '{name}' and build it (it goes to gate 4 again)",
                        _ap("manuscript", "build", *_on(project, name)), (at["build"],), (shown,))
         if first.startswith("no resubmission is recorded"):
-            revised = manuscript_review.newest_build(db, project_id, at["manuscript"])
-            bundle = revised and _fresh_bundle(db, project_id, revised["id"])
+            bundle = at["revised"] and _fresh_bundle(db, project_id, at["revised"])
             if not bundle:
                 return Act(11, "response.bundle", CODE,
                            f"the revised build of '{name}' has no bundle: a resubmission names one",
@@ -533,13 +578,13 @@ def next_act(db: Database, project_id: str, home: str | Path, given: Given | Non
     if position is None:
         return None
     given, home, project = given or Given(), Path(home), position.project
-    survey = 3 not in {phase.number for phase in position.phases} and not article._studies(db, project_id) \
-        and article._flow_line(flow.position(db, project_id, home)) is None
+    survey = 3 not in {phase.number for phase in position.phases} and not article.studies(db, project_id) \
+        and article.flow_line(flow.position(db, project_id, home)) is None
     act, passed = None, []
     for phase in position.phases:
-        if phase.number == 0 or phase.state == article.CLOSED:
+        if phase.state == article.CLOSED:                # the charter (phase 0) is always closed
             continue
-        number = phase.number
+        number, act = phase.number, None                 # phase 6 has no act: it is passed over
         if number == 1:
             act = _literature(db, project_id, given)
         elif number == 2:

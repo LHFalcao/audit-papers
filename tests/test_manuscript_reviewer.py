@@ -47,7 +47,7 @@ class AStatementOfAReview(AReview):
         self.link = self.db.one("SELECT id FROM claim_passage WHERE claim_id = ?", (self.claim,))["id"]
 
     def record(self):
-        return reviewer._record(self.db, self.a, "c1", "claim", self.claim, None, None)
+        return reviewer._described(self.db, self.a, "c1", "claim", self.claim, None, None)
 
     def test_it_comes_with_the_papers_and_the_words_it_cites_and_no_reasons_of_a_judge_it_never_had(self):
         found = self.record()

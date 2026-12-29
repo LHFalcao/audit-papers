@@ -44,6 +44,13 @@ _METRIC_CHAIN = (
 
 
 def trace(db: Database, claim_id: str, *, project_id: str, actor: str = "human:owner") -> list[dict]:
+    """The evidence chain of a claim: one row per metric it rests on, from v_claim_lineage.
+
+    The configuration of each run is read back from its JSON into ``config``. The list is empty
+    for a claim with no metric as evidence (a claim of a literature review rests on passages:
+    ``literature.trace``). ``actor`` is the owner in every call made today; the check refuses an
+    agent that has no right to read claims.
+    """
     check_read(actor, "claim")
     rows = db.query(
         "SELECT * FROM v_claim_lineage WHERE claim_id = ? AND project_id = ? ORDER BY model_name, seed, metric_name",
@@ -54,7 +61,7 @@ def trace(db: Database, claim_id: str, *, project_id: str, actor: str = "human:o
     return rows
 
 
-def _dependencies(db: Database, claim_id: str, project_id: str) -> list[str]:
+def _judged_against_ids(db: Database, claim_id: str, project_id: str) -> list[str]:
     """Ids of the metrics the claim depends on and that are not its evidence, in the order recorded."""
     evidence = {row["metric_id"] for row in db.query(
         "SELECT metric_id FROM claim_evidence WHERE claim_id = ? AND project_id = ? AND metric_id IS NOT NULL",
@@ -68,6 +75,14 @@ def _dependencies(db: Database, claim_id: str, project_id: str) -> list[str]:
     return found
 
 
+def _metric_chain(db: Database, metric_id: str, project_id: str) -> dict | None:
+    """The chain of one metric of the project, its configuration read back; None for any other id."""
+    row = db.one(_METRIC_CHAIN, (metric_id, project_id))
+    if row is not None:
+        row["config"] = json.loads(row.pop("config_json"))
+    return row
+
+
 def judged_against(db: Database, claim_id: str, *, project_id: str, actor: str = "human:owner") -> list[dict]:
     """The metrics a claim is judged against and that are not its evidence, with their chain.
 
@@ -76,10 +91,9 @@ def judged_against(db: Database, claim_id: str, *, project_id: str, actor: str =
     """
     check_read(actor, "claim")
     rows = []
-    for metric_id in _dependencies(db, claim_id, project_id):
-        row = db.one(_METRIC_CHAIN, (metric_id, project_id))
+    for metric_id in _judged_against_ids(db, claim_id, project_id):
+        row = _metric_chain(db, metric_id, project_id)
         if row is not None:
-            row["config"] = json.loads(row.pop("config_json"))
             rows.append(row)
     return rows
 
@@ -130,13 +144,13 @@ def verify(db: Database, claim_id: str, *, project_id: str, home: str | Path) ->
         problems += _problems(row, Path(home), tables, "the claim rests on an outdated number")
     if rows[0]["claim_stale"]:
         problems.append("claim is marked stale")
-    against = {row["metric_id"]: row for row in judged_against(db, claim_id, project_id=project_id)}
-    for metric_id in _dependencies(db, claim_id, project_id):
-        if metric_id not in against:
+    for metric_id in _judged_against_ids(db, claim_id, project_id):
+        row = _metric_chain(db, metric_id, project_id)
+        if row is None:
             problems.append(f"{AGAINST}metric {metric_id} is not a metric of this project")
             continue
         problems += [AGAINST + problem for problem in _problems(
-            against[metric_id], Path(home), tables, "the claim was judged against an outdated number")]
+            row, Path(home), tables, "the claim was judged against an outdated number")]
     return problems
 
 

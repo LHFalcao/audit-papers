@@ -20,8 +20,8 @@ Its three limits are kept by code, not by its instructions:
      (workers.py); the conductor's words go to the audit log and to the owner, and no
      role's contract has an input for them.
 
-A retry is also bounded by code: after MAX_RETRIES stalls on one wait, `proceed` is no
-longer among the options. A call to the conductor that a limit refuses (a call guard lock
+A retry is also bounded by code: MAX_RETRIES is how many times a stalled step may be tried
+again, and after that many retries `proceed` is no longer among the options. A call to the conductor that a limit refuses (a call guard lock
 or a budget) is an escalation too: the conductor counts as not asked, and the choice says
 that a limit refused it (`refused_by_limit`), so the flow's pause says so as well.
 
@@ -41,6 +41,8 @@ from . import worker_for
 ROLE = "agent:conductor"
 MAX_RETRIES = 1
 PROCEED, ESCALATE = "proceed", "escalate"
+# Why the flow stops without asking when the step has used its retries; the graph says the same.
+NO_RETRY_LEFT = "no further retry is allowed here"
 
 
 @dataclass(frozen=True)
@@ -66,7 +68,11 @@ def needs_choice(position: Position, note: str | None) -> bool:
 
 
 def situation(position: Position, note: str | None, stalls: int) -> dict:
-    """What the conductor is told. Identifiers and states only, written by code."""
+    """What the conductor is told, written by code from the position and the step's note.
+
+    The note may quote file and identifier names the programmer chose,
+    and `what` may hold the owner's reason; the rest is identifiers, states and counters.
+    """
     return {"phase": position.phase, "whose_move": position.next, "what": position.what,
             "worker_that_would_be_called": worker_for(position),
             "what_just_happened": note or "nothing failed",
@@ -79,8 +85,7 @@ def choose(ctx: RunContext, providers: list[StructuredProvider], told: dict) -> 
     if not allowed:
         return Choice(ESCALATE, "no worker may move here", asked=False)
     if allowed == [ESCALATE]:
-        return Choice(ESCALATE, "the step stalled more often than a retry is allowed",
-                      asked=False)
+        return Choice(ESCALATE, NO_RETRY_LEFT, asked=False)
     if ctx.agent != ROLE:
         raise PermissionError(f"the conductor runs as {ROLE}")
     try:

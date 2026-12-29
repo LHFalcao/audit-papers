@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from .predictions import CSV_TYPES
+
 
 def parquet_available() -> bool:
     try:
@@ -40,13 +42,17 @@ def write_table(frame: pd.DataFrame, stem: str | Path) -> tuple[Path, str]:
 
 
 def read_table(path: str | Path) -> pd.DataFrame:
+    """Read a table written by ``write_table``: every table stored today is a prediction table.
+
+    Parquet keeps the types of its columns; a CSV file is read with the types of the
+    prediction table (``predictions.CSV_TYPES``).
+    """
     path = Path(path)
     if path.suffix == ".parquet":
         return pd.read_parquet(path, engine="pyarrow")
     if path.suffix == ".csv":
-        # round_trip: the default parser is off by one ulp on some values, which would
-        # make a recomputed metric differ from the stored one.
-        return pd.read_csv(path, dtype={"run_id": str, "model": str, "channel": str,
-                                        "y_true": "float64", "y_pred": "float64"},
-                           keep_default_na=False, float_precision="round_trip")
+        # keep_default_na=False: a channel named "NA" stays text. round_trip: the default parser
+        # is off by one ulp on some values, which would make a recomputed metric differ from the
+        # stored one.
+        return pd.read_csv(path, dtype=CSV_TYPES, keep_default_na=False, float_precision="round_trip")
     raise ValueError(f"unsupported table format: {path.suffix}")

@@ -1,3 +1,4 @@
+import inspect
 import unittest
 
 import numpy as np
@@ -5,6 +6,7 @@ import pandas as pd
 from _util import ROOT  # noqa: F401
 
 from auditpapers import metrics
+from auditpapers.hashing import sha256_text_normalized
 
 
 class KnownValues(unittest.TestCase):
@@ -92,6 +94,22 @@ class FromPredictions(unittest.TestCase):
     def test_formula_hash_is_stable_and_specific(self):
         self.assertEqual(metrics.formula_ref("mse"), metrics.formula_ref("mse"))
         self.assertNotEqual(metrics.formula_ref("mse")[1], metrics.formula_ref("mae")[1])
+
+    def test_each_formula_hash_covers_its_helpers_in_a_fixed_order(self):
+        """Final review R-0752: the functions hashed with each metric, and their order, are pinned.
+
+        Every recorded `formula_sha256` was made from these sources in this order; another list or
+        order would mark every stored metric as having a changed formula.
+        """
+        m = metrics
+        parts = {"mse": (m._check, m._mean, m.mse), "mae": (m._check, m._mean, m.mae),
+                 "rmse": (m._check, m._mean, m.mse, m.rmse), "smape": (m._check, m._mean, m.smape)}
+        self.assertEqual(set(parts), set(metrics.METRICS))
+        for name, functions in parts.items():
+            with self.subTest(metric=name):
+                source = "\n".join(inspect.getsource(function) for function in functions)
+                self.assertEqual(metrics.formula_ref(name),
+                                 (f"auditpapers.metrics.{name}", sha256_text_normalized(source)))
 
     def test_origin_losses(self):
         losses = metrics.origin_losses(self.frame, "squared_error")

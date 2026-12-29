@@ -40,6 +40,13 @@ class ProtocolChanged(ValueError):
 
 @dataclass(frozen=True)
 class Protocol:
+    """A protocol as loaded: the body of any of the three contracts (pilot, literature review,
+    study) with its hash and signature.
+
+    `split`, `lookback` and `horizon` read keys of the pilot's ``protocol`` contract only; on the
+    others they raise KeyError.
+    """
+
     body: dict
     sha256: str
     signed: bool

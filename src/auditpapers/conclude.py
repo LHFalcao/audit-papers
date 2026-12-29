@@ -9,16 +9,15 @@ In this order, and nothing of it twice:
    concluded is the owner's to decide;
 2. the hypotheses are tested (`hypotheses`), which refuses a grid that is not finished and
    a test this code does not have;
-3. one results table per metric of the protocol is written under the home, from the
-   current metrics of the completed final runs, with every planned cell and model;
-   then the error analyses are recorded (`erroranalysis`): exploratory rows and one file
-   per metric, which the judge does not read and no claim is made from; then, for every
-   ablation of a studied model, in every cell where both have a number in the table and on
-   every metric, the comparison the mechanism claim states is an exploratory analysis row
-   (`ABLATION_TEST`): the two numbers of the table, their difference and whether the
-   removed component explains the result by the judge's rule (`conclusions.explained`).
-   A row is written again only when a corrected metric changed the rows behind it, and it
-   names the row it replaces;
+3. the error analyses are recorded (`erroranalysis`): exploratory rows and one file per metric,
+   which the judge does not read and no claim is made from; then one results table per metric of
+   the protocol is written under the home, from the current metrics of the completed final runs,
+   with every planned cell and model; then, for every ablation of a studied model, in every cell
+   where both have a number in the table and on every metric, the comparison the mechanism claim
+   states is an exploratory analysis row (`ABLATION_TEST`): the two numbers of the table, their
+   difference and whether the removed component explains the result by the judge's rule
+   (`conclusions.explained`). A row is written again only when a corrected metric changed the rows
+   behind it, and it names the row it replaces;
 4. what the leak checks of the grid find is read from step 2, which makes them again
    (`hypotheses.leaks`, the one place they are made for a study): on the data of every cell
    (the split, the scaling, the rows after a forecast origin), read as the grid runner reads
@@ -40,8 +39,8 @@ In this order, and nothing of it twice:
    or has not yet heard a finding of the leak checks.
 
 A call that is refused writes nothing: every row of a call is written in one transaction, which
-a refusal undoes (the tests of step 2 with it), and the files of step 3 are written only after
-the last check that can refuse. Beside each results table the file says, for every cell and
+a refusal undoes (the tests of step 2 with it), and the files of the results tables are written only
+after the last check that can refuse. Beside each results table the file says, for every cell and
 model, where its runs came from (ADR-057: the executor, and for a run trained elsewhere the
 device and the release of PyTorch); the same is returned under ``sources``.
 
@@ -140,7 +139,7 @@ def _heard(db: Database, project_id: str, claim: dict, leaks: list[dict]) -> lis
 def _rows(db: Database, project_id: str, experiment_id: str, final: list[grid.Planned]) -> list[dict]:
     """One row per metric of the completed run that answers each planned final run (the first, if repeated),
     with where that run was made (`hypotheses.source`)."""
-    found = []
+    rows = []
     for item in final:
         if item.status != "completed":
             continue
@@ -148,12 +147,13 @@ def _rows(db: Database, project_id: str, experiment_id: str, final: list[grid.Pl
                      "AND status = 'completed' ORDER BY created_at, id LIMIT 1", (project_id, experiment_id, item.key))
         if run is None:
             continue
+        made = hypotheses.source(db, project_id, run["id"])
         for metric in db.query("SELECT id, name, value, scale FROM metric WHERE project_id = ? AND run_id = ? "
                                "AND status = 'current' ORDER BY created_at, id", (project_id, run["id"])):
-            found.append({"cell": item.cell, "model": item.model, "seed": item.seed, "metric": metric["name"],
+            rows.append({"cell": item.cell, "model": item.model, "seed": item.seed, "metric": metric["name"],
                           "value": metric["value"], "metric_id": metric["id"], "scale": metric["scale"],
-                          "run_id": run["id"], "source": hypotheses.source(db, project_id, run["id"])})
-    return found
+                          "run_id": run["id"], "source": made})
+    return rows
 
 
 def _sources(body: dict, rows: list[dict]) -> list[dict]:
@@ -162,7 +162,7 @@ def _sources(body: dict, rows: list[dict]) -> list[dict]:
     runs: dict[tuple[str, str], dict[str, str]] = {}
     for row in rows:
         runs.setdefault((row["cell"], row["model"]), {})[row["run_id"]] = row["source"]
-    found = []
+    entries = []
     for cell in design.cells(body):
         for model in body["models"]:
             made = runs.get((cell.id, model["name"]))
@@ -170,8 +170,8 @@ def _sources(body: dict, rows: list[dict]) -> list[dict]:
                 counted: dict[str, int] = {}
                 for where in made.values():
                     counted[where] = counted.get(where, 0) + 1
-                found.append({"cell": cell.id, "model": model["name"], "runs": counted})
-    return found
+                entries.append({"cell": cell.id, "model": model["name"], "runs": counted})
+    return entries
 
 
 def _built(found: protocol_mod.Protocol, rows: list[dict]) -> dict:
@@ -195,16 +195,16 @@ def _tables(home: Path, found: protocol_mod.Protocol, built: dict, sources: list
     came = ["## Where the runs came from (ADR-057)", "", "| cell | model | runs |", "|---|---|---|"]
     came += [f"| {entry['cell']} | {entry['model']} | "
              + "; ".join(f"{where}: {count}" for where, count in entry["runs"].items()) + " |" for entry in sources]
-    told = {}
+    files = {}
     for metric, table in built.items():
         path = folder / f"results-{metric}.md"
         path.write_text(
             f"# {body['id']}: {metric} ({table.scale} scale, {_WORD[table.aggregate]} over the seeds)\n\n"
             f"{results_table.to_markdown(table).rstrip()}\n\n" + "\n".join(came) + "\n\n"
             f"table sha256: {table.sha256}\nprotocol sha256: {found.sha256}\n", encoding="utf-8")
-        told[metric] = {"path": str(path), "sha256": table.sha256, "aggregate": table.aggregate,
+        files[metric] = {"path": str(path), "sha256": table.sha256, "aggregate": table.aggregate,
                         "scale": table.scale}
-    return told
+    return files
 
 
 def _said(entry: results_table.Entry, word: str) -> str:
@@ -217,7 +217,11 @@ def _said(entry: results_table.Entry, word: str) -> str:
 
 
 def _texts(body: dict, table: results_table.Table, cell: design.Cell, model: dict) -> dict:
-    """The text of the two claims of one model in one cell, and the metric rows each stands on."""
+    """The text of the two claims of one model in one cell, and the metric rows each stands on.
+
+    A dict by key: ``reproduction`` and ``mechanism``, the texts of the two claims; ``evidence``, the
+    metric rows both claims stand on; ``against``, the metric rows of the ablations the mechanism is
+    read from."""
     word, metric = _WORD[table.aggregate], table.metric.upper()
     entry = table.entry(cell.id, model["name"])
     where = f"on {cell.dataset}, horizon {cell.horizon}, lookback {cell.lookback}"
@@ -237,6 +241,9 @@ def _texts(body: dict, table: results_table.Table, cell: design.Cell, model: dic
         without = table.entry(cell.id, other["name"])
         if without is not None:
             against += list(without.metric_ids)
+            # The text states the mechanism claim of ADR-038 as claimed, whatever the two numbers are:
+            # whether the ablation bears it out is for the judge to say (`conclusions.explained`), and it
+            # refutes the claim when it does not.
             parts.append(f"{model['name']}: {other.get('removes', 'the removed component')} explains the {metric} "
                          f"of {entry.value:.4f} ({_said(entry, word)}) {where}. "
                          f"Without it ({other['name']}): {without.value:.4f} ({_said(without, word)}).")
@@ -245,8 +252,8 @@ def _texts(body: dict, table: results_table.Table, cell: design.Cell, model: dic
                else f"The study has no ablation of {model['name']}.")
         parts.append(f"{model['name']}: what explains the {metric} of {entry.value:.4f} ({_said(entry, word)}) "
                      f"{where} is not shown. {why}")
-    return {"reproduction": (reproduction, []), "mechanism": (" ".join(parts), against),
-            "evidence": list(entry.metric_ids)}
+    return {"reproduction": reproduction, "mechanism": " ".join(parts), "evidence": list(entry.metric_ids),
+            "against": against}
 
 
 def _number(entry: results_table.Entry) -> dict:
@@ -259,7 +266,7 @@ def _ablation_rows(body: dict, built: dict) -> list[tuple[dict, dict]]:
     every cell where both have a number in the table: the design and the result of one analysis row each."""
     pairs = [(model["name"], other) for model in body["models"] if model["role"] == "studied"
              for other in body["models"] if other["role"] == "ablation" and other.get("ablation_of") == model["name"]]
-    found = []
+    pairs_rows = []
     for metric in body["metrics"]:
         table = built[metric]
         for cell in design.cells(body):
@@ -267,7 +274,7 @@ def _ablation_rows(body: dict, built: dict) -> list[tuple[dict, dict]]:
                 full, without = table.entry(cell.id, name), table.entry(cell.id, other["name"])
                 if full is None or without is None:
                     continue
-                found.append((
+                pairs_rows.append((
                     {"study": body["id"], "cell": cell.id, "dataset": cell.dataset, "lookback": cell.lookback,
                      "horizon": cell.horizon, "model": name, "ablation": other["name"],
                      "removes": other.get("removes"), "metric": metric, "scale": table.scale,
@@ -277,7 +284,7 @@ def _ablation_rows(body: dict, built: dict) -> list[tuple[dict, dict]]:
                      "relative_difference": (without.value - full.value) / full.value if full.value else None,
                      "explains": conclusions.explained(full.value, without.value),
                      "rule": conclusions.ABLATION_RULE}))
-    return found
+    return pairs_rows
 
 
 def _ablations(db: Database, found: protocol_mod.Protocol, built: dict, project_id: str, experiment_id: str,
@@ -287,34 +294,36 @@ def _ablations(db: Database, found: protocol_mod.Protocol, built: dict, project_
     Returns the rows that stand now (``analyses``) and how many this call wrote (``written``). A row
     written again names, under ``replaces`` in its result, the latest row of the same design: the one
     whose numbers a correction outdated (None for a first row)."""
-    def identity(said: dict, result: dict) -> str:
-        return sha256_json([said, result["model"]["metric_ids"], result["ablation"]["metric_ids"]])
+    def identity(design_row: dict, result: dict) -> str:
+        return sha256_json([design_row, result["model"]["metric_ids"], result["ablation"]["metric_ids"]])
 
     recorded, latest = {}, {}
     for row in db.query("SELECT id, design_json, result_json FROM analysis WHERE project_id = ? "
                         "AND experiment_id = ? AND test = ? AND protocol_sha256 = ? ORDER BY created_at, id",
                         (project_id, experiment_id, ABLATION_TEST, found.sha256)):
-        said = json.loads(row["design_json"])
-        recorded[identity(said, json.loads(row["result_json"]))] = row["id"]
-        latest[sha256_json(said)] = row["id"]
+        design_row = json.loads(row["design_json"])
+        recorded[identity(design_row, json.loads(row["result_json"]))] = row["id"]
+        latest[sha256_json(design_row)] = row["id"]
     prov = Provenance(ACTOR, f"protocol:{found.sha256}", run_ref=run_ref)
-    told, written = [], 0
+    analyses, written = [], 0
+    # A savepoint inside the transaction of `run`: nothing catches an error between the two, so a
+    # refusal undoes the whole call, these rows with it.
     with db.tx():
-        for said, result in _ablation_rows(found.body, built):
-            key = identity(said, result)
+        for design_row, result in _ablation_rows(found.body, built):
+            key = identity(design_row, result)
             if key not in recorded:
                 recorded[key] = store.insert(db, "analysis", {
                     "project_id": project_id, "experiment_id": experiment_id, "kind": "exploratory",
-                    "test": ABLATION_TEST, "design_json": said,
-                    "result_json": {**result, "replaces": latest.get(sha256_json(said))},
+                    "test": ABLATION_TEST, "design_json": design_row,
+                    "result_json": {**result, "replaces": latest.get(sha256_json(design_row))},
                     "protocol_sha256": found.sha256, "deviation": ABLATION_WHY}, prov)
-                latest[sha256_json(said)] = recorded[key]
+                latest[sha256_json(design_row)] = recorded[key]
                 written += 1
-            told.append({"analysis_id": recorded[key], "cell": said["cell"], "model": said["model"],
-                         "ablation": said["ablation"], "metric": said["metric"],
+            analyses.append({"analysis_id": recorded[key], "cell": design_row["cell"], "model": design_row["model"],
+                         "ablation": design_row["ablation"], "metric": design_row["metric"],
                          "model_value": result["model"]["value"], "ablation_value": result["ablation"]["value"],
                          "explains": result["explains"]})
-    return {"analyses": told, "written": written}
+    return {"analyses": analyses, "written": written}
 
 
 def _read_from(body: dict, built: dict, cell: design.Cell) -> dict[str, list[str]]:
@@ -368,13 +377,30 @@ def _told(db: Database, project_id: str, claim: dict) -> dict:
 
 
 def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str | None = None) -> dict:
-    """Conclude the study in ``directory``. A second call writes nothing and says the same.
+    """Conclude the study in ``directory``. A second call writes no row, writes the same table files
+    again, and says the same.
 
     Refused when the grid was made under two versions of its protocol, and when the data of a
     dataset cannot be read again for the leak checks: a real dataset must still be in the bronze
     layer (`auditpapers data fetch`), on a later call too. Refused by `hypotheses` when the grid
     is not finished or a test is not one this code has, and when a results table or an error
     analysis cannot be made. A refused call leaves nothing behind: no row and no file.
+
+    Returns, by key:
+
+    - ``study``: the id of the study; ``signed``: whether its protocol is signed;
+    - ``tests``: the tests of the hypotheses, one per hypothesis and cell (`hypotheses.run`), and
+      ``tests_written``: how many rows of them this call wrote;
+    - ``tables``: by metric, the file of its results table, the table's hash, aggregate and scale;
+    - ``claims``: the claims that stand, two per cell where the studied model has a number, each
+      with its kind, cell, model, text, the judge's assessment and the arguments against it;
+      ``claims_written``: how many of them this call wrote; ``unclaimed``: each cell and studied
+      model with no number in the table, so no claim;
+    - ``errors``: the error analyses (`erroranalysis.run`);
+    - ``ablations``: the comparisons of each studied model with its ablations (``analyses``) and
+      how many rows this call wrote (``written``);
+    - ``leaks``: what the leak checks of the grid found now (`hypotheses.leaks`);
+    - ``sources``: for every cell and model, how many runs each executor made (ADR-057).
     """
     home = Path(home)
     run_ref = run_ref or new_id("pip")
@@ -386,6 +412,16 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
 
 
 def _concluded(db: Database, home: Path, directory: str | Path, found: protocol_mod.Protocol, run_ref: str) -> dict:
+    """The body of `run`, inside its transaction, in the steps of the module's docstring.
+
+    It refuses a grid made under another version of the protocol; tests the hypotheses (which also
+    makes the leak checks); builds the results tables from the rows of the final runs; records the
+    error analyses; writes the files of the tables, after the last check that can refuse; records the
+    ablation comparisons; writes the two claims of every cell where the studied model has a number,
+    each with the metric rows it depends on; reads what the leak checks found in what each claim is
+    read from; and has the judge assess the claims again when a claim was written, one is not judged
+    yet, or one has not heard a finding of the leak checks. Returns the answer `run` describes.
+    """
     earlier, planned = other_versions(db, found)
     if earlier:
         raise ConcludeError(
@@ -417,8 +453,11 @@ def _concluded(db: Database, home: Path, directory: str | Path, found: protocol_
 
     prov = Provenance(ACTOR, f"protocol:{found.sha256}", run_ref=run_ref)
     claims, unclaimed, written = [], [], 0
+    # A savepoint inside the transaction of `run`: nothing catches an error between the two, so a
+    # refusal undoes the whole call, these rows with it.
     with db.tx():
         for cell in design.cells(body):
+            read = _read_from(body, built, cell)
             for model in body["models"]:
                 if model["role"] != "studied":
                     continue
@@ -426,18 +465,17 @@ def _concluded(db: Database, home: Path, directory: str | Path, found: protocol_
                     unclaimed.append({"cell": cell.id, "model": model["name"]})
                     continue
                 texts = _texts(body, table, cell, model)
-                read = _read_from(body, built, cell)
                 for kind in KINDS:
                     claim_id = recorded.get((cell.id, kind, model["name"]))
                     if claim_id is None:
-                        text, against = texts[kind]
                         claim_id = store.insert(db, "claim", {
                             "project_id": project_id, "experiment_id": experiment_id, "kind": kind,
-                            "cell_id": cell.id, "text": text}, prov)
+                            "cell_id": cell.id, "text": texts[kind]}, prov)
                         for metric_id in texts["evidence"]:
                             store.insert(db, "claim_evidence", {"project_id": project_id, "claim_id": claim_id,
                                                                 "metric_id": metric_id, "relation": "supports"}, prov)
                         # Every row the judge reads for this claim: a correction of one marks it stale.
+                        against = texts["against"] if kind == "mechanism" else []
                         for metric_id in dict.fromkeys([*texts["evidence"], *against, *read[kind]]):
                             store.insert(db, "dependency", {
                                 "project_id": project_id, "dependent_type": "claim", "dependent_id": claim_id,
@@ -449,9 +487,9 @@ def _concluded(db: Database, home: Path, directory: str | Path, found: protocol_
     heard = {claim_id: texts for claim_id, texts in heard.items() if texts}
     ids = [claim["claim_id"] for claim in claims]
     # Only question marks are put into this query, one per claim id: bandit's B608 is a false positive.
-    unjudged = ids and db.one(
+    unjudged = bool(ids) and db.one(
         f"SELECT COUNT(*) AS n FROM claim WHERE assessment = ? AND id IN ({','.join('?' * len(ids))})",  # nosec B608
-        (UNJUDGED, *ids))["n"]
+        (UNJUDGED, *ids))["n"] > 0
     # A finding of the leak checks that a judged claim has not heard has it judged again.
     unheard = any(text not in conclusions.arguments_of(db, project_id, claim_id)
                   for claim_id, texts in heard.items() for text in texts)
@@ -476,7 +514,9 @@ def submit(db: Database, home: str | Path, directory: str | Path, *, run_ref: st
     Only the claims that stand are sent. A claim that went stale after the conclusion (a corrected
     metric) and that `run` has not written again is not among them: ``stale`` names each one by
     cell, kind and model, so that the caller can say what the request leaves out. Empty when
-    every claim of the study that was written stands or was replaced.
+    every claim of the study that was written stands or was replaced. When no claim stands and
+    some went stale, nothing is sent: the refusal names the stale claims and asks for the study
+    to be concluded again.
     """
     found = protocol_mod.load(directory, hypotheses.CONTRACT)
     body = found.body
@@ -497,23 +537,29 @@ def submit(db: Database, home: str | Path, directory: str | Path, *, run_ref: st
                                      "cell": cell.id, "model": model["name"]})
               for cell in design.cells(body) for model in body["models"] if model["role"] == "studied"
               for kind in KINDS if (cell.id, kind, model["name"]) in recorded]
-    if not claims:
-        raise ConcludeError(f"{body['id']} has no claim to send: the studied model completed no run")
-    unjudged = [claim["claim_id"] for claim in claims if claim["assessment"] == UNJUDGED]
-    if unjudged:
-        raise ConcludeError("claim(s) not assessed by the judge, so not sent: " + ", ".join(unjudged))
     left_out = _left_out(db, project_id, experiment_id, recorded)
     stale = [{"claim_id": left_out[(cell.id, kind, model["name"])], "kind": kind, "cell": cell.id,
               "model": model["name"]}
              for cell in design.cells(body) for model in body["models"] if model["role"] == "studied"
              for kind in KINDS if (cell.id, kind, model["name"]) in left_out]
-    before = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ?", (project_id,))["n"]
+    if not claims and stale:
+        raise ConcludeError(f"{body['id']} has no standing claim to send: {len(stale)} claim(s) went stale since "
+                            f"they were concluded ({', '.join(left['claim_id'] for left in stale)}); run "
+                            "`auditpapers study conclude` again")
+    if not claims:
+        raise ConcludeError(f"{body['id']} has no claim to send: the studied model completed no run")
+    unjudged = [claim["claim_id"] for claim in claims if claim["assessment"] == UNJUDGED]
+    if unjudged:
+        raise ConcludeError("claim(s) not assessed by the judge, so not sent: " + ", ".join(unjudged))
+    # Sending again gives the request already made (`approvals.request`): it is new only when its id
+    # was not among the gate 4 requests of this experiment before the call.
+    known = {row["id"] for row in db.query("SELECT id FROM approval WHERE project_id = ? AND gate = 4 "
+                                           "AND subject_id = ?", (project_id, experiment_id))}
     approval_id = conclusions.request_gate(
         db, project_id, experiment_id,
         sorted(({"claim_id": c["claim_id"], "text": c["text"], "assessment": c["assessment"],
                  "counterarguments": c["counterarguments"]} for c in claims), key=lambda c: c["claim_id"]),
         found.sha256, run_ref or new_id("pip"), source=f"protocol:{found.sha256}")
-    after = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ?", (project_id,))["n"]
-    return {"study": body["id"], "approval_id": approval_id, "new": after > before,
+    return {"study": body["id"], "approval_id": approval_id, "new": approval_id not in known,
             "state": db.one("SELECT state FROM approval WHERE id = ?", (approval_id,))["state"], "claims": claims,
             "stale": stale}

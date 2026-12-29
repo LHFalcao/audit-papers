@@ -16,12 +16,11 @@ marks only the cells of the studied model central; a leaf whose failure makes
 the pilot's result inconclusive (`pilot._classification`: the leak check, the
 train-only scaling, the cells of the reference) is weighed here like any other,
 so a run with a detected leak can still total 'reproduced'. Which leaves gate
-the result is the owner's to decide (review-lint-P4); nothing in the source
-calls `score` yet.
+the result is the owner's to decide (review-lint-P4); nothing in src imports
+this module yet.
 
 STATUS: tested on the pilot's rubric with made-up judgements
-(`tests/test_executors.py`, `tests/test_conclusions_rubric.py`); never on a
-real case.
+(`tests/test_rubric.py`); never on a real case.
 """
 
 from __future__ import annotations
@@ -35,8 +34,13 @@ DEFAULT_WEIGHTS = {"implementation": 0.4, "execution": 0.2, "results": 0.4}
 
 
 def load(path: str | Path) -> dict:
+    """Read a rubric file and check it; return it with its ``weights`` set (a copy of the default if absent).
+
+    Raises ValueError if the weights do not cover the three sections and sum to 1, a section is empty,
+    an item id repeats, or an item weight is not positive.
+    """
     rubric = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    weights = rubric.get("weights", DEFAULT_WEIGHTS)
+    weights = rubric.get("weights", dict(DEFAULT_WEIGHTS))
     if set(weights) != set(SECTIONS) or abs(sum(weights.values()) - 1.0) > 1e-9:
         raise ValueError("rubric weights must cover the three sections and sum to 1")
     seen = set()

@@ -34,8 +34,9 @@ run, and the leak texts are tested on made-up numbers (`tests/test_conclusions_s
 and through `study conclude` on a generated series (`tests/test_conclude.py`); runs trained
 elsewhere, and a planned run answered twice, on made-up numbers and through `study conclude`
 with returns the tests write (`tests/test_conclusions_returned.py`), never with a real job. Without ``study`` (the pilot,
-an agents' experiment) the judge reads the mean as before. The spread rule (a population
-standard deviation over 2% of the mean weakens) is tested at its threshold; it is not the
+an agents' experiment) the judge reads the mean as before. The thresholds that decide a grade are
+named: `ABLATION_RULE` (1%, see `explained`), `MIN_SEEDS`, `MAX_SPREAD` and `MIN_GAIN`. The spread
+rule (a population standard deviation over `MAX_SPREAD`, 2%, of the mean weakens) is tested at its threshold; it is not the
 sample standard deviation a study's claim gives, and which one it should be is the owner's
 to decide (numerics-P4).
 """
@@ -43,6 +44,7 @@ to decide (numerics-P4).
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -57,6 +59,9 @@ STUDY_TEST = "hypothesis_test"      # the analysis rows `hypotheses` writes, one
 UNJUDGED = "proposed"               # what a claim's assessment is until the judge has read it
 ABLATION_RULE = ("the removed component explains the result when the error of the ablation is more than 1% "
                  "above the model's")
+MIN_SEEDS = 3          # fewer seeds than this weaken a claim on the model under study: no variability is shown
+MAX_SPREAD = 0.02      # a population standard deviation over this share of the mean weakens it
+MIN_GAIN = 0.05        # a gain over the best naive baseline below this share of the baseline weakens it
 
 
 def explained(full: float, ablated: float) -> bool:
@@ -76,11 +81,15 @@ def _favours(said: dict, result: dict, model: str) -> bool:
     return difference < 0 if said["models"][0] == model else difference > 0
 
 
-def _registered_targets(db: Database, project_id: str, experiment_id: str) -> dict[str, dict]:
-    """The targets of the experiment's protocol, by cell."""
+def _protocol_body(db: Database, project_id: str, experiment_id: str) -> dict:
+    """The body of the experiment's protocol; empty when the experiment has no protocol row."""
     row = db.one("SELECT p.body_json FROM experiment e JOIN protocol p ON p.id = e.protocol_id "
                  "WHERE e.id = ? AND e.project_id = ? AND p.project_id = ?", (experiment_id, project_id, project_id))
-    body = json.loads(row["body_json"]) if row else {}
+    return json.loads(row["body_json"]) if row else {}
+
+
+def _registered_targets(body: dict) -> dict[str, dict]:
+    """The targets of a protocol that names them by ``cell_id`` (the pilot's), by cell."""
     return {t["cell_id"]: t for t in body.get("targets", []) if isinstance(t, dict) and t.get("cell_id")}
 
 
@@ -100,16 +109,21 @@ def _study_targets(body: dict, cell: str | None, model: str, metric: str) -> tup
     return mine, here
 
 
-def _missed(target: dict, values: list[float], aggregate: str) -> str | None:
-    """What is said of a reference whose current value, the study's aggregate of its runs, is outside its
-    own registered tolerance."""
-    value = results_table.center(values, aggregate)
+def _missed_text(target: dict, value: float) -> str | None:
+    """What is said of a reference or baseline whose current value is outside its own registered
+    tolerance; None when it is within."""
     if metrics.within_tolerance(value, target["published"], target["tolerance"]):
         return None
     return (f"{target['model']} missed its registered tolerance on {target['metric']} "
             f"({value:.4f} against {target['published']}, "
             f"{metrics.describe_tolerance(target['published'], target['tolerance'])}): "
             "this target cannot be interpreted")
+
+
+def _missed(target: dict, values: list[float], aggregate: str) -> str | None:
+    """What is said of a reference of a study whose current value, the study's aggregate of its runs, is
+    outside its own registered tolerance."""
+    return _missed_text(target, results_table.center(values, aggregate))
 
 
 def _by_name(rows: list[dict]) -> dict[str, list[float]]:
@@ -136,11 +150,9 @@ def _baselines_missed(db: Database, project_id: str, experiment_id: str, targets
     missed = []
     for target in targets.values():
         values = found.get((target.get("model"), target.get("metric")))
-        if values and not metrics.within_tolerance(float(np.mean(values)), target["published"], target["tolerance"]):
-            missed.append(f"{target['model']} missed its registered tolerance on {target['metric']} "
-                          f"({float(np.mean(values)):.4f} against {target['published']}, "
-                          f"{metrics.describe_tolerance(target['published'], target['tolerance'])}): "
-                          "this target cannot be interpreted")
+        said = _missed_text(target, float(np.mean(values))) if values else None
+        if said:
+            missed.append(said)
     return missed
 
 
@@ -267,6 +279,233 @@ def study_of(db: Database, experiment_id: str) -> str | None:
     return None
 
 
+def _argument(level: str, text: str) -> dict:
+    """One argument of the judge: its level ('refutes' or 'weakens') and its words."""
+    return {"level": level, "text": text}
+
+
+@dataclass(frozen=True)
+class _Reading:
+    """What the judge reads once per call, the same for every claim of the experiment.
+
+    ``study`` is what `challenge` was told of a study (None for the pilot or an agents' experiment)
+    and ``body`` the study's protocol ({} without a study); ``planned`` places each run of a study in
+    its cell. ``targets`` and ``baselines_missed`` are the pilot's: the targets of its protocol by
+    cell and what is said of each baseline that misses its own ({} and [] with a study, which reads
+    its targets in ``body``). ``confirmatory`` holds the results of the experiment's confirmatory
+    analyses and ``tested`` the study's tests of hypotheses, each with its design.
+    """
+
+    db: Database
+    project_id: str
+    experiment_id: str
+    study: dict | None
+    body: dict
+    planned: dict[str, tuple[str, str]]
+    targets: dict[str, dict]
+    baselines_missed: list[str]
+    confirmatory: list[dict]
+    tested: list[tuple[dict, dict]]
+
+    @property
+    def aggregate(self) -> str:
+        """The study's aggregate over the seeds; the mean when none is said."""
+        return (self.study or {}).get("aggregate") or "mean_over_seeds"
+
+    @property
+    def roles(self) -> dict[str, str]:
+        """The role of each model in the study; empty without a study."""
+        return (self.study or {}).get("roles") or {}
+
+    def centre(self, values: list[float]) -> float:
+        """The number of a model's runs: the study's aggregate, or the mean as the pilot reads it."""
+        return results_table.center(values, self.aggregate) if self.study is not None else float(np.mean(values))
+
+    def others(self, metric: str, stored_role: str, claim: dict, head: dict) -> list[dict]:
+        """The values a claim is set against on ``metric``: the naive baseline's or the ablation's (`_others`)."""
+        return _others(self.db, self.project_id, self.experiment_id, metric, stored_role, study=self.study,
+                       cell=claim["cell_id"], claimed=head["model_name"], planned=self.planned)
+
+
+def _references_missed(reading: _Reading, claim: dict, head: dict, of_the_cell: list[dict]) -> tuple[list[str], list[str]]:
+    """Of the study's targets in a claim's cell, those of a reference: what is said of each that misses
+    its own tolerance, and of each that has no current value here (the check was not made)."""
+    missed, unchecked = [], []
+    for other in of_the_cell:
+        if reading.roles.get(other.get("model")) != "reference":
+            continue
+        theirs = [row["value"] for row in reading.others(other["metric"], "baseline", claim, head)
+                  if row["name"] == other["model"]]
+        if not theirs:
+            # The owner registered this check of the pipeline and it was not made.
+            unchecked.append(f"{other['model']} has a registered target on {other['metric']} in "
+                             "this cell and no current value here: the check of the pipeline "
+                             "was not made")
+            continue
+        said = _missed(other, theirs, reading.aggregate)
+        if said:
+            missed.append(said)
+    return missed, unchecked
+
+
+def _reproduction_arguments(reading: _Reading, claim: dict, head: dict, values: list[float],
+                            studied: bool) -> list[dict]:
+    """Against a reproduction claim: its number set against the target registered for it; then, for the
+    model under study, each reference (a study's) or baseline (the pilot's) that misses its own target
+    refutes it, and each reference of the cell with a target and no value weakens it."""
+    if reading.study is None:
+        target = reading.targets.get(claim["cell_id"])
+        missed, unchecked = reading.baselines_missed, []
+    else:
+        target, of_the_cell = _study_targets(reading.body, claim["cell_id"], head["model_name"], head["metric_name"])
+        missed, unchecked = _references_missed(reading, claim, head, of_the_cell)
+    arguments = []
+    if target is None or target.get("metric") != head["metric_name"]:
+        arguments.append(_argument("weakens", "no registered target for this claim: the value was not compared "
+                                              "with a tolerance"))
+    else:
+        value = reading.centre(values)
+        if not metrics.within_tolerance(value, target["published"], target["tolerance"]):
+            arguments.append(_argument("refutes", f"outside the registered tolerance: {value:.4f} against "
+                                                  f"{target['published']}, "
+                                                  f"{metrics.describe_tolerance(target['published'], target['tolerance'])}"))
+    if studied:
+        arguments += [_argument("refutes", text) for text in missed]
+        arguments += [_argument("weakens", text) for text in unchecked]
+    return arguments
+
+
+def _seed_arguments(values: list[float], seeds: list) -> list[dict]:
+    """Against a claim on the model under study: too few seeds, or a spread across them over 2% of the mean."""
+    if len(seeds) < MIN_SEEDS:
+        return [_argument("weakens", f"backed by {len(seeds)} seed(s); fewer than three do not show variability")]
+    if np.mean(values) and np.std(values) / abs(np.mean(values)) > MAX_SPREAD:
+        return [_argument("weakens", f"spread across seeds is {100 * np.std(values) / abs(np.mean(values)):.1f}% "
+                                     "of the mean")]
+    return []
+
+
+def _baseline_arguments(reading: _Reading, claim: dict, head: dict, values: list[float]) -> list[dict]:
+    """Against a mechanism claim: no naive baseline, or too small a gain over the best one."""
+    baseline = reading.others(head["metric_name"], "baseline", claim, head)
+    if not baseline:
+        return [_argument("weakens", "no naive baseline was run in the same experiment")]
+    # A study reads each reference by the number its table prints; the pilot, every value.
+    best_baseline = (min(reading.centre(theirs) for theirs in _by_name(baseline).values())
+                     if reading.study is not None else min(b["value"] for b in baseline))
+    full = reading.centre(values)
+    gain = (best_baseline - full) / best_baseline if best_baseline else 0.0
+    if gain <= 0:
+        return [_argument("refutes", f"does not beat the naive baseline ({full:.4f} against {best_baseline:.4f})")]
+    if gain < MIN_GAIN:
+        return [_argument("weakens", f"gain of only {100 * gain:.1f}% over the naive baseline")]
+    return []
+
+
+def _confirmatory_arguments(reading: _Reading, claim: dict, head: dict) -> list[dict]:
+    """Against a mechanism claim: no confirmatory test, or none that rejected equal error. A study hears the
+    tests of the hypotheses about the claimed model in the claim's cell and on its metric; the pilot, every
+    confirmatory analysis of the experiment."""
+    if reading.study is not None:
+        model = head["model_name"]
+        about = [(said, result) for said, result in reading.tested
+                 if said.get("cell") == claim["cell_id"] and model in (said.get("models") or [])
+                 and said.get("metric") == head["metric_name"]]
+        if not about:
+            return [_argument("weakens", f"no confirmatory test of a hypothesis about {model} in this cell is recorded")]
+        if not any(_favours(said, result, model) for said, result in about):
+            return [_argument("weakens", f"no confirmatory test in this cell rejected equal error in favour of {model}")]
+        return []
+    if not reading.confirmatory:
+        return [_argument("weakens", "no confirmatory statistical analysis is recorded for this experiment")]
+    if not any(c.get("reject_h0") for c in reading.confirmatory):
+        return [_argument("weakens", "the confirmatory test did not reject equal error against the baseline")]
+    return []
+
+
+def _ablation_arguments(reading: _Reading, claim: dict, head: dict, values: list[float]) -> list[dict]:
+    """Against a mechanism claim: no ablation, or an ablation whose error the removed component does not
+    explain (`explained`). Each ablation is read on its own number: one that does as well as the model is
+    not hidden by another that does worse. Against a claim of kind mechanism such an ablation is the
+    evidence that contradicts it and refutes; against a claim with no kind it weakens."""
+    ablation = reading.others(head["metric_name"], "ablation", claim, head)
+    if not ablation:
+        return [_argument("weakens", "no ablation was recorded: it is unknown which component accounts for the result")]
+    full = reading.centre(values)
+    level = "refutes" if claim["kind"] == "mechanism" else "weakens"
+    arguments = []
+    for name, theirs in _by_name(ablation).items():
+        ablated = reading.centre(theirs)
+        if not explained(full, ablated):
+            arguments.append(_argument(level, f"the ablation {name} reaches {ablated:.4f} against {full:.4f}: "
+                                              "the removed component does not explain the result"))
+    return arguments
+
+
+def _code_and_signature_arguments(rows: list[dict]) -> list[dict]:
+    """Against any claim with evidence: code not tied to a clean commit, a protocol not signed when it ran."""
+    arguments = []
+    if any(r["code_dirty"] for r in rows):
+        arguments.append(_argument("weakens", "the code is not tied to a clean commit, only to the source-tree hash"))
+    if not rows[0]["protocol_signed"]:
+        arguments.append(_argument("weakens", "the protocol was not signed when the experiment ran"))
+    return arguments
+
+
+def _arguments(reading: _Reading, claim: dict, rows: list[dict]) -> list[dict]:
+    """Every argument against one claim, read from its current lineage ``rows``, in the order the judge
+    records them: what its evidence is (none, synthetic data, a reproduction set against its target), the
+    seeds, the baseline, the confirmatory test and the ablation, the code and the signature, then what the
+    leak checks found, code written by an agent and whether it reads on its own."""
+    if not rows:
+        arguments = [_argument("refutes", "no current metric supports this claim")]
+    else:
+        # A claim's evidence is the rows of one model on one metric of one dataset (every writer of
+        # `claim_evidence` writes it so): the model, role, dataset kind, metric and signature are read
+        # from the first row, and the values of all the rows are pooled.
+        head = rows[0]
+        values = [r["metric_value"] for r in rows]
+        seeds = sorted({r["seed"] for r in rows})
+        # Whether the claim is about the model under study. A study says so itself: the model's
+        # row keeps the role of the protocol version that first ran it, which may be another.
+        said_role = reading.roles.get(head["model_name"])
+        studied = said_role == "studied" if said_role else head["model_role"] == "paper"
+        arguments = []
+        if head["dataset_kind"] != "real":
+            arguments.append(_argument("refutes", "the data is synthetic: the number says nothing about the paper"))
+        elif claim["kind"] == "reproduction":
+            arguments += _reproduction_arguments(reading, claim, head, values, studied)
+        if studied:
+            arguments += _seed_arguments(values, seeds)
+        # ADR-038. A reproduction claim says the published value was obtained: the baseline,
+        # the confirmatory test and the ablation say nothing against that, they speak to
+        # the mechanism. A claim with no kind carries both statements and hears them all.
+        if studied and claim["kind"] != "reproduction":
+            arguments += _baseline_arguments(reading, claim, head, values)
+            arguments += _confirmatory_arguments(reading, claim, head)
+            arguments += _ablation_arguments(reading, claim, head, values)
+        arguments += _code_and_signature_arguments(rows)
+    # P-09 and ADR-043: what the leak checks found in a run a claim is read from refutes it.
+    leaks = (reading.study or {}).get("leaks") or {}
+    arguments += [_argument("refutes", text) for text in leaks.get(claim["id"]) or []]
+    # ADR-058: what code written by an agent produces is not confirmatory evidence. Said of the
+    # claim's own model only; it weakens and never refutes.
+    for name, code in sorted(_agent_code(rows).items()):
+        arguments.append(_argument("weakens", f"the code of {name} was written by an agent (file {code[:12]}...): "
+                                              "what it produces is not confirmatory evidence"))
+    # The claim must read correctly without its source: a finding weakens, it never refutes.
+    for finding in claim_lint.check(claim["text"], **_known(rows)):
+        arguments.append(_argument("weakens", f"does not read on its own ({finding.rule}): {finding.message}"))
+    return arguments
+
+
+def _grade(arguments: list[dict]) -> str:
+    """A claim is refuted by any argument that refutes, weak by any that weakens, supported otherwise."""
+    if any(a["level"] == "refutes" for a in arguments):
+        return "refuted"
+    return "weak" if any(a["level"] == "weakens" for a in arguments) else "supported"
+
+
 def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *,
               study: dict | None = None) -> list[dict]:
     """Assess every non-stale claim of the experiment. Updates each claim's assessment; when a grade
@@ -278,27 +517,26 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
     found in what it is read from]}}`` when the experiment is the grid of a study; then a claim
     is judged within its own cell, on the number its table prints (the mean when no aggregate
     is said), and every leak text refutes the claim it is told for.
+
+    Returns one dict per claim: ``claim_id``, ``text``, ``assessment`` and ``counterarguments``, the
+    judge's list of ``{level, text}`` as it gave them (the levels are recorded nowhere; read the
+    arguments back with `arguments_of`).
     """
-    aggregate = (study or {}).get("aggregate") or "mean_over_seeds"
-    leaks = (study or {}).get("leaks") or {}
-
-    def centre(values: list[float]) -> float:
-        """The number of a model's runs: the study's aggregate, or the mean as the pilot reads it."""
-        return results_table.center(values, aggregate) if study is not None else float(np.mean(values))
-
-    prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=run_ref)
     analyses = db.query("SELECT kind, test, design_json, result_json FROM analysis WHERE project_id = ? "
                         "AND experiment_id = ? ORDER BY created_at, id", (project_id, experiment_id))
-    confirmatory = [json.loads(a["result_json"]) for a in analyses if a["kind"] == "confirmatory"]
-    tested = [(json.loads(a["design_json"] or "{}"), json.loads(a["result_json"])) for a in analyses
-              if a["kind"] == "confirmatory" and a["test"] == STUDY_TEST]
-    targets = _registered_targets(db, project_id, experiment_id)
-    protocol_row = db.one("SELECT p.body_json FROM experiment e JOIN protocol p ON p.id = e.protocol_id "
-                          "WHERE e.id = ? AND e.project_id = ? AND p.project_id = ?",
-                          (experiment_id, project_id, project_id))
-    study_body = json.loads(protocol_row["body_json"]) if protocol_row and study is not None else {}
-    planned = _planned_runs(study_body) if study is not None else {}
-    baselines_missed = _baselines_missed(db, project_id, experiment_id, targets)
+    body = _protocol_body(db, project_id, experiment_id)
+    # The pilot names its targets by `cell_id`; a study by its cell, read claim by claim (`_study_targets`).
+    targets = _registered_targets(body) if study is None else {}
+    reading = _Reading(
+        db=db, project_id=project_id, experiment_id=experiment_id, study=study,
+        body=body if study is not None else {},
+        planned=_planned_runs(body) if study is not None else {},
+        targets=targets,
+        baselines_missed=_baselines_missed(db, project_id, experiment_id, targets) if study is None else [],
+        confirmatory=[json.loads(a["result_json"]) for a in analyses if a["kind"] == "confirmatory"],
+        tested=[(json.loads(a["design_json"] or "{}"), json.loads(a["result_json"])) for a in analyses
+                if a["kind"] == "confirmatory" and a["test"] == STUDY_TEST])
+    prov = Provenance(ACTOR, f"experiment:{experiment_id}", run_ref=run_ref)
     results = []
     for claim in db.query("SELECT id, text, kind, cell_id, assessment FROM claim WHERE project_id = ? "
                           "AND experiment_id = ? AND stale = 0 ORDER BY created_at, id", (project_id, experiment_id)):
@@ -306,135 +544,8 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
             "SELECT * FROM v_claim_lineage WHERE claim_id = ? AND project_id = ? AND metric_status = 'current'",
             (claim["id"], project_id),
         )
-        arguments: list[dict] = []
-        refuted = False
-        # ADR-038. A reproduction claim says the published value was obtained: the baseline,
-        # the confirmatory test and the ablation say nothing against that, they speak to
-        # the mechanism. A claim with no kind carries both statements and hears them all.
-        mechanism_arguments = claim["kind"] != "reproduction"
-
-        def add(level: str, text: str, bucket=arguments) -> None:
-            bucket.append({"level": level, "text": text})
-
-        if not rows:
-            add("refutes", "no current metric supports this claim")
-            refuted = True
-        else:
-            head = rows[0]
-            values = [r["metric_value"] for r in rows]
-            seeds = sorted({r["seed"] for r in rows})
-            # Whether the claim is about the model under study. A study says so itself: the model's
-            # row keeps the role of the protocol version that first ran it, which may be another.
-            said_role = ((study or {}).get("roles") or {}).get(head["model_name"])
-            studied = said_role == "studied" if said_role else head["model_role"] == "paper"
-            if head["dataset_kind"] != "real":
-                add("refutes", "the data is synthetic: the number says nothing about the paper")
-                refuted = True
-            elif claim["kind"] == "reproduction":
-                missed_here, unchecked = baselines_missed, []
-                if study is None:
-                    target = targets.get(claim["cell_id"])
-                else:
-                    target, of_the_cell = _study_targets(study_body, claim["cell_id"], head["model_name"],
-                                                         head["metric_name"])
-                    missed_here = []
-                    for other in of_the_cell:
-                        if (study.get("roles") or {}).get(other.get("model")) != "reference":
-                            continue
-                        theirs = [row["value"] for row in _others(
-                            db, project_id, experiment_id, other["metric"], "baseline", study=study,
-                            cell=claim["cell_id"], claimed=head["model_name"], planned=planned)
-                                  if row["name"] == other["model"]]
-                        if not theirs:
-                            # The owner registered this check of the pipeline and it was not made.
-                            unchecked.append(f"{other['model']} has a registered target on {other['metric']} in "
-                                             "this cell and no current value here: the check of the pipeline "
-                                             "was not made")
-                            continue
-                        said = _missed(other, theirs, aggregate)
-                        if said:
-                            missed_here.append(said)
-                if target is None or target.get("metric") != head["metric_name"]:
-                    add("weakens", "no registered target for this claim: the value was not compared with a tolerance")
-                else:
-                    value = centre(values)
-                    if not metrics.within_tolerance(value, target["published"], target["tolerance"]):
-                        add("refutes", f"outside the registered tolerance: {value:.4f} against {target['published']}, "
-                                       f"{metrics.describe_tolerance(target['published'], target['tolerance'])}")
-                        refuted = True
-                if studied:
-                    for text in missed_here:
-                        add("refutes", text)
-                        refuted = True
-                    for text in unchecked:
-                        add("weakens", text)
-            if studied:
-                if len(seeds) < 3:
-                    add("weakens", f"backed by {len(seeds)} seed(s); fewer than three do not show variability")
-                elif np.mean(values) and np.std(values) / abs(np.mean(values)) > 0.02:
-                    add("weakens", f"spread across seeds is {100 * np.std(values) / abs(np.mean(values)):.1f}% of the mean")
-            if studied and mechanism_arguments:
-                baseline = _others(db, project_id, experiment_id, head["metric_name"], "baseline",
-                                   study=study, cell=claim["cell_id"], claimed=head["model_name"], planned=planned)
-                if not baseline:
-                    add("weakens", "no naive baseline was run in the same experiment")
-                else:
-                    # A study reads each reference by the number its table prints; the pilot, every value.
-                    best_baseline = (min(centre(theirs) for theirs in _by_name(baseline).values())
-                                     if study is not None else min(b["value"] for b in baseline))
-                    full = centre(values)
-                    gain = (best_baseline - full) / best_baseline if best_baseline else 0.0
-                    if gain <= 0:
-                        add("refutes", f"does not beat the naive baseline ({full:.4f} against {best_baseline:.4f})")
-                        refuted = True
-                    elif gain < 0.05:
-                        add("weakens", f"gain of only {100 * gain:.1f}% over the naive baseline")
-                if study is not None:
-                    model = head["model_name"]
-                    about = [(said, result) for said, result in tested
-                             if said.get("cell") == claim["cell_id"] and model in (said.get("models") or [])
-                             and said.get("metric") == head["metric_name"]]
-                    if not about:
-                        add("weakens", f"no confirmatory test of a hypothesis about {model} in this cell is recorded")
-                    elif not any(_favours(said, result, model) for said, result in about):
-                        add("weakens", f"no confirmatory test in this cell rejected equal error in favour of {model}")
-                elif not confirmatory:
-                    add("weakens", "no confirmatory statistical analysis is recorded for this experiment")
-                elif not any(c.get("reject_h0") for c in confirmatory):
-                    add("weakens", "the confirmatory test did not reject equal error against the baseline")
-                ablation = _others(db, project_id, experiment_id, head["metric_name"], "ablation",
-                                   study=study, cell=claim["cell_id"], claimed=head["model_name"], planned=planned)
-                if not ablation:
-                    add("weakens", "no ablation was recorded: it is unknown which component accounts for the result")
-                else:
-                    full = centre(values)
-                    # Each ablation on its own number: one that does as well as the model is not hidden by
-                    # another that does worse.
-                    for name, theirs in _by_name(ablation).items():
-                        ablated = centre(theirs)
-                        if not explained(full, ablated):
-                            # Against a mechanism claim this is the evidence that contradicts it.
-                            level = "refutes" if claim["kind"] == "mechanism" else "weakens"
-                            refuted = refuted or level == "refutes"
-                            add(level, f"the ablation {name} reaches {ablated:.4f} against {full:.4f}: "
-                                       "the removed component does not explain the result")
-            if any(r["code_dirty"] for r in rows):
-                add("weakens", "the code is not tied to a clean commit, only to the source-tree hash")
-            if not head["protocol_signed"]:
-                add("weakens", "the protocol was not signed when the experiment ran")
-        # P-09 and ADR-043: what the leak checks found in a run a claim is read from refutes it.
-        for text in leaks.get(claim["id"]) or []:
-            add("refutes", text)
-            refuted = True
-        # ADR-058: what code written by an agent produces is not confirmatory evidence. Said of the
-        # claim's own model only; it weakens and never refutes.
-        for name, code in sorted(_agent_code(rows).items()):
-            add("weakens", f"the code of {name} was written by an agent (file {code[:12]}...): what it "
-                           "produces is not confirmatory evidence")
-        # The claim must read correctly without its source: a finding weakens, it never refutes.
-        for finding in claim_lint.check(claim["text"], **_known(rows)):
-            add("weakens", f"does not read on its own ({finding.rule}): {finding.message}")
-        assessment = "refuted" if refuted else ("weak" if any(a["level"] == "weakens" for a in arguments) else "supported")
+        arguments = _arguments(reading, claim, rows)
+        assessment = _grade(arguments)
         with db.tx():
             db.execute("UPDATE claim SET assessment = ? WHERE id = ?", (assessment, claim["id"]))
             audit.append(db, actor=ACTOR, action="claim:assessed", subject_type="claim", subject_id=claim["id"],
@@ -461,8 +572,10 @@ def challenge(db: Database, project_id: str, experiment_id: str, run_ref: str, *
 
 
 def arguments_of(db: Database, project_id: str, claim_id: str) -> str:
-    """The arguments against a claim, as the judge last recorded them. Only the judge's own rows are
-    read (`ACTOR`): an observation of the same words written by anyone else is not its record."""
+    """The arguments against a claim, as the judge last recorded them: their texts joined by ' | ',
+    without their levels, which are recorded nowhere. This is the form `shown`, `conclude` and every
+    hash of a request use. Only the judge's own rows are read (`ACTOR`): an observation of the same
+    words written by anyone else is not its record."""
     row = db.one("SELECT text FROM observation WHERE project_id = ? AND actor = ? AND text LIKE ? "
                  "ORDER BY created_at DESC, id DESC LIMIT 1",
                  (project_id, ACTOR, f"counter-arguments for {claim_id} (%"))
@@ -471,7 +584,12 @@ def arguments_of(db: Database, project_id: str, claim_id: str) -> str:
 
 def evidence_hash(db: Database, project_id: str, experiment_id: str) -> str:
     """The hash of the metric rows behind the claims of an experiment, as a gate 4 request keeps it
-    (``data`` of its bundle): the one place it is computed, at the request and at the decision."""
+    (``data`` of its bundle): the one place it is computed, at the request and at the decision.
+
+    It covers every claim written in the experiment, stale ones included, by metric id and value. A
+    metric row never changes, so the hash moves when a claim with new evidence is written; a
+    correction of a metric is seen first through the claim it makes stale (the ``code`` hash of the
+    request)."""
     evidence = db.query(
         "SELECT metric_id, metric_value FROM v_claim_lineage WHERE project_id = ? AND experiment_id = ? "
         "ORDER BY metric_id", (project_id, experiment_id),
@@ -529,7 +647,9 @@ def request_gate(
     db: Database, project_id: str, experiment_id: str, challenges: list[dict], protocol_sha256: str, run_ref: str,
     source: str | None = None,
 ) -> str:
-    """Send the conclusions to gate 4. Refused when a claim comes without its counter-arguments.
+    """Send the conclusions to gate 4. Refused when a claim comes without its counter-arguments,
+    or with the assessment of a claim the judge has not read yet (`UNJUDGED`): a claim read from
+    the table before `challenge` ran would otherwise be hashed and shown as judged.
 
     ``source`` names what the conclusions follow from, when it is not the experiment alone
     (the flow of an agents' experiment names the execution: `execution:<approval id>`). The
@@ -542,6 +662,9 @@ def request_gate(
     missing = [c["claim_id"] for c in challenges if "counterarguments" not in c or c.get("assessment") is None]
     if missing:
         raise ValueError(f"claims without a counter-argument review: {missing}")
+    unjudged = [c["claim_id"] for c in challenges if c["assessment"] == UNJUDGED]
+    if unjudged:
+        raise ValueError(f"claims not assessed by the judge: {unjudged}")
     prov = Provenance(ACTOR, source or f"experiment:{experiment_id}", run_ref=run_ref)
     return approvals.request(
         db, project_id=project_id, gate=4, action="approve_conclusions", subject_type="experiment",

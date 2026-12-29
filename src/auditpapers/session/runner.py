@@ -5,13 +5,17 @@
 
 does, in this order, and stops at the first step that fails:
 
+     An unknown project raises ValueError before any row is written. Then the outer
+     locks (callguard) are asked: a refusal is a `blocked` task row and nothing starts.
+
   0. refuses a database other than `<home>/auditpapers.sqlite`, the one the session's
      hook and tool server open (a session on another runs in a container);
   1. finds the program and refuses a version too old for the settings it will be given;
   2. writes the session's settings and tool-server entry outside its working copy;
   3. starts the harness under the supervisor, in the working copy, with the prompt on
      standard input and an environment reduced to what the harness needs;
-  4. reads the harness's answer and keeps it, as received, beside the session files;
+  4. reads the harness's answer and, when it is the JSON envelope, keeps it beside the
+     session files (written again as indented JSON; other output is not kept);
   5. records the calls the harness itself denied (see below);
   6. writes one `task` row saying how the session ended, whatever way it ended.
 
@@ -53,6 +57,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -62,24 +67,38 @@ from ..hashing import sha256_text_normalized
 from ..ids import new_id
 from ..providers.base import ProviderError, Usage
 from ..providers.cli_adapters import (
-    _QUOTA_HINTS,
     Launcher,
     _check_batch_safe,
     claude_input_tokens,
     envelope_message,
     resolve_launcher,
+    said_limit,
 )
 from ..providers.environment import agent_environment
 from ..security.redact import redact_and_cut
 from . import files, supervisor
 from .policy import Policy
-from .records import HARNESS
+from .records import HARNESS, decisions
 from .supervisor import Budget, Outcome
 
 PROVIDER = "claude-code"
 PACKAGE = "@anthropic-ai/claude-code"
 UNKNOWN_DENIALS = ("the calls the harness refused by itself are not known: it left no final "
                    "answer to read them from")
+
+
+def failure_text(outcome: Outcome, limit: int, *also: str) -> str:
+    """Why a supervised program did not complete, in one line for a task row or an error.
+
+    The supervisor's own words come first (`exit code N`, a limit, a start that failed),
+    then what the caller adds (`also`), then the program's standard error, redacted and
+    cut to `limit` characters: it is often the only text that says what to do, as Docker's
+    "Cannot connect to the Docker daemon" or a harness that is not logged in. The status
+    stands in when none of them says anything.
+    """
+    parts = (outcome.detail, *also, redact_and_cut(outcome.stderr.strip(), limit))
+    return "; ".join(part for part in parts if part) or outcome.status
+
 
 def session_environment(base: dict | None = None, extra: dict | None = None) -> dict:
     """The environment a session starts with: the agents' allow-list, plus what the caller adds.
@@ -110,14 +129,11 @@ class SessionResult:
         return self.status == "ok"
 
 
-def _count(db: Database, project_id: str, session_id: str, decision: str | None = None) -> int:
-    sql = ("SELECT COUNT(*) AS n FROM tool_call WHERE project_id = ? AND session_id = ? "
-           "AND phase = 'decision'")
-    params = [project_id, session_id]
-    if decision:
-        sql += " AND decision = ?"
-        params.append(decision)
-    return int(db.one(sql, params)["n"])
+def _count(db: Database, project_id: str, session_id: str) -> int:
+    """The session's recorded calls: one decision row per call, allowed or blocked."""
+    return int(db.one(
+        "SELECT COUNT(*) AS n FROM tool_call WHERE project_id = ? AND session_id = ? "
+        "AND phase = 'decision'", (project_id, session_id))["n"])
 
 
 def _elsewhere(db: Database, home: Path) -> str | None:
@@ -142,11 +158,57 @@ def _elsewhere(db: Database, home: Path) -> str | None:
 
 
 def _refused(db: Database, project_id: str, session_id: str) -> int:
-    """Calls refused: by a decision, or by the harness after the hook allowed them."""
-    return int(db.one(
-        "SELECT COUNT(*) AS n FROM tool_call WHERE project_id = ? AND session_id = ? AND "
-        "((phase = 'decision' AND decision = 'blocked') OR (phase = 'result' AND rule = ?))",
-        (project_id, session_id, HARNESS))["n"])
+    """Calls refused: by a decision, or by the harness after the hook allowed them.
+
+    Read through `records.decisions`, the one rule every judge reads a session by, so the
+    task row counts the refusals the judges count.
+    """
+    rows = db.query(
+        "SELECT session_id, call_ref, phase, decision, rule FROM tool_call "
+        "WHERE project_id = ? AND session_id = ? ORDER BY id", (project_id, session_id))
+    return sum(row["decision"] == "blocked" for row in decisions(rows))
+
+
+def begin(db: Database, *, project: str, role: str, prompt: str, prompt_sha256: str,
+          contract: str, model: str | None, cycle: str | None, attempt_no: int,
+          run_ref: str | None) -> tuple[dict, Callable[[str, str], SessionResult], SessionResult | None]:
+    """The start every session shares, on this machine or in a container.
+
+    Finds the project (a ValueError when there is none, before any row is written), makes
+    the session id and the fields of its task row, and asks the outer lock (callguard)
+    before anything is started: a session is the most expensive call. Returns
+
+      record        the fields of the session's task row, its session id and run_ref among them
+      not_started   `not_started(status, why)` writes the task row of a session that was
+                    never started and returns its result
+      refused       that result when the outer lock refused the session, else None: the
+                    caller returns it
+    """
+    row = db.one("SELECT id FROM project WHERE name = ?", (project,))
+    if row is None:
+        raise ValueError(f"project '{project}' not found")
+    session_id = new_id("ses")
+    record = {"project_id": row["id"], "role": role, "provider": PROVIDER,
+              "model": model or "default", "contract": contract, "prompt_sha256": prompt_sha256,
+              "input_sha256": sha256_text_normalized(prompt), "run_ref": run_ref or session_id,
+              "session_id": session_id, "cycle": cycle, "attempt_no": attempt_no}
+
+    def not_started(status: str, why: str) -> SessionResult:
+        task_id = calls.record_task(db, status=status, error=why, attempts=0, **record)
+        return SessionResult(session_id, task_id, status, None, None, 0, 0)
+
+    try:
+        callguard.check(db, project_id=record["project_id"], role=role, contract=contract,
+                        prompt_sha256=prompt_sha256, input_sha256=record["input_sha256"],
+                        run_ref=record["run_ref"], billing="subscription")
+    except callguard.CallLimitReached as error:
+        return record, not_started, not_started("blocked", f"{type(error).__name__}: {error}")
+    return record, not_started, None
+
+
+def calls_so_far(db: Database, record: dict) -> Callable[[], int]:
+    """What the supervisor asks while a session runs: how many tool calls it has made."""
+    return lambda: _count(db, record["project_id"], record["session_id"])
 
 
 def run_claude_session(
@@ -157,27 +219,13 @@ def run_claude_session(
     extra_env: dict | None = None,
 ) -> SessionResult:
     """Run one Claude Code session for a role and record how it ended."""
-    row = db.one("SELECT id FROM project WHERE name = ?", (project,))
-    if row is None:
-        raise ValueError(f"project '{project}' not found")
-    project_id = row["id"]
-    session_id = new_id("ses")
-    record = {"project_id": project_id, "role": role, "provider": PROVIDER,
-              "model": model or "default", "contract": contract, "prompt_sha256": prompt_sha256,
-              "input_sha256": sha256_text_normalized(prompt), "run_ref": run_ref or session_id,
-              "session_id": session_id, "cycle": cycle, "attempt_no": attempt_no}
+    record, not_started, refused = begin(
+        db, project=project, role=role, prompt=prompt, prompt_sha256=prompt_sha256,
+        contract=contract, model=model, cycle=cycle, attempt_no=attempt_no, run_ref=run_ref)
+    if refused:
+        return refused
+    session_id = record["session_id"]
 
-    def not_started(status: str, why: str) -> SessionResult:
-        task_id = calls.record_task(db, status=status, error=why, attempts=0, **record)
-        return SessionResult(session_id, task_id, status, None, None, 0, 0)
-
-    # The outer lock, before anything is started: a session is the most expensive call.
-    try:
-        callguard.check(db, project_id=record["project_id"], role=role, contract=contract,
-                        prompt_sha256=prompt_sha256, input_sha256=record["input_sha256"],
-                        run_ref=record["run_ref"], billing="subscription")
-    except callguard.CallLimitReached as error:
-        return not_started("blocked", f"{type(error).__name__}: {error}")
     # The hook and the tool server record into the home's own database. On any other, the
     # calls would be counted nowhere and no call limit would hold. They run in the working
     # copy, so they are given the home as a full path.
@@ -197,8 +245,7 @@ def run_claude_session(
     asked = supervisor.run([*launcher.argv, "--version"], env=environment,
                            budget=Budget(wall_s=60, silence_s=60))
     if not asked.ok:
-        why = asked.detail or redact_and_cut(asked.stderr.strip(), 200) or asked.status
-        return not_started("error", f"the harness could not be started: {why}")
+        return not_started("error", f"the harness could not be started: {failure_text(asked, 200)}")
     version = asked.stdout.strip()
     if not files.version_ok(version):
         needed = ".".join(str(part) for part in files.MIN_CLAUDE_CODE)
@@ -220,33 +267,70 @@ def run_claude_session(
     try:
         outcome = supervisor.run(
             argv, budget=budget, cwd=str(spec.workspace), stdin_text=prompt,
-            env=environment,
-            calls=lambda: _count(db, project_id, session_id))
+            env=environment, calls=calls_so_far(db, record))
     except BaseException as stopped:
         interrupted(db, record, stopped)
         raise
+    return finish(db, record, outcome, written, Policy(spec.workspace, role))
+
+
+def finish(db: Database, record: dict, outcome: Outcome, written: files.SessionFiles,
+           policy: Policy, *, extra_output: dict | None = None,
+           note: str | None = None) -> SessionResult:
+    """The end every session shares, once its program has stopped: read, record, count.
+
+    Reads the outcome (`_read`), keeps the harness's envelope beside the session files,
+    records the calls the harness refused by itself (with paths as `policy` writes them),
+    counts the session's calls and writes its task row. `extra_output` is added to the
+    output of a session that ended well; `note` is added to the error of one that did not.
+    If a step before the task row fails, the row is still written (`unfinished`).
+    """
+    project_id, session_id = record["project_id"], record["session_id"]
     status, answer, usage, error = _read(outcome)
+    if note and error:
+        error = f"{error}; {note}"
     with unfinished(db, record, outcome, usage):
+        _keep_answer(outcome, written, session_id)
         denied = _record_harness_denials(
-            db, outcome, written, project_id=project_id, session_id=session_id, role=role,
-            run_ref=run_ref or session_id, policy=Policy(spec.workspace, role))
+            db, outcome, project_id=project_id, session_id=session_id, role=record["role"],
+            run_ref=record["run_ref"], policy=policy)
         made, blocked = _count(db, project_id, session_id), _refused(db, project_id, session_id)
     if denied is None and error:
         error = f"{error}; {UNKNOWN_DENIALS}"
     output = None
     if status == "ok":
         output = {"result": answer, "tool_calls": made, "blocked_calls": blocked,
-                  "harness_denials": denied}
+                  "harness_denials": denied, **(extra_output or {})}
     task_id = calls.record_task(
         db, status=status, output=output, error=error, usage=usage,
         duration_ms=int(outcome.duration_s * 1000), attempts=1, **record)
     return SessionResult(session_id, task_id, status, outcome, answer, made, blocked, denied)
 
 
-def _record_harness_denials(db: Database, outcome: Outcome, written: files.SessionFiles, *,
-                            project_id: str, session_id: str, role: str, run_ref: str,
-                            policy: Policy) -> int | None:
-    """Keep the harness's answer as received, and record the calls it denied by itself.
+def _envelope(stdout: str) -> dict | None:
+    """The harness's final answer, its JSON envelope; None when standard output is not a JSON object."""
+    try:
+        envelope = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    return envelope if isinstance(envelope, dict) else None
+
+
+def _keep_answer(outcome: Outcome, written: files.SessionFiles, session_id: str) -> None:
+    """Keep the harness's envelope beside the session files, as `<session>.envelope.json`.
+
+    It is written again as indented JSON, so the owner can read it. Standard output that is
+    not the envelope (a crash text, a truncated object) is not kept.
+    """
+    envelope = _envelope(outcome.stdout)
+    if envelope is not None:
+        kept = written.settings.with_name(f"{session_id}.envelope.json")
+        kept.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+
+
+def _record_harness_denials(db: Database, outcome: Outcome, *, project_id: str, session_id: str,
+                            role: str, run_ref: str, policy: Policy) -> int | None:
+    """Record the calls the harness denied by itself, as its envelope lists them.
 
     Returns how many were recorded, or None when there is no final answer to read them
     from. A denial is recorded with its paths as the hook writes them, relative to the
@@ -258,14 +342,9 @@ def _record_harness_denials(db: Database, outcome: Outcome, written: files.Sessi
       allowed, no result         a result: ended in an error, by the harness's rule
       blocked, or ended          nothing: the hook's record says it, or the call ran
     """
-    try:
-        envelope = json.loads(outcome.stdout)
-    except json.JSONDecodeError:
+    envelope = _envelope(outcome.stdout)
+    if envelope is None:
         return None
-    if not isinstance(envelope, dict):
-        return None
-    kept = written.settings.with_name(f"{session_id}.envelope.json")
-    kept.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
     denials = envelope.get("permission_denials")
     recorded = 0
     for number, denial in enumerate(denials if isinstance(denials, list) else []):
@@ -319,8 +398,21 @@ def _whole(value) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+def _usage(envelope: dict | None) -> Usage:
+    """The tokens the harness's envelope reports; none when there is no envelope."""
+    counted = (envelope or {}).get("usage")
+    if not isinstance(counted, dict):
+        return Usage()
+    return Usage(claude_input_tokens(counted), _whole(counted.get("output_tokens")))
+
+
 def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
-    """Task status, final text, usage and error text for a supervised outcome."""
+    """Task status, final text, usage and error text for a supervised outcome.
+
+    A harness that exits with an error code may still print its envelope; the tokens it
+    reports are kept then too, so the outer locks (callguard) count what the session used.
+    A session ended at a limit was killed and left no envelope: it reports no tokens.
+    """
     if outcome.status in ("timeout", "stalled"):
         return "timeout", None, Usage(), f"{outcome.status}: {outcome.detail}"
     if outcome.status == "over_calls":
@@ -328,21 +420,15 @@ def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:
         # 'blocked': that says a call was refused before anything started, and is counted
         # by none of them, so the same session could be started without end.
         return "error", None, Usage(), f"over the call limit: {outcome.detail}"
-    text = (outcome.stdout + " " + outcome.stderr).lower()
-    quota = any(hint in text for hint in _QUOTA_HINTS)
+    # The same reading as the adapters': the words of the model are not the harness's (S-145).
+    quota = said_limit(outcome.stdout, outcome.stderr)
+    envelope = _envelope(outcome.stdout)
     if outcome.status != "completed":
-        said = envelope_message(outcome.stdout)
-        detail = " ".join(part for part in (outcome.detail, said) if part) \
-            or redact_and_cut(outcome.stderr.strip(), 300) or outcome.status
-        return ("quota" if quota else "error"), None, Usage(), detail
-    try:
-        envelope = json.loads(outcome.stdout)
-    except json.JSONDecodeError:
+        detail = failure_text(outcome, 300, envelope_message(outcome.stdout))
+        return ("quota" if quota else "error"), None, _usage(envelope), detail
+    if envelope is None:
         return "error", None, Usage(), "the harness did not answer with its JSON envelope"
-    if not isinstance(envelope, dict):
-        return "error", None, Usage(), "the harness did not answer with its JSON envelope"
-    counted = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-    usage = Usage(claude_input_tokens(counted), _whole(counted.get("output_tokens")))
+    usage = _usage(envelope)
     answer = str(envelope.get("result", ""))
     if envelope.get("is_error"):
         return ("quota" if quota else "error"), None, usage, redact_and_cut(answer, 300) or "reported an error"

@@ -33,6 +33,8 @@ def moving_average(x: np.ndarray, kernel: int) -> np.ndarray:
 
 @dataclass
 class TrainHistory:
+    """One dict per epoch (epoch, lr, train_loss, val_loss); the best epoch is counted from 1."""
+
     epochs: list[dict] = field(default_factory=list)
     best_epoch: int = 0
     best_val_loss: float = float("inf")
@@ -40,6 +42,13 @@ class TrainHistory:
 
 
 class DLinear:
+    """DLinear for inputs of shape [batch, lookback, channels].
+
+    `predict` returns [batch, horizon, channels]. Inside, each (window, channel) pair is one
+    row, so the inputs become [batch * channels, lookback]; the two weight matrices are
+    [horizon, lookback] and are shared across channels.
+    """
+
     def __init__(self, lookback: int, horizon: int, *, kernel: int = 25, seed: int = 0):
         self.lookback, self.horizon, self.kernel = lookback, horizon, kernel
         rng = np.random.default_rng(seed)
@@ -59,15 +68,19 @@ class DLinear:
         to_rows = lambda a: a.transpose(0, 2, 1).reshape(batch * channels, lookback)
         return to_rows(seasonal), to_rows(trend)
 
+    def _forward(self, seasonal: np.ndarray, trend: np.ndarray) -> np.ndarray:
+        """The model's one equation: a linear layer on each part, summed; one output row per row."""
+        return (
+            seasonal @ self.params["w_seasonal"].T + self.params["b_seasonal"]
+            + trend @ self.params["w_trend"].T + self.params["b_trend"]
+        )
+
     def predict(self, x: np.ndarray, batch_size: int = 512) -> np.ndarray:
         out = []
         for start in range(0, len(x), batch_size):
             chunk = x[start:start + batch_size]
             seasonal, trend = self._decompose(chunk)
-            rows = (
-                seasonal @ self.params["w_seasonal"].T + self.params["b_seasonal"]
-                + trend @ self.params["w_trend"].T + self.params["b_trend"]
-            )
+            rows = self._forward(seasonal, trend)
             batch, _, channels = chunk.shape
             out.append(rows.reshape(batch, channels, self.horizon).transpose(0, 2, 1))
         return np.concatenate(out, axis=0)
@@ -77,10 +90,7 @@ class DLinear:
         seasonal, trend = self._decompose(x)
         batch, _, channels = x.shape
         target = y.transpose(0, 2, 1).reshape(batch * channels, self.horizon)
-        rows = (
-            seasonal @ self.params["w_seasonal"].T + self.params["b_seasonal"]
-            + trend @ self.params["w_trend"].T + self.params["b_trend"]
-        )
+        rows = self._forward(seasonal, trend)
         residual = rows - target
         loss = float(np.mean(residual ** 2))
         upstream = 2.0 * residual / residual.size
@@ -107,7 +117,6 @@ class DLinear:
         seed: int,
         lr_decay: float = 0.5,
         drop_last: bool = True,
-        log=None,
     ) -> TrainHistory:
         """Train on ``prepared`` (a data.windows.Prepared). Restores the best weights."""
         rng = np.random.default_rng(seed + 10_000)  # shuffling stream, separate from the init stream
@@ -146,8 +155,6 @@ class DLinear:
                 raise FloatingPointError("validation loss is not finite")
             record = {"epoch": epoch, "lr": lr, "train_loss": float(np.mean(losses)), "val_loss": val_loss}
             history.epochs.append(record)
-            if log:
-                log(record)
             if val_loss < history.best_val_loss:
                 history.best_val_loss, history.best_epoch = val_loss, epoch
                 best_params = {k: v.copy() for k, v in self.params.items()}

@@ -84,6 +84,23 @@ class AFailedRun(unittest.TestCase):
         self.assertEqual((self.count("run"), self.count("metric"), self.count("artifact")), (1, 0, 0))
         self.assertEqual(audit.verify(self.db), (True, None))
 
+    def test_a_table_changed_while_it_is_read_fails_the_run_and_leaves_no_metric(self):
+        """Final review R-0696: the check hashed the file twice before reading it, so a table changed
+        during the read was scored all the same."""
+        real = localrun.read_table
+
+        def read_then_change(path):
+            frame = real(path)
+            with open(path, "ab") as handle:
+                handle.write(b"changed")
+            return frame
+
+        with mock.patch.object(localrun, "read_table", read_then_change), \
+                self.assertRaisesRegex(pilot.PilotError, "changed between write and read"):
+            _pilot(self.home, self.db)
+        self.assertEqual(self.db.one("SELECT status FROM run")["status"], "failed")
+        self.assertEqual(self.count("metric"), 0)
+
     def test_a_run_whose_end_cannot_be_written_keeps_no_metric_either(self):
         """Review of the sweep's fixes, R-05: the metrics and the 'completed' status were two transactions,
         so a busy database between them left a run for ever 'running' with current metrics."""

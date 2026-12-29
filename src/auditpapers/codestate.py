@@ -1,6 +1,6 @@
 """What code produced a result: commit, working-tree state and source-tree hash.
 
-The tree hash is recorded on every run, so a result is traceable even before
+The tree hash (this package's .py, .sql and .json files) is recorded on every run, so a result is traceable even before
 the first commit and a dirty working tree cannot hide behind a clean commit id.
 Nothing that identifies the machine or its user is collected.
 """
@@ -31,12 +31,17 @@ def _git(args: list[str], cwd: Path) -> str | None:
 
 
 def code_state(repo_root: str | Path | None = None) -> dict:
+    """``commit`` and ``dirty`` come from the git tree at ``repo_root`` (default: this checkout).
+
+    ``tree_sha256`` is the hash of this package's .py, .sql and .json files, wherever ``repo_root``
+    points. A status that cannot be read counts as dirty.
+    """
     root = Path(repo_root) if repo_root else PACKAGE_DIR.parent.parent
     commit = _git(["rev-parse", "HEAD"], root)
     status = _git(["status", "--porcelain"], root)
     # A status that could not be read (a timeout, a lock) is not a clean tree: the state is unknown.
     dirty = commit is None or status is None or bool(status)
-    return {"commit": commit, "dirty": bool(dirty), "tree_sha256": sha256_tree(PACKAGE_DIR)}
+    return {"commit": commit, "dirty": dirty, "tree_sha256": sha256_tree(PACKAGE_DIR)}
 
 
 def _scipy() -> str | None:
@@ -49,7 +54,7 @@ def _scipy() -> str | None:
 
 
 def environment() -> dict:
-    """Software versions only. No hostname, user name or paths.
+    """Software versions, the operating system and the processor architecture. No host name, user name or path.
 
     Recorded with a run when it is made (the run row and its manifest file) and never computed again
     for a run that exists: a hash of a manifest is the hash of the file as it was written.

@@ -16,9 +16,11 @@ build/
 *.sqlite
 *.sqlite3
 
-# Data: fetched from the official source, addressed by hash, never committed
+# Guard: a dataset copied here by hand never enters git. The code stores fetched files under
+# the home (var/ by default), in bronze/, addressed by hash.
 /data/
-# Paywalled PDFs dropped by hand (CAPES rule): never committed
+# Guard: a paywalled PDF dropped here by hand never enters git (the owner registers it; it is
+# stored the same way).
 /papers_manual/
 # Private research data: never in the public repository
 /private/

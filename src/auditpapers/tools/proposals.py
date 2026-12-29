@@ -16,7 +16,8 @@ What the code of a proposal is, is decided here and not by the agent: every Pyth
 of the working copy goes into the hash, and the files checked are the ones git reports
 as changed or new there.
 
-STATUS: tested against a database and a real git working copy. No agent has called them.
+STATUS: tested against a database and a real git working copy. The workers of the orchestration
+call both in the agent's role (orchestration/workers.py).
 """
 
 from __future__ import annotations
@@ -31,14 +32,15 @@ from .. import protocol as protocol_mod
 from ..hashing import sha256_file, sha256_json, sha256_tree
 from ..provenance import Provenance
 from ..security.static_checks import check_code
+from ..session.policy import READ_ONLY
 from . import Refusal, Registry, Session, Tool
 
 PLANNER, PROGRAMMER = "agent:planner", "agent:programmer"
 _ID = {"type": "string", "minLength": 1, "maxLength": 80}
 _BRANCH = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$"}
-# Where an experiment's code may not be: the same areas the session policy keeps read-only.
-_NOT_EXPERIMENT_CODE = ("tests/", "src/auditpapers/", "benchmarks/", "protocols/", "skills/",
-                        ".github/", ".claude/", ".codex/")
+# Where an experiment's code may not be: the session policy's read-only areas, here as prefixes
+# from the top of the working copy (the policy matches them at any depth and in any case).
+_NOT_EXPERIMENT_CODE = tuple(f"{area}/" for area in READ_ONLY)
 _OPEN = ("approved", "executing", "completed")
 _WAIT = ("Stop here: only the owner decides this request. Do not start the work it would "
          "allow, and do not ask again with other words.")
@@ -83,8 +85,9 @@ def _plan_propose(session: Session, arguments: dict) -> dict:
                       cause="protocol_sha256 differs from the project's protocol",
                       retry="Read the protocol with store_list and copy its sha256 exactly.",
                       stop="Stop after one more attempt.")
-    dataset = db.one("SELECT sha256 FROM dataset WHERE project_id = ? "
-                     "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
+    # Two hashes of the specification. spec_sha (of its content) names the file and is the code of
+    # the gate-1 bundle; file_sha (of the file as written) is what the artifact records and what
+    # the workers check before they read it.
     spec_sha = sha256_json(spec)
     path = Path(session.home) / "specs" / f"{spec_sha}.json"
     text = json.dumps(spec, indent=2, sort_keys=True) + "\n"
@@ -114,12 +117,19 @@ def _plan_propose(session: Session, arguments: dict) -> dict:
     approval_id = approvals.request(
         db, project_id=project_id, gate=1, action=flow.PLAN_ACTION, subject_type="artifact",
         subject_id=artifact_id,
-        bundle={"code": spec_sha, "data": dataset["sha256"] if dataset else "no-dataset",
+        bundle={"code": spec_sha, "data": _newest_dataset_sha(db, project_id),
                 "config": protocol["sha256"]},
         max_budget_usd=cost, estimated_cost_usd=cost, protocol_sha256=protocol["sha256"],
         prov=prov)
     return _asked(session, approval_id, f"The plan '{spec['title'][:60]}'",
                   {"artifact": [artifact_id]}, {"spec_sha256": spec_sha})
+
+
+def _newest_dataset_sha(db, project_id: str) -> str:
+    """The hash of the project's newest dataset, or 'no-dataset'."""
+    dataset = db.one("SELECT sha256 FROM dataset WHERE project_id = ? "
+                     "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
+    return dataset["sha256"] if dataset else "no-dataset"
 
 
 def _changed_files(workspace: Path) -> list[str]:
@@ -144,7 +154,8 @@ def _changed_files(workspace: Path) -> list[str]:
         if len(entry) < 4:
             continue
         status, path = entry[:2], entry[3:]
-        skip = status[0] in "RC"                     # the next field is the old name
+        # A rename or a copy, in either column, is followed by its old name in the next field.
+        skip = "R" in status or "C" in status
         if "D" not in status:
             paths.append(path)
     return sorted(set(paths))
@@ -185,21 +196,25 @@ def _code_propose(session: Session, arguments: dict) -> dict:
                            "Leave this for the owner.")
     findings = []
     for name in changed:
-        text = (workspace / name).read_text(encoding="utf-8", errors="replace")
+        # Strict, as Python reads a source file and as sha256_tree hashes it below: a file that is not
+        # UTF-8 is a finding the agent can fix, not a failure of the tool.
+        try:
+            text = (workspace / name).read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            findings.append(f"{name}: not UTF-8 text")
+            continue
         findings += [f"{name}:{found.line} {found.message}" for found in check_code(text)]
     if findings:
         raise Refusal(f"The code has {len(findings)} finding(s) of the static checks.",
                       cause="; ".join(findings[:5])[:300],
                       retry="Fix exactly these lines, then call this tool again.",
                       stop="Stop after three refused proposals.")
-    dataset = db.one("SELECT sha256 FROM dataset WHERE project_id = ? "
-                     "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id,))
     bundle = json.loads(plan["bundle_json"])
     code_sha = sha256_tree(workspace, patterns=("**/*.py",))
     approval_id = approvals.request(
         db, project_id=project_id, gate=2, action="approve_code", subject_type="branch",
         subject_id=arguments["branch"],
-        bundle={"code": code_sha, "data": dataset["sha256"] if dataset else "no-dataset",
+        bundle={"code": code_sha, "data": _newest_dataset_sha(db, project_id),
                 "config": bundle["config"]},
         max_budget_usd=plan["max_budget_usd"], protocol_sha256=plan["protocol_sha256"],
         # The provenance names the plan, so that the chain plan -> code can be followed

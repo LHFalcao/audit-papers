@@ -53,6 +53,8 @@ class TheWords(unittest.TestCase):
                            ("The decomposition does not help", "The decomposition does help"),
                            ("It helps when the horizon > 96", "It helps when the horizon < 96"),
                            ("It gives a change of -5% in error", "It gives a change of 5% in error"),
+                           ("It gives a change of \u22125% in error", "It gives a change of 5% in error"),
+                           ("It helps when the error \u2264 0.5", "It helps when the error \u2265 0.5"),
                            ("It gives a change of 5% in error", "It gives a change of 5 in error"),
                            ("It improves accuracy and speed", "It improves accuracy or speed"),
                            ("It uses a look-back of 96 steps", "It uses a look-back of 720 steps"),
@@ -68,6 +70,12 @@ class TheWords(unittest.TestCase):
         self.assertEqual(ideas.words("The error is <= 0.5 for a horizon of +96, and -5% elsewhere."),
                          ["error", "is", "<=", "0.5", "for", "horizon", "of", "+96", "and", "-5", "%", "elsewhere"])
         self.assertEqual(ideas.words("look-back ETTh1"), ["look", "back", "etth1"])
+
+    def test_the_printed_minus_and_comparison_signs_are_the_signs_typed(self):
+        """Final review R-0630: the Unicode minus sign and the signs \u2264 and \u2265 were dropped, so opposite ideas had the same words."""
+        self.assertEqual(ideas.words("error \u2264 0.5, \u2265 0.1 and \u22125%"),
+                         ["error", "<=", "0.5", ">=", "0.1", "and", "-5", "%"])
+        self.assertTrue(self.same("a change of \u22125% in error", "a change of -5% in error"))
 
 
 class TheOwnersIdea(Ideation):

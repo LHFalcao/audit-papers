@@ -1,11 +1,18 @@
 """The answer to reviewers (phase 11): the review received, the response items, the diff, the resubmission.
 
+    reviews(db, project_id), letters(db, project_id)                      the reviews registered; the manuscripts that are letters
     receive(db, project_id, path, home, prov)          register a review of a recorded submission
     text(db, project_id, review_id, home)               the stored review, checked against its hash
+    flagged(words)                                      the passages of a review that read like an instruction
+    require_open_round(db, project_id, review_id)       refuse a review whose submission was already answered
+    protocols(db, project_id)                           the signed protocols an experiment may name
     add_item(db, project_id, review_id, home, prov, ..) an item the owner writes
     record_proposals(db, project_id, review_id, home, answer, run_ref=)   items an agent proposed
+    items(db, project_id)                               the items, each with its state and decision
     decide(db, project_id, item_id, verdict, reason, prov)                the owner's decision
+    compare(db, project_id, from_build, to_build)       what changed between two builds, writing nothing
     diff(db, project_id, from_build, to_build, home, prov)                what changed, as an artifact
+    not_made(accepted, listed)                          accepted text changes the revised build does not hold
     resubmit(db, project_id, bundle_id, submitted_on, home, prov)         the owner's record
     state(db, project_id), sentence(found)              where the answer stands, for article.position
 
@@ -29,7 +36,8 @@ is registered: an outline at gate 1, statements, a build at gate 4, by the same 
 article. The internal review (phase 9) is not asked of it.
 
 **The diff** lists, statement by statement, what changed between two builds of one manuscript:
-reworded (the new wording supersedes the old), added, removed. It is stored as an artifact that
+reworded (the new wording supersedes the old), added, removed, or printed with other values (the same
+statement bound to other records; it counts as a change of its statement). It is stored as an artifact that
 depends on both builds.
 
 **The resubmission** is the owner's record, in one act: the submission of the revised build
@@ -98,13 +106,31 @@ def _made(row_id: str) -> str:
     return row_id.split("_", 1)[-1]
 
 
-_SENTENCE_END = re.compile(r"""[.!?]["')\]]* (?=[^a-z])""")
-_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
-
-
 def _plain(text: object) -> str:
     """Words an agent or a file chose, for a sentence shown to a person: no control character, at most 80."""
     return "".join(char if char.isprintable() else "?" for char in str(text))[:80]
+
+
+def _approved(db: Database, project_id: str, build_id: str) -> bool:
+    return db.one("SELECT 1 AS yes FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
+                  "'manuscript_build' AND subject_id = ? AND state = 'approved'", (project_id, build_id)) is not None
+
+
+def _answered(db: Database, project_id: str, submission_id: str) -> dict | None:
+    return db.one("SELECT * FROM resubmission WHERE project_id = ? AND answers_submission_id = ?",
+                  (project_id, submission_id))
+
+
+def _still_open(db: Database, project_id: str, submission_id: str) -> None:
+    again = _answered(db, project_id, submission_id)
+    if again is not None:
+        raise ResponseError(f"the submission {submission_id} was already answered ({again['id']}): a review of the "
+                            f"resubmission is registered against {again['submission_id']}")
+
+
+# -- reading a review: sentences and instruction-like text -------------------------------------
+
+_SENTENCE_END = re.compile(r"""[.!?]["')\]]* (?=[^a-z])""")
 
 
 def _tokens(words: str) -> list[tuple[int, int, int]]:
@@ -148,6 +174,19 @@ def flagged(words: str) -> list[dict]:
     return hits
 
 
+def _sentence_cuts(words: str, whole: str, tokens: list[tuple[int, int, int]]) -> list[int]:
+    """The places of the collapsed review where a sentence may end or begin, in order, by the three rules of `_instruction_spans`."""
+    after_a_mark = {match.end() for match in _SENTENCE_END.finditer(whole)}
+    at_a_line_end, at_an_empty_line = set(), set()
+    for (_, end, _), (start, _, at) in itertools.pairwise(tokens):
+        breaks = words.count("\n", end, start)
+        if breaks > 1:
+            at_an_empty_line.add(at)
+        elif breaks and words[end - 1] in ".!?":
+            at_a_line_end.add(at)
+    return sorted({0, len(whole)} | after_a_mark | at_a_line_end | at_an_empty_line)
+
+
 def _instruction_spans(words: str, whole: str) -> list[tuple[int, int]]:
     """The sentences of the collapsed review that hold text reading like an instruction: where each begins and ends.
 
@@ -157,10 +196,7 @@ def _instruction_spans(words: str, whole: str) -> list[tuple[int, int]]:
     quote it.
     """
     tokens = _tokens(words)
-    cuts = sorted({0, len(whole), *(match.end() for match in _SENTENCE_END.finditer(whole)),
-                   *(at for (_, end, _), (start, _, at) in itertools.pairwise(tokens)
-                     if (breaks := words.count("\n", end, start)) > 1
-                     or breaks and words[end - 1] in ".!?")})
+    cuts = _sentence_cuts(words, whole, tokens)
     found = [(start, end) for _, start, end in injection_spans(whole)]
     found += [(_collapsed(tokens, start), _collapsed(tokens, end)) for _, start, end in injection_spans(words)]
     spans = []
@@ -187,23 +223,6 @@ def _from_an_order(words: str, whole: str, quote: str) -> bool:
     return bool(spans and places) and all(any(a < end and begin < b for a, b in spans) for begin, end in places)
 
 
-def _approved(db: Database, project_id: str, build_id: str) -> bool:
-    return db.one("SELECT 1 AS yes FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
-                  "'manuscript_build' AND subject_id = ? AND state = 'approved'", (project_id, build_id)) is not None
-
-
-def _answered(db: Database, project_id: str, submission_id: str) -> dict | None:
-    return db.one("SELECT * FROM resubmission WHERE project_id = ? AND answers_submission_id = ?",
-                  (project_id, submission_id))
-
-
-def _still_open(db: Database, project_id: str, submission_id: str) -> None:
-    again = _answered(db, project_id, submission_id)
-    if again is not None:
-        raise ResponseError(f"the submission {submission_id} was already answered ({again['id']}): a review of the "
-                            f"resubmission is registered against {again['submission_id']}")
-
-
 # -- the review received -----------------------------------------------------------------------
 
 def reviews(db: Database, project_id: str) -> list[dict]:
@@ -211,30 +230,13 @@ def reviews(db: Database, project_id: str) -> list[dict]:
     return db.query("SELECT * FROM review_received WHERE project_id = ? ORDER BY id", (project_id,))
 
 
-def protocols(db: Database, project_id: str) -> list[dict]:
-    """The signed protocols of the project, oldest first: the name and the version of each."""
-    return db.query("SELECT name, version FROM protocol WHERE project_id = ? AND signed = 1 ORDER BY id", (project_id,))
-
-
 def letters(db: Database, project_id: str) -> set[str]:
     """The manuscripts of the project that are letters of an answer, not texts of the article."""
     return {row["letter_manuscript_id"] for row in reviews(db, project_id)}
 
 
-def receive(db: Database, project_id: str, path: str | Path, home: str | Path, prov: Provenance, *,
-            submission_id: str | None = None, letter: str | None = None) -> dict:
-    """Register the file at ``path`` as a review of a recorded submission. The owner's act.
-
-    ``submission_id``: the submission it is of; the newest one when not given. ``letter``: the
-    name of the manuscript that is the letter of the answer, opened with the first review of a
-    submission (`response-<n>` when not given). The same file again writes nothing.
-    Returns the review, its hash and size, the submission, the letter and its name, the
-    instruction-like passages found (``hits``) and ``already``.
-    """
-    if not prov.actor.startswith("human:"):
-        raise ResponseError("a review received is the owner's to register")
-    _article(db, project_id)
-    path = Path(path)
+def _read_review(path: Path) -> tuple[bytes, str]:
+    """The bytes of a review file and its words, or the refusal: not a file, too large, not UTF-8, empty."""
     try:
         if not path.is_file():
             raise ResponseError("the review cannot be read: it is not a file")
@@ -250,6 +252,23 @@ def receive(db: Database, project_id: str, path: str | Path, home: str | Path, p
         raise ResponseError("the review is not a text file in UTF-8") from None
     if not words.strip():
         raise ResponseError("the file holds no text")
+    return raw, words
+
+
+def receive(db: Database, project_id: str, path: str | Path, home: str | Path, prov: Provenance, *,
+            submission_id: str | None = None, letter: str | None = None) -> dict:
+    """Register the file at ``path`` as a review of a recorded submission. The owner's act.
+
+    ``submission_id``: the submission it is of; the newest one when not given. ``letter``: the
+    name of the manuscript that is the letter of the answer, opened with the first review of a
+    submission (`response-<n>` when not given). The same file again writes nothing.
+    Returns the review, its hash and size, the submission, the letter and its name, the
+    instruction-like passages found (``hits``) and ``already``.
+    """
+    if not prov.actor.startswith("human:"):
+        raise ResponseError("a review received is the owner's to register")
+    _article(db, project_id)
+    raw, words = _read_review(Path(path))
     digest = sha256_bytes(raw)
     uri = f"{FOLDER}/{project_id}/{digest}.txt"
     copy = Path(home) / uri
@@ -269,17 +288,20 @@ def receive(db: Database, project_id: str, path: str | Path, home: str | Path, p
         if current is not None and current["submission_id"] != submission_id:
             raise ResponseError(f"this file is already registered as {current['id']}, a review of the submission "
                                 f"{current['submission_id']}: a review of {submission_id} is another file")
-        earlier = current or db.one("SELECT letter_manuscript_id FROM review_received WHERE project_id = ? "
-                                    "AND submission_id = ? ORDER BY id LIMIT 1", (project_id, submission_id))
-        if earlier is not None:
-            letter_id = earlier["letter_manuscript_id"]
+        if current is not None:
+            letter_id = current["letter_manuscript_id"]
+        else:                                           # the letter opened with an earlier review, if any
+            first = db.one("SELECT letter_manuscript_id FROM review_received WHERE project_id = ? "
+                           "AND submission_id = ? ORDER BY id LIMIT 1", (project_id, submission_id))
+            letter_id = first and first["letter_manuscript_id"]
+        if letter_id is not None:
             name = db.one("SELECT name FROM manuscript WHERE id = ?", (letter_id,))["name"]
             if letter is not None and letter != name:
                 raise ResponseError(f"the letter of the answer to {submission_id} is the manuscript '{name}': one "
                                     "letter answers every review of a submission")
         if current is None:
             _still_open(db, project_id, submission_id)
-            if earlier is None:
+            if letter_id is None:                       # the first review of the submission opens its letter
                 name = letter or f"response-{len(letters(db, project_id)) + 1}"
                 try:
                     letter_id = manuscript.create(db, project_id, name, prov)
@@ -316,19 +338,27 @@ def text(db: Database, project_id: str, review_id: str, home: str | Path) -> str
     copy = Path(home) / row["uri"]
     if not copy.is_file():
         raise ResponseError(f"the review {review_id} is not under the home, at {row['uri']}: register the file again "
-                            "(`auditpapers article review-received`)")
+                            f"(`auditpapers article review-received --submission {row['submission_id']}`)")
     raw = copy.read_bytes()                              # read once: what is hashed is what is returned
     if sha256_bytes(raw) != row["sha256"]:
         raise ResponseError(f"the file at {row['uri']} is not the file that was registered as {review_id}")
     return raw.decode("utf-8")
 
 
-def open_round(db: Database, project_id: str, review_id: str) -> None:
+def require_open_round(db: Database, project_id: str, review_id: str) -> None:
     """Refuse when the review is not of this project, or when its submission was already answered."""
     _still_open(db, project_id, _review(db, project_id, review_id)["submission_id"])
 
 
 # -- the items ---------------------------------------------------------------------------------
+
+def protocols(db: Database, project_id: str) -> list[dict]:
+    """The signed protocols of the project, oldest first: the name and the version of each."""
+    return db.query("SELECT name, version FROM protocol WHERE project_id = ? AND signed = 1 ORDER BY id", (project_id,))
+
+
+_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+
 
 def _problems(known: dict[str, set[str]], words: str, *, quote: str, action: str, proposal: str,
               targets: list[tuple[str, str]], amendment: tuple[str, str] | None, by_agent: bool) -> list[str]:
@@ -416,7 +446,7 @@ def record_proposals(db: Database, project_id: str, review_id: str, home: str | 
         words = text(db, project_id, review_id, home)
         known = manuscript_review.targets(db, project_id, row["build"])
         prov = Provenance(ROLE, f"response to {review_id}", run_ref=run_ref)
-        kept, left_out = [], []
+        kept, refused = [], []
         had = {(item["quoted_point"], item["action"]) for item in db.query(
             "SELECT quoted_point, action FROM response_item WHERE project_id = ? AND review_id = ? AND actor = ?",
             (project_id, review_id, ROLE))}
@@ -429,12 +459,12 @@ def record_proposals(db: Database, project_id: str, review_id: str, home: str | 
             if not wrong and (given["quote"], given["action"]) in had:
                 wrong = ["the same point with the same action was already proposed for this review"]
             if wrong:
-                left_out.append({"number": number, "quoted_point": item["quoted_point"], "action": item["action"],
+                refused.append({"number": number, "quoted_point": item["quoted_point"], "action": item["action"],
                                  "why": wrong[0]})
             else:
                 had.add((given["quote"], given["action"]))
                 kept.append(_insert(db, project_id, review_id, prov, **given))
-    return {"items": kept, "refused": left_out}
+    return {"items": kept, "refused": refused}
 
 
 def items(db: Database, project_id: str) -> list[dict]:
@@ -491,7 +521,8 @@ def _build(db: Database, project_id: str, build_id: str) -> dict:
     return row
 
 
-def _words(db: Database, project_id: str, statement_id: str) -> str:
+def _statement_text(db: Database, project_id: str, statement_id: str) -> str:
+    """The words of a statement of the project."""
     return db.one("SELECT text FROM statement WHERE project_id = ? AND id = ?", (project_id, statement_id))["text"]
 
 
@@ -530,15 +561,15 @@ def compare(db: Database, project_id: str, from_build: str, to_build: str) -> di
         origin = next((earlier for earlier in _earlier(db, project_id, now) if earlier in before), None)
         if origin is None:
             changes.append({"change": "added", "section": item["section"], "to_statement": now,
-                            "to_text": _words(db, project_id, now)})
+                            "to_text": _statement_text(db, project_id, now)})
         else:
             matched.add(origin)
             changes.append({"change": "reworded", "section": item["section"], "from_statement": origin,
-                            "to_statement": now, "from_text": _words(db, project_id, origin),
-                            "to_text": _words(db, project_id, now), "from_values": before[origin]["bindings"],
+                            "to_statement": now, "from_text": _statement_text(db, project_id, origin),
+                            "to_text": _statement_text(db, project_id, now), "from_values": before[origin]["bindings"],
                             "to_values": item["bindings"]})
     changes += [{"change": "removed", "section": item["section"], "from_statement": gone,
-                 "from_text": _words(db, project_id, gone)} for gone, item in before.items() if gone not in matched]
+                 "from_text": _statement_text(db, project_id, gone)} for gone, item in before.items() if gone not in matched]
     return {"from": from_build, "to": to_build, "manuscript": old["manuscript_id"],
             "outline": {"from": before_record["outline"]["version"], "to": after_record["outline"]["version"],
                         "changed": before_record["outline"]["body_sha256"] != after_record["outline"]["body_sha256"]},
@@ -596,23 +627,6 @@ def diff(db: Database, project_id: str, from_build: str, to_build: str, home: st
             "listed": listed, "already": False}
 
 
-def not_made(accepted: list[dict], listed: dict) -> list[str]:
-    """The items accepted as a change of the text whose statement or section the revised build holds as it was."""
-    touched = {item.get("from_statement") for item in listed["changes"]} - {None}
-    sections = {item["section"] for item in listed["changes"]}
-    found = []
-    for item in accepted:
-        if item["action"] != "text_change":
-            continue
-        for target in item["targets"]:
-            as_it_was = (target["kind"] == "statement" and target["id"] not in touched) or \
-                        (target["kind"] == "section" and target["id"] not in sections)
-            if as_it_was:
-                found.append(f"{item['id']} was accepted as a change of the text, and the {target['kind']} "
-                             f"{target['id']} is in the revised build as it was")
-    return found
-
-
 # -- the letter, the resubmission --------------------------------------------------------------
 
 def _letter(db: Database, project_id: str, letter_id: str) -> tuple[dict | None, str | None]:
@@ -639,6 +653,85 @@ def _revised(db: Database, project_id: str, manuscript_id: str, build_id: str) -
                 None)
 
 
+def _round_to_answer(db: Database, project_id: str, rounds: list[dict], answers: str | None) -> dict:
+    """The round of ``state`` a resubmission answers: the one named, or the only one with no resubmission."""
+    if answers is None:
+        waiting = [round_ for round_ in rounds if round_["resubmission"] is None]
+        if not waiting:
+            raise ResponseError("no submission of this article waits for an answer: " + (
+                "every reviewed submission was already answered" if rounds else
+                "no review of it was received (`auditpapers article review-received`)"))
+        if len(waiting) > 1:
+            raise ResponseError("more than one submission waits for an answer ("
+                                + ", ".join(item["submission"] for item in waiting)
+                                + "): name the one this bundle answers with --answers")
+        return waiting[0]
+    if db.one("SELECT 1 AS yes FROM venue_submission WHERE project_id = ? AND id = ?",
+              (project_id, answers)) is None:
+        raise ResponseError(f"{answers} is not a submission of this article")
+    _still_open(db, project_id, answers)
+    round_ = next((item for item in rounds if item["submission"] == answers), None)
+    if round_ is None:
+        raise ResponseError(f"{answers} is not answered: no review of it was received")
+    return round_
+
+
+def _submission_of_answer(db: Database, project_id: str, bundle_id: str, build_id: str, answered_id: str,
+                          submitted_on: str, home: Path, prov: Provenance,
+                          reference: str | None) -> tuple[dict, dict | None]:
+    """The submission of the revised bundle: recorded now, or the one the owner recorded first.
+
+    Returns the submission (``submission``, ``venue``) and the row recorded first, or None when
+    it is recorded now. A submission recorded first is taken, not doubled, only when it answers
+    no other round, was made after ``answered_id``, and agrees on the reference, the day and the
+    build's approval.
+    """
+    recorded = db.one("SELECT id, venue, submitted_on, reference FROM venue_submission WHERE project_id = ? "
+                      "AND bundle_id = ?", (project_id, bundle_id))
+    if recorded is None:
+        try:
+            return submission.record(db, project_id, bundle_id, submitted_on, home, prov, reference=reference), None
+        except submission.SubmissionError as error:
+            raise ResponseError(str(error)) from None
+    if db.one("SELECT 1 AS yes FROM resubmission WHERE project_id = ? AND submission_id = ?",
+              (project_id, recorded["id"])) is not None:
+        raise ResponseError(f"{bundle_id} was submitted as {recorded['id']}, which already answers the "
+                            "review(s) of another submission")
+    if _made(recorded["id"]) < _made(answered_id):
+        raise ResponseError(f"{bundle_id} was recorded as submitted ({recorded['id']}) before the "
+                            f"submission {answered_id} that is answered: it is no answer to it")
+    if reference is not None and reference != recorded["reference"]:
+        raise ResponseError(f"{bundle_id} is already recorded as submitted ({recorded['id']}) with "
+                            + (f"the reference '{recorded['reference']}'" if recorded["reference"]
+                               else "no reference")
+                            + ": leave --reference out, and that record is tied to the answer")
+    if recorded["submitted_on"] != submitted_on:
+        raise ResponseError(f"{bundle_id} is already recorded as submitted on {recorded['submitted_on']} "
+                            f"({recorded['id']}): give that day, and that record is tied to the answer")
+    if db.one("SELECT stale FROM manuscript_build WHERE id = ?", (build_id,))["stale"] \
+            or not _approved(db, project_id, build_id):
+        raise ResponseError(f"the build {build_id} went stale or lost its approval since it was "
+                            f"submitted as {recorded['id']}: build again, and resubmit that build")
+    return {"submission": recorded["id"], "venue": recorded["venue"]}, recorded
+
+
+def not_made(accepted: list[dict], listed: dict) -> list[str]:
+    """The items accepted as a change of the text whose statement or section the revised build holds as it was."""
+    touched = {item.get("from_statement") for item in listed["changes"]} - {None}
+    sections = {item["section"] for item in listed["changes"]}
+    found = []
+    for item in accepted:
+        if item["action"] != "text_change":
+            continue
+        for target in item["targets"]:
+            as_it_was = (target["kind"] == "statement" and target["id"] not in touched) or \
+                        (target["kind"] == "section" and target["id"] not in sections)
+            if as_it_was:
+                found.append(f"{item['id']} was accepted as a change of the text, and the {target['kind']} "
+                             f"{target['id']} is in the revised build as it was")
+    return found
+
+
 def resubmit(db: Database, project_id: str, bundle_id: str, submitted_on: str, home: str | Path, prov: Provenance, *,
              answers: str | None = None, reference: str | None = None) -> dict:
     """Record that the owner answered the reviews of a submission with this bundle of a revised build.
@@ -651,108 +744,66 @@ def resubmit(db: Database, project_id: str, bundle_id: str, submitted_on: str, h
         raise ResponseError("a resubmission is recorded by the person who resubmitted")
     _article(db, project_id)
     home = Path(home)
-    made = None
+    stored_diff = None                              # bound before any refusal: a diff file written here is removed
     try:
         with db.tx():
-            rounds = state(db, project_id)["rounds"]
-            if answers is None:
-                waiting = [found for found in rounds if found["resubmission"] is None]
-                if not waiting:
-                    raise ResponseError("no submission of this article waits for an answer: " + (
-                        "every reviewed submission was already answered" if rounds else
-                        "no review of it was received (`auditpapers article review-received`)"))
-                if len(waiting) > 1:
-                    raise ResponseError("more than one submission waits for an answer ("
-                                        + ", ".join(item["submission"] for item in waiting)
-                                        + "): name the one this bundle answers with --answers")
-                found = waiting[0]
-            else:
-                if db.one("SELECT 1 AS yes FROM venue_submission WHERE project_id = ? AND id = ?",
-                          (project_id, answers)) is None:
-                    raise ResponseError(f"{answers} is not a submission of this article")
-                _still_open(db, project_id, answers)
-                found = next((item for item in rounds if item["submission"] == answers), None)
-                if found is None:
-                    raise ResponseError(f"{answers} is not answered: no review of it was received")
-            row = next((item for item in submission.bundles(db, project_id) if item["bundle"] == bundle_id), None)
-            if row is None:
+            round_ = _round_to_answer(db, project_id, state(db, project_id)["rounds"], answers)
+            bundle_row = next((item for item in submission.bundles(db, project_id) if item["bundle"] == bundle_id),
+                              None)
+            if bundle_row is None:
                 raise ResponseError(f"{bundle_id} is not a bundle of this project (`auditpapers article bundle`)")
-            if row["build"] == found["build"]:
+            if bundle_row["build"] == round_["build"]:
                 raise ResponseError(f"{bundle_id} is the bundle that was submitted: nothing was revised (a "
                                     "resubmission is of a newer build of the manuscript)")
-            if row["manuscript"] != found["manuscript"]:
+            if bundle_row["manuscript"] != round_["manuscript"]:
                 raise ResponseError(f"{bundle_id} is a bundle of another manuscript than the one that was submitted")
-            if _made(row["build"]) < _made(found["build"]):
-                raise ResponseError(f"{bundle_id} is a bundle of the build {row['build']}, made before the one that "
-                                    "was submitted: a resubmission is of a newer build of the manuscript")
-            every = [item for item in items(db, project_id) if item["submission"] == found["submission"]]
-            if not every:
+            if _made(bundle_row["build"]) < _made(round_["build"]):
+                raise ResponseError(f"{bundle_id} is a bundle of the build {bundle_row['build']}, made before the one "
+                                    "that was submitted: a resubmission is of a newer build of the manuscript")
+            round_items = [item for item in items(db, project_id) if item["submission"] == round_["submission"]]
+            if not round_items:
                 raise ResponseError("no response item was written: a resubmission answers at least one point "
                                     "(`auditpapers article response-item`)")
-            bare = [review for review in found["reviews"] if not any(item["review"] == review for item in every)]
+            bare = [review for review in round_["reviews"] if not any(item["review"] == review for item in round_items)]
             if bare:
                 raise ResponseError(f"{', '.join(bare)} has no response item: a resubmission answers at least one "
                                     "point of each review (`auditpapers article response-item`)")
-            undecided = [item["id"] for item in every if item["state"] == "proposed"]
+            undecided = [item["id"] for item in round_items if item["state"] == "proposed"]
             if undecided:
                 raise ResponseError(f"{', '.join(undecided)} waits for your decision "
                                     "(`auditpapers article response-decide`)")
-            letter, refused = _letter(db, project_id, found["letter"])
-            changed = [] if refused else [problem for problem in manuscript_build.verify(
-                db, project_id, letter["id"], home) if not problem.startswith("the build is stale")]
+            letter_build, refused = _letter(db, project_id, round_["letter"])
+            # a stale build of the letter was refused by _letter above, so verify says no staleness here
+            changed = [] if refused else manuscript_build.verify(db, project_id, letter_build["id"], home)
             if refused or changed:
                 raise ResponseError("the resubmission was not recorded: " + (refused or "; ".join(changed)))
-            made = diff(db, project_id, found["build"], row["build"], home, prov)
-            unmade = not_made([item for item in every if item["state"] == "accepted"], made["listed"])
+            stored_diff = diff(db, project_id, round_["build"], bundle_row["build"], home, prov)
+            unmade = not_made([item for item in round_items if item["state"] == "accepted"], stored_diff["listed"])
             if unmade:
                 raise ResponseError("the resubmission was not recorded: " + "; ".join(unmade)
                                     + ": change it, or decide the item again")
             answered = db.one("SELECT venue, submitted_on FROM venue_submission WHERE id = ?",
-                              (found["submission"],))
-            recorded = db.one("SELECT id, venue, submitted_on, reference FROM venue_submission WHERE project_id = ? "
-                              "AND bundle_id = ?", (project_id, bundle_id))
-            if recorded is None:
-                try:
-                    sent = submission.record(db, project_id, bundle_id, submitted_on, home, prov, reference=reference)
-                except submission.SubmissionError as error:
-                    raise ResponseError(str(error)) from None
-            else:                                   # the owner recorded the submission first: it is taken, not doubled
-                if db.one("SELECT 1 AS yes FROM resubmission WHERE project_id = ? AND submission_id = ?",
-                          (project_id, recorded["id"])) is not None:
-                    raise ResponseError(f"{bundle_id} was submitted as {recorded['id']}, which already answers the "
-                                        "review(s) of another submission")
-                if _made(recorded["id"]) < _made(found["submission"]):
-                    raise ResponseError(f"{bundle_id} was recorded as submitted ({recorded['id']}) before the "
-                                        f"submission {found['submission']} that is answered: it is no answer to it")
-                if reference is not None and reference != recorded["reference"]:
-                    raise ResponseError(f"{bundle_id} is already recorded as submitted ({recorded['id']}) with "
-                                        + (f"the reference '{recorded['reference']}'" if recorded["reference"]
-                                           else "no reference")
-                                        + ": leave --reference out, and that record is tied to the answer")
-                if recorded["submitted_on"] != submitted_on:
-                    raise ResponseError(f"{bundle_id} is already recorded as submitted on {recorded['submitted_on']} "
-                                        f"({recorded['id']}): give that day, and that record is tied to the answer")
-                if db.one("SELECT stale FROM manuscript_build WHERE id = ?", (row["build"],))["stale"] \
-                        or not _approved(db, project_id, row["build"]):
-                    raise ResponseError(f"the build {row['build']} went stale or lost its approval since it was "
-                                        f"submitted as {recorded['id']}: build again, and resubmit that build")
-                sent = {"submission": recorded["id"], "venue": recorded["venue"]}
+                              (round_["submission"],))
+            sent, recorded = _submission_of_answer(db, project_id, bundle_id, bundle_row["build"],
+                                                   round_["submission"], submitted_on, home, prov, reference)
+            # after the record: submission.record, or the day of the record taken, has checked that
+            # submitted_on is a date; a refusal here rolls the new submission back with the rest
             if submitted_on < answered["submitted_on"]:
                 raise ResponseError(f"{submitted_on} is before {answered['submitted_on']}, the day of the "
-                                    f"submission {found['submission']} that is answered")
-            tex = db.one("SELECT tex_sha256 FROM manuscript_build WHERE id = ?", (letter["id"],))["tex_sha256"]
-            again = store.insert(db, "resubmission", {
-                "project_id": project_id, "answers_submission_id": found["submission"],
-                "submission_id": sent["submission"], "letter_build_id": letter["id"], "letter_tex_sha256": tex,
-                "diff_id": made["diff"], "diff_sha256": made["sha256"]}, prov)
+                                    f"submission {round_['submission']} that is answered")
+            tex = db.one("SELECT tex_sha256 FROM manuscript_build WHERE id = ?", (letter_build["id"],))["tex_sha256"]
+            resubmission_id = store.insert(db, "resubmission", {
+                "project_id": project_id, "answers_submission_id": round_["submission"],
+                "submission_id": sent["submission"], "letter_build_id": letter_build["id"], "letter_tex_sha256": tex,
+                "diff_id": stored_diff["diff"], "diff_sha256": stored_diff["sha256"]}, prov)
     except BaseException:
-        if made is not None and not made["already"]:
-            made["path"].unlink(missing_ok=True)
+        if stored_diff is not None and not stored_diff["already"]:
+            stored_diff["path"].unlink(missing_ok=True)
         raise
-    return {"resubmission": again, "submission": sent["submission"], "answers": found["submission"],
-            "build": row["build"], "letter_build": letter["id"], "diff": made["diff"], "diff_path": made["path"],
-            "counts": made["counts"], "venue": sent["venue"], "submitted_on": submitted_on,
-            "taken": recorded is not None,
+    return {"resubmission": resubmission_id, "submission": sent["submission"], "answers": round_["submission"],
+            "build": bundle_row["build"], "letter_build": letter_build["id"], "diff": stored_diff["diff"],
+            "diff_path": stored_diff["path"], "counts": stored_diff["counts"], "venue": sent["venue"],
+            "submitted_on": submitted_on, "taken": recorded is not None,
             "venue_of_the_reviews": answered["venue"] if answered["venue"] != sent["venue"] else None}
 
 
@@ -773,7 +824,7 @@ def state(db: Database, project_id: str) -> dict:
         counts = {name: sum(1 for item in its if item["state"] == name) for name in (*VERDICTS, "proposed")}
         waiting = [item["id"] for item in its if item["state"] == "proposed"]
         letter_id = mine[0]["letter_manuscript_id"]
-        letter, refused = _letter(db, project_id, letter_id)
+        letter_build, refused = _letter(db, project_id, letter_id)
         revised = _revised(db, project_id, sent["manuscript_id"], sent["build_id"])
         again = _answered(db, project_id, submission_id)
         missing, since, resubmitted = [], [], None
@@ -808,7 +859,7 @@ def state(db: Database, project_id: str) -> dict:
                               if item["amendment_signed"] else
                               "no signed protocol of that name and version is on record") + ")"
                            for item in its if item["state"] == "accepted" and item["amendment_name"]],
-            "letter": letter_id, "letter_build": again["letter_build_id"] if again else letter and letter["id"],
+            "letter": letter_id, "letter_build": again["letter_build_id"] if again else letter_build and letter_build["id"],
             "revised": resubmitted["build_id"] if resubmitted else revised,
             "resubmission": again and again["id"], "resubmitted_as": resubmitted and resubmitted["id"],
             "resubmitted_on": resubmitted and resubmitted["submitted_on"], "missing": missing, "since": since,
@@ -839,8 +890,3 @@ def sentence(found: dict) -> str:
     if at["amendments"]:
         said += "; amendment(s) named: " + ", ".join(at["amendments"])
     return said + "; " + "; ".join(at["missing"])
-
-
-__all__ = ["ACTIONS", "ACTOR", "CONTRACT", "ROLE", "ResponseError", "add_item", "compare", "decide", "diff",
-           "flagged", "items", "letters", "not_made", "open_round", "protocols", "receive", "record_proposals", "resubmit",
-           "reviews", "sentence", "state", "text"]

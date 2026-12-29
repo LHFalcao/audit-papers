@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import no_real_provider, temp_home
+from _util import temp_home
 from click.testing import CliRunner
 
 from auditpapers.cli import main
@@ -27,7 +27,6 @@ class Base(unittest.TestCase):
         self.addCleanup(patch.stop)
         os.environ.pop("AUDITPAPERS_DB_URL", None)
         os.environ.pop("AUDITPAPERS_HOME", None)
-        no_real_provider(self)
         here = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, here)

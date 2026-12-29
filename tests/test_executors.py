@@ -1,3 +1,5 @@
+"""The executors: the Docker sandbox and its command, the Apuana and Kaggle packages, what a package takes."""
+
 import json
 import os
 import shutil
@@ -7,11 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import yaml
-from _util import PROTOCOL_DIR, ROOT, temp_home
+from _util import ROOT, temp_home
 
-from auditpapers import rubric
-from auditpapers.data import fetch
 from auditpapers.executors import apuana, kaggle, local_docker, manual
 from auditpapers.executors.base import ExecutorError, JobSpec
 from auditpapers.hashing import sha256_file
@@ -429,163 +428,6 @@ class KaggleState(unittest.TestCase):
     def test_it_says_what_was_and_was_not_run_for_real(self):
         self.assertIn("two real jobs", kaggle.__doc__)
         self.assertIn("NOT VERIFIED", kaggle.__doc__)
-
-
-class Rubric(unittest.TestCase):
-    def setUp(self):
-        self.rubric = rubric.load(PROTOCOL_DIR / "rubric.yaml")
-        self.leaves = [leaf for section in rubric.SECTIONS for leaf in self.rubric[section]]
-
-    def _all(self, value, **extra):
-        return {leaf["id"]: {"judge_score": value, **extra} for leaf in self.leaves}
-
-    def test_result_cells_match_the_protocol_targets(self):
-        protocol = yaml.safe_load((PROTOCOL_DIR / "protocol.yaml").read_text(encoding="utf-8"))
-        targets = {t["cell_id"]: bool(t.get("central")) for t in protocol["targets"]}
-        cells = {leaf["id"]: bool(leaf.get("central")) for leaf in self.rubric["results"]}
-        self.assertEqual(cells, targets)
-
-    def test_everything_right_is_reproduced_but_provisional_until_a_human_reviews(self):
-        out = rubric.score(self.rubric, self._all(1.0))
-        self.assertEqual((out["classification"], out["provisional"]), ("reproduced", True))
-        self.assertAlmostEqual(out["total"], 1.0)
-        reviewed = rubric.score(self.rubric, self._all(1.0, human_score=1.0))
-        self.assertFalse(reviewed["provisional"])
-
-    def test_a_failed_central_cell_is_never_compensated(self):
-        judgements = self._all(1.0)
-        judgements["T2-ETTh1-96-DLinear-MSE"]["judge_score"] = 0.0
-        out = rubric.score(self.rubric, judgements)
-        self.assertGreater(out["total"], 0.8)                     # high total, still not a reproduction
-        self.assertEqual(out["classification"], "partial")
-        judgements["T2-ETTh1-96-DLinear-MAE"]["judge_score"] = 0.0
-        self.assertEqual(rubric.score(self.rubric, judgements)["classification"], "not reproduced")
-
-    def test_missing_judgement_is_inconclusive(self):
-        judgements = self._all(1.0)
-        judgements.pop("exec-leakage-clean")
-        out = rubric.score(self.rubric, judgements)
-        self.assertEqual((out["classification"], out["missing"]), ("inconclusive", ["exec-leakage-clean"]))
-
-    def test_human_score_wins_and_the_disagreement_is_listed(self):
-        judgements = self._all(1.0)
-        judgements["impl-split"]["human_score"] = 0.0
-        out = rubric.score(self.rubric, judgements)
-        self.assertEqual(out["disagreements"], [{"id": "impl-split", "judge": 1.0, "human": 0.0}])
-        self.assertLess(out["sections"]["implementation"], 1.0)
-
-    def test_result_judgements_come_from_the_registered_tolerances(self):
-        targets = [{"cell_id": "a", "within": True, "obtained": 0.37, "published": 0.375},
-                   {"cell_id": "b", "within": False, "obtained": 0.5, "published": 0.375}]
-        out = rubric.results_from_targets(targets)
-        self.assertEqual((out["a"]["judge_score"], out["b"]["judge_score"]), (1.0, 0.0))
-        self.assertEqual(out["a"]["judge"], "tool:tolerance")
-
-
-class Papers(unittest.TestCase):
-    def _manifest(self, tmp, **pdf):
-        body = yaml.safe_load((PROTOCOL_DIR / "paper_manifest.yaml").read_text(encoding="utf-8"))
-        body["pdf"].update(pdf)
-        path = Path(tmp) / "paper_manifest.yaml"
-        path.write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
-        return path
-
-    def test_paywalled_paper_is_never_downloaded_automatically(self):
-        with temp_home() as tmp, self.assertRaises(fetch.NotOpenAccess):
-            fetch.fetch_paper(self._manifest(tmp, open_access=False), tmp)
-
-    def test_manual_registration_pins_the_hash_and_refuses_another_file(self):
-        with temp_home() as tmp:
-            manifest = self._manifest(tmp, open_access=False, sha256=None)
-            first = Path(tmp) / "paper.pdf"
-            first.write_bytes(b"%PDF-1.7 first")
-            stored = fetch.register_manual_paper(manifest, first, tmp)
-            self.assertTrue(stored.exists())
-            pinned = yaml.safe_load(manifest.read_text(encoding="utf-8"))["pdf"]["sha256"]
-            self.assertEqual(pinned, sha256_file(first))
-            other = Path(tmp) / "other.pdf"
-            other.write_bytes(b"%PDF-1.7 second")
-            with self.assertRaises(fetch.HashMismatch):
-                fetch.register_manual_paper(manifest, other, tmp)
-
-    def test_pinning_a_hash_keeps_the_comments_of_the_manifest(self):
-        with temp_home() as tmp:
-            path = Path(tmp) / "dataset_manifest.yaml"
-            path.write_text("name: x\nsha256: null   # pinned on first download\nbytes: null\nnote: keep me\n",
-                            encoding="utf-8")
-            manifest = {"name": "x", "sha256": "a" * 64, "bytes": 10, "note": "keep me"}
-            fetch._pin(path, manifest, {"sha256": "a" * 64, "bytes": 10})
-            text = path.read_text(encoding="utf-8")
-            self.assertIn("# pinned on first download", text)
-            self.assertEqual(yaml.safe_load(text), manifest)
-
-    def test_pinning_falls_back_to_a_full_rewrite_when_the_field_is_not_a_plain_null(self):
-        with temp_home() as tmp:
-            path = Path(tmp) / "m.yaml"
-            path.write_text("name: x\n", encoding="utf-8")
-            manifest = {"name": "x", "sha256": "b" * 64}
-            fetch._pin(path, manifest, {"sha256": "b" * 64})
-            self.assertEqual(yaml.safe_load(path.read_text(encoding="utf-8")), manifest)
-
-    def test_only_https_sources(self):
-        with temp_home() as tmp, self.assertRaises(ValueError):
-            fetch._download("http://example.org/ETTh1.csv", tmp, None, 5)
-
-    def test_a_download_cut_short_too_long_or_redirected_off_https_stores_nothing(self):
-        """Sweep S-081, S-142: a cut file was hashed and pinned; an endless body filled the disk."""
-        import io
-
-        class Answer(io.BytesIO):
-            def __init__(self, body, length=None, arrived="https://example.org/ETTh1.csv"):
-                super().__init__(body)
-                self.headers = {} if length is None else {"Content-Length": str(length)}
-                self._arrived = arrived
-
-            def geturl(self):
-                return self._arrived
-
-        cases = {"ended at 4 of the 9 bytes": Answer(b"date", 9),
-                 "is over 3 bytes": Answer(b"date,HUFL"),
-                 "redirected off https": Answer(b"date", 4, arrived="http://example.org/ETTh1.csv")}
-        for said, answer in cases.items():
-            with self.subTest(said), temp_home() as tmp, \
-                    mock.patch.object(fetch.urllib.request, "urlopen", return_value=answer), \
-                    mock.patch.object(fetch.received, "__defaults__", (3 if "over" in said else fetch.MAX_BYTES,)):
-                with self.assertRaises(ValueError) as raised:
-                    fetch._download("https://example.org/ETTh1.csv", tmp, None, 5)
-                self.assertIn(said, str(raised.exception))
-                self.assertFalse((Path(tmp) / "bronze").exists())
-        with temp_home() as tmp, mock.patch.object(fetch.urllib.request, "urlopen", return_value=Answer(b"date", 4)):
-            _, _, size = fetch._download("https://example.org/ETTh1.csv", tmp, None, 5)
-        self.assertEqual(size, 4)
-
-    def test_bronze_layer_is_content_addressed_and_never_overwritten(self):
-        with temp_home() as tmp:
-            source = Path(tmp) / "ETTh1.csv"
-            source.write_text("date,OT\n", encoding="utf-8")
-            first, digest = fetch.store_bronze(tmp, source)
-            second, _ = fetch.store_bronze(tmp, source)
-            self.assertEqual(first, second)
-            self.assertIn(digest, first.as_posix())
-            first.write_text("corrupted", encoding="utf-8")
-            with self.assertRaises(fetch.HashMismatch):
-                fetch.store_bronze(tmp, source)
-
-    def test_a_copy_cut_short_leaves_no_object_and_the_next_one_stores_it(self):
-        """Sweep S-080: a truncated file stayed under the hash and every later store was refused."""
-        with temp_home() as tmp:
-            source = Path(tmp) / "ETTh1.csv"
-            source.write_text("date,OT\n" * 50, encoding="utf-8")
-
-            def cut_short(origin, target):
-                Path(target).write_text("date,", encoding="utf-8")
-                raise KeyboardInterrupt
-
-            with mock.patch.object(fetch.shutil, "copyfile", cut_short), self.assertRaises(KeyboardInterrupt):
-                fetch.store_bronze(tmp, source)
-            self.assertEqual([path for path in (Path(tmp) / "bronze").rglob("*") if path.is_file()], [])
-            stored, digest = fetch.store_bronze(tmp, source)
-            self.assertEqual(sha256_file(stored), digest)
 
 
 if __name__ == "__main__":

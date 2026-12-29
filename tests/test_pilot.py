@@ -12,13 +12,16 @@ from auditpapers import approvals, audit, conclusions, invalidation, lineage, pi
 _CODE_STATE = None
 
 
-def _run(tmp, db=None, **kwargs):
-    """Run the smoke pilot. The source tree is hashed once per test session, not once per run."""
+def _run(tmp, db=None, code=None, **kwargs):
+    """Run the smoke pilot. The source tree is hashed once per test session, not once per run.
+
+    `code` replaces entries of the recorded code state, as `{"dirty": True}` for an uncommitted tree.
+    """
     global _CODE_STATE
     if _CODE_STATE is None:
         _CODE_STATE = pilot.code_state(ROOT)
     db = db or memory_db()
-    with mock.patch.object(pilot, "code_state", lambda repo_root=None: dict(_CODE_STATE)):
+    with mock.patch.object(pilot, "code_state", lambda repo_root=None: {**_CODE_STATE, **(code or {})}):
         return _run_pilot(tmp, db, **kwargs)
 
 
@@ -100,6 +103,14 @@ class SmokePilot(unittest.TestCase):
     def test_statistical_analysis_is_exploratory_without_a_signed_protocol(self):
         self.assertEqual(self.outcome.analysis["test"], "diebold_mariano")
         self.assertEqual(self.outcome.analysis["kind"], "exploratory")
+
+    def test_the_report_says_why_the_analysis_is_exploratory(self):
+        """Final review R-0828: the report said 'Exploratory analysis' and left out the reason the analysis row records."""
+        row = self.db.one("SELECT deviation FROM analysis WHERE test = 'diebold_mariano'")
+        self.assertTrue(row["deviation"])
+        self.assertEqual(self.outcome.analysis["deviation"], row["deviation"])
+        text = Path(self.outcome.report_path).read_text(encoding="utf-8")
+        self.assertIn(f"**Exploratory** analysis: {row['deviation']}.", text)
 
     def test_report_includes_registered_seed_range(self):
         text = Path(self.outcome.report_path).read_text(encoding="utf-8")
@@ -219,11 +230,11 @@ class ScientificDecision(unittest.TestCase):
 
         targets = [{"central": True, "within": True, "model": "DLinear"},
                    {"central": False, "within": False, "model": "Repeat"}]
-        outcome = SimpleNamespace(targets=targets, system_ok=True)
-        self.assertEqual(pilot._classification(outcome, True, []), "inconclusive")
+        outcome = SimpleNamespace(targets=targets, system_ok=True, deviations=[])
+        self.assertEqual(pilot._classification(outcome, True), "inconclusive")
         targets[1]["within"] = True
         outcome.system_ok = False
-        self.assertEqual(pilot._classification(outcome, True, []), "inconclusive")
+        self.assertEqual(pilot._classification(outcome, True), "inconclusive")
 
 
 class ProtocolSnapshot(unittest.TestCase):
@@ -368,15 +379,11 @@ class Guards(unittest.TestCase):
             with self.assertRaisesRegex(pilot.PilotError, "dataset not found"):      # past both gates
                 _run(tmp, protocol_dir=directory, data="real", overrides=None)
 
-    def test_a_protocol_the_pilot_does_not_run_as_written_is_refused_before_any_run(self):
-        """Sweep S-106: every run was made and recorded, then the pilot crashed on the target of another model."""
+    def _refused_before_any_run(self, changes: dict) -> None:
+        """Each change made to a copy of the draft protocol is refused, in the words given, with no run made."""
         import shutil
 
         import yaml
-        changes = {"a target of Linear": lambda body: body["targets"][0].update(model="Linear"),
-                   "registers 'Naive'": lambda body: body["baselines"][0].update(name="Naive"),
-                   "registers ['DLinear', 'Linear']":
-                       lambda body: body["confirmatory_analysis"].update(comparison=["DLinear", "Linear"])}
         for said, change in changes.items():
             with self.subTest(said), temp_home() as tmp:
                 directory = Path(tmp) / "protocol"
@@ -389,6 +396,74 @@ class Guards(unittest.TestCase):
                     _run(tmp, db=db, protocol_dir=directory)
                 self.assertIn(said, str(raised.exception))
                 self.assertEqual(db.one("SELECT COUNT(*) AS n FROM run")["n"], 0)
+                self.assertEqual(db.one("SELECT COUNT(*) AS n FROM experiment")["n"], 0)
+
+    def test_a_protocol_the_pilot_does_not_run_as_written_is_refused_before_any_run(self):
+        """Sweep S-106: every run was made and recorded, then the pilot crashed on the target of another model."""
+        self._refused_before_any_run({
+            "a target of Linear": lambda body: body["targets"][0].update(model="Linear"),
+            "registers 'Naive'": lambda body: body["baselines"][0].update(name="Naive"),
+            "registers ['DLinear', 'Linear']":
+                lambda body: body["confirmatory_analysis"].update(comparison=["DLinear", "Linear"])})
+
+    def test_a_learning_rate_schedule_or_an_order_of_batches_the_pilot_does_not_train_with_is_refused(self):
+        """Final review R-0142: another schedule or unshuffled batches were signed, then trained as halving and shuffled."""
+        self._refused_before_any_run({
+            "registers 'constant'": lambda body: body["training"]["lr_schedule"].update(kind="constant"),
+            "shuffle_train is False": lambda body: body["training"].update(shuffle_train=False)})
+
+    def test_another_model_or_a_second_baseline_is_refused_before_any_run(self):
+        """Final review R-0187: a protocol naming another model or two baselines was run as DLinear against Repeat alone."""
+        self._refused_before_any_run({
+            "registers the model 'PatchTST'": lambda body: body["model"].update(name="PatchTST"),
+            "registers 2: Repeat, SeasonalNaive":
+                lambda body: body["baselines"].append({"name": "SeasonalNaive"})})
+
+    def test_a_target_on_a_metric_the_protocol_does_not_list_is_refused_before_any_run(self):
+        """Final review R-0022: a target on mae beside `metrics: [mse]` ended in KeyError after every run was recorded."""
+        self._refused_before_any_run({
+            "a target names mae, which the protocol's metrics do not list":
+                lambda body: body.update(metrics=["mse"])})
+
+    def test_the_report_of_extra_runs_is_written_when_the_protocol_lists_one_metric(self):
+        """Final review R-0022: with `metrics: [mse]` and extra runs, the report ended in KeyError on the MAE column."""
+        import shutil
+
+        import yaml
+        with temp_home() as tmp:
+            directory = Path(tmp) / "protocol"
+            shutil.copytree(DRAFT_PROTOCOL_DIR, directory)
+            body = yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8"))
+            body["metrics"] = ["mse"]
+            body["targets"] = [t for t in body["targets"] if t["metric"] == "mse"]
+            (directory / "protocol.yaml").write_text(yaml.safe_dump(body), encoding="utf-8")
+            _db, o = _run(tmp, protocol_dir=directory, extras=True)
+            text = Path(o.report_path).read_text(encoding="utf-8")
+            row = next(line for line in text.splitlines() if line.startswith("| Linear |"))
+            self.assertEqual(row.split("|")[4].strip(), "nan")          # the MAE column of a metric not computed
+            self.assertEqual(row.split("|")[5].strip(), "2")            # two Linear runs
+
+    def test_the_report_names_the_project_the_claims_were_written_to(self):
+        """Final review R-0830: for a protocol of an article, the report pointed `lineage show` at the protocol's id."""
+        import shutil
+
+        import yaml
+        with temp_home() as tmp:
+            directory = Path(tmp) / "protocol"
+            shutil.copytree(DRAFT_PROTOCOL_DIR, directory)
+            body = yaml.safe_load((directory / "protocol.yaml").read_text(encoding="utf-8"))
+            body["article"] = "my-article"
+            (directory / "protocol.yaml").write_text(yaml.safe_dump(body), encoding="utf-8")
+            _db, o = _run(tmp, protocol_dir=directory)
+            text = Path(o.report_path).read_text(encoding="utf-8")
+            self.assertIn("auditpapers lineage show <claim id> --project my-article", text)
+            self.assertIn("auditpapers lineage verify <claim id> --project my-article", text)
+
+    def test_an_even_or_non_positive_moving_average_kernel_is_refused_before_any_run(self):
+        """Final review R-0754: a kernel of 24 failed inside the first DLinear run, after runs were recorded."""
+        self._refused_before_any_run({
+            "moving_average_kernel is 24": lambda body: body["model"].update(moving_average_kernel=24),
+            "moving_average_kernel is -3": lambda body: body["model"].update(moving_average_kernel=-3)})
 
     def test_overrides_are_refused_on_real_data_and_unknown_ones_everywhere(self):
         with temp_home() as tmp:
@@ -406,6 +481,16 @@ class Guards(unittest.TestCase):
             self.assertEqual(o.analysis["kind"], "exploratory")
             # The system did its job: it caught the leak. What fails is the scientific result.
             self.assertTrue(o.system_ok, o.system_notes)
+
+    def test_an_uncommitted_tree_is_noted_without_failing_the_system(self):
+        """Final review R-0773: the system result was decided by the wording of the dirty-tree note.
+
+        A tree with uncommitted changes is a warning, not a failure: the run is accepted and says so.
+        """
+        with temp_home() as tmp:
+            _db, o = _run(tmp, code={"dirty": True})
+            self.assertTrue(o.system_ok, o.system_notes)
+            self.assertEqual(o.system_notes, ["no clean commit: results are tied to the source-tree hash only"])
 
     def test_conclusions_without_counter_arguments_do_not_reach_the_gate(self):
         with temp_home() as tmp:

@@ -147,7 +147,8 @@
                   "diebold_mariano",
                   "wilcoxon_signed_rank",
                   "paired_bootstrap"
-                ]
+                ],
+                "description": "What a study may name. `study check` and `study sign` refuse a value this code cannot run (hypotheses.STATISTICS, hypotheses.UNITS)."
               },
               "alpha": {
                 "type": "number",
@@ -159,7 +160,8 @@
                   "forecast_origin",
                   "cell",
                   "seed"
-                ]
+                ],
+                "description": "What a study may name. `study check` and `study sign` refuse a value this code cannot run (hypotheses.STATISTICS, hypotheses.UNITS)."
               },
               "direction": {
                 "enum": [
@@ -208,7 +210,8 @@
           "enum": [
             "multivariate_forecasting",
             "univariate_forecasting"
-          ]
+          ],
+          "description": "Recorded and signed; no code reads it."
         },
         "lookbacks": {
           "type": "array",
@@ -367,11 +370,13 @@
                   "cell",
                   "dataset",
                   "study"
-                ]
+                ],
+                "description": "The unit the budget is counted for."
               },
               "space": {
                 "type": "object",
-                "minProperties": 1
+                "minProperties": 1,
+                "description": "The hyperparameters that may be searched, by name."
               },
               "selection": {
                 "const": "validation",
@@ -407,7 +412,8 @@
       "enum": [
         "standardized",
         "original"
-      ]
+      ],
+      "description": "What a study may name. `study check` and `study sign` refuse a scale other than design.SCALE (design.scale_problems)."
     },
     "analysis": {
       "type": "object",
@@ -469,7 +475,8 @@
           "enum": [
             "report_as_failed",
             "retry_once_then_report"
-          ]
+          ],
+          "description": "report_as_failed: a run that fails is reported and not tried again. retry_once_then_report: it is tried once more, then reported."
         }
       }
     },

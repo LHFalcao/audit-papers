@@ -19,7 +19,8 @@ What a session may do:
 Protected places are refused for reading and writing: anything outside the working
 copy (which covers every credential folder of the user), `private/`, `var/` (the
 database and the stored evidence are reached through tools only), `notes/`, `.git/`,
-and files that look like secrets. Read-only places can be read and never written: the
+the project's own models in `src/auditpapers/models` (which an agent is asked to
+rewrite, and must not read), and files that look like secrets. Read-only places can be read and never written: the
 tests, the code of the tools, the benchmarks, the signed protocols, the session's own
 configuration. A check an agent could edit is not a check. Both lists go by name at
 any depth: a folder called `private` is protected wherever it is. A path whose parts
@@ -35,7 +36,9 @@ file; a Grep glob that holds several patterns starts where each of them starts. 
 search is refused when a place it starts in holds a protected directory,
 which means a session cannot search from the top of a working copy that has `private/`,
 `var/` or `notes/` in it. A session's working copy is a separate checkout without them;
-the owner's own folder is not a place to run a session. `.git/` and secret-looking files
+the owner's own folder is not a place to run a session. A working copy made by
+firstrun.make_workspace does hold the models, so a search from its top, from `src` or
+from `src/auditpapers` is refused too. `.git/` and secret-looking files
 are not filtered inside a recursive search. A recursive listing (`ls -R`) is a search
 for names and is decided the same way; with `-a` or `-A` it also lists `.git/`, so a
 start above `.git/` is refused too.
@@ -62,10 +65,9 @@ HARMLESS = frozenset({"TodoWrite", "WaitForMcpServers"})
 # tool runs nothing, but it is allowed for the project's tools only: seen on 2026-12-05,
 # Claude Code keeps MCP tools out of the context until they are asked for by name.
 TOOL_LOADER = "ToolSearch"
-READ_TOOLS = {"Read": ("file_path",), "Glob": ("path",), "Grep": ("path",),
-              "NotebookRead": ("notebook_path",)}
-WRITE_TOOLS = {"Write": ("file_path",), "Edit": ("file_path",), "MultiEdit": ("file_path",),
-               "NotebookEdit": ("notebook_path",)}
+READ_TOOLS = {"Read": "file_path", "Glob": "path", "Grep": "path", "NotebookRead": "notebook_path"}
+WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
+               "NotebookEdit": "notebook_path"}
 NETWORK_TOOLS = frozenset({"WebFetch", "WebSearch"})
 SUBAGENT_TOOLS = frozenset({"Task", "Agent", "Workflow"})
 
@@ -86,12 +88,17 @@ READ_ONLY_FILES = ("pyproject.toml", "uv.lock", "AGENTS.md", "CLAUDE.md", "SECUR
 _SHELL_SYNTAX = set(";|&<>$`(){}\\\n\r\"'!#*?[]")
 _PLAIN_WORD = re.compile(r"[A-Za-z0-9_./=@^:,+-][A-Za-z0-9_./=@^:,+~-]*")
 _GLOB_CHARS = re.compile(r"[*?\[{]")
-_SEARCH_SHIELDED = ("private", "var", "notes")       # a search may not start above these
+# A search may not start above these: every protected directory but `.git`, which a search
+# does not enter; `ls -a` does, and passes it as `also` (see _starts_above_protected).
+_SEARCH_SHIELDED = tuple(name for name in PROTECTED_DIRS if name != ".git")
 _GIT_READ = {"status", "diff", "log", "show", "rev-parse", "branch"}
 _GIT_FORBIDDEN_OPTIONS = ("--output", "--ext-diff", "--textconv", "--exec", "--upload-pack",
                           "--git-dir", "--work-tree", "--no-index", "--config")
+# Matched whole, while the long options above are matched as prefixes (`--output=x`).
+_GIT_FORBIDDEN_SHORT = ("-o", "-c", "-C")
 _GIT_BRANCH_OPTIONS = {"--show-current", "--list", "-a", "-r", "-v", "-vv"}
 _LS_OPTIONS = re.compile(r"-[a1lAhFR]+")
+_GIT_OPTION = re.compile(r"-{1,2}[A-Za-z0-9][A-Za-z0-9=._-]*")
 
 
 _WALK_LIMIT = 20000     # folders looked at below the start of a search before it is refused unread
@@ -120,12 +127,10 @@ def _holds_shielded(begin: Path) -> bool:
 class Decision:
     allowed: bool
     rule: str | None = None          # the rule that refused; None when allowed
-    paths: tuple = ()                # files the call would touch, as far as they are known
+    # every word that could name a file, as checked; for git this includes revisions,
+    # which cannot be told from paths
+    paths: tuple = ()
     record: bool = True              # False: someone else records this call (the tool layer)
-
-    @property
-    def reason(self) -> str:
-        return "allowed" if self.allowed else f"refused by rule {self.rule}"
 
 
 def _allow(paths=(), record=True) -> Decision:
@@ -185,65 +190,87 @@ class Policy:
         return _deny("deny:tool-search")
 
     # -- files ------------------------------------------------------------------
-    def _files(self, tool: str, tool_input: dict, fields: tuple, *, write: bool) -> Decision:
-        given = [tool_input.get(field) for field in fields]
+    def _files(self, tool: str, tool_input: dict, field: str, *, write: bool) -> Decision:
+        """A call that names a file: Read, Write, Edit, and the searches Glob and Grep.
+
+        The path in ``field`` must pass `path_rule`. A search also has every place its
+        patterns name checked the same way, after the path, and is refused when a place
+        where it starts holds a protected directory.
+        """
+        given = [tool_input.get(field)]
         search = tool in ("Glob", "Grep")
-        starts = []                      # where a search really starts, one per pattern
+        starts = []
         if search:
-            # No path means the working directory. A pattern can walk out on its own, or
-            # name a protected place directly.
-            given = [value if value is not None else "." for value in given]
+            if given[0] is None:
+                given[0] = "."                   # no path means the working directory
             base = given[0] if isinstance(given[0], str) else "."
-            field = "pattern" if tool == "Glob" else "glob"   # Grep's pattern is an expression
-            pattern = tool_input.get(field)
-            # Grep's glob goes to ripgrep as several patterns, split at blanks and at commas
-            # outside braces (the harness's own description of the field). Each one says
-            # where the search may go; the first confines nothing of the others.
-            pieces = _patterns(pattern) if tool == "Grep" else [pattern]
-            for piece in pieces:
-                if not isinstance(piece, str) or not piece:
-                    continue
-                if self.seen_as:
-                    piece = _relative_to(piece, self.seen_as) or piece
-                if _walks_out(piece):
-                    return _deny("deny:outside-workspace", (piece,))
-                # An exclusion ("!dir/**") confines nothing: the search still starts where
-                # it starts. Taken for a directory, it let a search over the whole working
-                # copy through (seen in a real session on 2026-12-06).
-                if piece.lstrip().startswith("!"):
-                    continue
-                norm = piece.replace("\\", "/")
-                if tool == "Grep" and "/" not in norm:
-                    # Ripgrep matches a slashless --glob at any depth under base, so it
-                    # never narrows where the search starts (SEC-01).
-                    given.append(f"{base.rstrip('/')}/{norm}")
-                    starts.append(base)
-                    continue
-                literal = _GLOB_CHARS.split(norm, maxsplit=1)[0]
-                literal = literal if literal.endswith("/") or literal == norm \
-                    else literal.rpartition("/")[0]
-                if literal.strip("/"):
-                    target_dir = f"{base.rstrip('/')}/{literal.strip('/')}"
-                    given.append(target_dir)
-                    if tool == "Grep" and literal == norm and not norm.endswith("/") \
-                            and not (Path(self.workspace).resolve() / target_dir).exists():
-                        starts.append(base)
-                    else:
-                        starts.append(target_dir)
-                else:
-                    starts.append(base)
-            starts = starts or [base]
+            found = self._search_starts(tool, tool_input, base)
+            if isinstance(found, Decision):
+                return found
+            names, starts = found
+            given += names
         seen = []
         for value in given:
             rule, shown = self.path_rule(value, write=write)
             seen.append(shown)
             if rule:
                 return _deny(rule, seen)
-        # A pattern that begins with a plain directory confines the search to it: that
-        # directory, checked above, is where the search really starts.
         if search and any(self._starts_above_protected(start) for start in starts):
             return _deny("deny:search-over-protected", seen)
         return _allow(seen)
+
+    def _search_starts(self, tool: str, tool_input: dict, base: str) -> Decision | tuple[list, list]:
+        """Where a search from ``base`` really starts, one place per pattern.
+
+        Returns the places the patterns name, to be checked by name, and the starts; or the
+        refusal of a pattern that walks out of the working copy on its own. A pattern that
+        begins with a plain directory confines the search to it: that directory is where
+        the search starts. Grep's glob goes to ripgrep as several patterns, split at blanks
+        and at commas outside braces (the harness's own description of the field); each one
+        says where the search may go, and the first confines nothing of the others.
+        """
+        names, starts = [], []
+        field = "pattern" if tool == "Glob" else "glob"   # Grep's pattern is an expression
+        pattern = tool_input.get(field)
+        pieces = _patterns(pattern) if tool == "Grep" else [pattern]
+        for piece in pieces:
+            if not isinstance(piece, str) or not piece:
+                continue
+            if self.seen_as:
+                piece = _relative_to(piece, self.seen_as) or piece
+            if _walks_out(piece):
+                return _deny("deny:outside-workspace", (piece,))
+            # An exclusion ("!dir/**") confines nothing: the search still starts where
+            # it starts. Taken for a directory, it let a search over the whole working
+            # copy through (seen in a real session on 2026-12-06).
+            if piece.lstrip().startswith("!"):
+                continue
+            norm = piece.replace("\\", "/")
+            if tool == "Grep" and "/" not in norm:
+                # Ripgrep matches a slashless --glob at any depth under base, so it
+                # never narrows where the search starts.
+                names.append(f"{base.rstrip('/')}/{norm}")
+                starts.append(base)
+                continue
+            literal = _GLOB_CHARS.split(norm, maxsplit=1)[0]
+            literal = literal if literal.endswith("/") or literal == norm \
+                else literal.rpartition("/")[0]
+            if literal.strip("/"):
+                target_dir = f"{base.rstrip('/')}/{literal.strip('/')}"
+                names.append(target_dir)
+                # A Grep glob with no wildcard names one file when that file exists;
+                # it is looked for in the working copy as this code sees it.
+                local = target_dir
+                if self.seen_as:
+                    local = _relative_to(target_dir, self.seen_as) or target_dir
+                if tool == "Grep" and literal == norm and not norm.endswith("/") \
+                        and not (Path(self.workspace).resolve() / local).exists():
+                    starts.append(base)
+                else:
+                    starts.append(target_dir)
+            else:
+                starts.append(base)
+        return names, starts or [base]
 
     def _starts_above_protected(self, start: str, also: tuple = ()) -> bool:
         if self.seen_as:
@@ -310,10 +337,15 @@ class Policy:
         if _SHELL_SYNTAX & set(command):
             return _deny("deny:shell-syntax")
         try:
+            # shlex, not str.split: it splits at blank, tab, CR and LF only, so a word holding
+            # another space (a no-break space, a vertical tab) stays one word and is refused.
             words = shlex.split(command)
         except ValueError:
+            # Cannot fire while _SHELL_SYNTAX holds both quotes and the backslash; kept so
+            # that a change to that set fails closed.
             return _deny("deny:shell-syntax")
-        if not words or not all(_PLAIN_WORD.fullmatch(word) or word == "--" for word in words):
+        # _PLAIN_WORD takes `--` too.
+        if not words or not all(_PLAIN_WORD.fullmatch(word) for word in words):
             return _deny("deny:shell-syntax")
         program, arguments = words[0], words[1:]
         if program == "pwd" and not arguments:
@@ -335,13 +367,13 @@ class Policy:
 
     def _git(self, subcommand: str, arguments: list) -> Decision:
         for word in arguments:
-            if word.startswith(_GIT_FORBIDDEN_OPTIONS) or word in ("-o", "-c", "-C"):
+            if word.startswith(_GIT_FORBIDDEN_OPTIONS) or word in _GIT_FORBIDDEN_SHORT:
                 return _deny("deny:shell")
         if subcommand == "branch":
             if any(word not in _GIT_BRANCH_OPTIONS for word in arguments):
                 return _deny("deny:shell")              # anything else creates or deletes
             return _allow()
-        return self._arguments(arguments, re.compile(r"-{1,2}[A-Za-z0-9][A-Za-z0-9=._-]*"))
+        return self._arguments(arguments, _GIT_OPTION)
 
     def _arguments(self, arguments: list, option: re.Pattern) -> Decision:
         """Options of a known shape, and paths that stay inside the readable working copy."""

@@ -24,7 +24,7 @@ process:
   - Read the question, then the evidence in the UNTRUSTED-DATA block.
   - "Write statements that bear on the question. Each is one sentence about what named papers report, naming each paper by its key exactly as given."
   - "Keep a statement small: for each paper it names it cites exactly one passage, and that passage alone says everything the statement attributes to that paper. If it would take two passages of the same paper, write two statements."
-  - "Under each statement give its evidence: for every paper the statement names, at least one passage reference and the words copied from that passage, character for character, with the relation 'supports' or 'contradicts'."
+  - "Under each statement give its evidence: for every paper the statement names, its one passage reference and the words copied from that passage, character for character, with the relation 'supports' or 'contradicts'."
   - "Where two papers say opposite things, write one statement that says they differ and quote both, each with the relation 'supports': each passage supports what the statement says of its paper. Do not decide which is right."
   - "Use 'contradicts' only for a passage that says the opposite of your statement. A statement needs at least one passage that supports it."
 rules:

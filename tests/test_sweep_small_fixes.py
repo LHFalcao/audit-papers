@@ -14,14 +14,14 @@ from types import SimpleNamespace
 from unittest import mock
 
 from _runs import a_run
-from _util import no_real_provider, world
+from _util import world
 from test_cli_flow import WithHome
 
 from auditpapers import agentrun, approvals, charter, codestate, hygiene, localrun
 from auditpapers.cli import main
 from auditpapers.data.fetch import HashMismatch
 from auditpapers.executors import local_docker
-from auditpapers.executors.base import ExecutorError
+from auditpapers.executors.base import ExecutorError, JobSpec
 from auditpapers.provenance import Provenance, ProvenanceError
 from auditpapers.providers.base import ProviderError
 from auditpapers.providers.cli_adapters import GatewayProvider
@@ -163,6 +163,26 @@ class AJobThatFailsOrHangs(unittest.TestCase):
             executor._remove_container("job-a")                       # no answer, and no exception
         self.assertTrue(all(call.kwargs["timeout"] == local_docker.DOCKER_ASK_S for call in asked.call_args_list))
 
+    def test_a_job_past_its_limit_whose_kill_is_not_answered_is_removed_by_force_and_said_so(self):
+        """Final review R-0577: an unanswered kill was ignored and a plain `docker rm` left the container running."""
+        asked = []
+
+        def docker(argv, **kwargs):
+            asked.append(argv)
+            if argv[1] in ("run", "kill"):                 # the job outruns its limit; the kill gets no answer
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("shutil.which", return_value="docker"), \
+                mock.patch("subprocess.run", side_effect=docker):
+            executor = local_docker.LocalDockerExecutor(Path(tmp))
+            spec = JobSpec(run_id="job_1", code_dir=tmp, entrypoint="run.py", code_sha256="0" * 64, timeout_s=1)
+            executor.submit(spec, "job-a")
+            said = (executor._dir("job-a") / "stderr.txt").read_text(encoding="utf-8")
+            self.assertEqual(executor.status("job-a").state, "failed")
+        self.assertIn("[the container could not be confirmed stopped]", said)
+        self.assertEqual(asked[-1], ["docker", "rm", "--force", local_docker._name("job-a")])
+
 
 class TheGatewayAddress(unittest.TestCase):
     """S-111 to S-113: the check was a prefix of the text, so the key could go in clear to another host."""
@@ -203,7 +223,6 @@ class TheGatewayAddress(unittest.TestCase):
 class OneLineAndNoTraceback(WithHome):
     def setUp(self):
         super().setUp()
-        no_real_provider(self)
 
     def refused(self, words, said):
         done = self.runner.invoke(main, words)

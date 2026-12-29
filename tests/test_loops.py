@@ -144,6 +144,12 @@ class Boundaries(WithLoop):
         self.assertNotEqual(LoopContract(**good).sha256,
                             LoopContract(**{**good, "max_attempts": 3}).sha256)
 
+    def test_a_boundary_given_as_one_string_is_refused(self):
+        """Final review R-0698: a string of boundaries was read character by character, so it guarded nothing."""
+        with self.assertRaises(TypeError):
+            LoopContract(name="fix", done="no finding", boundaries="tests", max_attempts=2)
+        LoopContract(name="fix", done="no finding", boundaries=["tests"], max_attempts=2)
+
 
 class Record(WithLoop):
     def test_start_and_end_are_in_the_audit_log_with_the_contract_and_the_count(self):

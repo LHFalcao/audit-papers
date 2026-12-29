@@ -166,6 +166,13 @@ class ClaudeCode(Scripted):
         raw, _ = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
         self.assertEqual(raw, "I would rather not.")
 
+    def test_a_structured_output_given_as_null_hands_the_text_result_to_the_router(self):
+        """Final review R-0792: a null structured output was returned as the answer 'null',
+        and the JSON in the text result was never read, as the agy adapter reads it."""
+        self.script(stdout=envelope(structured_output=None, result='{"answer": "yes"}'))
+        raw, _ = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+        self.assertEqual(json.loads(raw), {"answer": "yes"})
+
     def test_through_a_batch_file_the_schema_travels_in_the_prompt(self):
         batch = Launcher((sys.executable, FAKE), batch=True)
         self.script(stdout=envelope(result='{"answer": "yes"}'))
@@ -582,6 +589,17 @@ class Antigravity(Scripted):
                 with self.assertRaises(QuotaExceeded):
                     self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
 
+    def test_a_limit_the_model_wrote_in_its_steps_is_not_a_limit_reached(self):
+        """Final review R-0795: a failed run whose events held no error was searched whole, the
+        model's own words included, so a crash was told as a usage limit reached."""
+        step = {"event": "step_update", "step_update": {"conversation_id": "c", "step_index": 1,
+                                                        "state": "DONE", "step_type": "planner_response",
+                                                        "text": "retry on a rate limit"}}
+        self.script(stdout=events(INIT, step), stderr="crash", exit=1)
+        error = self.refused()
+        self.assertNotIsInstance(error, QuotaExceeded)
+        self.assertIn("crash", str(error))
+
     def test_a_key_or_a_token_in_what_the_tool_said_is_redacted_before_its_words_are_cut(self):
         key = "AI" + "za" + "a1B2c3D4e5" * 4                    # made up, spelled in parts
         token = "ya" + "29." + "a1B2c3D4e5" * 4
@@ -608,8 +626,8 @@ class Antigravity(Scripted):
         made = self.provider()
         said = made.capabilities
         self.assertEqual((made.name, made.executable, made.package), ("antigravity", "agy", None))
-        self.assertEqual((said.family, said.billing, said.code_agent, said.accepts_private_data,
-                          said.structured_output), ("google", "subscription", False, False, True))
+        self.assertEqual((said.family, said.billing, said.accepts_private_data),
+                         ("google", "subscription", False))
 
     def test_the_router_records_a_subscription_call_with_its_tokens_and_no_price(self):
         db, project, _ = world()

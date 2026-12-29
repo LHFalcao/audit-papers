@@ -240,7 +240,7 @@ class TheAgents(Counted):
 
     def test_a_kind_the_reviewer_does_not_know_is_not_read_as_a_citation(self):
         with self.assertRaises(ValueError) as raised:
-            manuscript_reviewer._record(self.db, self.a, "x1", "rumour", "rec_1", None, None)
+            manuscript_reviewer._described(self.db, self.a, "x1", "rumour", "rec_1", None, None)
         self.assertIn("'rumour' is not a kind of record", str(raised.exception))
 
     def test_the_writer_is_given_a_count_under_a_key_with_its_words(self):

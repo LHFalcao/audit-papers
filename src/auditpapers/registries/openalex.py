@@ -21,10 +21,10 @@ import json
 import re
 import urllib.parse
 
-from ..literature import LiteratureError, normalize_arxiv_id, normalize_doi
+from ..literature import ARXIV_DOI_PREFIX, LiteratureError, normalize_arxiv_id, normalize_doi
 from .base import RegistryError, SearchResult, Transport, http_get, short_note
 
-__all__ = ["OpenAlex", "RegistryError", "SearchResult", "to_record"]
+__all__ = ["OpenAlex", "to_record"]
 
 NAME = "openalex"
 API = "https://api.openalex.org/works"
@@ -37,7 +37,6 @@ _SCOPES = {
     "title_abstract_keywords": "search.title_abstract_keywords",
 }
 _FILTER_KEY = re.compile(r"^[a-z][a-z0-9_.]*$")
-_ARXIV_DOI = "10.48550/arxiv."
 
 
 def _http_get(url: str, headers: dict, timeout: int = 60) -> bytes:
@@ -77,9 +76,9 @@ def _arxiv_id(work: dict, doi: str | None) -> str | None:
                 return normalize_arxiv_id(candidate.replace("http://", "https://"))[0]
             except LiteratureError:
                 continue
-    if doi and doi.startswith(_ARXIV_DOI):
+    if doi and doi.startswith(ARXIV_DOI_PREFIX):
         try:
-            return normalize_arxiv_id(doi[len(_ARXIV_DOI):])[0]
+            return normalize_arxiv_id(doi[len(ARXIV_DOI_PREFIX):])[0]
         except LiteratureError:
             return None
     return None

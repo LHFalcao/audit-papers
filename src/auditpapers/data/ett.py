@@ -1,4 +1,8 @@
-"""ETT (Electricity Transformer Temperature) hourly datasets."""
+"""ETT (Electricity Transformer Temperature) hourly datasets.
+
+This file and `windows.py` are copied alone into a remote job as `apdata/` (training.py), so
+they import nothing of this package but each other.
+"""
 
 from __future__ import annotations
 
@@ -7,16 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .windows import Split
-
 ETT_COLUMNS = ["HUFL", "HULL", "MUFL", "MULL", "LUFL", "LULL", "OT"]
-ETTH_ROWS = 17420
-
-
-def etth_split() -> Split:
-    """The 12 / 4 / 4 month split used for ETTh1 and ETTh2 (months of 30 days)."""
-    month = 30 * 24
-    return Split((0, 12 * month), (12 * month, 16 * month), (16 * month, 20 * month))
 
 
 def load_ett(path: str | Path) -> tuple[pd.DatetimeIndex, np.ndarray]:

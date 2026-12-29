@@ -87,7 +87,7 @@ class Mapping(unittest.TestCase):
         self.assertEqual(text, "from_publication_date:2021-01-01,is_retracted:false,"
                                "to_publication_date:2026-12-31,type:article")
         for bad in ({"Type": "x"}, {"type": "a,is_oa:true"}, {"type": ""}, {"1type": "x"}):
-            with self.assertRaises(openalex.RegistryError):
+            with self.assertRaises(base.RegistryError):
                 openalex.filter_text(bad, None)
 
 
@@ -177,16 +177,16 @@ class Client(unittest.TestCase):
         self.assertIn("search.title_and_abstract=", url)
         self.assertIn("filter=from_publication_date%3A2021-01-01%2Cto_publication_date%3A2026-12-31%2Ctype%3Aarticle",
                       url)
-        with self.assertRaises(openalex.RegistryError):
+        with self.assertRaises(base.RegistryError):
             self.search(FakeTransport(), scope="everything")
 
     def test_unusable_answers_and_oversized_requests_are_errors(self):
-        with self.assertRaises(openalex.RegistryError):
+        with self.assertRaises(base.RegistryError):
             self.search(lambda url, headers: b"<html>busy</html>")
-        with self.assertRaises(openalex.RegistryError):
+        with self.assertRaises(base.RegistryError):
             self.search(lambda url, headers: b'{"error": "nope"}')
         client = openalex.OpenAlex(transport=FakeTransport())
-        with self.assertRaises(openalex.RegistryError):
+        with self.assertRaises(base.RegistryError):
             client.search("term " * 1000, limit=2, retrieved_at=NOW)
 
     def test_untitled_works_are_counted_not_hidden(self):
@@ -199,7 +199,7 @@ class Client(unittest.TestCase):
     def test_plain_http_is_refused(self):
         with mock.patch("auditpapers.registries.base._open",
                         side_effect=AssertionError("network call attempted")), \
-                self.assertRaises(openalex.RegistryError):
+                self.assertRaises(base.RegistryError):
             openalex._http_get("http://api.openalex.org/works", {})
 
 

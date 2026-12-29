@@ -5,8 +5,11 @@ hands out the highest priority first and, within a priority, the oldest. It
 skips, with a recorded reason, anything it may not start:
 
   * the approval is no longer 'approved' (changed, cancelled, rejected);
-  * the project is not active, or the limit of active projects is exceeded;
+  * the project is not active;
   * the estimated cost does not fit the budget.
+
+Above the limit of active projects nothing is taken: `next_item` raises
+`ledger.BudgetExceeded` before it looks at any item, and records nothing.
 
 The queue never starts anything by itself: the caller still goes through
 ``execution.submit``, which re-checks the approval against the exact artifact.
@@ -100,7 +103,7 @@ def next_item(db: Database, prov: Provenance, *, active_projects_limit: int = 1,
                 continue                       # stays queued until the project is active again
             cost = float(item["estimated_cost_usd"] or 0.0)
             if cost > 0:
-                project_id = db.one("SELECT project_id FROM queue_item WHERE id = ?", (item["id"],))["project_id"]
+                project_id = _project_of(db, item["id"])
                 try:
                     ledger.authorize(db, project_id=project_id, billing=billing, estimated_usd=cost)
                 except ledger.BudgetExceeded as error:

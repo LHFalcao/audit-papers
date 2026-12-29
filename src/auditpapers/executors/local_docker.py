@@ -181,13 +181,13 @@ class LocalDockerExecutor:
             )
             if done.returncode != 0:
                 state = "failed"
-            (self._dir(idempotency_key) / "stderr.txt").write_text(_bounded_stderr(_text(done.stderr)),
-                                                                   encoding="utf-8")
+            (directory / "stderr.txt").write_text(_bounded_stderr(_text(done.stderr)), encoding="utf-8")
         except subprocess.TimeoutExpired as expired:
-            _docker(["docker", "kill", _name(idempotency_key)])
-            (self._dir(idempotency_key) / "stderr.txt").write_text(
-                _bounded_stderr(_text(expired.stderr)) + f"\n[stopped after the {spec.timeout_s} s limit]\n",
-                encoding="utf-8")
+            killed = _docker(["docker", "kill", _name(idempotency_key)])
+            said = _bounded_stderr(_text(expired.stderr)) + f"\n[stopped after the {spec.timeout_s} s limit]\n"
+            if killed is None or killed.returncode:
+                said += "[the container could not be confirmed stopped]\n"
+            (directory / "stderr.txt").write_text(said, encoding="utf-8")
             state = "failed"
         _record_state(directory, state)
         self._remove_container(idempotency_key)
@@ -195,7 +195,8 @@ class LocalDockerExecutor:
 
     @staticmethod
     def _remove_container(key: str) -> None:
-        _docker(["docker", "rm", _name(key)])
+        # --force also stops a container that is still running (a kill that was not answered).
+        _docker(["docker", "rm", "--force", _name(key)])
 
     def find(self, idempotency_key: str) -> str | None:
         return idempotency_key if self._dir(idempotency_key).is_dir() else None

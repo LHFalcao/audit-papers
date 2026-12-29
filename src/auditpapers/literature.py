@@ -4,7 +4,8 @@ The rule enforced here is the counterpart of "the model does no arithmetic":
 **the model does not cite from memory**.
 
 - A paper exists in the database only because a registry returned it or a human
-  typed it in. An agent cannot create one.
+  typed it in. An agent cannot create one. No command types one in today, and a paper
+  typed in (registry ``manual``) can never be verified: its citations get no level 1.
 - A search is recorded with its query, its date and the hash of what came back,
   and only if a signed review protocol planned it.
 - A screening decision or an extracted value written by an agent is a proposal; the
@@ -49,7 +50,6 @@ from .ids import utcnow
 from .protocol import Protocol
 from .provenance import Provenance, check_read
 
-REGISTRIES = ("crossref", "openalex", "arxiv", "semantic_scholar")
 STAGES = ("title_abstract", "full_text")
 MIN_QUOTE_CHARS = 20
 CHECKER = "tool:citations"
@@ -135,7 +135,8 @@ _ARXIV_NEW = re.compile(r"^(\d{2})(\d{2})\.(\d{4,5})(?:v(\d+))?$")
 _ARXIV_OLD = re.compile(r"^([a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v(\d+))?$")
 _ARXIV_PREFIXES = ("https://arxiv.org/abs/", "http://arxiv.org/abs/", "https://arxiv.org/pdf/",
                    "http://arxiv.org/pdf/", "arxiv:")
-_ARXIV_DOI = "10.48550/arxiv."
+ARXIV_DOI_PREFIX = "10.48550/arxiv."
+"""The DOI arXiv mints for a preprint is this prefix followed by the arXiv identifier."""
 
 
 def normalize_doi(value: str) -> str:
@@ -172,6 +173,12 @@ def normalize_arxiv_id(value: str) -> tuple[str, int | None]:
     raise LiteratureError(f"not an arXiv identifier: {value!r}")
 
 
+def join_arxiv_id(base: str, version: int | None) -> str:
+    """The arXiv identifier as text from the two parts ``normalize_arxiv_id`` returns: ``base`` or
+    ``base`` followed by ``v<N>``."""
+    return f"{base}v{version}" if version else base
+
+
 def title_key(title: str) -> str:
     """Letters and digits of a title, lower-case: stable under punctuation and spacing."""
     folded = unicodedata.normalize("NFKD", title).casefold()
@@ -187,10 +194,10 @@ def dedup_key(record: dict) -> str:
     """
     if record.get("doi"):
         doi = normalize_doi(record["doi"])
-        if not doi.startswith(_ARXIV_DOI):
+        if not doi.startswith(ARXIV_DOI_PREFIX):
             return "doi:" + doi
         if not record.get("arxiv_id"):
-            return "arxiv:" + normalize_arxiv_id(doi[len(_ARXIV_DOI):])[0]
+            return "arxiv:" + normalize_arxiv_id(doi[len(ARXIV_DOI_PREFIX):])[0]
     if record.get("arxiv_id"):
         return "arxiv:" + normalize_arxiv_id(record["arxiv_id"])[0]
     if record.get("openalex_id"):
@@ -349,7 +356,9 @@ _HEDGE = re.compile(
     r"\b(?:only|except|unless|however|but|although|though|whereas|despite|may|might|could|"
     r"sometimes|partially|partly|rarely|seldom|hardly|limited|preliminary)\b", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[.!?][\"')\]]*\s+(?=[\"'(\[]*[A-Z])")
-_ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|et al|figs?|eqs?|sec|tab|vs|cf|resp|approx|no)|\b[A-Z])\.$")
+# A full stop after one of these words, in any case ("Fig.", "fig."), or after a single capital
+# (an initial), does not end a sentence. The single capital stays case-sensitive, so "a." still does.
+_ABBREVIATION = re.compile(r"(?:\b(?i:e\.g|i\.e|et al|figs?|eqs?|sec|tab|vs|cf|resp|approx|no)|\b[A-Z])\.$")
 
 
 def _sentence_bounds(text: str) -> list[int]:
@@ -444,29 +453,40 @@ def number_value(literal: str) -> Decimal | None:
         return None
 
 
+def _number_word_written(value: int, quote: str) -> bool:
+    """Is the whole number ``value`` written as its English word in the quote?
+
+    Not as a part of a longer word or a hyphenated number word ("twenty-five"), and "one" not
+    before "of".
+    """
+    after_one = r"(?!\s+of\b)" if value == 1 else ""
+    pattern = (r"(?<![^\W\d_])(?<![^\W\d_]-)" + _NUMBER_WORDS[value]
+               + r"(?![^\W\d_])(?!-[^\W\d_])" + after_one)
+    return re.search(pattern, quote, re.IGNORECASE) is not None
+
+
 def _number_in(value: float | Decimal, quote: str) -> bool:
     """Is the number written in the quote, as a number and not as part of another one?
 
     The quote's numbers are read by ``numbers_written`` and compared with the value as numbers:
     0.375 is written in "0.3750" and in ".375", 1000 in "1,000", 3 in "3.0", 0.00005 (which a
     JSON answer gives as 5e-05) in "0.00005" and in "5e-5". Not as digits of a name, and with
-    its sign: 0.5 is not written in "changes by -0.5", -0.5 is. Not from a zero-padded part or a
-    decimal comma or a date: 7 is not written in "2016-07-01", nor 375 or 0.375 in "0,375". A whole number up to twenty
-    also counts when it is written as its English word ("five runs" for 5), but not inside a
-    longer number word ("twenty-five", "fifty-five"), nor "one" before "of" ("one of the
-    strongest baselines" is no count of one; "twenty of them" is twenty): papers write small
-    counts that way. Seen
-    on 2026-12-07: without this, a count stated in words was refused and the extractor then
-    answered "not reported". A number written in the quote still proves only that it is
-    written, not that it was read right: a section, a year or a reference number passes.
+    its sign: 0.5 is not written in "changes by -0.5", -0.5 is. Not from a zero-padded part or
+    a decimal comma or a date: 7 is not written in "2016-07-01", nor 375 or 0.375 in "0,375".
+
+    A whole number up to twenty also counts when it is written as its English word ("five runs"
+    for 5), but not inside a longer number word ("twenty-five", "fifty-five"), nor "one" before
+    "of" ("one of the strongest baselines" is no count of one; "twenty of them" is twenty):
+    papers write small counts that way. Seen on 2026-12-07: without this, a count stated in
+    words was refused and the extractor then answered "not reported". A number written in the
+    quote still proves only that it is written, not that it was read right: a section, a year
+    or a reference number passes.
     """
     if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
         return False
     if isinstance(value, Decimal) and not value.is_finite():
         return False
-    if isinstance(value, int) and 0 <= value < len(_NUMBER_WORDS) and re.search(
-            r"(?<![^\W\d_])(?<![^\W\d_]-)" + _NUMBER_WORDS[value] + r"(?![^\W\d_])(?!-[^\W\d_])" + (r"(?!\s+of\b)" if value == 1 else ""),
-            quote, re.IGNORECASE):
+    if isinstance(value, int) and 0 <= value < len(_NUMBER_WORDS) and _number_word_written(value, quote):
         return True
     # the shortest digits that give the value: 0.1, not 0.1000000000000000055
     wanted = value if isinstance(value, Decimal) else Decimal(repr(value))
@@ -474,6 +494,8 @@ def _number_in(value: float | Decimal, quote: str) -> bool:
 
 
 # --- protocol --------------------------------------------------------------
+# What `literature sign` checks beyond the schema is ``protocol_problems``: it stands with the
+# venue tiers below, because half of it is the tier rule and it reads their ``_VENUE_WORD``.
 
 def register_protocol(db: Database, project_id: str, protocol: Protocol, prov: Provenance) -> str:
     """Record a review protocol (``protocol.load(directory, "review_protocol")``)."""
@@ -520,8 +542,7 @@ def register_paper(db: Database, project_id: str, record: dict, prov: Provenance
         return existing["id"]
     arxiv_id = None
     if record.get("arxiv_id"):
-        base, version = normalize_arxiv_id(record["arxiv_id"])
-        arxiv_id = f"{base}v{version}" if version else base
+        arxiv_id = join_arxiv_id(*normalize_arxiv_id(record["arxiv_id"]))
     return store.insert(db, "paper", {
         "project_id": project_id, "dedup_key": key, "registry": record["registry"],
         "doi": normalize_doi(record["doi"]) if record.get("doi") else None,
@@ -534,12 +555,24 @@ def register_paper(db: Database, project_id: str, record: dict, prov: Provenance
 
 
 def planned_search(body: dict, registry: str, query: str) -> dict:
-    """What the protocol fixes for one query: its scope, its filters and the publication window."""
+    """What the protocol fixes for one query: its scope, its filters and the publication window.
+
+    The keys are the keyword arguments of every registry client's ``search``.
+    """
     for search in body["searches"]:
         if search["registry"] == registry and search["query"] == query:
             return {"scope": search.get("scope", "all"), "filters": search.get("filters", {}),
                     "window": body["window"]}
     raise LiteratureError("this query is not in the signed protocol; amend the protocol first")
+
+
+def _checked_search(protocol: Protocol, registry: str, query: str) -> tuple[dict, dict]:
+    """The protocol's body and what it fixes for this query, once the protocol is signed and
+    valid and lists this query for this registry; otherwise a ``LiteratureError``."""
+    if not protocol.signed:
+        raise LiteratureError("the review protocol must be signed before the first search")
+    body = validate("review_protocol", protocol.body)
+    return body, planned_search(body, registry, query)
 
 
 def run_search(
@@ -548,14 +581,13 @@ def run_search(
 ) -> dict:
     """Run one planned query through a registry client and record everything it returned.
 
-    Nothing is sent before the protocol is checked. The raw response goes to the bronze layer
-    under its hash, with the request URLs (which never carry a key), and the search row points
+    Nothing is sent before the protocol is checked. What the client kept goes to the bronze
+    layer under its hash: the pages as the client read them (parsed JSON for OpenAlex, the
+    decoded text for arXiv) with the request URLs (which never carry a key), written as
+    canonical JSON. The hash is of that file, not of the bytes received. The search row points
     at it. Returns what ``record_search`` returns plus the counts a report needs.
     """
-    if not protocol.signed:
-        raise LiteratureError("the review protocol must be signed before the first search")
-    body = validate("review_protocol", protocol.body)
-    planned = planned_search(body, registry, query)
+    body, planned = _checked_search(protocol, registry, query)
     if client.name != registry:
         raise LiteratureError(f"the client queries '{client.name}', not '{registry}'")
     executed_at = utcnow()
@@ -588,16 +620,14 @@ def record_search(
 
     ``n_returned`` counts the works the registry sent, including any that could not be turned
     into a record; ``n_matched`` is how many it said match. ``response_sha256`` is the hash of
-    the stored raw response; without one, the hash of the records is kept.
+    the file ``run_search`` stored (the pages as the client read them, not the bytes received);
+    without one, the hash of the records is kept.
 
     ``protocol`` is the review protocol as it is on disk now. It must be signed and must list
     this query for this registry: a search nobody planned is a deviation, and a deviation is a
     new protocol version, not a silent extra.
     """
-    if not protocol.signed:
-        raise LiteratureError("the review protocol must be signed before the first search")
-    body = validate("review_protocol", protocol.body)
-    planned = planned_search(body, registry, query)
+    body, planned = _checked_search(protocol, registry, query)
     limit = body["limits"]["max_records_per_search"]
     if len(records) > limit:
         raise LiteratureError(f"{len(records)} records exceed the protocol limit of {limit} per search")
@@ -610,7 +640,10 @@ def record_search(
         run_id = store.insert(db, "search_run", {
             "project_id": project_id, "protocol_id": protocol_id, "protocol_signed": True,
             "registry": registry,
-            "query": query, "filters_json": canonical_json(planned),
+            "query": query,
+            "filters_json": canonical_json(planned),     # the whole plan: scope, filters, window
+            # n_hits: the works the registry sent, including any that became no record; the
+            # search_hit rows below count distinct papers
             "executed_at": executed_at or utcnow(),
             "n_hits": len(records) if n_returned is None else n_returned, "n_matched": n_matched,
             "response_sha256": response_sha256 or sha256_json(records), "response_uri": response_uri,
@@ -796,9 +829,6 @@ def screening_digest(db: Database, *, project_id: str, protocol_id: str, stage: 
     return sha256_json({"protocol_sha256": row["sha256"], "stage": stage, "papers": status})
 
 
-_TEXT_WAITS = "has a stored text and no decision of the owner at full_text"
-
-
 def stages_of(body: dict) -> list[str]:
     """The screening stages a review protocol names, in the order a paper goes through them."""
     return [stage for stage in STAGES if stage in body["screening"]["stages"]]
@@ -831,14 +861,14 @@ def inclusion(db: Database, *, project_id: str, protocol_id: str, before: str | 
     stored = {item["paper_id"] for item in db.query(
         "SELECT id, paper_id FROM document WHERE project_id = ? ORDER BY id", (project_id,))
         if before is None or written_before(item["id"], before)}
-    papers, waiting = [], []
+    papers, waiting, to_read = [], [], []
     for paper_id in sorted(listed):
         decisions: dict[str, dict | None] = {}
         state = None
         for stage in stages:
-            found = decided[stage].get(paper_id) or {}
-            verdict = found.get("verdict")
-            decisions[stage] = {"verdict": verdict, "criterion": found.get("criterion")} if verdict else None
+            status = decided[stage].get(paper_id) or {}
+            verdict = status.get("verdict")
+            decisions[stage] = {"verdict": verdict, "criterion": status.get("criterion")} if verdict else None
             if state is not None or verdict == "include":
                 continue
             if verdict == "exclude":
@@ -848,11 +878,14 @@ def inclusion(db: Database, *, project_id: str, protocol_id: str, before: str | 
                 waiting.append({"paper_id": paper_id, "stage": stage,
                                 "why": f"{paper_id} is 'unsure' at {stage}: the owner decides it"})
             elif stage == "full_text" and paper_id not in stored:
-                state = "not retrieved"
+                state = "not retrieved"            # the state as printed; its key below is not_retrieved
             else:
                 state = "undecided"
-                why = _TEXT_WAITS if stage == "full_text" else f"has no decision of the owner at {stage}"
+                why = ("has a stored text and no decision of the owner at full_text" if stage == "full_text"
+                       else f"has no decision of the owner at {stage}")
                 waiting.append({"paper_id": paper_id, "stage": stage, "why": f"{paper_id} {why}"})
+                if stage == "full_text":           # its text is stored (the branch above took the rest)
+                    to_read.append(paper_id)
         papers.append({"paper_id": paper_id, "state": state or "included", "decisions": decisions})
 
     def those(state: str) -> list[str]:
@@ -860,8 +893,7 @@ def inclusion(db: Database, *, project_id: str, protocol_id: str, before: str | 
 
     return {"protocol_id": protocol_id, "stages": stages, "papers": papers, "included": those("included"),
             "excluded": those("excluded"), "not_retrieved": those("not retrieved"), "waiting": waiting,
-            "to_read": [item["paper_id"] for item in waiting
-                        if item["stage"] == "full_text" and item["why"].endswith(_TEXT_WAITS)],
+            "to_read": to_read,
             "sha256": sha256_json({"protocol_sha256": row["sha256"], "stages": stages, "papers": papers})}
 
 
@@ -1034,10 +1066,15 @@ def cite(
     """Tie a claim to the words that support or contradict it. Returns the link id.
 
     Records the checks a program can make: the passage was located (always, or the link is
-    refused), the reference exists (when the paper came from a registry response) and the
-    version is the one that was read (when the document carries an arXiv version or a DOI; the
-    citation must then name exactly that identifier; a file registered by hand gets level 2
-    only from the owner, ``attest_version``). The record of the located passage also
+    refused), the reference exists (level 1, when the paper came from a registry response)
+    and the version is the one that was read (level 2).
+
+    Level 2 passes when the document was filed under an arXiv version or a DOI (``add_document``
+    checked that it belongs to the paper); that identifier is recorded as ``cite_as`` and is
+    what a citation of these words must name (P-37). Nothing in this function compares it with a
+    reference list. A file registered by hand gets level 2 only from the owner, ``attest_version``.
+    A paper typed in by hand (registry ``manual``) gets no level 1, so its citations are never
+    verified; no command registers such a paper today. The record of the located passage also
     says whether the quote is a whole sentence and which negations or hedges it leaves out
     (see ``quote_context``).
     """

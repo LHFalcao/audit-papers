@@ -20,12 +20,17 @@ closed on purpose: a number can reach the printed text through a command no chec
 statement has no need of one.
 
 `read` returns the keys a statement uses and what is wrong with it; it writes nothing.
+
+The module also holds how the value of a record is printed (`format_value`): a statement is
+bound to a record only if its value can be printed truthfully (`manuscript.record_problem`), and
+the build prints it with the same rule (`manuscript_build`). It reads no record.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from math import floor, isfinite, log10
 
 RESULT = "res"
 # The citation commands the build supports (natbib), all read by the manuscript check.
@@ -77,6 +82,7 @@ _LOCATOR = re.compile(r"(?:(?:see|cf\.|e\.g\.,?)\s+)?(?:p|pp|ch|chap|sec|fig|tab
                       r"\d+(?:\s*(?:-|--|\u2013)\s*\d+)?", re.IGNORECASE)
 _RESULT_FORM = re.compile(r"\\res\{([^{}\s]*)\}")
 _CITE_FORM = re.compile(r"\\(" + "|".join(CITE) + r")((?:\[[^\[\]{}]*\]){0,2})\{([^{}]*)\}")
+_REFERENCE_FORM = re.compile(r"\\(" + "|".join(sorted(_LABEL_COMMANDS)) + r")\{([A-Za-z0-9_.:\-]+)\}")
 
 
 @dataclass
@@ -98,9 +104,13 @@ def is_key(text: str) -> bool:
 
 def _notes_problem(notes: str) -> str | None:
     for note in re.findall(r"\[([^\[\]]*)\]", notes):
-        if not (_PLAIN_NOTE.fullmatch(note) or _LOCATOR.fullmatch(note.strip())):
+        if _PLAIN_NOTE.fullmatch(note) or _LOCATOR.fullmatch(note.strip()):
+            continue
+        if any(char.isnumeric() for char in note):
             return (f"the note '[{note}]' of a citation holds a number that is not a page, section, table or "
                     "figure: a number reaches the text only through \\res")
+        return (f"the note '[{note}]' of a citation holds a character a note may not hold (letters without "
+                "accents, spaces and . , ; : ~ ( ) ' -)")
     return None
 
 
@@ -125,7 +135,7 @@ def read(text: str) -> Reading:
                 allowed = _SYMBOLS_MATH if math else _SYMBOLS_TEXT
                 if symbol == "\\":
                     problems.append("'\\\\' breaks the line: a statement is one sentence or a few, in one paragraph")
-                elif symbol in "()[]":
+                elif symbol and symbol in "()[]":
                     problems.append(f"'\\{symbol}' opens or closes mathematics: write inline mathematics "
                                     "between single dollar signs")
                 elif not symbol or symbol not in allowed:
@@ -167,18 +177,19 @@ def read(text: str) -> Reading:
                 index = form.end()
                 continue
             if name in _LABEL_COMMANDS:
-                form = re.compile(r"\\" + name + r"\{([A-Za-z0-9_.:\-]+)\}").match(text, index)
-                if form is None:
+                form = _REFERENCE_FORM.match(text, index)
+                if form is None or form.group(1) != name:
                     problems.append(f"a reference is written \\{name}{{<label>}}, with no space, and a label of "
                                     "letters, digits and _ . : -")
                     index += 1 + len(name)
                     continue
                 index = form.end()
                 continue
+            allowed = (_MATH | _TEXT) if math else _TEXT
             if _CITE_LIKE.fullmatch(name):
                 problems.append(f"\\{name} is not one of the citation commands the build supports "
                                 f"({', '.join(CITE)})")
-            elif name not in (_MATH | _TEXT if math else _TEXT):
+            elif name not in allowed:
                 where = "in mathematics" if math else "in text"
                 problems.append(f"\\{name} is not a command a statement may use {where}")
             index += 1 + len(name)
@@ -211,7 +222,48 @@ def read(text: str) -> Reading:
     return found
 
 
-def keys_in(text: str) -> tuple[list[str], list[str]]:
-    """The result keys and the citation keys a text uses, each once, in the order of the text."""
-    reading = read(text)
-    return reading.results, reading.cited
+# -- values ---------------------------------------------------------------------------------
+
+# How many decimals a value keeps. Below the smallest or above the largest of FIXED, a value is
+# written in scientific notation with SIGNIFICANT digits. A count, an alpha and a p-value have
+# their own rules in format_value and are not in this table.
+DECIMALS = {"metric": 3, "mean_difference": 3, "statistic": 2}
+FIXED = (1e-4, 1e6)
+SIGNIFICANT = 3
+
+
+class Unprintable(ValueError):
+    """A value that cannot be printed truthfully: the message says why."""
+
+
+def _scientific(value: float, digits: int) -> str:
+    mantissa, exponent = f"{value:.{digits - 1}e}".split("e")
+    return rf"{mantissa}\times 10^{{{int(exponent)}}}"
+
+
+def format_value(value: float, field: str) -> str:
+    """The LaTeX of one value, as the text prints it. ``field``: 'metric' or the number of a test.
+
+    A value that cannot be printed truthfully (not finite; a p-value of exactly zero, which is
+    below what the computation resolves; a count that is not whole) raises Unprintable.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        raise Unprintable(f"{value!r} is not a finite number")
+    if field == "n":
+        if float(value) != int(value) or value < 0:
+            raise Unprintable(f"a count is a whole number, not {value}")
+        return str(int(value))
+    if field == "alpha":
+        # As the protocol wrote it (0.05, 0.01), down to FIXED[0]; below, as a p-value that small is.
+        return f"{value:g}" if value >= FIXED[0] else _scientific(value, 2)
+    if field in ("p_value", "adjusted_p_value"):
+        # Three decimals down to 0.001, and two significant digits below.
+        if not 0 < value <= 1:
+            raise Unprintable(f"a p-value of {value!r} cannot be printed truthfully: print the statistic instead")
+        return f"{value:.3f}" if value >= 0.001 else _scientific(value, 2)
+    if value == 0:
+        return "0"
+    if not FIXED[0] <= abs(value) < FIXED[1]:
+        return _scientific(value, SIGNIFICANT)
+    places = max(DECIMALS[field], SIGNIFICANT - 1 - floor(log10(abs(value))))
+    return f"{value:.{places}f}"

@@ -11,8 +11,9 @@ it is enough, so three are read and put together by code:
 - the **raw** mode keeps the lines as printed, hyphens included. It is the evidence for
   putting hyphens back: a word split at a line end keeps its hyphen when the hyphenated
   form occurs inside a line somewhere in the same document and the joined form never
-  does; it loses it when the joined form occurs; otherwise it stays as extracted and is
-  counted as undecided. Nothing outside the document decides.
+  does; it loses it when the joined form occurs and the hyphenated form never does;
+  otherwise (both forms occur, or neither) it stays as extracted and is counted as
+  undecided. Nothing outside the document decides.
 
 The reader runs in a disposable container with no network (``docker/extract``): a PDF from
 outside is an untrusted file. What comes back is text, which is data: every passage is
@@ -48,6 +49,7 @@ from pathlib import Path
 from . import documents, store
 from .data.fetch import HashMismatch, store_bronze
 from .db import Database
+from .executors.local_docker import DOCKER_ASK_S
 from .hashing import canonical_json, sha256_file
 from .ids import new_id
 from .literature import MIN_QUOTE_CHARS, LiteratureError, add_document, matching_form
@@ -56,6 +58,9 @@ from .security.prompts import scan_injection
 from .security.untrusted_files import read_plain
 
 IMAGE = "auditpapers-extract:1"
+DEADLINE_S = 120      # the container is stopped after this many seconds
+MEMORY_MB = 1024      # and may use this much memory
+HOST_GRACE_S = 60     # the host waits this much longer than the container, for the order to stop it
 MODES = {"default": (), "layout": ("-layout",), "raw": ("-raw",)}
 VERSION_FILE = "version.txt"
 READINGS = (*(f"{mode}.txt" for mode in MODES), VERSION_FILE)   # all the reader may leave
@@ -83,7 +88,7 @@ Reader = Callable[[Path, Path], str | None]
 # --- the reader ------------------------------------------------------------
 
 def command(pdf_dir: str | Path, out_dir: str | Path, name: str, *, image: str = IMAGE,
-            deadline_s: int = 120, memory_mb: int = 1024) -> list[str]:
+            deadline_s: int = DEADLINE_S, memory_mb: int = MEMORY_MB) -> list[str]:
     """The exact `docker run` argv. Pure, so the isolation flags can be tested."""
     return [
         "docker", "run", "--rm", "--name", name,
@@ -107,10 +112,7 @@ def command(pdf_dir: str | Path, out_dir: str | Path, name: str, *, image: str =
     ]
 
 
-SAME_TEXT = "same-text:"      # the source of the note that a file read to the text of a document already there
-
-
-def docker_reader(image: str = IMAGE, *, timeout_s: int = 120, memory_mb: int = 1024) -> Reader:
+def docker_reader(image: str = IMAGE, *, deadline_s: int = DEADLINE_S, memory_mb: int = MEMORY_MB) -> Reader:
     """The reader in a disposable container: no network, read-only, unprivileged, timed."""
 
     def read(pdf_dir: Path, out_dir: Path) -> str | None:
@@ -126,43 +128,26 @@ def docker_reader(image: str = IMAGE, *, timeout_s: int = 120, memory_mb: int = 
             # The readings go to files; what the reader prints is read only for its last words,
             # and bytes that are not UTF-8 (a hostile PDF chooses them) are replaced.
             done = subprocess.run(  # nosec B603 - argv built by command()
-                command(pdf_dir, out_dir, name, image=image, deadline_s=timeout_s,
+                command(pdf_dir, out_dir, name, image=image, deadline_s=deadline_s,
                         memory_mb=memory_mb),
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s + 60, check=False)
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=deadline_s + HOST_GRACE_S, check=False)
         except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
-                subprocess.run(["docker", "kill", name], capture_output=True, check=False)  # nosec B603 B607
-            return f"stopped after the {timeout_s} s limit"
+            # The order to stop is timed too: a daemon that hangs must not hang the reading with it.
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(["docker", "kill", name], capture_output=True, check=False,  # nosec B603 B607
+                               timeout=DOCKER_ASK_S)
+            return f"stopped after the {deadline_s} s limit"
         except OSError as error:
             return f"docker could not be started: {error}"
-        if done.returncode in (124, 137):
-            return f"stopped inside the container after the {timeout_s} s limit"
+        if done.returncode == 124:
+            return f"stopped inside the container after the {deadline_s} s limit"
+        if done.returncode == 137:
+            # A kill: by `timeout` after its grace, or by the memory ceiling. The container is
+            # removed (--rm), so which of the two it was cannot be asked afterwards.
+            return f"killed inside the container: the {deadline_s} s limit, or the {memory_mb} MB of memory it may use"
         if done.returncode != 0:
             said = (done.stderr or b"").decode("utf-8", "replace")
             return said.strip()[-400:] or f"exit code {done.returncode}"
-        return None
-
-    return read
-
-
-def host_reader() -> Reader:
-    """The same three readings by a ``pdftotext`` installed on this machine. **Not isolated.**
-
-    For tests and for measuring the extractor. The command line never uses it.
-    """
-    program = shutil.which("pdftotext")
-
-    def read(pdf_dir: Path, out_dir: Path) -> str | None:
-        if program is None:
-            return "pdftotext is not installed on this machine"
-        said = subprocess.run([program, "-v"], capture_output=True, text=True, check=False)  # nosec B603
-        (out_dir / "version.txt").write_text(said.stderr, encoding="utf-8")
-        for mode, flags in MODES.items():
-            done = subprocess.run(  # nosec B603
-                [program, *flags, str(pdf_dir / "paper.pdf"), str(out_dir / f"{mode}.txt")],
-                capture_output=True, text=True, timeout=300, check=False)
-            if done.returncode != 0:
-                return done.stderr.strip()[-400:] or f"exit code {done.returncode}"
         return None
 
     return read
@@ -250,6 +235,11 @@ def assemble(default: str, layout: str, raw: str) -> tuple[str, dict]:
 
 # --- from a stored PDF to a document ---------------------------------------
 
+# The source of the report that notes a file read to the text of a document already there:
+# ``same-text:<artifact id of the file>=<document id>``.
+SAME_TEXT = "same-text:"
+
+
 def _readings(out_dir: Path) -> dict[str, str]:
     """What the reader left, by file name: the four files it was asked for, as text.
 
@@ -276,6 +266,25 @@ def _readings(out_dir: Path) -> dict[str, str]:
     return readings
 
 
+def _already_read(db: Database, project_id: str, paper_id: str, artifact_id: str) -> dict | None:
+    """The document (``id``, ``n_passages``) a stored file was read to, or ``None``.
+
+    Either the document read from that file, or the one its text turned out to equal: a
+    second file of the paper whose text is that of a document already there gives no new
+    document, only the note ``same-text:<artifact>=<document>`` written by ``read_pdf``.
+    """
+    found = db.one("SELECT id, n_passages FROM document WHERE project_id = ? AND paper_id = ? "
+                   "AND artifact_id = ?", (project_id, paper_id, artifact_id))
+    if found is not None:
+        return found
+    same = db.one("SELECT source FROM artifact WHERE project_id = ? AND kind = 'report' AND source LIKE ? "
+                  "ORDER BY id LIMIT 1", (project_id, f"{SAME_TEXT}{artifact_id}=%"))
+    if same is None:
+        return None
+    return db.one("SELECT id, n_passages FROM document WHERE project_id = ? AND id = ?",
+                  (project_id, same["source"].rsplit("=", 1)[1]))
+
+
 def _extractor(version_text: str, image: str | None) -> str:
     found = _VERSION.search(version_text)
     where = f" in {image}" if image else " on the host"
@@ -290,7 +299,7 @@ def read_pdf(
     """Read the stored PDF of a paper into a document with passages. Returns ids and counts.
 
     The newest stored file of the paper is read. Reading the same file again returns the
-    document already there. ``image`` is only recorded (``None`` for the host reader).
+    document already there. ``image`` is only recorded (``None`` when the reader is not a container).
     """
     if prov.kind == "agent":
         raise LiteratureError("a PDF is read by a tool, never by an agent")
@@ -298,15 +307,7 @@ def read_pdf(
     if not kept:
         raise LiteratureError("no PDF is stored for this paper: fetch it or add it by hand first")
     pdf = kept[-1]
-    existing = db.one("SELECT id, n_passages FROM document WHERE project_id = ? AND paper_id = ? "
-                      "AND artifact_id = ?", (project_id, paper_id, pdf["artifact_id"]))
-    if existing is None:
-        # A second file of the paper that read to the text of a document already there (noted below).
-        same = db.one("SELECT source FROM artifact WHERE project_id = ? AND kind = 'report' AND source LIKE ? "
-                      "ORDER BY id LIMIT 1", (project_id, f"{SAME_TEXT}{pdf['artifact_id']}=%"))
-        if same:
-            existing = db.one("SELECT id, n_passages FROM document WHERE project_id = ? AND id = ?",
-                              (project_id, same["source"].rsplit("=", 1)[1]))
+    existing = _already_read(db, project_id, paper_id, pdf["artifact_id"])
     if existing:
         return {"document_id": existing["id"], "passages": existing["n_passages"], "new": False}
     source = Path(home) / pdf["uri"]
@@ -344,20 +345,21 @@ def read_pdf(
                 text_uri=stored_text.relative_to(Path(home)).as_posix())
             passages = db.query("SELECT ordinal, page, text FROM passage WHERE document_id = ? ORDER BY ordinal",
                                 (out["document_id"],))
-            hits = [{"passage": row["ordinal"], "page": row["page"], "pattern": hit["pattern"],
-                     "excerpt": hit["excerpt"]}
-                    for row in passages for hit in scan_injection(row["text"])]
-            report = {"paper_id": paper_id, "document_id": out["document_id"], "pdf_sha256": pdf["sha256"],
-                      "version": pdf["version"], "extractor": extractor, "passages": len(passages),
-                      **counts, "instruction_like": hits}
-            if not out["new"]:
+            if out["new"]:
+                hits = [{"passage": row["ordinal"], "page": row["page"], "pattern": hit["pattern"],
+                         "excerpt": hit["excerpt"]}
+                        for row in passages for hit in scan_injection(row["text"])]
+                report = {"paper_id": paper_id, "document_id": out["document_id"], "pdf_sha256": pdf["sha256"],
+                          "version": pdf["version"], "extractor": extractor, "passages": len(passages),
+                          **counts, "instruction_like": hits}
+                source_of_report = f"document:{out['document_id']}"
+            else:
                 # This file reads to the text of a document already there: no second document and
                 # no second reading report. What is kept is that this file was read, so that the
                 # paper is not read again at every `literature read`.
                 report = {"paper_id": paper_id, "same_text_as_document": out["document_id"],
                           "pdf_sha256": pdf["sha256"], "version": pdf["version"], "extractor": extractor}
-            source_of_report = (f"document:{out['document_id']}" if out["new"]
-                                else f"{SAME_TEXT}{pdf['artifact_id']}={out['document_id']}")
+                source_of_report = f"{SAME_TEXT}{pdf['artifact_id']}={out['document_id']}"
             staged_report = Path(tmp) / f"{paper_id}.reading.json"
             staged_report.write_bytes(canonical_json(report).encode("utf-8"))
             stored_report, digest = store_bronze(home, staged_report)
@@ -390,9 +392,6 @@ def waiting(db: Database, project_id: str) -> list[str]:
     out = []
     for paper in db.query("SELECT id FROM paper WHERE project_id = ? ORDER BY created_at, id", (project_id,)):
         kept = documents.stored(db, project_id, paper["id"])
-        if kept and not db.one("SELECT 1 AS found FROM document WHERE project_id = ? AND paper_id = ? "
-                               "AND artifact_id = ?", (project_id, paper["id"], kept[-1]["artifact_id"])) \
-                and not db.one("SELECT 1 AS found FROM artifact WHERE project_id = ? AND kind = 'report' "
-                               "AND source LIKE ?", (project_id, f"{SAME_TEXT}{kept[-1]['artifact_id']}=%")):
+        if kept and _already_read(db, project_id, paper["id"], kept[-1]["artifact_id"]) is None:
             out.append(paper["id"])
     return out

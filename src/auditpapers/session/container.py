@@ -1,4 +1,4 @@
-"""An agent session inside a container that holds nothing of this project.
+"""An agent session inside a container whose image holds nothing of this project.
 
     run_container_session(db, home=..., project="...", role="agent:programmer",
                           prompt=..., prompt_sha256=..., workspace=..., control=..., budget=...)
@@ -8,6 +8,15 @@ policy, the records and the project's tools stay on the host: this function star
 session service (service.py) for the length of the session, and the session's settings
 point at it over HTTP (files.py, `ServiceLink`). So the database, this package and the
 owner's files never enter the container.
+
+The control folder is the one thing besides /work that the container sees: it is mounted
+read-only at /control, because the harness reads the session's settings and tool-server
+file there. A caller that uses one control folder for every session (the trials do) also
+leaves in it the settings, the kept answers and the proxy logs of earlier sessions. Two
+layers keep a session from reading them: the harness's own block on reads outside its
+working directory (files.py sets it in the settings) and the policy, which refuses any
+absolute path outside /work. Neither has been tried on a real container. A control
+folder for each session would remove the question; that is the owner's decision.
 
 Two values enter it, both by environment variable and neither on a command line or in a
 file: the session's ticket for the service, and the owner's subscription login for the
@@ -58,24 +67,17 @@ from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 
-from .. import callguard, calls
 from ..db import Database
-from ..hashing import sha256_text_normalized
-from ..ids import new_id
-from ..security.redact import redact_and_cut
 from . import files, supervisor
 from .policy import Policy
 from .runner import (
-    PROVIDER,
-    UNKNOWN_DENIALS,
     SessionResult,
-    _count,
-    _read,
-    _record_harness_denials,
-    _refused,
+    begin,
+    calls_so_far,
+    failure_text,
+    finish,
     interrupted,
     session_environment,
-    unfinished,
 )
 from .service import Served, SessionService
 from .supervisor import Budget
@@ -90,11 +92,16 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _ENDPOINT = re.compile(r"[a-z0-9.-]+:\d{1,5}\Z")
 PROXY_PORT = 3128
 PROXY_PROGRAM = "/opt/auditpapers/proxy.js"
+REACH_PROGRAM = "/opt/auditpapers/reach.js"
 HOST_GATEWAY = "host-gateway"                     # Docker's name for the host, as seen inside
 BRIDGE = "docker0"                                # Docker Engine's default bridge on Linux
 # The session's home inside when it runs as the owner: the image's home belongs to its
 # own user, and a harness that cannot write its home does not start.
 SESSION_HOME = "/tmp"  # nosec B108 - a folder inside the container, not on the host
+# Every `docker run` here: a missing image is a failure, never a fetch from a registry.
+_NO_PULL = ("--pull", "never")
+# The container's processes get no capabilities and cannot gain privileges.
+_HARDENED = ("--cap-drop", "ALL", "--security-opt", "no-new-privileges")
 
 
 @dataclass(frozen=True)
@@ -119,12 +126,11 @@ def run_arguments(container: Container, *, name: str, workspace: Path, control: 
     for folder in (workspace, control):
         if "," in str(folder):
             raise ValueError("a mounted folder cannot have a comma in its path")
-    words = [*container.docker, "run", "--rm", "--interactive", "--name", name,
+    words = [*container.docker, "run", "--rm", "--interactive", *_NO_PULL, "--name", name,
              "--workdir", WORK,
              "--mount", f"type=bind,src={workspace},dst={WORK}",
              "--mount", f"type=bind,src={control},dst={CONTROL},readonly",
-             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-             "--pids-limit", str(container.pids), "--memory", container.memory,
+             *_HARDENED, "--pids-limit", str(container.pids), "--memory", container.memory,
              "--cpus", container.cpus, *_host_name(container)]
     owner = _owner()
     if owner:
@@ -224,8 +230,7 @@ def open_network(container: Container, tag: str, forward_port: int | None,
     forward = f"{forward_port}={container.service_host}:{forward_port}" if forward_port else ""
     steps = [
         ("network", "create", "--internal", network.name),
-        ("run", "--detach", "--rm", "--name", network.proxy,
-         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        ("run", "--detach", "--rm", *_NO_PULL, "--name", network.proxy, *_HARDENED,
          "--pids-limit", "64", "--memory", "256m", *_host_name(container),
          "--env", "ALLOW=" + ",".join(container.allow), "--env", "FORWARD=" + forward,
          container.image, "node", PROXY_PROGRAM),
@@ -235,17 +240,22 @@ def open_network(container: Container, tag: str, forward_port: int | None,
         done = _docker(container, environment, *words)
         if not done.ok:
             close_network(container, network, environment)
-            why = done.detail or redact_and_cut(done.stderr.strip(), 200) or done.status
-            raise NetworkError(f"docker {words[0]} {words[1]} failed: {why}")
+            raise NetworkError(f"docker {words[0]} {words[1]} failed: {failure_text(done, 200)}")
     return network
 
 
 def close_network(container: Container, network: Network, environment: dict) -> str:
-    """Take the proxy and the network away. Returns what the proxy wrote."""
+    """Take the proxy and the network away.
+
+    Returns what the proxy wrote, or one line saying why its log could not be read: the
+    proxy runs with `--rm`, so once it is gone its log is gone too.
+    """
     said = _docker(container, environment, "logs", network.proxy)
     _docker(container, environment, "kill", network.proxy)
     _docker(container, environment, "network", "rm", network.name)
-    return (said.stdout + said.stderr) if said.ok else ""
+    if said.ok:
+        return said.stdout + said.stderr
+    return f"the proxy's log could not be read: {failure_text(said, 200)}\n"
 
 
 def _docker_environment(extra: dict) -> dict:
@@ -255,8 +265,8 @@ def _docker_environment(extra: dict) -> dict:
 
 def image_version(container: Container, extra_env: dict | None = None) -> supervisor.Outcome:
     """Ask the harness inside the image for its version."""
-    return supervisor.run([*container.docker, "run", "--rm", container.image, "claude",
-                           "--version"], env=_docker_environment(extra_env or {}),
+    return supervisor.run([*container.docker, "run", "--rm", *_NO_PULL, container.image,
+                           "claude", "--version"], env=_docker_environment(extra_env or {}),
                           budget=Budget(wall_s=180, silence_s=180))
 
 
@@ -269,27 +279,13 @@ def run_container_session(
 ) -> SessionResult:
     """Run one Claude Code session for a role inside a container and record how it ended."""
     container = container or Container()
-    row = db.one("SELECT id FROM project WHERE name = ?", (project,))
-    if row is None:
-        raise ValueError(f"project '{project}' not found")
-    project_id = row["id"]
-    session_id = new_id("ses")
-    record = {"project_id": project_id, "role": role, "provider": PROVIDER,
-              "model": model or "default", "contract": contract, "prompt_sha256": prompt_sha256,
-              "input_sha256": sha256_text_normalized(prompt), "run_ref": run_ref or session_id,
-              "session_id": session_id, "cycle": cycle, "attempt_no": attempt_no}
-
-    def not_started(status: str, why: str) -> SessionResult:
-        task_id = calls.record_task(db, status=status, error=why, attempts=0, **record)
-        return SessionResult(session_id, task_id, status, None, None, 0, 0)
-
-    # The outer lock, before Docker is asked anything: the same as for a session on the host.
-    try:
-        callguard.check(db, project_id=project_id, role=role, contract=contract,
-                        prompt_sha256=prompt_sha256, input_sha256=record["input_sha256"],
-                        run_ref=record["run_ref"], billing="subscription")
-    except callguard.CallLimitReached as error:
-        return not_started("blocked", f"{type(error).__name__}: {error}")
+    # The outer lock is asked before Docker is asked anything, as for a session on the host.
+    record, not_started, refused = begin(
+        db, project=project, role=role, prompt=prompt, prompt_sha256=prompt_sha256,
+        contract=contract, model=model, cycle=cycle, attempt_no=attempt_no, run_ref=run_ref)
+    if refused:
+        return refused
+    project_id, session_id = record["project_id"], record["session_id"]
 
     login = os.environ.get(LOGIN_VARIABLE)
     if not login:
@@ -299,8 +295,8 @@ def run_container_session(
         return not_started("blocked", "the session service needs a database it can open again")
     asked = image_version(container, extra_env)
     if not asked.ok:
-        why = asked.detail or redact_and_cut(asked.stderr.strip(), 200) or asked.status
-        return not_started("error", f"the image '{container.image}' could not be started: {why}")
+        return not_started("error", f"the image '{container.image}' could not be started: "
+                                    f"{failure_text(asked, 200)}")
     version = asked.stdout.strip()
     if not files.version_ok(version):
         needed = ".".join(str(part) for part in files.MIN_CLAUDE_CODE)
@@ -310,7 +306,7 @@ def run_container_session(
     workspace = Path(workspace).resolve()
     service = SessionService(db.url, host=service_address(container)).start()
     ticket = service.add_session(Served(project_id, role, session_id, workspace, seen_as=WORK,
-                                        run_ref=run_ref or session_id, home=Path(home)))
+                                        run_ref=record["run_ref"], home=Path(home)))
     environment = _docker_environment({LOGIN_VARIABLE: login, **(extra_env or {})})
     network = None
     try:
@@ -328,24 +324,15 @@ def run_container_session(
                                  service=link)
         try:
             written = files.write(spec, Path(control))
-            inside = files.SessionFiles(PurePosixPath(CONTROL) / written.settings.name,
-                                        PurePosixPath(CONTROL) / written.mcp_config.name)
-            name = "auditpapers-" + session_id
-            placed = container if network is None else replace(container, network=network.name)
-            argv = run_arguments(
-                placed, name=name, workspace=workspace, control=written.settings.parent,
-                pass_env=[link.ticket_variable, LOGIN_VARIABLE],
-                set_env={"ENABLE_TOOL_SEARCH": "false",
-                         **(network.session_env(container) if network else {})},
-                command=["claude", *files.claude_arguments(inside, model=model,
-                                                           max_turns=max_turns)])
+            name, argv = _session_argv(container, network, written, workspace, link,
+                                       session_id, model, max_turns)
         except (ValueError, OSError) as error:
             return not_started("blocked", f"the session could not be prepared: {error}")
         environment = {**environment, link.ticket_variable: ticket}
         outcome = None
         try:
             outcome = supervisor.run(argv, budget=budget, stdin_text=prompt, env=environment,
-                                     calls=lambda: _count(db, project_id, session_id))
+                                     calls=calls_so_far(db, record))
         except BaseException as stopped:
             interrupted(db, record, stopped)
             raise
@@ -356,32 +343,58 @@ def run_container_session(
                 supervisor.run([*container.docker, "kill", name], env=environment,
                                budget=Budget(wall_s=60, silence_s=60))
     finally:
+        log_note = _take_down(container, network, environment, Path(control), session_id,
+                              service, ticket)
+
+    return finish(db, record, outcome, written, Policy(workspace, role, seen_as=WORK),
+                  extra_output={"container_image": container.image}, note=log_note)
+
+
+def _session_argv(container: Container, network: Network | None, written: files.SessionFiles,
+                  workspace: Path, link: files.ServiceLink, session_id: str, model: str | None,
+                  max_turns: int | None) -> tuple[str, list[str]]:
+    """The container's name and the `docker run` words of the session.
+
+    The harness inside reads the session files where the control folder is mounted
+    (`/control`); on a closed network the container stands on it and goes out by the proxy.
+    The ticket and the login are passed by name only.
+    """
+    inside = files.SessionFiles(PurePosixPath(CONTROL) / written.settings.name,
+                                PurePosixPath(CONTROL) / written.mcp_config.name)
+    name = "auditpapers-" + session_id
+    placed = container if network is None else replace(container, network=network.name)
+    argv = run_arguments(
+        placed, name=name, workspace=workspace, control=written.settings.parent,
+        pass_env=[link.ticket_variable, LOGIN_VARIABLE],
+        set_env={"ENABLE_TOOL_SEARCH": "false",
+                 **(network.session_env(container) if network else {})},
+        command=["claude", *files.claude_arguments(inside, model=model, max_turns=max_turns)])
+    return name, argv
+
+
+def _take_down(container: Container, network: Network | None, environment: dict, control: Path,
+               session_id: str, service: SessionService, ticket: str) -> str | None:
+    """Close the session's network, keep the proxy's log, and stop the service.
+
+    Returns a line saying why the proxy's log could not be kept, or None. The service is
+    stopped whatever happens to the log, and a log that cannot be kept does not keep a
+    session that ran from its task row.
+    """
+    log_note = None
+    try:
         if network is not None:
             said = close_network(container, network, environment)
-            Path(control).mkdir(parents=True, exist_ok=True)
-            (Path(control) / f"{session_id}.proxy.log").write_text(said, encoding="utf-8")
+            try:
+                control.mkdir(parents=True, exist_ok=True)
+                (control / f"{session_id}.proxy.log").write_text(said, encoding="utf-8")
+            except OSError as failed:
+                log_note = f"the proxy log could not be kept: {type(failed).__name__}: {failed}"
+    finally:
         service.remove_session(ticket)
         service.stop()
-
-    status, answer, usage, error = _read(outcome)
-    with unfinished(db, record, outcome, usage):
-        denied = _record_harness_denials(
-            db, outcome, written, project_id=project_id, session_id=session_id, role=role,
-            run_ref=run_ref or session_id, policy=Policy(workspace, role, seen_as=WORK))
-        made, blocked = _count(db, project_id, session_id), _refused(db, project_id, session_id)
-    if denied is None and error:
-        error = f"{error}; {UNKNOWN_DENIALS}"
-    output = None
-    if status == "ok":
-        output = {"result": answer, "tool_calls": made, "blocked_calls": blocked,
-                  "harness_denials": denied, "container_image": container.image}
-    task_id = calls.record_task(
-        db, status=status, output=output, error=error, usage=usage,
-        duration_ms=int(outcome.duration_s * 1000), attempts=1, **record)
-    return SessionResult(session_id, task_id, status, outcome, answer, made, blocked, denied)
+    return log_note
 
 
-REACH_PROGRAM = "/opt/auditpapers/reach.js"
 
 
 def network_trial(container: Container | None = None, extra_env: dict | None = None) -> dict:
@@ -421,8 +434,8 @@ def network_trial(container: Container | None = None, extra_env: dict | None = N
         network = open_network(container, tag, port, environment)
         try:
             for what, kind, target, expected in tries:
-                words = ["run", "--rm", "--network", network.name, "--cap-drop", "ALL",
-                         "--security-opt", "no-new-privileges", *_host_name(container)]
+                words = ["run", "--rm", *_NO_PULL, "--network", network.name, *_HARDENED,
+                         *_host_name(container)]
                 for name, value in network.session_env(container).items():
                     words += ["--env", f"{name}={value}"]
                 done = _docker(container, environment, *words, container.image, "node",

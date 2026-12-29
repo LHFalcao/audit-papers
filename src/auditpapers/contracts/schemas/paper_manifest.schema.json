@@ -101,7 +101,8 @@
             "blocked"
           ]
         }
-      }
+      },
+      "description": "Recorded and signed; no code reads it."
     },
     "target_tables": {
       "type": "array",
@@ -154,7 +155,8 @@
             }
           }
         }
-      }
+      },
+      "description": "Recorded and signed; no code reads it. The pilot compares with protocol.targets."
     },
     "human_verified": {
       "type": "boolean"

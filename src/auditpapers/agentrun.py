@@ -9,8 +9,9 @@
   1. checks that the working copy is still the code that was approved, and moves the
      approval to "executing" (`approvals.authorize_execution`: a changed artifact or a
      changed protocol cancels the approval instead);
-  2. builds, for each seed, the three folders of a job, in a folder only the owner opens:
-     the code (the files of `analyses/agents/` and the entry file), the data (the rows of
+  2. copies the files of `analyses/agents/` once into a folder only the owner opens, checks
+     that the copy is the approved code, and builds from that copy, for each seed, the three
+     folders of a job: the code (those files and the entry file), the data (the rows of
      training and validation, and the job description) and an empty output folder;
   3. hands them to a runner, which is the disposable container in real use, and talks to
      the job through it: the test inputs go to the job one window at a time, in time
@@ -38,8 +39,8 @@ deterministic devil's advocate challenge them, and asks for gate 4. It writes no
 when a leak check found something.
 
 The agents' experiment lives in a project of its own (ADR-027) and every run of it is
-marked assisted and exploratory. The record logic follows `pilot.run_pilot`, which does
-the same for the in-tree model.
+marked assisted and exploratory. Each run is recorded by `localrun.execute`, the path the
+pilot and a study's grid record their runs by.
 
 Three runners: `docker_runner` (the container, for code an agent wrote), `process_runner`
 (a child process started the way the container starts it, without its isolation: for tests
@@ -72,24 +73,21 @@ failure says which the host saw (`cause`), read from how the process ended:
 A model that sends itself a stop signal, or ends with 124, 125 or 137, is read as stopped: what
 the exit code cannot show to be the model's own doing is not counted against the model.
 
-STATUS: tested on synthetic data with the job in-process and in a child process, with models
-that try to reach the test targets, and with jobs that leave links and FIFOs where the host
+Tests: on synthetic data, with the job in-process and in a child process, with models that
+try to reach the test targets, and with jobs that leave links and FIFOs where the host
 writes. `docker_runner` is tested for the command it builds, for what it makes of the exit
 codes (124, 125 to 127, 137 with and without the container's memory report, the stop signals;
-`docker` replaced: no container ended that way here), for the
-time a seed's container is given (what the seeds before it left; with `process_runner`, a job
-is stopped when two seeds together pass the limit), and, with
-a stand-in for `docker` that starts the same entry file as a local process, for the stream.
-Tried by hand on 2026-12-15 with real containers of the python:3.12-slim image, the source
-mounted read-only: an honest model, a full folder in memory, a link left in it, a process
-ended with 0, the time limit (124, and 137 after the grace) and the memory limit (137, the
-container's report). No container of the project's image has been started by it since the
-stream was written, and nothing ran on the real dataset.
+`docker` is replaced, since no container ends that way in a test), for the time a seed's
+container is given (what the seeds before it left; with `process_runner`, a job is stopped
+when two seeds together pass the limit), and, with a stand-in for `docker` that starts the same
+entry file as a local process, for the stream. tests/test_agentrun_image.py runs the example
+model in the project's image. Nothing here runs on the real dataset.
 """
 
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import shutil
@@ -98,7 +96,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO
 
@@ -125,16 +123,14 @@ from .data.windows import Split, prepare, proportional_split
 from .db import Database
 from .executors.base import JobSpec
 from .executors.local_docker import _name, build_command
-from .hashing import sha256_bytes, sha256_file, sha256_json, sha256_tree
-from .ids import new_id, utcnow
+from .hashing import sha256_bytes, sha256_file, sha256_tree
+from .ids import new_id
 from .models.naive import repeat_last
-from .predictions import predictions_frame
 from .provenance import Provenance
 from .security.redact import READ_PAST_CUT, redact, redact_and_cut
 from .security.untrusted_files import read_plain, write_new
 from .stats.contract import Design, Unit
 from .stats.contract import run as run_stat
-from .tables import read_table, write_table
 
 ACTOR = "tool:agentrun"
 MODEL_DIR = "analyses/agents"
@@ -145,11 +141,24 @@ JOB_OUT_MB = 256                      # the job's output folder in the container
 NOTE_FILE = agentjob.ERROR_FILE       # the host's note of a failed job, in the host's out folder
 _NOTE_LIMIT = 64 * 1024
 # What the host does with a running job: it is given the job's standard input and output.
+# A talk may also carry ``started``, true once the harness said on the stream that it was loading
+# the model's file (`agentjob.Feed` has it); `docker_runner` reads it with a default of False, to
+# tell a container that never ran the harness from one that lost the job. A talk without it
+# (`gridrun`'s probe) is read as one that never heard that word.
 Talk = Callable[[BinaryIO, BinaryIO], None]
 # A runner starts the job of one seed on its three folders (code, data, out), lets ``talk``
-# speak with it while it runs, and says whether it ended well.
+# speak with it while it runs, and says whether it ended well. A runner may also carry:
+#   timeout_s, within(seconds)  its time limit, and a runner like it with less (`_carrying` sets
+#                               them); `_sharing` splits an execution's limit among its seeds
+#                               through them, and leaves a runner without them as it is
+#   image_id()                  the id of the image its containers start (`docker_runner` sets it);
+#                               `gridrun` reads it for the record of a run
+# A plain function with none of them (`in_process`, a test's runner) is a runner too: every
+# reader asks for these attributes with `getattr` and a default.
 Runner = Callable[[Path, Path, Path, Talk], bool]
 _STDERR_KEPT = 64 * 1024              # the end of what a job writes to standard error
+# How long a question or an order to docker is waited for (kill, rm, inspect).
+DOCKER_ASK_S = 60
 # The signals a process is stopped with from outside in ordinary use: hangup, interrupt, quit,
 # kill, terminate (`docker stop` sends 15, then 9; the kernel's memory killer sends 9). A process
 # ended by one of them was stopped, as far as the host can tell. A fault of the process's own
@@ -173,7 +182,8 @@ class ModelFailed(AgentRunError):
 
     This is a defect of the code that was written, so the flow sends it back to the
     programmer as a finding. A job that could not run at all (no container, a time
-    limit) is not this.
+    limit) is not this. The name of the class starts the approval's reason
+    (`execute`) and `flow.MODEL_FAILED` reads it there as text: the class is not renamed alone.
     """
 
 
@@ -281,13 +291,13 @@ def _talk(talk: Talk, to_job, from_job) -> str | None:
     return None
 
 
-def _ended(out_dir: Path, code: int, said: str, broken: str | None, *, cause: str | None = None,
-           kind: str = "exit", error: str = "JobFailed", where: str = "container") -> bool:
+def _ended(out_dir: Path, code: int, stderr_tail: str, broken: str | None, *,
+           account: str | None = None, cause: str = "exit", error: str = "JobFailed", where: str = "container") -> bool:
     """Whether the job ended well. When it did not, the host writes its note of why.
 
-    ``said`` is the end of the job's standard error; ``cause``, the host's own account of
-    the end (a limit, a stop, a container that could not start), when it has one, and
-    ``kind`` its name in the note (`cause`: "start", "time_limit", "memory", "killed"; the
+    ``stderr_tail`` is the end of the job's standard error; ``account`` is the host's own
+    account of the end (a limit, a stop, a container that could not start), when it has one,
+    and ``cause`` its name in the note ("start", "time_limit", "memory", "killed"; the
     module's docstring says which end is read as which); a process that
     ended by itself is "exit", and `job_failure` tells whose end that was. The note is a new
     file of the host's: whatever the job left at its name (a link, a FIFO) is removed first,
@@ -295,25 +305,25 @@ def _ended(out_dir: Path, code: int, said: str, broken: str | None, *, cause: st
     by the model's own code (the harness ends with 0 only after the last window): that note
     names the model, and the flow sends it back to the programmer.
     """
-    if code == 0 and broken is None and cause is None:
+    if code == 0 and broken is None and account is None:
         return True
-    if code == 0 and cause is None:
+    if code == 0 and account is None:
         error, where = "EndedEarly", "model"
-        cause = ("the job ended with exit code 0 before it answered every test window: the "
+        account = ("the job ended with exit code 0 before it answered every test window: the "
                  "model's code ended its process")
-    parts = [cause or f"exit code {code}"]
+    parts = [account or f"exit code {code}"]
     if broken:
         parts.append(f"the stream broke: {broken}")
-    if said.strip():
+    if stderr_tail.strip():
         # Redacted before it is cut (security/redact.py): the cut may fall in a secret the job printed.
-        end = redact(said.strip()[-(300 + READ_PAST_CUT):])[0][-300:]
+        end = redact(stderr_tail.strip()[-(300 + READ_PAST_CUT):])[0][-300:]
         parts.append(f"standard error ended with: {end}")
     # A note that cannot be written (a process the job left behind keeps a name taken) leaves
     # the failure without its reason; it is still a failure.
     with contextlib.suppress(OSError):
         write_new(out_dir, NOTE_FILE, json.dumps({
             "error": error, "message": "; ".join(parts)[:800], "where": where,
-            "cause": kind, "interface": False}, sort_keys=True).encode("utf-8"))
+            "cause": cause, "interface": False}, sort_keys=True).encode("utf-8"))
     return False
 
 
@@ -329,22 +339,23 @@ def host_note(out_dir: Path) -> dict | None:
     return found if isinstance(found, dict) else None
 
 
-DOCKER_ASK_S = 60       # how long a question or an order to docker is waited for (kill, rm, inspect)
-
-
 def job_failure(out_dir: Path, feed: agentjob.Feed | None = None) -> AgentRunError:
     """Why a job failed, as the error to raise.
 
-    What the job said on the stream comes first: it is the job's own account, and the model's
-    side (`ModelFailed`) when the harness had said it was loading the model's file
-    (``feed.started``); said before that, it is the harness's own failure (`AgentRunError`). Then the host's note: the model's side when it says so
-    (`where` is not "container"), and when it says the process ended by itself (`cause` is
-    "exit": no limit, no stop signal, no error of docker's own, a process that did start)
-    after the harness had said on the stream that it was loading the model's file
-    (``feed.started``): only the model's code runs between that word and the last one, so it
-    ended the process (`os._exit`, a crash). Anything else is the owner's (`AgentRunError`):
-    the container, a stop from outside, or a process that ended before the harness said
-    anything.
+    What the job said on the stream comes first: it is the job's own account. Said after the
+    harness's word that it was loading the model's file (``feed.started``), it is the model's
+    side (`ModelFailed`); said before that word, it is the harness's own failure
+    (`AgentRunError`).
+
+    Then the host's note. It is the model's side when it says so (`where` is not "container").
+    It is the model's side too when it says the process ended by itself (`cause` is "exit": no
+    limit, no stop signal, no error of docker's own, a process that did start) after the
+    harness had said on the stream that it was loading the model's file (``feed.started``):
+    only the model's code runs between that word and the last one, so it ended the process
+    (`os._exit`, a crash).
+
+    Anything else is the owner's (`AgentRunError`): the container, a stop from outside, or a
+    process that ended before the harness said anything.
     """
     said = feed.failed if feed is not None and feed.failed is not None else None
     from_job = said is not None
@@ -352,26 +363,33 @@ def job_failure(out_dir: Path, feed: agentjob.Feed | None = None) -> AgentRunErr
         said = host_note(out_dir)
     if said is None:
         return AgentRunError("the job ended without predictions and without saying why")
+    loaded = feed is not None and feed.started
     error, where = str(said.get("error", "JobFailed"))[:100], str(said.get("where", "?"))[:200]
     message = str(said.get("message", ""))
-    if not from_job and where == "container" and said.get("cause") == "exit" \
-            and feed is not None and feed.started:
-        error, where = "EndedEarly", "model"
-        message = f"the model's code ended the job's process before its last word: {message}"
-    # What a model raised or printed may quote a credential. It is redacted before it is shortened,
-    # so that no cut leaves the beginning of one in the reason (security/redact.py).
-    text = _shortened(redact_and_cut(f"{error} at {where}: {message}", _FAILURE_READ))
-    if from_job and feed is not None and not feed.started:
+    if from_job:
         # A failure said before the harness's READY came from the harness itself (the split leaves
         # no training window, a job file that cannot be read): no model code had run, so it is
         # not the programmer's to repair.
-        return AgentRunError(text)
-    return ModelFailed(text) if from_job or where != "container" else AgentRunError(text)
+        model_side = loaded
+    else:
+        if where == "container" and said.get("cause") == "exit" and loaded:
+            error, where = "EndedEarly", "model"
+            message = f"the model's code ended the job's process before its last word: {message}"
+        model_side = where != "container"
+    # What a model raised or printed may quote a credential. It is redacted before it is shortened,
+    # so that no cut leaves the beginning of one in the reason (security/redact.py).
+    text = _shortened(redact_and_cut(f"{error} at {where}: {message}", _FAILURE_READ))
+    return ModelFailed(text) if model_side else AgentRunError(text)
 
 
-def _shortened(text: str, size: int = 380) -> str:
+# The reason an approval keeps (not the audit log's limit).
+APPROVAL_REASON_CHARS = 400
+
+
+def _shortened(text: str, size: int = APPROVAL_REASON_CHARS - 20) -> str:
     """At most ``size`` characters, its beginning and its end: the cause comes first and the
-    job's last words last, and a reason is kept in 400 characters."""
+    job's last words last. The default leaves room for the class name `execute` writes before
+    it ('AgentRunError: ' is 15 characters) inside the approval's reason."""
     if len(text) <= size:
         return text
     head = size // 3
@@ -391,7 +409,7 @@ def in_process(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> boo
     ended: list[dict | None] = []
 
     def job():
-        ended.append(agentjob.answer(code_dir, data_dir, out_dir, os.fdopen(job_reads, "rb"),
+        ended.append(agentjob.answer(code_dir, data_dir, os.fdopen(job_reads, "rb"),
                                      os.fdopen(job_writes, "wb")))
 
     thread = threading.Thread(target=job, name="agentjob", daemon=True)
@@ -479,14 +497,14 @@ def process_runner(*, timeout_s: int = 600) -> Runner:
                 code, said, broken, late = _converse(argv, talk, limit_s=limit, stop=lambda: None,
                                                      env=env, cwd=out_dir)
             except OSError as error:
-                return _ended(out_dir, 1, "", None, cause=f"the job could not be started: {error}",
-                              kind="start")
+                return _ended(out_dir, 1, "", None, account=f"the job could not be started: {error}",
+                              cause="start")
             if late:
-                return _ended(out_dir, code, said, broken, kind="time_limit",
-                              cause=f"stopped after {_limit_said(limit, timeout_s)}")
+                return _ended(out_dir, code, said, broken, cause="time_limit",
+                              account=f"stopped after {_limit_said(limit, timeout_s)}")
             if -code in _STOP_SIGNALS:                # a child a signal ended has minus its number
-                return _ended(out_dir, code, said, broken, kind="killed",
-                              cause=f"{_stopped_by(-code)} (exit code {code})")
+                return _ended(out_dir, code, said, broken, cause="killed",
+                              account=f"{_stopped_by(-code)} (exit code {code})")
             return _ended(out_dir, code, said, broken)
 
         return _carrying(run, limit, limited)
@@ -531,8 +549,8 @@ def _sharing(runner: Runner) -> Runner:
         nonlocal spent
         left = whole - spent
         if left < 1:
-            return _ended(out_dir, 1, "", None, kind="time_limit",
-                          cause=f"not started: the seeds before it used the execution's "
+            return _ended(out_dir, 1, "", None, cause="time_limit",
+                          account=f"not started: the seeds before it used the execution's "
                                 f"{whole:g} s limit")
         started = time.monotonic()
         try:
@@ -541,6 +559,149 @@ def _sharing(runner: Runner) -> Runner:
             spent += time.monotonic() - started
 
     return run
+
+
+def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float = 2.0,
+                  memory_mb: int = 4096) -> Runner:
+    """A runner that starts the job in a disposable container with no network.
+
+    The isolation is the executor's (`local_docker.build_command`): no network, read-only
+    root, no capabilities, an unprivileged user, the code and the data mounted read-only,
+    and the job's output folder in memory (`JOB_OUT_MB`): the host's output folder is not
+    given to the container, and what the job writes cannot fill the host's disk.
+    The container's standard input stays open: the stream goes through it and through its
+    standard output. The time limit is kept twice: inside the container, by `timeout`, and
+    here, a minute later, for a container that would not even start its clock.
+
+    ``timeout_s`` is the limit of one execution: its seeds, one container each, share it
+    (`_sharing` gives each container what the ones before it left, through ``within``). The
+    study grid calls the runner once per job, and there it is the limit of each job.
+
+    How the container ended is read from its exit code by `_container_end`.
+    """
+
+    def limited(limit: float) -> Runner:
+        deadline = max(1, int(limit))
+
+        def run(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> bool:
+            key = new_id("job")
+            spec = JobSpec(run_id=key, code_dir=str(code_dir), entrypoint="run_job.py",
+                           code_sha256=sha256_tree(code_dir, patterns=("*.py",)),
+                           data_dir=str(data_dir), cpus=cpus, memory_mb=memory_mb,
+                           timeout_s=deadline)
+            the_limit = _limit_said(deadline, timeout_s)
+            try:
+                started = time.monotonic()
+                code, said, broken, late = _converse(
+                    build_command(spec, out_dir, key, image=image, python_entrypoint=True,
+                                  deadline_s=deadline, interactive=True, out_tmpfs_mb=JOB_OUT_MB),
+                    talk, limit_s=deadline + 60,
+                    stop=lambda: subprocess.run(["docker", "kill", _name(key)],  # nosec B603 B607
+                                                capture_output=True, check=False, timeout=DOCKER_ASK_S))
+                # Read while the container still exists: its memory report is asked of docker.
+                cause, account, error, where = _container_end(
+                    code, took=time.monotonic() - started, deadline=deadline, late=late,
+                    loading=bool(getattr(talk, "started", False)),
+                    killed_for_memory=lambda: _killed_for_memory(key), memory_mb=memory_mb,
+                    the_limit=the_limit)
+            except OSError as failure:
+                said, code, broken = "", 1, None
+                cause, account = "start", f"docker could not be started: {failure}"
+                error, where = "JobFailed", "container"
+            finally:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(["docker", "rm", "--force", _name(key)],  # nosec B603 B607
+                                   capture_output=True, check=False, timeout=DOCKER_ASK_S)
+            return _ended(out_dir, code, said, broken, account=account, cause=cause, error=error,
+                          where=where)
+
+        run = _carrying(run, limit, limited)
+        run.image_id = lambda: image_id(image)      # what the tag names now, for the record of a run
+        return run
+
+    return limited(timeout_s)
+
+
+def _container_end(code: int, *, took: float, deadline: int, late: bool, loading: bool,
+                   killed_for_memory: Callable[[], bool], memory_mb: int,
+                   the_limit: str) -> tuple[str, str | None, str, str]:
+    """How a container ended, read from its exit code: the ``cause``, ``account``, ``error`` and
+    ``where`` of the host's note (`_ended`).
+
+    ``took`` is how long the container ran, ``deadline`` its limit in seconds and ``late``
+    whether the host's own limit ended it; ``loading`` is whether the harness had said on the
+    stream that it was loading the model's file; ``killed_for_memory`` asks docker whether the
+    container's memory limit killed it, and is asked only for a 137 that is not the time limit.
+
+    The tests are made in this order, and the order is the rule. The host's limit comes first.
+    Exit code 124 is the time limit (`timeout`). 137 is a kill: by the memory limit when the
+    container says so (`docker inspect`), which goes back to the programmer; by `timeout` after
+    its grace when the limit was reached; otherwise the owner is told it was killed and when.
+    The other signals that stop a container from outside (`docker stop` sends 15: exit code 143)
+    are a kill too. 125 is docker's own error: the container did not start when the harness had
+    said nothing (no such image, no daemon), and was lost when it had. 126 and 127 with nothing
+    said are a command the image cannot run. Every other code is the process's own (`exit`,
+    with no account of the host's).
+    """
+    if late:
+        return "time_limit", f"stopped after {the_limit}", "JobFailed", "container"
+    inside = f"stopped inside the container after {the_limit}"
+    if code == 124:                                     # ended by `timeout` in the container
+        return "time_limit", inside, "JobFailed", "container"
+    if code == 137 and killed_for_memory():
+        account = f"killed by the container's memory limit of {memory_mb} MB"
+        return "memory", account, "MemoryLimit", "model"
+    if code == 137 and took >= deadline:                # `timeout` killed it after its grace
+        return "time_limit", inside, "JobFailed", "container"
+    if code == 137:
+        account = (f"killed (exit code 137) after {took:.0f} s, before {the_limit}; the container "
+                 f"does not say it reached its memory limit of {memory_mb} MB")
+        return "killed", account, "JobFailed", "container"
+    if code - 128 in _STOP_SIGNALS:                     # a signal ends a container with 128 + n
+        account = (f"{_stopped_by(code - 128)} (exit code {code}), after {took:.0f} s, "
+                 f"before {the_limit}")
+        return "killed", account, "JobFailed", "container"
+    if code == _DOCKER_ERROR and not loading:
+        account = (f"docker could not start the container (its own exit code {code}: no such image, "
+                 f"or no daemon)")
+        return "start", account, "JobFailed", "container"
+    if code == _DOCKER_ERROR:
+        account = (f"docker lost the container after {took:.0f} s (its own exit code {code}), "
+                 f"before {the_limit}")
+        return "killed", account, "JobFailed", "container"
+    if code in _NOT_RUN and not loading:
+        account = (f"the job's command could not be run in the container (exit code {code}: the "
+                 f"image cannot run it)")
+        return "start", account, "JobFailed", "container"
+    return "exit", None, "JobFailed", "container"
+
+
+def image_id(image: str) -> str | None:
+    """The id Docker gives the image a tag names now (`sha256:...`), or None when it cannot be
+    asked. A tag moves at every build; the id says which build ran. Nothing is pulled."""
+    try:
+        done = subprocess.run(  # nosec B603 B607 - fixed argv
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image], capture_output=True,
+            check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    said = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) \
+        else str(done.stdout or "")
+    said = said.strip()
+    return said[:80] if done.returncode == 0 and said.startswith("sha256:") else None
+
+
+def _killed_for_memory(key: str) -> bool:
+    """Whether Docker says the container of ``key`` was killed by its memory limit."""
+    try:
+        done = subprocess.run(  # nosec B603 B607 - fixed argv
+            ["docker", "inspect", "--type", "container", "--format", "{{.State.OOMKilled}}",
+             _name(key)], capture_output=True, check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    said = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) \
+        else str(done.stdout or "")
+    return done.returncode == 0 and said.strip() == "true"
 
 
 def job_files(workspace: str | Path) -> list[Path]:
@@ -642,14 +803,19 @@ def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
         # would look like a run that is still going, for ever.
         # The reason quotes what the model's code raised: it is redacted before it is cut, so that a
         # secret a cut falls in leaves no beginning behind (security/redact.py).
-        whole = f"{type(error).__name__}: {error}" if str(error) \
-            else f"interrupted ({type(error).__name__})"
-        approvals.transition(db, approval_id, "failed", prov, redact_and_cut(whole, 400))
-        # The audit log keeps a string of up to `audit.MAX_STRING` characters as words and a longer
-        # one as its hash only: the reason is cut to that there (the approval keeps the longer one).
-        audit.append(db, actor=ACTOR, action="agentrun:failed", subject_type="approval",
-                     subject_id=approval_id, project_id=project_id,
-                     details={"reason": localrun.as_words(whole)})
+        whole = localrun.failure_text(error)
+        # The error raised stays this one: a failure to write it down (a busy database) is not
+        # raised in its place, as `localrun.end_failed` does for a run. An approval the owner
+        # already closed meanwhile (`retry_execution` with nothing running) is left as it is.
+        with contextlib.suppress(Exception), db.tx():
+            if approvals.get(db, approval_id)["state"] == "executing":
+                approvals.transition(db, approval_id, "failed", prov, redact_and_cut(whole, APPROVAL_REASON_CHARS))
+            # The audit log keeps a string of up to `audit.MAX_STRING` characters as words and a
+            # longer one as its hash only: the reason is cut to that there (the approval keeps the
+            # longer one).
+            audit.append(db, actor=ACTOR, action="agentrun:failed", subject_type="approval",
+                         subject_id=approval_id, project_id=project_id,
+                         details={"reason": localrun.as_words(whole)})
         raise
     approvals.transition(db, approval_id, "completed", prov)
     return summary
@@ -657,6 +823,13 @@ def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
 
 def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, executor_name,
                     job_dir, prov) -> dict:
+    """Run the approved code and record it, in this order: the test windows; one job per seed,
+    each from the one copy of the approved code; the leak checks of the pipeline; the rows of
+    the experiment and its two models; one run per seed; the baseline's run; the comparison of
+    the two; and the summary, written in ``job_dir`` and recorded as an artifact. The rows are
+    written only after every job has answered, so a job that fails leaves no experiment and no
+    run of this execution. Returns the summary."""
+
     def prepare_fn(array: np.ndarray):
         return prepare(array, inputs.split, inputs.lookback, inputs.horizon)
 
@@ -670,11 +843,80 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
     # The seeds share the runner's time limit.
     shared = _sharing(runner)
     approved = _approved_copy(workspace, job_dir / "approved-code", approval["bundle"]["code"])
+    # The copy of the approved code is a working copy of its own: each seed's job is built from it.
     answers = {seed: _run_seed(shared, job_dir / f"seed-{seed}", approved, inputs, seed, x_test)
                for seed in inputs.seeds}
     channels = list(inputs.channels)
     leak_report = leakage.run_all(inputs.values, prepare_fn, inputs.split, channels)
     y_test = prepared.targets(origins)
+    ids, experiment_id, model_ids = _experiment_rows(db, project_id, approval, inputs, prov)
+    # Every run is recorded as the pilot and a study's grid record theirs (`localrun.execute`): the
+    # run row first, then the predictions checked, saved and scored from the file, and the rows of
+    # the table, its metrics, its manifest and the end of the run written together or not at all.
+    setting = localrun.Setting(
+        home=home, actor=ACTOR, source=f"execution:{approval['id']}", project_id=project_id,
+        experiment_id=experiment_id, dataset_id=ids["dataset_id"],
+        dataset_sha256=inputs.dataset_sha256, protocol_sha256=inputs.protocol_sha256,
+        code={**code_state(workspace), "tree_sha256": approval["bundle"]["code"]},
+        env=environment(), values=inputs.values, split=inputs.split, prepared=prepared,
+        test_origins=origins, y_test=y_test, channels=channels, lookback=inputs.lookback,
+        horizon=inputs.horizon, metric_names=tuple(inputs.body["metrics"]),
+        metric_scale=inputs.body.get("metric_scale", localrun.SCALE), leak_variant=None,
+        error=AgentRunError)
+    frames = {}
+
+    def one_run(model_name: str, seed: int, predicted: Callable[[], np.ndarray], training,
+                where: str) -> dict:
+        """Record one run of ``model_name``, whose predictions ``predicted`` gives, made at ``where``."""
+        config = {"model": model_name, "seed": seed, "lookback": inputs.lookback,
+                  "horizon": inputs.horizon, "data_kind": inputs.data_kind,
+                  "assisted": model_name == MODEL_NAME, "exploratory": True,
+                  "execution_approval": approval["id"]}
+
+        def checked() -> tuple[np.ndarray, dict | None]:
+            # Called once the run row exists: predictions that do not fit end the run as failed.
+            y_pred = np.asarray(predicted(), dtype=np.float64)
+            if y_pred.shape != y_test.shape or not np.isfinite(y_pred).all():
+                raise AgentRunError(f"the predictions of {model_name}, seed {seed}, do not fit the "
+                                    f"test windows")
+            return y_pred, training
+
+        # Every seed's job has ended before this runs, so the run's started_at and finished_at are
+        # the time it was recorded, not the time its job ran; how long a job ran is kept nowhere.
+        recorded = localrun.execute(
+            db, replace(setting, env={**setting.env, "executor": where}), model_name=model_name,
+            model_id=model_ids[model_name], seed=seed, config=config, predict=checked,
+            executor=where)
+        frames[recorded["run_id"]] = recorded["frame"]
+        leak_report.findings += [found for found in recorded["leak_findings"]
+                                 if found not in leak_report.findings]
+        if "predictions" not in leak_report.checks_run:
+            leak_report.checks_run.append("predictions")
+        # What summary.json keeps of a run: `conclude` and `_compare` read it.
+        return {key: recorded[key]
+                for key in ("run_id", "seed", "predictions_sha256", "metrics", "training")}
+
+    runs = [one_run(MODEL_NAME, seed, lambda seed=seed: answers[seed][0], answers[seed][1],
+                    executor_name)
+            for seed in inputs.seeds]
+    # The naive baseline of the protocol, on the same test windows, by the project's code.
+    baseline = one_run(BASELINE_NAME, 0, lambda: repeat_last(x_test, inputs.horizon), None,
+                       "host")
+    analysis = _compare(db, project_id, experiment_id, inputs, runs, baseline, frames,
+                        leak_report, prov)
+    summary = {"execution_approval": approval["id"], "experiment_id": experiment_id,
+               "code_sha256": approval["bundle"]["code"], "data_kind": inputs.data_kind,
+               "protocol_sha256": inputs.protocol_sha256, "runs": runs, "baseline": baseline,
+               "analysis": analysis, "leak": {**leak_report.to_dict(), "scope": LEAK_SCOPE},
+               "deviations": list(inputs.deviations), "assisted": True, "exploratory": True}
+    summary["artifact_id"] = _write_summary(db, home, job_dir, project_id, summary, prov)
+    return summary
+
+
+def _experiment_rows(db, project_id, approval, inputs, prov) -> tuple[dict, str, dict]:
+    """The rows an execution's runs hang from: the project's dataset and protocol (found or
+    made), a new experiment, and the two models (found or made). Returns the ids of the first
+    two (`setup_project`), the experiment's id and the models' ids by name."""
     ids = setup_project(db, db.one("SELECT name FROM project WHERE id = ?",
                                    (project_id,))["name"], inputs)
     with db.tx():
@@ -694,57 +936,19 @@ def _run_and_record(db, home, project_id, approval, workspace, inputs, runner, e
                 {"role": "baseline", "config_json": {"name": BASELINE_NAME,
                                                      "written_by": "the project's code"}},
                 prov)}
-    code = {**code_state(workspace), "tree_sha256": approval["bundle"]["code"]}
-    env = {**environment(), "executor": executor_name}
-    frames = {}
+    return ids, experiment_id, model_ids
 
-    def one_run(model_name: str, seed: int, y_pred, training, where: str) -> dict:
-        run_id = new_id("run")
-        config = {"model": model_name, "seed": seed, "lookback": inputs.lookback,
-                  "horizon": inputs.horizon, "data_kind": inputs.data_kind,
-                  "assisted": model_name == MODEL_NAME, "exploratory": True,
-                  "execution_approval": approval["id"]}
-        run_prov = Provenance(ACTOR, f"execution:{approval['id']}", run_ref=run_id)
-        store.insert(db, "run", {
-            "id": run_id, "project_id": project_id, "experiment_id": experiment_id,
-            "model_id": model_ids[model_name], "dataset_id": ids["dataset_id"],
-            "status": "running", "seed": seed, "config_json": config,
-            "config_sha256": sha256_json(config), "code_commit": code["commit"],
-            "code_tree_sha256": code["tree_sha256"], "code_dirty": code["dirty"],
-            "env_json": {**env, "executor": where}, "executor": where,
-            "started_at": utcnow(), "finished_at": None}, run_prov)
-        try:
-            recorded = _record_seed(db, home, project_id, run_id, model_name, seed, config,
-                                    y_pred(), training, inputs, prepared, origins, y_test,
-                                    channels, code, {**env, "executor": where}, leak_report,
-                                    frames, run_prov)
-        except BaseException as error:
-            localrun.end_failed(db, run_id, ACTOR, project_id, error)
-            raise
-        localrun.end_run(db, run_id, "completed", actor=ACTOR, project_id=project_id,
-                         details={"predictions_sha256": recorded["predictions_sha256"]})
-        return recorded
 
-    runs = [one_run(MODEL_NAME, seed, lambda seed=seed: answers[seed][0], answers[seed][1],
-                    executor_name)
-            for seed in inputs.seeds]
-    # The naive baseline of the protocol, on the same test windows, by the project's code.
-    baseline = one_run(BASELINE_NAME, 0, lambda: repeat_last(x_test, inputs.horizon), None,
-                       "host")
-    analysis = _compare(db, project_id, experiment_id, inputs, runs, baseline, frames,
-                        leak_report, prov)
-    summary = {"execution_approval": approval["id"], "experiment_id": experiment_id,
-               "code_sha256": approval["bundle"]["code"], "data_kind": inputs.data_kind,
-               "protocol_sha256": inputs.protocol_sha256, "runs": runs, "baseline": baseline,
-               "analysis": analysis, "leak": {**leak_report.to_dict(), "scope": LEAK_SCOPE},
-               "deviations": list(inputs.deviations), "assisted": True, "exploratory": True}
-    path = home / "agent-jobs" / approval["id"] / "summary.json"
+def _write_summary(db, home: Path, job_dir: Path, project_id: str, summary: dict,
+                   prov: Provenance) -> str:
+    """Write the summary of an execution in its job folder and record it as a report artifact,
+    whose uri is relative to ``home``. Returns the artifact's id."""
+    path = job_dir / "summary.json"
     path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    summary["artifact_id"] = store.insert(db, "artifact", {
+    return store.insert(db, "artifact", {
         "project_id": project_id, "run_id": None, "kind": "report",
         "uri": path.relative_to(home).as_posix(), "sha256": sha256_file(path), "format": "json",
         "bytes": path.stat().st_size}, prov)
-    return summary
 
 
 def _compare(db, project_id, experiment_id, inputs, runs, baseline, frames, leak_report,
@@ -782,63 +986,6 @@ def _compare(db, project_id, experiment_id, inputs, runs, baseline, frames, leak
             "kind": "exploratory"}
 
 
-def _record_seed(db, home, project_id, run_id, model_name, seed, config, y_pred, training,
-                 inputs, prepared, origins, y_test, channels, code, env, leak_report, frames,
-                 run_prov) -> dict:
-    y_pred = np.asarray(y_pred, dtype=np.float64)
-    if y_pred.shape != y_test.shape or not np.isfinite(y_pred).all():
-        raise AgentRunError(f"the predictions of {model_name}, seed {seed}, do not fit the "
-                            f"test windows")
-    frame = predictions_frame(run_id, model_name, origins, y_test, y_pred, channels)
-    errors = contracts.prediction_errors(frame, horizon=inputs.horizon)
-    if errors:
-        record = contracts.quarantine_payload(home / "quarantine", "predictions", frame, errors, home=home)
-        store.insert(db, "quarantine_item", {"project_id": project_id, **record}, run_prov)
-        raise AgentRunError(f"predictions of {run_id} failed their contract: {errors}")
-    path, fmt = write_table(frame, home / "runs" / run_id / "predictions")
-    table_sha = sha256_file(path)
-    uri = path.relative_to(home).as_posix()
-    artifact_id = store.insert(db, "artifact", {
-        "project_id": project_id, "run_id": run_id, "kind": "predictions", "uri": uri,
-        "sha256": table_sha, "format": fmt, "bytes": path.stat().st_size}, run_prov)
-    # Metrics come from the file on disk, never from the arrays in memory.
-    saved = read_table(path)
-    body = inputs.body
-    computed = metrics.from_predictions(saved, names=tuple(body["metrics"]))
-    for name, item in computed.items():
-        store.insert(db, "metric", {
-            "project_id": project_id, "run_id": run_id, "predictions_artifact_id": artifact_id,
-            "name": name, "value": item["value"],
-            "scale": body.get("metric_scale", localrun.SCALE), "n_obs": item["n_obs"],
-            "formula_ref": item["formula_ref"], "formula_sha256": item["formula_sha256"],
-        }, run_prov)
-    frames[run_id] = saved
-    manifest = contracts.validate("run_manifest", {
-        "run_id": run_id, "model": model_name, "seed": seed, "config": config,
-        "config_sha256": sha256_json(config), "dataset_sha256": inputs.dataset_sha256,
-        "protocol_sha256": inputs.protocol_sha256, "code": code, "environment": env,
-        "scaler": prepared.scaler.to_dict(), "split": prepared.split.to_dict(),
-        "predictions": {"uri": uri, "sha256": table_sha, "format": fmt, "rows": len(saved)},
-        "training": training, "leak_variant": None})
-    manifest_path = home / "runs" / run_id / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-                             encoding="utf-8")
-    store.insert(db, "artifact", {
-        "project_id": project_id, "run_id": run_id, "kind": "log",
-        "uri": manifest_path.relative_to(home).as_posix(),
-        "sha256": sha256_file(manifest_path), "format": "json",
-        "bytes": manifest_path.stat().st_size}, run_prov)
-    leak_report.findings += [
-        found for found in leakage.check_predictions(
-            saved, inputs.values, inputs.split, inputs.lookback, inputs.horizon, channels)
-        if found not in leak_report.findings]
-    if "predictions" not in leak_report.checks_run:
-        leak_report.checks_run.append("predictions")
-    return {"run_id": run_id, "seed": seed, "predictions_sha256": table_sha,
-            "metrics": {name: item["value"] for name, item in computed.items()},
-            "training": training}
-
-
 def retry_execution(db: Database, project_id: str, *, by: Provenance, reason: str,
                     not_running: bool = False) -> str:
     """Ask for gate 3 again after an execution that did not complete. Returns the new id.
@@ -855,7 +1002,7 @@ def retry_execution(db: Database, project_id: str, *, by: Provenance, reason: st
         if not not_running:
             raise AgentRunError("the execution is marked as running; say that it is not, if "
                                 "you know it is not")
-        approvals.transition(db, last["id"], "failed", by, f"closed by the owner: {reason}"[:400])
+        approvals.transition(db, last["id"], "failed", by, f"closed by the owner: {reason}"[:APPROVAL_REASON_CHARS])
     elif last["state"] not in ("failed", "cancelled"):
         raise AgentRunError(f"the last execution is {last['state']}: there is nothing to retry")
     tries = db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 3 "
@@ -867,132 +1014,6 @@ def retry_execution(db: Database, project_id: str, *, by: Provenance, reason: st
         protocol_sha256=last["protocol_sha256"],
         prov=Provenance("tool:flow", last["source"], run_ref=new_id("run")),
         idempotency_key=f"retry:{last['id']}:{tries}")
-
-
-def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float = 2.0,
-                  memory_mb: int = 4096) -> Runner:
-    """A runner that starts the job in a disposable container with no network.
-
-    The isolation is the executor's (`local_docker.build_command`): no network, read-only
-    root, no capabilities, an unprivileged user, the code and the data mounted read-only,
-    and the job's output folder in memory (`JOB_OUT_MB`): the host's output folder is not
-    given to the container, and what the job writes cannot fill the host's disk.
-    The container's standard input stays open: the stream goes through it and through its
-    standard output. The time limit is kept twice: inside the container, by `timeout`, and
-    here, a minute later, for a container that would not even start its clock.
-
-    ``timeout_s`` is the limit of one execution: its seeds, one container each, share it
-    (`_sharing` gives each container what the ones before it left, through ``within``). The
-    study grid calls the runner once per job, and there it is the limit of each job.
-
-    Exit code 124 is the time limit (`timeout`). 137 is a kill: by the memory limit when
-    the container says so (`docker inspect`, read before the container is removed), which
-    goes back to the programmer; by `timeout` after its grace when the limit was reached;
-    otherwise the owner is told it was killed and when. The other signals that stop a
-    container from outside (`docker stop` sends 15: exit code 143) are a kill too. 125 is
-    docker's own error: the container did not start when the harness had said nothing (no
-    such image, no daemon), and was lost when it had. 126 and 127 with nothing said are a
-    command the image cannot run. Every other code is the process's own (`exit`).
-    """
-
-    def limited(limit: float) -> Runner:
-        deadline = max(1, int(limit))
-
-        def run(code_dir: Path, data_dir: Path, out_dir: Path, talk: Talk) -> bool:
-            key = new_id("job")
-            spec = JobSpec(run_id=key, code_dir=str(code_dir), entrypoint="run_job.py",
-                           code_sha256=sha256_tree(code_dir, patterns=("*.py",)),
-                           data_dir=str(data_dir), cpus=cpus, memory_mb=memory_mb,
-                           timeout_s=deadline)
-            said, code, broken, cause, error, where = "", 1, None, None, "JobFailed", "container"
-            kind = "exit"
-            the_limit = _limit_said(deadline, timeout_s)
-
-            def loading() -> bool:
-                # Whether the harness said on the stream that it was loading the model's file.
-                return bool(getattr(talk, "started", False))
-
-            try:
-                started = time.monotonic()
-                code, said, broken, late = _converse(
-                    build_command(spec, out_dir, key, image=image, python_entrypoint=True,
-                                  deadline_s=deadline, interactive=True, out_tmpfs_mb=JOB_OUT_MB),
-                    talk, limit_s=deadline + 60,
-                    stop=lambda: subprocess.run(["docker", "kill", _name(key)],  # nosec B603 B607
-                                                capture_output=True, check=False, timeout=DOCKER_ASK_S))
-                took = time.monotonic() - started
-                if late:
-                    kind, cause = "time_limit", f"stopped after {the_limit}"
-                elif code == 124:                            # ended by `timeout` in the container
-                    kind, cause = "time_limit", f"stopped inside the container after {the_limit}"
-                elif code == 137 and _killed_for_memory(key):
-                    kind, error, where = "memory", "MemoryLimit", "model"
-                    cause = f"killed by the container's memory limit of {memory_mb} MB"
-                elif code == 137 and took >= deadline:      # `timeout` killed it after its grace
-                    kind, cause = "time_limit", f"stopped inside the container after {the_limit}"
-                elif code == 137:
-                    kind = "killed"
-                    cause = (f"killed (exit code 137) after {took:.0f} s, before {the_limit}; "
-                             f"the container does not say it reached its memory limit of "
-                             f"{memory_mb} MB")
-                elif code - 128 in _STOP_SIGNALS:           # a signal ends a container with 128 + n
-                    kind = "killed"
-                    cause = (f"{_stopped_by(code - 128)} (exit code {code}), after {took:.0f} s, "
-                             f"before {the_limit}")
-                elif code == _DOCKER_ERROR and not loading():
-                    kind = "start"
-                    cause = (f"docker could not start the container (its own exit code {code}: "
-                             f"no such image, or no daemon)")
-                elif code == _DOCKER_ERROR:
-                    kind = "killed"
-                    cause = (f"docker lost the container after {took:.0f} s (its own exit code "
-                             f"{code}), before {the_limit}")
-                elif code in _NOT_RUN and not loading():
-                    kind = "start"
-                    cause = (f"the job's command could not be run in the container (exit code "
-                             f"{code}: the image cannot run it)")
-            except OSError as failure:
-                kind, cause = "start", f"docker could not be started: {failure}"
-            finally:
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    subprocess.run(["docker", "rm", "--force", _name(key)],  # nosec B603 B607
-                                   capture_output=True, check=False, timeout=DOCKER_ASK_S)
-            return _ended(out_dir, code, said, broken, cause=cause, kind=kind, error=error,
-                          where=where)
-
-        run = _carrying(run, limit, limited)
-        run.image_id = lambda: image_id(image)      # what the tag names now, for the record of a run
-        return run
-
-    return limited(timeout_s)
-
-
-def image_id(image: str) -> str | None:
-    """The id Docker gives the image a tag names now (`sha256:...`), or None when it cannot be
-    asked. A tag moves at every build; the id says which build ran. Nothing is pulled."""
-    try:
-        done = subprocess.run(  # nosec B603 B607 - fixed argv
-            ["docker", "image", "inspect", "--format", "{{.Id}}", image], capture_output=True,
-            check=False, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    said = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) \
-        else str(done.stdout or "")
-    said = said.strip()
-    return said[:80] if done.returncode == 0 and said.startswith("sha256:") else None
-
-
-def _killed_for_memory(key: str) -> bool:
-    """Whether Docker says the container of ``key`` was killed by its memory limit."""
-    try:
-        done = subprocess.run(  # nosec B603 B607 - fixed argv
-            ["docker", "inspect", "--type", "container", "--format", "{{.State.OOMKilled}}",
-             _name(key)], capture_output=True, check=False, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    said = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) \
-        else str(done.stdout or "")
-    return done.returncode == 0 and said.strip() == "true"
 
 
 def _summary(db: Database, home: Path, project_id: str, approval_id: str) -> dict:
@@ -1021,6 +1042,15 @@ def reference_value(db: Database, project: str, model: str, metric: str) -> dict
     return {"mean": told["mean"], "runs": told["runs"], "metric_ids": [row["metric_id"] for row in rows]}
 
 
+def _current_metric(db: Database, run_id: str, name: str) -> dict:
+    """The id and value of the metric ``name`` of a run that is current now."""
+    row = db.one("SELECT id, value FROM metric WHERE run_id = ? AND name = ? AND status = 'current'",
+                 (run_id, name))
+    if row is None:
+        raise AgentRunError(f"run {run_id} has no current metric {name}: no claim can quote it")
+    return row
+
+
 def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, inputs: Inputs,
              *, reference_project: str | None = None, model: str | None = None) -> str:
     """Claims for a completed execution, challenged, and sent to gate 4. Returns its id.
@@ -1028,6 +1058,11 @@ def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, 
     ``model`` is the name the protocol's targets give the model the agent wrote: the protocol's
     own (``model.name``) unless another is given. A protocol with no target of that model is not
     concluded: gate 4 would be asked on the baseline's claims alone.
+
+    ``reference_project`` is the pilot's project of the same protocol (`store.project_name(
+    inputs.body)`, what `flow run` passes): a claim that compares with the published value says
+    "The pilot's in-tree <model> obtained ..." of what `reference_value` finds there, so no
+    other project is to be given.
     """
     model = model or inputs.body["model"]["name"]
     if not any(target["model"] == model for target in inputs.body["targets"]):
@@ -1048,12 +1083,16 @@ def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, 
     if not existing:
         real = inputs.data_kind == "real"
         groups = {model: summary["runs"], BASELINE_NAME: [summary["baseline"]]}
-        obtained = {}
+        # The numbers of a claim and its evidence are the same rows: the metric of each run that is
+        # current now, which a correction after the execution may have replaced. The summary says
+        # which runs there were, not what they obtained.
+        evidence, obtained = {}, {}
         for target in inputs.body["targets"]:
-            found = [run["metrics"][target["metric"]]
-                     for run in groups.get(target["model"], [])]
-            if found:
-                obtained[target["cell_id"]] = found
+            rows = [_current_metric(db, run["run_id"], target["metric"])
+                    for run in groups.get(target["model"], [])]
+            if rows:
+                evidence[target["cell_id"]] = [row["id"] for row in rows]
+                obtained[target["cell_id"]] = [row["value"] for row in rows]
         # The baseline is the check of the pipeline: when it misses its own registered
         # tolerance, the model's numbers cannot be read against the published ones.
         baseline_missed = real and any(
@@ -1061,71 +1100,100 @@ def conclude(db: Database, home: str | Path, project_id: str, approval_id: str, 
                                          t["tolerance"])
             for t in inputs.body["targets"]
             if t["model"] == BASELINE_NAME and t["cell_id"] in obtained)
+
+        def pilot(target: dict) -> dict | None:
+            """What the reference project obtained for the target's model and metric, if one is named."""
+            if reference_project is None:
+                return None
+            return reference_value(db, reference_project, target["model"], target["metric"])
+
         with db.tx():
             for target in inputs.body["targets"]:
                 if target["cell_id"] not in obtained:
                     continue
-                name, found = target["metric"], obtained[target["cell_id"]]
-                mean = float(np.mean(found))
-                agent = target["model"] == model
-                who = (f"{MODEL_NAME} (a model written by an agent for the {model} "
-                       f"specification; assisted, exploratory)") if agent \
-                    else f"{BASELINE_NAME} (the naive baseline, run by the project's code)"
-                text = (f"{who}: {name.upper()} = {mean:.4f} (mean of {len(found)} run(s), std "
-                        f"{float(np.std(found)):.4f}) on {inputs.dataset_row['name']}, horizon "
-                        f"{inputs.horizon}, lookback {inputs.lookback}. ")
-                if not real:
-                    text += "Synthetic data: the number is not comparable to the published value."
-                elif agent and baseline_missed:
-                    text += (f"{BASELINE_NAME} missed its registered tolerance; this target "
-                             f"cannot be interpreted.")
-                else:
-                    within = metrics.within_tolerance(mean, target["published"],
-                                                      target["tolerance"])
-                    tolerance = metrics.describe_tolerance(target["published"],
-                                                           target["tolerance"])
-                    text += (f"Published: {target['published']}. Tolerance: {tolerance}. Result "
-                             f"{'within' if within else 'outside'} the tolerance.")
-                    pilot = reference_value(db, reference_project, target["model"], name) \
-                        if reference_project else None
-                    if pilot:
-                        text += (f" The pilot's in-tree {target['model']} obtained "
-                                 f"{pilot['mean']:.4f} (mean of {pilot['runs']} run(s)).")
-                # ADR-038: two claims per cell, each naming the cell. No ablation is run in
-                # an agents' experiment, and the mechanism claim says so.
-                written = [("reproduction", text)]
-                if agent:
-                    mechanism = (f"{who}: the component that names the {model} specification "
-                                 f"explains the {name.upper()} of {mean:.4f} (mean of "
-                                 f"{len(found)} run(s)) on {inputs.dataset_row['name']}, horizon "
-                                 f"{inputs.horizon}, lookback {inputs.lookback}. No ablation was "
-                                 f"run.")
-                    if not real:
-                        mechanism += (" Synthetic data: the number is not comparable to the "
-                                      "published value.")
-                    elif baseline_missed:
-                        mechanism += (f" {BASELINE_NAME} missed its registered tolerance; this "
-                                      f"target cannot be interpreted.")
-                    written.append(("mechanism", mechanism))
-                metric_ids = [db.one("SELECT id FROM metric WHERE run_id = ? AND name = ? "
-                                     "AND status = 'current'", (run["run_id"], name))["id"]
-                              for run in groups[target["model"]]]
-                for kind, claim_text in written:
-                    claim_id = store.insert(db, "claim", {
-                        "project_id": project_id, "experiment_id": experiment_id, "kind": kind,
-                        "cell_id": target["cell_id"], "text": claim_text}, prov)
-                    for metric_id in metric_ids:
-                        store.insert(db, "claim_evidence", {
-                            "project_id": project_id, "claim_id": claim_id,
-                            "metric_id": metric_id, "relation": "supports"}, prov)
-                        store.insert(db, "dependency", {
-                            "project_id": project_id, "dependent_type": "claim",
-                            "dependent_id": claim_id, "depends_on_type": "metric",
-                            "depends_on_id": metric_id}, prov)
+                written = _claim_texts(
+                    target, obtained[target["cell_id"]], model=model, inputs=inputs, real=real,
+                    baseline_missed=baseline_missed, reference=functools.partial(pilot, target))
+                for kind, text in written:
+                    _write_claim(db, project_id, experiment_id, kind, target["cell_id"], text,
+                                 evidence[target["cell_id"]], prov)
     challenges = conclusions.challenge(db, project_id, experiment_id, prov.run_ref)
     return conclusions.request_gate(db, project_id, experiment_id, challenges,
                                     inputs.protocol_sha256, prov.run_ref,
                                     source=f"execution:{approval_id}")
+
+
+# The endings a claim shares with the other claim of its cell.
+_SYNTHETIC = "Synthetic data: the number is not comparable to the published value."
+_BASELINE_MISSED = f"{BASELINE_NAME} missed its registered tolerance; this target cannot be interpreted."
+
+
+def _claim_texts(target: dict, found: list, *, model: str, inputs: Inputs, real: bool,
+                 baseline_missed: bool, reference: Callable[[], dict | None]) -> list[tuple[str, str]]:
+    """The claims of one target, as (kind, text), from the values ``found`` of its runs.
+
+    ADR-038: two claims per cell, each naming the cell: a reproduction claim for every target,
+    and a mechanism claim for a target of the agent's model. No ablation is run in an agents'
+    experiment, and the mechanism claim says so.
+
+    On real data the reproduction claim compares the result with the published value and
+    quotes what the reference project obtained when ``reference`` gives a value. It does
+    neither for the agent's model when the baseline missed its own tolerance
+    (``baseline_missed``): it says the target cannot be interpreted. ``reference`` is asked only
+    by a claim that compares.
+    """
+    name = target["metric"]
+    mean = float(np.mean(found))
+    agent = target["model"] == model
+    who = (f"{MODEL_NAME} (a model written by an agent for the {model} "
+           f"specification; assisted, exploratory)") if agent \
+        else f"{BASELINE_NAME} (the naive baseline, run by the project's code)"
+    text = (f"{who}: {name.upper()} = {mean:.4f} (mean of {len(found)} run(s), std "
+            f"{float(np.std(found)):.4f}) on {inputs.dataset_row['name']}, horizon "
+            f"{inputs.horizon}, lookback {inputs.lookback}. ")
+    if not real:
+        text += _SYNTHETIC
+    elif agent and baseline_missed:
+        text += _BASELINE_MISSED
+    else:
+        within = metrics.within_tolerance(mean, target["published"], target["tolerance"])
+        tolerance = metrics.describe_tolerance(target["published"], target["tolerance"])
+        text += (f"Published: {target['published']}. Tolerance: {tolerance}. Result "
+                 f"{'within' if within else 'outside'} the tolerance.")
+        pilot = reference()
+        if pilot:
+            text += (f" The pilot's in-tree {target['model']} obtained "
+                     f"{pilot['mean']:.4f} (mean of {pilot['runs']} run(s)).")
+    written = [("reproduction", text)]
+    if agent:
+        mechanism = (f"{who}: the component that names the {model} specification "
+                     f"explains the {name.upper()} of {mean:.4f} (mean of "
+                     f"{len(found)} run(s)) on {inputs.dataset_row['name']}, horizon "
+                     f"{inputs.horizon}, lookback {inputs.lookback}. No ablation was run.")
+        if not real:
+            mechanism += f" {_SYNTHETIC}"
+        elif baseline_missed:
+            mechanism += f" {_BASELINE_MISSED}"
+        written.append(("mechanism", mechanism))
+    return written
+
+
+def _write_claim(db: Database, project_id: str, experiment_id: str, kind: str, cell_id: str,
+                 text: str, metric_ids: list, prov: Provenance) -> str:
+    """Write a claim with the metrics it rests on: each one its evidence and its dependency.
+    Returns the claim's id."""
+    claim_id = store.insert(db, "claim", {
+        "project_id": project_id, "experiment_id": experiment_id, "kind": kind,
+        "cell_id": cell_id, "text": text}, prov)
+    for metric_id in metric_ids:
+        store.insert(db, "claim_evidence", {
+            "project_id": project_id, "claim_id": claim_id,
+            "metric_id": metric_id, "relation": "supports"}, prov)
+        store.insert(db, "dependency", {
+            "project_id": project_id, "dependent_type": "claim",
+            "dependent_id": claim_id, "depends_on_type": "metric",
+            "depends_on_id": metric_id}, prov)
+    return claim_id
 
 
 def job_trial(inputs: Inputs, runner: Runner, scratch: str | Path) -> dict:

@@ -7,7 +7,8 @@
 - The address is built from the paper's registry record, never taken from a channel.
 - What arrives must be a PDF and under a size limit; it is stored in the bronze layer
   under its hash, and an ``artifact`` row ties the file to the paper and to the version
-  that was fetched (``arxiv:<id>v<N>``) or to the file itself (``file:<sha256>``).
+  that was fetched (``arxiv:<id>v<N>``) or to the file itself (``file:<sha256>``). The tie
+  is the row's provenance source, ``paper:<paper id>@<version>``: no column holds either.
 - Fetching twice stores nothing twice. A stored file whose hash no longer matches is an
   error, never a silent re-download.
 
@@ -27,7 +28,7 @@ from . import store
 from .data.fetch import HashMismatch, store_bronze
 from .db import Database
 from .hashing import sha256_file
-from .literature import LiteratureError, normalize_arxiv_id
+from .literature import LiteratureError, _require, normalize_arxiv_id
 from .provenance import Provenance
 
 OPEN_HOSTS = ("arxiv.org",)
@@ -107,7 +108,13 @@ def open_pdf(paper: dict, versions: Versions | None = None) -> tuple[str, str]:
 
 
 def _source(paper_id: str, version: str) -> str:
+    """The provenance source of a kept PDF: the tie of the file to its paper and version."""
     return f"paper:{paper_id}@{version}"
+
+
+def _version_of(source: str) -> str:
+    """The version in a source made by ``_source``."""
+    return source.split("@", 1)[1]
 
 
 def stored(db: Database, project_id: str, paper_id: str) -> list[dict]:
@@ -116,8 +123,26 @@ def stored(db: Database, project_id: str, paper_id: str) -> list[dict]:
         "SELECT id, uri, sha256, bytes, source, created_at FROM artifact "
         "WHERE project_id = ? AND kind = 'paper' AND source LIKE ? ORDER BY created_at, id",
         (project_id, f"paper:{paper_id}@%"))
-    return [{"artifact_id": row["id"], "version": row["source"].split("@", 1)[1], "uri": row["uri"],
+    return [{"artifact_id": row["id"], "version": _version_of(row["source"]), "uri": row["uri"],
              "sha256": row["sha256"], "bytes": row["bytes"]} for row in rows]
+
+
+def _kept_arxiv(db: Database, project_id: str, paper: dict) -> dict | None:
+    """The kept PDF that is the arXiv version the paper's record wants, or None.
+
+    A record that names a version (``2101.00001v2``) wants that version; a record without one
+    is satisfied by any kept version, and the oldest is returned. A paper with no arXiv id has
+    none. An arXiv id that does not parse raises ``LiteratureError``: the caller decides whether
+    that stops it (fetching one paper) or passes the paper over (listing what waits).
+    """
+    if not paper["arxiv_id"]:
+        return None
+    base, version = normalize_arxiv_id(paper["arxiv_id"])
+    prefix = f"arxiv:{base}v"
+    for kept in stored(db, project_id, paper["id"]):
+        if kept["version"].startswith(prefix) and version in (None, int(kept["version"][len(prefix):])):
+            return kept
+    return None
 
 
 def _check_pdf(path: Path) -> None:
@@ -133,12 +158,13 @@ def _keep(db: Database, project_id: str, paper_id: str, version: str, staged: Pa
           home: str | Path, actor_prov: Provenance) -> dict:
     final, digest = store_bronze(home, staged, f"{paper_id}.pdf")
     prov = Provenance(actor_prov.actor, _source(paper_id, version), run_ref=actor_prov.run_ref)
+    uri = final.relative_to(Path(home)).as_posix()
+    size = final.stat().st_size
     artifact_id = store.insert(db, "artifact", {
         "project_id": project_id, "run_id": None, "kind": "paper",
-        "uri": final.relative_to(Path(home)).as_posix(), "sha256": digest, "format": "pdf",
-        "bytes": final.stat().st_size}, prov)
+        "uri": uri, "sha256": digest, "format": "pdf", "bytes": size}, prov)
     return {"artifact_id": artifact_id, "version": version, "sha256": digest,
-            "uri": final.relative_to(Path(home)).as_posix(), "bytes": final.stat().st_size, "new": True}
+            "uri": uri, "bytes": size, "new": True}
 
 
 def _intact(home: str | Path, kept: dict) -> dict:
@@ -155,14 +181,10 @@ def fetch_pdf(
     """Fetch the open PDF of a paper once and tie it to the paper. Returns where it is."""
     if prov.kind == "agent":
         raise LiteratureError("a file is fetched by a tool or registered by a human, never by an agent")
-    paper = db.one("SELECT * FROM paper WHERE id = ? AND project_id = ?", (paper_id, project_id))
-    if not paper:
-        raise LiteratureError(f"no paper {paper_id} in this project")
-    base = normalize_arxiv_id(paper["arxiv_id"])[0] if paper.get("arxiv_id") else None
-    for kept in stored(db, project_id, paper_id):
-        if base and kept["version"].startswith(f"arxiv:{base}v") and normalize_arxiv_id(paper["arxiv_id"])[1] in (
-                None, int(kept["version"].rsplit("v", 1)[1])):
-            return _intact(home, kept)             # already fetched: the archive is not asked again
+    paper = _require(db, "paper", paper_id, project_id)
+    kept = _kept_arxiv(db, project_id, paper)
+    if kept:
+        return _intact(home, kept)                 # already fetched: the archive is not asked again
     url, version = open_pdf(paper, versions)
     with tempfile.TemporaryDirectory() as tmp:
         staged = Path(tmp) / "download.pdf"
@@ -178,8 +200,7 @@ def register_pdf(
     """Tie a PDF the owner downloaded by hand to a paper. The file is copied, never moved."""
     if prov.kind != "human":
         raise LiteratureError("a file downloaded by hand is registered by a human")
-    if not db.one("SELECT id FROM paper WHERE id = ? AND project_id = ?", (paper_id, project_id)):
-        raise LiteratureError(f"no paper {paper_id} in this project")
+    _require(db, "paper", paper_id, project_id)
     path = Path(path)
     if not path.is_file():
         raise LiteratureError(f"no such file: {path.name}")
@@ -192,18 +213,17 @@ def register_pdf(
 
 
 def waiting(db: Database, project_id: str) -> list[str]:
-    """Papers with an open copy to fetch and none kept yet, in the order they were added."""
+    """Papers with an open copy to fetch whose wanted version is not kept yet (none at all, or not
+    the version the record names), in the order they were added."""
     out = []
     for paper in db.query("SELECT id, arxiv_id FROM paper WHERE project_id = ? ORDER BY created_at, id",
                           (project_id,)):
         if not paper["arxiv_id"]:
             continue
         try:
-            base, version = normalize_arxiv_id(paper["arxiv_id"])
+            kept = _kept_arxiv(db, project_id, paper)
         except LiteratureError:
             continue
-        have = [kept["version"] for kept in stored(db, project_id, paper["id"])
-                if kept["version"].startswith(f"arxiv:{base}v")]
-        if not have or (version is not None and f"arxiv:{base}v{version}" not in have):
+        if kept is None:
             out.append(paper["id"])
     return out

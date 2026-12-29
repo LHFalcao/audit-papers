@@ -34,8 +34,8 @@ correction, three alternatives), hand values with the correction and with the
 Bartlett fallback, a reference at the sizes of a study on ETTh1, its rejection
 rate under a null at H = 24 and H = 336, and losses that are equal, differ by a
 constant (judged at each origin, numerics-R3), or are too large or too small
-for binary64, and a statistic that does not move when the losses are scaled
-from 1e-160 to 1e155 (numerics-R4). Not tested against a
+for binary64, and a statistic that does not move when losses near 0.5 are
+multiplied by factors from 1e-160 to 1e155 (numerics-R4). Not tested against a
 published worked example: none is in the repository.
 """
 
@@ -50,8 +50,8 @@ from .checked import norm_sf, t_sf
 
 # How far apart two losses may be and still count as equal up to rounding: a few units in the
 # last place of the larger of the two losses at the same origin. A constant difference built by
-# adding a constant to a varying loss stays within 2 eps of the larger loss at each origin; two models whose losses differ by 1e-6 near 0.4 are 1e10 times
-# further apart than this, and are tested.
+# adding a constant to a varying loss stays within 2 eps of the larger loss at each origin; two
+# models whose losses differ by 1e-6 near 0.4 are 1e10 times further apart than this, and are tested.
 _ROUNDING = 4.0 * float(np.finfo(np.float64).eps)
 
 
@@ -126,8 +126,10 @@ def diebold_mariano(
         slack = _ROUNDING * np.maximum(np.abs(a), np.abs(b))
         if bool(np.all(np.abs(d) <= slack)):
             # The two series agree up to rounding: there is no difference to test.
-            return DMResult(0.0, 1.0, alternative, n, h, float(d.mean()), 0.0, "none", small_sample_correction,
-                            "none")
+            return DMResult(
+                statistic=0.0, p_value=1.0, alternative=alternative, n=n, h=h,
+                mean_difference=float(d.mean()), long_run_variance=0.0, variance_estimator="none",
+                small_sample_correction=small_sample_correction, reference_distribution="none")
         if float(np.max(d - slack)) <= float(np.min(d + slack)):
             # One value lies within rounding of the differential at every origin: it is constant.
             raise DegenerateDifferential(
@@ -139,22 +141,25 @@ def diebold_mariano(
         # every number is the one the unscaled arithmetic gives, to the bit (numerics-R4).
         exponent = math.frexp(float(np.abs(d).max()))[1]
         d = np.ldexp(d, -exponent)
-        mean = float(d.mean())
-        centered = d - mean
+        # Both quantities below are in units of 2**exponent (the variance in units of 2**(2*exponent)),
+        # and the second is the variance of the mean: the long-run variance divided by n. The statistic
+        # is their ratio, so it needs no scaling back; the two recorded fields are scaled back below.
+        scaled_mean = float(d.mean())
+        centered = d - scaled_mean
         gammas = [float(np.dot(centered[k:], centered[: n - k]) / n) for k in range(h)]
-        variance = (gammas[0] + 2.0 * sum(gammas[1:])) / n
+        scaled_variance_of_mean = (gammas[0] + 2.0 * sum(gammas[1:])) / n
         estimator = "rectangular"
-        if variance <= 0:
+        if scaled_variance_of_mean <= 0:
             # The rectangular kernel can go negative. Bartlett weights cannot.
-            variance = (gammas[0] + 2.0 * sum((1.0 - k / h) * gammas[k] for k in range(1, h))) / n
+            scaled_variance_of_mean = (gammas[0] + 2.0 * sum((1.0 - k / h) * gammas[k] for k in range(1, h))) / n
             estimator = "bartlett"
-    if not variance > 0:
+    if not scaled_variance_of_mean > 0:
         raise DegenerateDifferential(
             "the long-run variance of the loss differential is not positive in binary64, although the "
             "differential is not constant")
-    mean_difference = math.ldexp(mean, exponent)
+    mean_difference = math.ldexp(scaled_mean, exponent)
     try:
-        long_run_variance = math.ldexp(variance * n, 2 * exponent)
+        long_run_variance = math.ldexp(scaled_variance_of_mean * n, 2 * exponent)
     except OverflowError:
         long_run_variance = math.inf
     if not math.isfinite(long_run_variance):
@@ -165,7 +170,7 @@ def diebold_mariano(
         raise DegenerateDifferential(
             f"the long-run variance of the loss differential underflows to zero although the differential is "
             f"not constant: the losses (largest {_largest(a, b):.3g}) are too small for binary64")
-    statistic = mean / math.sqrt(variance)
+    statistic = scaled_mean / math.sqrt(scaled_variance_of_mean)
     # Each tail is computed directly. Taking 1 - (other tail) would lose every digit
     # of a very small p-value to cancellation.
     if small_sample_correction:
@@ -182,6 +187,7 @@ def diebold_mariano(
     else:
         p_value = lower
     return DMResult(
-        float(statistic), float(min(1.0, p_value)), alternative, n, h, mean_difference, long_run_variance,
-        estimator, small_sample_correction, reference,
+        statistic=float(statistic), p_value=float(min(1.0, p_value)), alternative=alternative, n=n, h=h,
+        mean_difference=mean_difference, long_run_variance=long_run_variance, variance_estimator=estimator,
+        small_sample_correction=small_sample_correction, reference_distribution=reference,
     )

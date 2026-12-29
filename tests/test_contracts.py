@@ -6,10 +6,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import yaml
+from _ett import etth_split
 from _util import DRAFT_PROTOCOL_DIR, PROTOCOL_DIR, ROOT, temp_home
 
 from auditpapers import contracts, protocol, tables
-from auditpapers.data.ett import ETT_COLUMNS, etth_split
+from auditpapers.data.ett import ETT_COLUMNS
 from auditpapers.predictions import predictions_frame
 
 

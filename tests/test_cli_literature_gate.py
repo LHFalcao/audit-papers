@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from unittest import mock
 
-from _util import HUMAN, no_real_provider, tool
+from _util import HUMAN, tool
 from click.testing import CliRunner
 from test_literature import QUERY, TEXT, World, include, record
 from test_manuscript import OUTLINE
@@ -40,14 +40,6 @@ class CommandLine(World):
     def setUp(self):
         super().setUp()
         self.addCleanup(gc.collect)
-
-        def never():
-            raise AssertionError("a real provider was about to be built in a test")
-
-        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
-            patcher = mock.patch.object(cli, name, never)
-            patcher.start()
-            self.addCleanup(patcher.stop)
         self.home = self.dir.parent / "scratch-home"
         self.env = {"AUDITPAPERS_HOME": str(self.home), "AUDITPAPERS_DB_URL": None, "AUDITPAPERS_HUMAN": None}
         self.signed = self.proto()
@@ -153,7 +145,7 @@ class Submit(CommandLine):
         row = {"state": "waiting"}
         found = {"part": "inclusion", "stages": ["full_text"], "searches": [], "distinct": 1, "excluded": {"full_text": {}},
                  "not_retrieved": [{"paper_id": "pap_1", "title": "A Paper"}], "included": [], "waiting": [],
-                 "same": True, "changed": []}
+                 "same": True, "changed": [], "problems": []}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             cli._echo_gate_six(found, row)
@@ -215,7 +207,7 @@ class Submit(CommandLine):
         build(self.file_db, self.project, self.signed)
         refused = self.literature("submit", "--part", "inclusion", env={**self.env, "AUDITPAPERS_HUMAN": "agent:screener"})
         self.assertNotEqual(refused.exit_code, 0)
-        self.assertIn("the owner asks for gate 6", refused.output)
+        self.assertIn("AUDITPAPERS_HUMAN holds 'agent:screener': the command line acts as a human role", refused.output)
         self.assertEqual(self.approvals(), 0)
 
     def test_a_version_that_is_not_recorded_asks_nothing_and_records_nothing(self):
@@ -320,7 +312,6 @@ class ScriptedAnswers(CommandLine):
 
     def third(self, *script):
         """The Antigravity adapter replaced by a stand-in of the same name and family; the models it was built with."""
-        no_real_provider(self)
         from auditpapers.providers.base import Capabilities, FakeProvider
 
         made = []

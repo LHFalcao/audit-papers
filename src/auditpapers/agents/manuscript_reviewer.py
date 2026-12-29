@@ -25,14 +25,16 @@ the owner): both answered inside the contract at the first send, and code refuse
 Both said a claim was "refuted" on grounds they were not shown: since then a claim comes with the arguments the
 judge of gate 4 recorded against it (`against`); one Gemini model read that in six readings of another build the
 same day and quoted the reasons. In those readings a judge said a sentence bound to a claim rested on no record:
-since then each statement comes with the keys of its records (`rests_on`), which no real model has read yet.
+since then each statement comes with the keys of its records (`rests_on`), which one Gemini model read in six readings
+in each of the walks of the new-method and survey tracks on 2026-12-23. The passages a statement of a literature review
+cites (`cites`) have been shown to stand-ins only.
 """
 
 from __future__ import annotations
 
 import json
 
-from .. import conclusions, manuscript_review, review_report, roles
+from .. import conclusions, manuscript, manuscript_review, review_report, roles, synthesis
 from ..db import Database
 from ..providers.base import RunContext, StructuredProvider
 from . import writer
@@ -43,8 +45,6 @@ ROLE = manuscript_review.ROLE
 def _cites(db: Database, project_id: str, claim_id: str) -> list[dict]:
     """The passages a statement of a review cites: the paper, the relation recorded, the words quoted and
     the owner's own judgment of the citation. A second reader's verdict is a proposal and is not shown as his."""
-    from .. import synthesis
-
     out = []
     for link in db.query("SELECT claim_passage_id, paper_title, paper_year, relation, quote FROM v_claim_sources "
                          "WHERE project_id = ? AND claim_id = ? ORDER BY claim_passage_id", (project_id, claim_id)):
@@ -57,8 +57,11 @@ def _cites(db: Database, project_id: str, claim_id: str) -> list[dict]:
     return out
 
 
-def _record(db: Database, project_id: str, key: str, kind: str, record: str, field: str | None,
-            value: str | None) -> dict:
+def _described(db: Database, project_id: str, key: str, kind: str, record: str, field: str | None,
+               value: str | None) -> dict:
+    """What the model is shown of one record a statement is bound to."""
+    if kind not in manuscript.KINDS:
+        raise ValueError(f"'{kind}' is not a kind of record a statement is bound to")
     if kind == "metric":
         run = db.one("SELECT run_id FROM metric WHERE project_id = ? AND id = ?", (project_id, record))
         return {"key": key, "kind": "metric", "record": record, "value": value, "run": run and run["run_id"],
@@ -81,14 +84,7 @@ def _record(db: Database, project_id: str, key: str, kind: str, record: str, fie
     if kind == "count":
         return {"key": key, "kind": "count", "record": record, "value": value,
                 "what": review_report.about(db, project_id, record)}
-    if kind != "citation":
-        raise ValueError(f"'{kind}' is not a kind of record a statement is bound to")
-    row = db.one("SELECT p.title, p.year, c.text AS claim, cp.quote FROM claim_passage cp "
-                 "JOIN claim c ON c.id = cp.claim_id JOIN passage g ON g.id = cp.passage_id "
-                 "JOIN document d ON d.id = g.document_id JOIN paper p ON p.id = d.paper_id "
-                 "WHERE cp.project_id = ? AND cp.id = ?", (project_id, record))
-    return {"key": key, "kind": "citation", "paper": row["title"], "year": row["year"], "claim": row["claim"],
-            "words": row["quote"]}
+    return {"key": key, "kind": "citation", **writer.about_citation(db, project_id, record)}
 
 
 def shown(db: Database, project_id: str, build_id: str, profile: str) -> dict:
@@ -105,7 +101,9 @@ def shown(db: Database, project_id: str, build_id: str, profile: str) -> dict:
         statements.append({"statement": item["statement"], "section": item["section"], "text": text,
                            "rests_on": sorted(item["bindings"])})
         for key, (kind, bound, field, value) in item["bindings"].items():
-            records.setdefault(key, _record(db, project_id, key, kind, bound, field, value))
+            # A key names one record across a build, so a record is described once, where it first appears.
+            if key not in records:
+                records[key] = _described(db, project_id, key, kind, bound, field, value)
     inputs = {
         "lens": manuscript_review.PROFILES[profile],
         "sections": json.dumps([{"key": section["key"], "title": section["title"], "says": section["says"]}

@@ -3,6 +3,8 @@
 //
 //   port 3128   an HTTP proxy that answers CONNECT only, and only for the host:port pairs
 //               listed in ALLOW (comma-separated). Everything else gets 403.
+//   LISTEN      the port of the proxy, 3128 when unset. The runner never sets it and expects
+//               3128 (container.PROXY_PORT).
 //   FORWARD     "port=host:port,..." : plain TCP forwards, for the session service on the
 //               host. The session calls http://<this container>:<port>.
 //

@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 import yaml
-from _util import HUMAN, no_real_provider, tool
+from _util import HUMAN, tool
 from click.testing import CliRunner
 from test_literature import QUERY, REVIEW, TEXT, World, include, record, spend_the_day
 
@@ -308,6 +308,45 @@ class Extracting(World):
             self.run_extractor(provider('{"fields": "none"}', '{"fields": "none"}'))
         self.assertEqual(self.rows(), {})
 
+    def test_a_second_call_that_fails_keeps_what_the_first_call_passed(self):
+        """Final review R-0592 and R-0593: an error of the second call left the function before anything
+        was written, so the answers the first call passed were lost and both calls were paid again."""
+        include(self.db, self.a, self.pid, self.paper_id)
+        bad = [dict(field, quote="words that are in no passage of the paper") for field in (DATASET, MSE, CODE)]
+        with self.assertRaises(ProviderError):        # nothing passed: nothing is written, the paper waits
+            self.run_extractor(provider(answer(*bad), ProviderError("the service is down")))
+        self.assertEqual((self.rows(), self.db.query("SELECT id FROM artifact WHERE kind = 'report'")), ({}, []))
+        given = provider(answer(DATASET, dict(MSE, value=0.357), CODE), ProviderError("the service is down"))
+        out = self.run_extractor(given)
+        self.assertEqual((out["rounds"], out["reported"], out["unresolved"]), (1, 2, ["mse"]))
+        self.assertEqual(out["stopped"], "the call of round 2 failed: ProviderError: the service is down")
+        self.assertEqual(out["defects"][-1]["why"], out["stopped"])
+        self.assertEqual(set(self.rows()), {"dataset", "code_released"})
+        stored = json.loads((self._home / out["report_uri"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored["stopped"], out["stopped"])
+        self.assertEqual(extractor.waiting(self.db, self.a, self.pid, extractor.label(given)), [])
+
+    def test_a_usage_limit_in_the_second_call_keeps_what_passed_and_stops_the_run(self):
+        """Final review R-0593: a usage limit in the second call threw away the answers the first call
+        passed, and the next run paid the first call again."""
+        second = self.paper(doi="10.5555/second", arxiv_id="2401.00002v1", openalex_id="W9", title="A second text")
+        lit.add_document(self.db, project_id=self.a, paper_id=second, text=TEXT, version="arxiv:2401.00002v1",
+                         extractor="pdftotext", access="open", prov=tool(name="tool:reader"))
+        for paper in (self.paper_id, second):
+            include(self.db, self.a, self.pid, paper)
+        given = provider(answer(DATASET, dict(MSE, value=0.357), CODE), QuotaExceeded("quota reached"))
+        first = extractor.waiting(self.db, self.a, self.pid, extractor.label(given))[0]
+        found = extractor.extract_waiting(self.db, self.a, self.pid, providers=[given], run_ref="run_test",
+                                          home=self._home)
+        self.assertEqual([(row["paper_id"], row.get("stopped")) for row in found], [(first, True)])
+        self.assertEqual({row["field"] for row in self.db.query(
+            "SELECT field FROM extraction WHERE paper_id = ?", (first,))}, {"dataset", "code_released"})
+        (uri,) = [row["uri"] for row in self.db.query("SELECT uri FROM artifact WHERE kind = 'report'")]
+        stored = json.loads((self._home / uri).read_text(encoding="utf-8"))
+        self.assertTrue(stored["stopped"].startswith("the call of round 2 failed: QuotaExceeded"))
+        self.assertEqual(extractor.waiting(self.db, self.a, self.pid, extractor.label(given)),
+                         [paper for paper in (self.paper_id, second) if paper != first])
+
     def test_the_extractor_may_write_an_answer_and_nothing_else(self):
         check_write("agent:extractor", "extraction")
         for table in ("paper", "document", "passage", "claim", "claim_passage", "citation_check",
@@ -490,7 +529,6 @@ class CommandLine(World):
         self.proto()
 
     def run_cli(self, *args, claude=None):
-        no_real_provider(self)
         with mock.patch.object(cli, "ClaudeCodeProvider", lambda: claude):
             return CliRunner().invoke(main, ["literature", *args, "--dir", str(self.dir)], env=self.env)
 

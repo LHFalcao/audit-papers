@@ -48,7 +48,7 @@ def propose(ctx: RunContext, providers: list[StructuredProvider], review_id: str
     """
     if ctx.agent != ROLE:
         raise PermissionError(f"the responder runs as {ROLE}")
-    response.open_round(ctx.db, ctx.project_id, review_id)          # before any call: an answered round asks none
+    response.require_open_round(ctx.db, ctx.project_id, review_id)          # before any call: an answered round asks none
     inputs = shown(ctx.db, ctx.project_id, review_id, home)
     generation, hits = roles.run_structured(ctx, providers, roles.load("responder"), inputs, fresh=True)
     found = response.record_proposals(ctx.db, ctx.project_id, review_id, home, generation.data, run_ref=ctx.run_id)

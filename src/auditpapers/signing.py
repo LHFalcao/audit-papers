@@ -19,7 +19,9 @@ when) and a decision row in the database. A sign command goes through here so th
     decision on signing again; until then, a new version of the body is signed anew.
   - a signed charter is also a row (ADR-061): the body that was signed, in the table `charter`,
     written in the transaction of its decision. A charter signed before that table existed has a
-    lock and a decision and no row: signing it again writes the row and nothing else.
+    lock and a decision and no row: signing it again writes the row and nothing else. The
+    reverse, a row with no lock that holds its body (the lock removed, or the file edited back to
+    a body signed earlier), is refused with a SigningError: nothing here writes the lock again.
   - in an article the charter comes first (ADR-061). A protocol that names an article is not
     signed while the article has no charter in force, nor when its phase is not in the track of
     the article's type (a study in a survey). A protocol that names no article is not looked at.
@@ -127,10 +129,12 @@ def sign(db: Database, directory: str | Path, prov: Provenance, *, shown_sha256:
         recorded = db.one("SELECT id FROM decision WHERE subject_type = ? AND subject_id = ? AND subject_sha256 = ? "
                           "AND verdict = 'approved' ORDER BY created_at, id LIMIT 1",
                           (kind, found.body["id"], found.sha256))
+        # The one write of this branch: the row of a charter signed before the table existed.
+        charter_recorded = contract == "charter" and _record_missing_charter(db, found, prov)
         return {"already": True, "sha256": found.sha256, "signed_by": found.signed_by,
                 "signed_at": found.signed_at, "project_id": None, "decision_id": None,
                 "decision_recorded": recorded is not None,
-                "charter_recorded": contract == "charter" and _record_missing_charter(db, found, prov)}
+                "charter_recorded": charter_recorded}
     if contract != "charter":
         # In an article the charter comes first and its type says which phases there are (ADR-061).
         refused = (charter.without_charter(db, found.body)
@@ -149,6 +153,17 @@ def sign(db: Database, directory: str | Path, prov: Provenance, *, shown_sha256:
     try:
         with db.tx():
             project_id = store.ensure_project(db, store.project_name(found.body), prov)
+            if contract == "charter":
+                # The lock says this body is not signed, but the database holds it as signed: the
+                # lock was removed, or the file was edited back to a body signed earlier. A body
+                # is signed once; raising inside the transaction undoes the project row too.
+                on_record = db.one("SELECT id FROM charter WHERE project_id = ? AND sha256 = ?",
+                                   (project_id, found.sha256))
+                if on_record:
+                    missing = f"; its lock file {charter.LOCK_NAME} is missing" if earlier is None else ""
+                    raise SigningError(f"this body of the charter is already on record as signed in this database "
+                                       f"(charter {on_record['id']}) and is not signed a second time{missing}; "
+                                       "nothing was signed")
             decision_id = store.insert(db, "decision", {
                 "project_id": project_id, "subject_type": kind, "subject_id": found.body["id"],
                 "subject_sha256": shown_sha256, "verdict": "approved", "rationale": RATIONALE[contract]}, prov)

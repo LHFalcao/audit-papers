@@ -1,8 +1,8 @@
 """What a text that leaves this machine must not hold: an address, a personal path, a person, a secret.
 
-One list of checks for two uses: the test that scans the repository before a commit
-(tests/test_hygiene.py) and the export of a submission bundle (submission.py), which fails on any
-finding in any file of the bundle.
+One list of checks for every text that leaves: the repository scan before a commit
+(tests/test_hygiene.py), the submission bundle (submission.py), which fails on any finding in any
+file of the bundle, and the release folder (release.py).
 
 `findings` reads one text and returns one sentence per finding, with the line. It is a filter
 for accidents, not a proof of anonymity: it knows the shapes below and nothing of who the

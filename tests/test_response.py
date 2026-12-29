@@ -146,6 +146,16 @@ class AReviewReceived(Answering):
         again = self.received(submission_id=self.sent)                 # named, it is the same review again
         self.assertEqual((again["review"], again["already"]), (got["review"], True))
 
+    def test_a_missing_copy_names_the_submission_to_register_the_file_again_for(self):
+        """Final review R-0837: the hint to register the file again named no submission, and after a resubmission that bare command is refused."""
+        got, _, _ = self.answered()
+        copy = self.home / self.db.one("SELECT uri FROM review_received")["uri"]
+        copy.unlink()
+        self.refused(f"register the file again (`auditpapers article review-received --submission {self.sent}`)",
+                     response.text, self.db, self.alpha, got["review"], self.home)
+        self.assertEqual(self.received(submission_id=self.sent)["review"], got["review"])
+        self.assertTrue(copy.is_file())
+
     def test_one_letter_answers_every_review_of_a_submission(self):
         self.received()
         late = f"Report of reviewer 2 (placeholder).\n\n{MATTERS}\n"

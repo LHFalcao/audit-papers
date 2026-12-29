@@ -28,12 +28,12 @@
 The last two need to know the cell (`Setup.inputs`) and how to run a job
 (`Setup.runner`); without them they fail and say so.
 
-What a worker hands to a role is built here from records, never from another role's
-words: the reviewer gets the specification and the files, and its contract has no input
+What a worker hands to a role is built here from records, never from a role's live answer:
+the reviewer gets the specification and the files, and its contract has no input
 for anything else. The deterministic checklist also gets the window of the cell (none
 without a cell): the lookback and the horizon for a file the job runs, and it is told that
 the harness runs that file; the horizon alone for any other changed file (`_window`). The
-programmer gets the reviewer's findings as recorded.
+programmer gets the reviewer's findings as they were recorded with the review.
 
 A proposal goes through the same tool an agent session would call (the registry), so it
 is checked by the same code and leaves the same `tool_call` record.
@@ -70,7 +70,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import agentrun, approvals, callguard, flow, memory, roles
+from .. import agentrun, approvals, audit, callguard, flow, memory, roles
 from .. import protocol as protocol_mod
 from ..agents import reviewer
 from ..db import Database
@@ -147,6 +147,11 @@ def _protocol_text(setup: Setup) -> str:
 
 def _plan(setup: Setup, position: Position) -> None:
     context = memory.agent_context(setup.db, setup.project_id, PLANNER)
+    if context["lessons_dropped_for_budget"]:
+        audit.append(setup.db, actor=ACTOR, action="flow:lessons-dropped", subject_type="project",
+                     subject_id=setup.project_id, project_id=setup.project_id,
+                     details={"dropped": context["lessons_dropped_for_budget"],
+                              "token_limit": context["token_limit"]})
     inputs = {"request": setup.request.strip(), "protocol": _protocol_text(setup),
               "memory": {part["kind"] + str(number): part["text"]
                          for number, part in enumerate(context["parts"])}}
@@ -168,8 +173,7 @@ def _program(setup: Setup, position: Position) -> None:
     inputs = {"branch": setup.branch,
               "specification": json.dumps(_specification(setup, plan_id), indent=2,
                                           sort_keys=True)}
-    rounds = setup.db.one("SELECT COUNT(*) AS n FROM approval WHERE project_id = ? AND gate = 2 "
-                          "AND source = ?", (setup.project_id, f"plan:{plan_id}"))["n"]
+    rounds = flow.rounds_of_code(setup.db, setup.project_id, plan_id)
     if "execution" in position.ids:
         # The model failed when it was run: what the job said is the finding.
         failed = approvals.get(setup.db, position.ids["execution"])
@@ -245,8 +249,7 @@ def _close_superseded(setup: Setup, plan_id: str, proposed: str) -> None:
     newest is not known to be the one to keep, and nothing is closed.
     """
     source = f"plan:{plan_id}"
-    newest = setup.db.one("SELECT id FROM approval WHERE project_id = ? AND gate = 2 AND source = ? "
-                          "ORDER BY created_at DESC, id DESC LIMIT 1", (setup.project_id, source))
+    newest = flow.latest_request(setup.db, setup.project_id, 2, source)
     if newest is None or newest["id"] != proposed:
         return
     for row in setup.db.query("SELECT id FROM approval WHERE project_id = ? AND gate = 2 "

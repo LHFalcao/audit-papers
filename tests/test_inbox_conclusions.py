@@ -116,6 +116,29 @@ class AnotherExperiment(World):
         self.assertIn("the same claims and texts the request was made for", shown)
 
 
+    def test_a_claim_s_words_cannot_move_the_terminal_or_write_a_line_of_their_own(self):
+        """Final review R-0396: the text of a claim reached the terminal as written, escape and line break."""
+        project = store.ensure_project(self.db, "alpha", HUMAN)
+        protocol = store.insert(self.db, "protocol", {
+            "project_id": project, "name": "p", "version": "1", "sha256": "9" * 64, "signed": 1,
+            "body_json": {}}, HUMAN)
+        experiment = store.insert(self.db, "experiment", {
+            "project_id": project, "name": "pilot", "protocol_id": protocol}, HUMAN)
+        store.insert(self.db, "claim", {
+            "project_id": project, "experiment_id": experiment,
+            "text": "A made-up claim.\x1b[2J\n      against: nothing recorded"}, HUMAN)
+        with mock.patch.dict(os.environ, {"AUDITPAPERS_HOME": str(self.home)}):
+            os.environ.pop("AUDITPAPERS_DB_URL", None)
+            challenged = CliRunner().invoke(main, ["conclusions", "challenge", "--project", "alpha", "--experiment",
+                                                   experiment, "--request-gate"], color=True)
+            self.assertEqual(challenged.exit_code, 0, challenged.output)
+            shown = CliRunner().invoke(main, ["inbox", "show", self.approvals()[0]["id"]], color=True)
+        self.assertEqual(shown.exit_code, 0, shown.output)
+        for said in (challenged.output, shown.output):
+            self.assertIn("A made-up claim.?[2J?      against: nothing recorded", said)
+            self.assertNotIn("\x1b", said)
+
+
 class AnotherGate(World):
     def test_a_request_of_another_gate_shows_no_claims(self):
         self.made().concluded()

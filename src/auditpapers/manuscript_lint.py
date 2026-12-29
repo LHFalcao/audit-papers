@@ -17,7 +17,7 @@ Rules
   M004  no statement of the use of AI tools before the first section (`\\aiuse{...}`)
   M005  a term of the keep-out list
   M006  a quotation of five words or more with no citation in the same sentence
-  M007  `\\input` or `\\include`: the included file is not seen by this check
+  M007  `\\input`, `\\include` or `\\subfile`: the included file is not seen by this check
   M008  the result or citation macro is defined again inside the text
 
 A quotation (M006) is text between ``...'' or straight double quotes (12 characters or more),
@@ -33,8 +33,8 @@ at a blank line, and an opening mark of its own kind starts a new one: an unclos
 read only up to the next, and the check takes time in proportion to the text.
 
 Names that carry digits (ETTh1, T4, H1) are names, not numbers. The preamble, comments,
-verbatim blocks and the arguments of structural commands (labels, references, file names,
-lengths), with their options, are not text; nor are the options of the result and citation
+verbatim blocks and the options and the first argument of structural commands (labels, references,
+file names, lengths) are not text; nor are the options of the result and citation
 macros (`\\citep[p.~5]{key}`), the count of parameters of a definition and the space after a
 line break. Any other square bracket is read, as text or as mathematics: an interval typed by
 hand, `[0.370, 0.381]`, is a number written by hand, and so is a number in the option of a
@@ -49,9 +49,14 @@ import bisect
 import re
 from dataclasses import dataclass
 
-RESULT_MACRO = "res"
+from .manuscript_text import CITE, RESULT
+
+RESULT_MACRO = RESULT
 AI_MACRO = "aiuse"
-_CITE = r"(?:cite|citep|citet|citealp|citeauthor|citeyear|parencite|textcite|autocite)"
+# The citation commands of biblatex are read too, though a statement may not use them
+# (manuscript_text): a text not written through manuscript_text is still checked.
+_BIBLATEX_CITE = ("parencite", "textcite", "autocite")
+_CITE = "(?:" + "|".join(CITE + _BIBLATEX_CITE) + ")"
 # Commands whose arguments are not prose. The optional and the first mandatory argument are blanked.
 _STRUCTURAL = ("label", "ref", "eqref", "autoref", "cref", "Cref", "pageref", "includegraphics", "url",
                "bibliographystyle", "bibliography", "vspace", "hspace", "setlength", "setcounter",
@@ -155,14 +160,12 @@ def term_hits(text: str, term: str) -> list[int]:
     found |= {hit.start() for hit in re.finditer(pattern, text, re.IGNORECASE)}
     return sorted(found)
 
+
 @dataclass(frozen=True)
 class Finding:
     rule: str
     line: int
     message: str
-
-    def to_dict(self) -> dict:
-        return {"rule": self.rule, "line": self.line, "message": self.message}
 
 
 def _blank(text: str, start: int, end: int) -> str:
@@ -210,6 +213,18 @@ def _line(text: str, position: int) -> int:
     return text.count("\n", 0, position) + 1
 
 
+def _math_spans(text: str) -> list[tuple[int, int]]:
+    spans = [(m.start(), m.end()) for m in re.finditer(r"(?<!\\)\$\$.+?(?<!\\)\$\$", text, re.DOTALL)]
+    spans += [(m.start(), m.end()) for m in re.finditer(r"\\\[.+?\\\]|\\\(.+?\\\)", text, re.DOTALL)]
+    for name in _MATH_ENVS:
+        spans += [(m.start(), m.end()) for m in
+                  re.finditer(r"\\begin\{" + name + r"\*?\}.+?\\end\{" + name + r"\*?\}", text, re.DOTALL)]
+    taken = sorted(spans)
+    inline = [(m.start(), m.end()) for m in re.finditer(r"(?<![\\$])\$(?!\$).+?(?<![\\$])\$(?!\$)", text, re.DOTALL)
+              if not any(a <= m.start() < b for a, b in taken)]
+    return sorted(taken + inline)
+
+
 def quotations(text: str) -> list[tuple[int, int, str]]:
     """Each quotation of a LaTeX text, in order: ``(start, end, the quoted text as written)``.
 
@@ -237,27 +252,14 @@ def _words(text: str) -> int:
     return sum(1 for token in text.split() if re.search(r"[^\W_]", token))
 
 
-def _math_spans(text: str) -> list[tuple[int, int]]:
-    spans = [(m.start(), m.end()) for m in re.finditer(r"(?<!\\)\$\$.+?(?<!\\)\$\$", text, re.DOTALL)]
-    spans += [(m.start(), m.end()) for m in re.finditer(r"\\\[.+?\\\]|\\\(.+?\\\)", text, re.DOTALL)]
-    for name in _MATH_ENVS:
-        spans += [(m.start(), m.end()) for m in
-                  re.finditer(r"\\begin\{" + name + r"\*?\}.+?\\end\{" + name + r"\*?\}", text, re.DOTALL)]
-    taken = sorted(spans)
-    inline = [(m.start(), m.end()) for m in re.finditer(r"(?<![\\$])\$(?!\$).+?(?<![\\$])\$(?!\$)", text, re.DOTALL)
-              if not any(a <= m.start() < b for a, b in taken)]
-    return sorted(taken + inline)
-
-
-def lint(source: str, *, results: set[str] | frozenset[str] = frozenset(),
-         citations: set[str] | frozenset[str] = frozenset(), keep_out: tuple[str, ...] | list[str] = (),
-         require_ai_statement: bool = True) -> list[Finding]:
-    """Check one LaTeX source. ``results`` and ``citations`` are the ids and keys that exist."""
-    found: list[Finding] = []
+def _unread(source: str) -> tuple[str, int]:
+    """The source with what is not text blanked: comments, the preamble, what follows the end of
+    the document, and verbatim. Returns it, and where the body starts (0 with no
+    `\\begin{document}`). Positions stay where they were in the source."""
     text = _strip_comments(source)
-    start = text.find(r"\begin{document}")
-    body_start = start + len(r"\begin{document}") if start >= 0 else 0
-    if start >= 0:
+    document_at = text.find(r"\begin{document}")
+    body_start = document_at + len(r"\begin{document}") if document_at >= 0 else 0
+    if document_at >= 0:
         text = _blank(text, 0, body_start)
     finish = text.find(r"\end{document}")
     if finish >= 0:
@@ -267,6 +269,53 @@ def lint(source: str, *, results: set[str] | frozenset[str] = frozenset(),
             text = _blank(text, block.start(), block.end())
     for inline in re.finditer(r"\\verb(.).*?\1", text):
         text = _blank(text, inline.start(), inline.end())
+    return text, body_start
+
+
+def _sentence_around(start: int, end: int, text: str, stop_starts: list[int],
+                     stop_ends: list[int]) -> tuple[int, int]:
+    """The span of the sentence that holds ``text[start:end]``, from the ends of sentences found
+    once (their starts and ends, in order): a bisection, not a new scan of the text."""
+    before = bisect.bisect_right(stop_ends, start)          # the stops that end before the span
+    low = stop_ends[before - 1] if before else 0
+    if start > 0 and text[start - 1] in ".!?":              # a stop right before the opening mark
+        low = start
+    after = bisect.bisect_left(stop_starts, end)            # the first stop after it
+    high = stop_ends[after] if after < len(stop_ends) else len(text)
+    return low, high
+
+
+def _numbers(text: str) -> list[Finding]:
+    """M001: blank what is not prose, then look at prose and at mathematics separately."""
+    found: list[Finding] = []
+    prose = text
+    spans = _math_spans(text)
+    for names in (RESULT_MACRO, _CITE, "|".join(_STRUCTURAL)):
+        for begin, _, end, _ in list(_arguments(prose, names)):     # options included: \citep[p.~5]{key}
+            prose = _blank(prose, begin, end + 1)
+    for option in _SYNTAX_OPTION.finditer(prose):                    # never printed: \newcommand{\x}[1], \\[2pt]
+        option_start, option_end = option.span(1) if option.group(1) else option.span(2)
+        prose = _blank(prose, option_start, option_end)
+    prose = re.sub(r"\\[A-Za-z]+\*?", lambda m: " " * len(m.group()), prose)       # command names
+    for begin, end in spans:
+        for hit in _DECIMAL.finditer(prose, begin, end):
+            if hit.group("thousands"):
+                continue
+            found.append(Finding("M001", _line(prose, hit.start()), f"'{hit.group().strip()}' is written by "
+                                 f"hand in a formula: a measured value goes through \\{RESULT_MACRO}"))
+        prose = _blank(prose, begin, end)
+    for hit in _NUMBER.finditer(prose):
+        found.append(Finding("M001", _line(prose, hit.start()), f"'{hit.group()}' is written by hand: a number "
+                             f"in the text goes through \\{RESULT_MACRO}"))
+    return found
+
+
+def lint(source: str, *, results: set[str] | frozenset[str] = frozenset(),
+         citations: set[str] | frozenset[str] = frozenset(), keep_out: tuple[str, ...] | list[str] = (),
+         require_ai_statement: bool = True) -> list[Finding]:
+    """Check one LaTeX source. ``results`` and ``citations`` are the ids and keys that exist."""
+    found: list[Finding] = []
+    text, body_start = _unread(source)
 
     # Things that are found before their arguments are blanked.
     for begin, _, _, argument in _arguments(text, "input|include|subfile"):
@@ -305,47 +354,18 @@ def lint(source: str, *, results: set[str] | frozenset[str] = frozenset(),
     stops = [(m.start(), m.end()) for m in _SENTENCE_END.finditer(text)]
     stop_starts, stop_ends = [begin for begin, _ in stops], [finish for _, finish in stops]
     cited_begins = sorted(begin for begin, _ in cited_at)
-    for start, end, quoted in quotations(text):
+    for quote_start, quote_end, quoted in quotations(text):
         if _words(quoted) < 5:
             continue
-        before = bisect.bisect_right(stop_ends, start)          # the stops that end before the quotation
-        low = stop_ends[before - 1] if before else 0
-        if start > 0 and text[start - 1] in ".!?":              # a stop right before the opening mark
-            low = start
-        after = bisect.bisect_left(stop_starts, end)            # the first stop after it
-        high = stop_ends[after] if after < len(stops) else len(text)
+        low, high = _sentence_around(quote_start, quote_end, text, stop_starts, stop_ends)
         first = bisect.bisect_left(cited_begins, low)
         if not (first < len(cited_begins) and cited_begins[first] < high):
-            found.append(Finding("M006", _line(text, start), "a quotation with no citation in its sentence"))
+            found.append(Finding("M006", _line(text, quote_start), "a quotation with no citation in its sentence"))
 
     for term in keep_out:
-        for start in term_hits(text, term):            # in the text as printed: ties, breaks, commands
-            found.append(Finding("M005", _line(text, start), f"'{term}' is on the keep-out list"))
+        for term_at in term_hits(text, term):          # in the text as printed: ties, breaks, commands
+            found.append(Finding("M005", _line(text, term_at), f"'{term}' is on the keep-out list"))
 
-    # Numbers. Blank what is not prose, then look at prose and at mathematics separately.
-    prose = text
-    spans = _math_spans(text)
-    for names in (RESULT_MACRO, _CITE, "|".join(_STRUCTURAL)):
-        for begin, _, end, _ in list(_arguments(prose, names)):     # options included: \citep[p.~5]{key}
-            prose = _blank(prose, begin, end + 1)
-    for option in _SYNTAX_OPTION.finditer(prose):                    # never printed: \newcommand{\x}[1], \\[2pt]
-        start, end = option.span(1) if option.group(1) else option.span(2)
-        prose = _blank(prose, start, end)
-    prose = re.sub(r"\\[A-Za-z]+\*?", lambda m: " " * len(m.group()), prose)       # command names
-    for begin, end in spans:
-        for hit in _DECIMAL.finditer(prose, begin, end):
-            if hit.group("thousands"):
-                continue
-            found.append(Finding("M001", _line(prose, hit.start()), f"'{hit.group().strip()}' is written by "
-                                 f"hand in a formula: a measured value goes through \\{RESULT_MACRO}"))
-        prose = _blank(prose, begin, end)
-    for hit in _NUMBER.finditer(prose):
-        found.append(Finding("M001", _line(prose, hit.start()), f"'{hit.group()}' is written by hand: a number "
-                             f"in the text goes through \\{RESULT_MACRO}"))
+    found += _numbers(text)
     unique = {(f.rule, f.line, f.message): f for f in found}
     return sorted(unique.values(), key=lambda f: (f.line, f.rule, f.message))
-
-
-def verdict(findings: list[Finding]) -> str:
-    """'fail' when anything was found: every rule here guards a factual statement."""
-    return "fail" if findings else "pass"

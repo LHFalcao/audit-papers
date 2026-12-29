@@ -78,10 +78,20 @@ def review(
                 ctx, providers, roles.load("reviewer"),
                 {"script": material["code"],
                  "specification": json.dumps(material["specification"], sort_keys=True)})
-            seen = {(f["category"], f["line"]) for f in findings if "category" in f}
+            # A model finding that repeats a deterministic one (same category, same line) is
+            # left out, unless the model judged it more severe: then both are kept, so that a
+            # minor finding of the checklist cannot hide a major one of the model (the verdict
+            # is computed from the merged list). A rank is the index in SEVERITIES, the most
+            # severe first. A model finding with no category is compared by its rule.
+            rank = {severity: i for i, severity in enumerate(checklist.SEVERITIES)}
+            strongest: dict[tuple, int] = {}
+            for f in findings:
+                if "category" in f:
+                    key = (f["category"], f["line"])
+                    strongest[key] = min(strongest.get(key, len(rank)), rank[f["severity"]])
             for item in generation.data["findings"]:
                 key = (item.get("category", item["rule"]), item["line"])
-                if key not in seen:
+                if key not in strongest or rank[item["severity"]] < strongest[key]:
                     findings.append({**item, "rule": f"LLM:{item['rule']}"})
             sources.append(f"model:{generation.provider}")
         except ProviderError as error:

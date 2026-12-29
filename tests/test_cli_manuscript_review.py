@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _util import HUMAN, no_real_provider, temp_home
+from _util import HUMAN, temp_home
 from click.testing import CliRunner
 from test_manuscript import OUTLINE, a_metric
 
@@ -44,18 +44,18 @@ class Rehearsal(unittest.TestCase):
         self.build = built["build"]
         self.approve(built["approval"])
         self.runner = CliRunner()
-        # No test here may reach a real provider, whatever the code under test does: a command that
-        # got past its refusals would build one of these adapters, and that fails the test at once.
-        for name in ("ClaudeCodeProvider", "CodexProvider", "AntigravityProvider"):
-            real = mock.patch.object(cli, name, side_effect=AssertionError(f"a test reached {name}"))
-            real.start()
-            self.addCleanup(real.stop)
 
     def approve(self, approval_id):
         approvals.decide(self.db, approval_id, verdict="approved", prov=HUMAN, review_seconds=1.0)
 
     def run_ok(self, *words):
         done = self.runner.invoke(main, ["manuscript", *words])
+        self.assertEqual(done.exit_code, 0, done.output)
+        return done.output
+
+    def on_a_terminal(self, *words):
+        """Run as on a terminal: click keeps escape sequences there and strips them from a pipe."""
+        done = self.runner.invoke(main, ["manuscript", *words], color=True)
         self.assertEqual(done.exit_code, 0, done.output)
         return done.output
 
@@ -105,6 +105,26 @@ class Rehearsal(unittest.TestCase):
         found = json.loads(self.run_ok("comments", *ON, "--json"))
         self.assertEqual((found["state"]["open"], found["comments"][0]["resolution"]), ([], "rejected"))
 
+    def test_a_judge_s_words_cannot_move_the_terminal_or_write_a_line_of_their_own(self):
+        """Final review R-0396: a judge's summary and comment reached the terminal as written, escape and line break."""
+        forged = "\x1b[2J\n    no answer yet"
+        path = self.home / "forged.json"
+        path.write_text(json.dumps([{"summary": f"Read it all.{forged}", "comments": [
+            {"severity": "major", "target_kind": "statement", "target": self.statement,
+             "comment": f"The sentence says more.{forged}", "resolve_by": f"Say less.{forged}",
+             "failure_scenario": f"A reader is misled.{forged}"}]}]), encoding="utf-8")
+        said = self.on_a_terminal("review", *ON, "--profile", "statistician", "--provider", "answers",
+                                  "--answers", str(path), "--judge", "a")
+        self.assertIn("it said: Read it all.?[2J?    no answer yet", said)
+        (target,) = [row["id"] for row in self.db.query("SELECT id FROM review_comment")]
+        self.run_ok("resolve", "--project", "alpha", target, "--as", "rejected", "--reason", "It holds.")
+        listed = self.on_a_terminal("comments", *ON)
+        self.assertNotIn("\x1b", said + listed)
+        self.assertIn("    The sentence says more.?[2J?    no answer yet", listed)
+        self.assertIn("    to resolve: Say less.?[2J?    no answer yet", listed)
+        self.assertIn("    misleads when: A reader is misled.?[2J?    no answer yet", listed)
+        self.assertNotIn("\n    no answer yet", listed)
+
     def test_every_required_reading_closes_the_review(self):
         for profile in review.REQUIRED:
             self.read(profile)
@@ -115,7 +135,6 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("standin-a, standin-b", said)
 
     def test_the_third_family_reads_as_one_named_gemini_model(self):
-        no_real_provider(self)
         from auditpapers.providers.base import Capabilities, FakeProvider
 
         made = []

@@ -5,7 +5,10 @@ import unittest
 
 from _util import ROOT
 
+from auditpapers import agentrun, extraction
+from auditpapers.executors import local_docker
 from auditpapers.review import benchmark
+from auditpapers.session import container
 from auditpapers.stats import dm
 
 
@@ -29,7 +32,8 @@ class Statistics(unittest.TestCase):
 
     FIGURES = (("5.4%", "0.054 at (h-1)/n = 0.008 (H = 24)"),
                ("6.6%", "0.066 at 0.034 (H = 96)"),
-               ("11.6%", "0.116 at 0.132 (H = 336)"))
+               ("11.6%", "0.116 at 0.132 (H = 336)"),
+               ("21.3%", "0.213 at 0.333 (H = 720)"))
 
     def setUp(self):
         self.bullet = _flat(_bullet(_read("README.md"), "Statistics."))
@@ -72,6 +76,53 @@ class Holdout(unittest.TestCase):
             with self.subTest(document=name):
                 self.assertNotIn("outside the repository", said)
                 self.assertIn("private/reviewer_holdout", said)
+
+
+class SmokeRun(unittest.TestCase):
+    """The README's smoke run section says where the smoke run records what it makes."""
+
+    def test_the_smoke_run_says_it_records_in_the_home_it_is_run_on(self):
+        """Final review R-0235: the smoke run was shown with no word that it writes its runs and claims into the protocol's project of the home it runs on."""
+        readme = _read("README.md")
+        start = readme.index("### The whole cycle in seconds")
+        section = _flat(readme[start:readme.index("\n### ", start + 1)])
+        self.assertIn("`pilot-synthetic`", section)
+        self.assertIn("`AUDITPAPERS_HOME`", section)
+        self.assertIn("`var`", section)
+        self.assertIn("scratch folder", section)
+
+
+class BeforeYouStart(unittest.TestCase):
+    """The README says, before any command, which images the code runs and how each is made."""
+
+    def test_every_image_the_code_runs_is_given_with_the_command_that_makes_it(self):
+        """Final review R-0141: three of the four images were made nowhere before the commands that need them, and the escape tests were said to be skipped where they fail."""
+        readme = _read("README.md")
+        start = readme.index("## Before you start")
+        section = readme[start:readme.index("\n## ", start + 1)]
+        made = {local_docker.DEFAULT_IMAGE: f"docker pull {local_docker.DEFAULT_IMAGE}",
+                agentrun.JOB_IMAGE: f"docker build -t {agentrun.JOB_IMAGE} .",
+                extraction.IMAGE: f"docker build -t {extraction.IMAGE} docker/extract",
+                container.IMAGE: f"docker build -t {container.IMAGE} docker/session"}
+        for image, command in made.items():
+            with self.subTest(image=image):
+                self.assertIn(f"| `{image}` | `{command}` |", section)
+        tests = _flat(readme[readme.index("## Tests"):readme.index("## Layout")])
+        self.assertIn(f"`docker pull {local_docker.DEFAULT_IMAGE}`", tests)
+
+
+class Layout(unittest.TestCase):
+    """The README's Layout, where AGENTS.md sends a reader to find things, names every module."""
+
+    def test_the_layout_names_every_module_and_package_of_the_source(self):
+        """Final review R-0249: the Layout named 34 of 77 modules and none of the core (store, db, cli, approvals)."""
+        readme = _read("README.md")
+        layout = readme[readme.index("## Layout"):readme.index("## Credits")]
+        named = set(re.findall(r"[\w.]+\.py|\w+/", layout))
+        source = ROOT / "src" / "auditpapers"
+        expected = {path.name for path in source.glob("*.py") if path.name != "__init__.py"}
+        expected |= {f"{path.name}/" for path in source.iterdir() if (path / "__init__.py").is_file()}
+        self.assertEqual(sorted(expected - named), [])
 
 
 if __name__ == "__main__":

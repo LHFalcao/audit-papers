@@ -112,7 +112,10 @@ class CommandLine(unittest.TestCase):
         sent = self.run_cli("submit")
         self.assertEqual(sent.exit_code, 0, sent.output)
         self.assertIn("submitted some-user/ap-", sent.output)
-        self.assertEqual(self.run_cli("submit").exit_code, 0)
+        again = self.run_cli("submit")      # Final review R-0449: it said "submitted" though nothing was sent
+        self.assertEqual(again.exit_code, 0, again.output)
+        self.assertIn("nothing was sent now", again.output)
+        self.assertNotIn("submitted", again.output)
         self.assertEqual([call[:2] for call in self.calls], [["datasets", "create"], ["kernels", "push"]])
         self.assertIn(": completed", self.run_cli("status").output)
         got = self.run_cli("collect")

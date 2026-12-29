@@ -45,8 +45,8 @@ from .stats.dm import diebold_mariano
 from .tables import read_table
 
 ACTOR = "tool:hypotheses"
-CONTRACT = "study_protocol"
-EXPERIMENT = "grid"
+CONTRACT = gridrun.CONTRACT
+EXPERIMENT = gridrun.EXPERIMENT     # the experiment the grid runner records the runs under
 TEST = "hypothesis_test"
 STATISTICS = ("diebold_mariano",)
 UNITS = ("forecast_origin",)
@@ -59,6 +59,8 @@ class HypothesisError(RuntimeError):
 
 
 def refused(body: dict) -> list[str]:
+    """One message per thing a hypothesis asks that this code cannot test: its statistic, its unit of
+    analysis, its metric. An empty list: every test can be made."""
     wrong = []
     for hypothesis in body["hypotheses"]:
         test = hypothesis["test"]
@@ -135,12 +137,12 @@ def _losses(db: Database, home: Path, project_id: str, planned: list[grid.Planne
         run_id, frame = _table(db, home, project_id, item.key, tables)
         said += [f"the leak check of run {run_id} found: {leak['message']}" for leak in found_leaks
                  if leak["run_id"] == run_id]
-        found = metrics.origin_losses(frame, loss)
-        if series and not found.index.equals(series[0].index):
+        losses = metrics.origin_losses(frame, loss)
+        if series and not losses.index.equals(series[0].index):
             raise HypothesisError(f"run {run_id} has other forecast origins than the other seeds of its model")
         runs.append(run_id)
         seeds.append(item.seed)
-        series.append(found)
+        series.append(losses)
     mean = sum(one.to_numpy() for one in series) / len(series) if series else None
     return {"runs": runs, "seeds": seeds, "failed": failed, "unchosen": unchosen, "mean": mean,
             "origins": series[0].index if series else None, "leaks": said}
@@ -196,13 +198,13 @@ def _one(db: Database, home: Path, project_id: str, body: dict, final: list[grid
             deviations.append(f"no tuning run of {name} completed: its final runs here were not made")
         if not read[name]["runs"]:
             deviations.append(f"no completed run of {name} in this cell: the test was not made")
-        for seed in read[name]["failed"]:
-            if read[name]["runs"]:
-                deviations.append(f"{name}: the run of seed {seed} failed and is left out of the mean")
+        if read[name]["runs"]:
+            deviations += [f"{name}: the run of seed {seed} failed and is left out of the mean"
+                           for seed in read[name]["failed"]]
         deviations += read[name]["leaks"]
     # A run is found by its key in any version of the protocol (a reworded hypothesis keeps it, P-59);
     # a test on runs of another version is not shown to have been registered before them. The versions
-    # are not compared here, so the deviation says no more than that (proposal study-run-P2).
+    # are not compared here, so the deviation says no more than that.
     versions = [_version(db, project_id, run) for name in (first, second) for run in read[name]["runs"]]
     other = sorted(set(versions) - {found.sha256})
     if other:
@@ -210,7 +212,7 @@ def _one(db: Database, home: Path, project_id: str, body: dict, final: list[grid
                           f"another version of the protocol (sha256 {', '.join(v[:12] + '...' for v in other)}): "
                           "whether this test was registered before them is not checked here")
     # ADR-057: a report says which runs came from where. Whether a mix of executors is allowed is the
-    # measured agreement's to say, and no code reads it yet (proposal study-run-G3): it is reported, not judged.
+    # measured agreement's to say, and no code reads it yet: it is reported, not judged.
     sources = {name: {run: source(db, project_id, run) for run in read[name]["runs"]} for name in (first, second)}
     said = {"study": body["id"], "hypothesis": hypothesis["id"], "cell": cell.id, "dataset": cell.dataset,
             "horizon": cell.horizon, "models": [first, second], "metric": test["metric"],
@@ -228,8 +230,9 @@ def _one(db: Database, home: Path, project_id: str, body: dict, final: list[grid
                        units=tuple(Unit(str(origin), cell.dataset, "forecast_origin")
                                    for origin in read[first]["origins"]))
         try:
-            if choose_test(units) != test["statistic"]:
-                raise DesignError(f"the design supports {choose_test(units)}, not {test['statistic']}")
+            supported = choose_test(units)
+            if supported != test["statistic"]:
+                raise DesignError(f"the design supports {supported}, not {test['statistic']}")
             result = diebold_mariano(read[first]["mean"], read[second]["mean"], h=cell.horizon,
                                      alternative=ALTERNATIVE[direction]).to_dict()
         except (ValueError, ArithmeticError) as problem:
@@ -253,6 +256,9 @@ def _told(rows) -> list[dict]:
 
 def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str | None = None) -> dict:
     """Test every hypothesis of the study in ``directory`` and record each test once.
+
+    Tests recorded under this sha256 are returned as recorded: those made before the signature stay
+    exploratory with that reason.
 
     Returns ``tests`` (one entry per hypothesis and cell, in the order of the protocol),
     ``written``, how many rows this call wrote (none when the same tests were already recorded),

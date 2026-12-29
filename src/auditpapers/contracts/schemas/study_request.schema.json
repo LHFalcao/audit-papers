@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "study_request",
-  "description": "What the owner asks a study planner for (ADR-059): the question, the hypotheses, and the datasets and models that may be used. Code copies these parts into the draft of the study as written.",
+  "description": "What the owner asks a study planner for (ADR-059): the question, the hypotheses, and the datasets and models that may be used. Code copies these parts into the draft of the study as written. Published targets of a reproduction are not part of a request: the owner writes them into the draft before signing.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -255,7 +255,8 @@
       "enum": [
         "standardized",
         "original"
-      ]
+      ],
+      "description": "What a study may name. `study check` and `study sign` refuse a scale other than design.SCALE (design.scale_problems)."
     },
     "evaluation_mode": {
       "enum": [

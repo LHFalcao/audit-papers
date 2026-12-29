@@ -26,7 +26,7 @@ from .. import design, gridrun, hypotheses, metrics, roles, studydraft
 from ..contracts import schema
 from ..providers.base import RunContext, StructuredProvider
 
-ROLE = "agent:study-planner"
+ROLE = studydraft.PLANNER   # the agent named at the top of the draft it proposes
 ROUNDS = 2   # the proposal, and one more when it does not pass
 
 
@@ -58,7 +58,7 @@ def propose(ctx: RunContext, providers: list[StructuredProvider], request: dict)
     wrong = studydraft.request_problems(request)
     if wrong:
         # Said before any call: no proposal has a field that could change these.
-        raise StudyPlannerError("the request does not meet its contract: " + "; ".join(wrong))
+        raise StudyPlannerError("the request cannot be drafted: " + "; ".join(wrong))
     contract = roles.load("study-planner")
     inputs = {"request": json.dumps(request, indent=2, sort_keys=True), "can_run": can_run()}
     first, hits = None, []

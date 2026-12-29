@@ -61,7 +61,7 @@ GRACE_S = 5.0
 POLL_S = 0.1
 WINDOWS = sys.platform == "win32"
 # On Linux a session is started by a keeper that ends what left the process group.
-TREE = sys.platform.startswith("linux")
+UNDER_KEEPER = sys.platform.startswith("linux")
 START_S = 30.0                          # how long the keeper may take to start the session
 
 # The keeper: started in isolated mode (the session's folder is not on its import path)
@@ -174,7 +174,20 @@ class Budget:
 
 @dataclass(frozen=True)
 class Outcome:
-    status: str                # completed, failed, timeout, stalled, over_calls, not_started
+    """How a supervised program ended. `status` is one of six words:
+
+      completed     it exited with code 0
+      failed        it exited with another code
+      timeout       it ran longer than `wall_s` and was stopped
+      stalled       it gave no sign of life for `silence_s` and was stopped
+      over_calls    it recorded more tool calls than `max_calls` and was stopped
+      not_started   the program could not be started
+
+    The words are plain strings, compared as written by the code that reads them;
+    runner._read is the one table that turns them into a task's status.
+    """
+
+    status: str
     returncode: int | None
     stdout: str
     stderr: str
@@ -357,8 +370,12 @@ def _reported(fd: int) -> bytes:
 
 
 def _start(argv: list[str], **options) -> tuple[subprocess.Popen | None, str]:
-    """Start the session, on Linux under the keeper. A start that failed is said, not raised."""
-    if not TREE or not sys.executable:
+    """Start the session, on Linux under the keeper.
+
+    A start the keeper reports as failed is returned as words; an OSError of Popen is
+    raised to `run`, which says it.
+    """
+    if not UNDER_KEEPER or not sys.executable:
         return subprocess.Popen(argv, **options), ""  # nosec B603 - fixed argv, no shell
     read, write = os.pipe()
     try:
@@ -421,9 +438,10 @@ def run(argv: list[str], *, budget: Budget, cwd: str | None = None, stdin_text: 
             if process.poll() is not None:
                 break
             now = time.monotonic()
-            counted = count()
-            made = max(made, counted)
-            beat = (out.seen, err.seen, counted)
+            made = max(made, count())
+            # The highest count, not the last one: a counter that fails now and then
+            # (-1) would otherwise change the beat each time and reset the silence clock.
+            beat = (out.seen, err.seen, made)
             if beat != pulse:
                 pulse, last_alive = beat, now
             if budget.max_calls is not None and made > budget.max_calls:

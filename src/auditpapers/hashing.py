@@ -11,10 +11,12 @@ from typing import Any
 
 
 def sha256_bytes(data: bytes) -> str:
+    """Hex SHA-256 of ``data``."""
     return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(path: str | Path, chunk: int = 1 << 20) -> str:
+    """Hex SHA-256 of the bytes of a file, read ``chunk`` bytes at a time."""
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         while True:
@@ -45,11 +47,16 @@ def _normalize(value: Any) -> Any:
 
 
 def canonical_json(value: Any) -> str:
-    """Sorted keys, no insignificant whitespace, UTF-8 preserved."""
+    """Sorted keys, no insignificant whitespace, UTF-8 preserved.
+
+    Keys become strings, so ``{1: x}`` and ``{"1": x}`` give one text. An int and the float of the same
+    value are different values: 1 and 1.0 do not hash alike.
+    """
     return json.dumps(_normalize(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def sha256_json(value: Any) -> str:
+    """Hex SHA-256 of ``canonical_json(value)``."""
     return sha256_bytes(canonical_json(value).encode("utf-8"))
 
 

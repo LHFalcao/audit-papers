@@ -5,8 +5,9 @@ be given, the steps it follows, what it must produce, how that is checked and ho
 it may read (the YAML files beside this module; `role_contract` is their schema). The
 runner here does the same four things for every role:
 
-  load      read the file, validate it, hash it. The hash is the prompt version written
-            to the `task` row, so a change of one word in a contract is a new version.
+  load      read the file, validate it, hash it. The hash of the role file is recorded as
+            the prompt version: any edit of the file is a new version; a change of the
+            answer schema alone is not.
   render    build the prompt from the contract and the inputs. An input the contract
             does not declare is refused (that is how "do not load" is kept: nothing
             enters a prompt by default), a missing one is refused, and a prompt larger
@@ -17,10 +18,15 @@ runner here does the same four things for every role:
 Text marked `untrusted` in a contract is delimited as data (security/prompts.py), and
 the instruction-like patterns found in it are returned to the caller.
 
-STATUS: tested with scripted providers and a stand-in harness. Outside the tests, real
-models have answered through these contracts: the literature roles from 2026-12-07 (the
-screeners first), and the planner, programmer and reviewer in the measures. No test
-calls a real model.
+Some parts of a contract are written for a person who reads the file and reach neither
+the prompt nor any check: the `do_not_load` list (kept only in the sense above, by what
+render refuses), the `check` line, and the grouping of the inputs into `working` and
+`reference`, which here only fixes the order in which the inputs are placed in the prompt.
+The prompt is built from `purpose`, `process` and `rules`, and the inputs themselves.
+
+STATUS: tested with scripted providers and a stand-in harness. Which roles real models have
+answered through, and on what content, is kept in one place: README.md, "Current state" and
+"Verified and not verified". No test calls a real model.
 """
 
 from __future__ import annotations
@@ -38,6 +44,12 @@ from ..security.prompts import build_prompt
 
 ROLE_DIR = Path(__file__).parent
 
+# What a contract's budget leaves unsaid.
+MAX_ATTEMPTS = 2           # structured role: attempts of one call
+CALL_TIMEOUT_S = 120       # structured role: seconds of one provider call
+SESSION_WALL_S = 1800      # session role: seconds of the whole session
+SESSION_SILENCE_S = 600    # session role: seconds without output before the session is stopped
+
 
 class ContractViolation(ValueError):
     """A role was given something its contract does not allow, or not what it requires."""
@@ -47,7 +59,6 @@ class ContractViolation(ValueError):
 class Input:
     name: str
     what: str
-    reference: bool
     untrusted: bool = False
     optional: bool = False
     many: bool = False
@@ -84,9 +95,8 @@ def load(name: str, directory: Path | None = None) -> RoleContract:
     text = path.read_text(encoding="utf-8")
     body = contracts.validate("role_contract", yaml.safe_load(text))
     inputs = tuple(
-        Input(item["name"], item["what"], reference=(group == "reference"),
-              untrusted=item.get("untrusted", False), optional=item.get("optional", False),
-              many=item.get("many", False))
+        Input(item["name"], item["what"], untrusted=item.get("untrusted", False),
+              optional=item.get("optional", False), many=item.get("many", False))
         for group in ("working", "reference") for item in body["inputs"][group])
     declared = [item.name for item in inputs]
     if len(set(declared)) != len(declared):
@@ -153,8 +163,8 @@ def run_structured(ctx: RunContext, providers: list[StructuredProvider],
     generation = calls.dispatch(
         ctx, providers, prompt, contract.output, prompt_sha256=contract.sha256, fresh=fresh,
         cycle=cycle, attempt_no=attempt_no,
-        max_attempts=contract.budget.get("max_attempts", 2),
-        timeout_s=contract.budget.get("wall_s", 120),
+        max_attempts=contract.budget.get("max_attempts", MAX_ATTEMPTS),
+        timeout_s=contract.budget.get("wall_s", CALL_TIMEOUT_S),
         # The prompt has a random boundary around untrusted text: the inputs are the key.
         input_sha256=sha256_json(inputs))
     return generation, hits
@@ -170,8 +180,8 @@ def run_session(db: Database, contract: RoleContract, inputs: dict, *, home: Pat
     if contract.kind != "session":
         raise ContractViolation(f"{contract.role} is run as one call, not as a session")
     prompt, _ = render(contract, inputs)
-    budget = Budget(wall_s=contract.budget.get("wall_s", 1800),
-                    silence_s=contract.budget.get("silence_s", 600),
+    budget = Budget(wall_s=contract.budget.get("wall_s", SESSION_WALL_S),
+                    silence_s=contract.budget.get("silence_s", SESSION_SILENCE_S),
                     max_calls=contract.budget.get("max_calls"))
     return runner.run_claude_session(
         db, home=Path(home), project=project, role=contract.role, prompt=prompt,

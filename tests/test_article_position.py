@@ -123,6 +123,39 @@ class AFreshArticle(Article):
         self.assertEqual((said["project"], said["at"], said["phases"][0]["state"]), (NAME, 1, "closed"))
 
 
+class TheSentenceOfThePosition(Article):
+    """The sentence lists the phases not closed: those before the move, or every one when no move is named."""
+
+    def survey_with(self, **phases):
+        """A survey whose phases 1 and 8 to 12 are stand-ins: phase 1 open with no mover, the rest closed
+        unless given; phase 7 is the real one, not started and naming nobody."""
+        self.charter(article_type="survey")
+        stand_ins = {"_literature": lambda *_: article._phase(1, article.OPEN, "a stand-in open phase")}
+        for name, number in (("_manuscript", 8), ("_internal_review", 9), ("_submission", 10),
+                             ("_response", 11), ("_archive", 12)):
+            stand_ins[name] = phases.get(name, lambda *_, number=number: article._phase(
+                number, article.CLOSED, "closed by a stand-in record"))
+        with mock.patch.multiple(article, **stand_ins):
+            return self.position()
+
+    def test_with_no_move_named_the_phases_not_closed_are_listed_without_a_before(self):
+        """Final review R-0340: with no phase naming a mover, every phase not closed was listed as
+        'Not closed before it', before nothing."""
+        found = self.survey_with()
+        self.assertIsNone(found.at)
+        self.assertIn("no phase waits for a move the records can name. Not closed: phase 1 literature (open), "
+                      "phase 7 conclusions (not started).", found.what)
+        self.assertNotIn("before it", found.what)
+
+    def test_with_a_move_named_the_phases_not_closed_before_it_are_listed(self):
+        """Final review R-0340: the phases not closed before the move are said to be before it."""
+        found = self.survey_with(_manuscript=lambda *_: article._phase(
+            8, article.NOT_STARTED, "a stand-in manuscript", mover=article.OWNER))
+        self.assertEqual(found.at, 8)
+        self.assertIn(" Not closed before it: phase 1 literature (open), phase 7 conclusions (not started).",
+                      found.what)
+
+
 class Literature(Article):
     """Phase 1 is closed by the two requests of gate 6 on each review (`literature_gate.state`)."""
 
@@ -534,14 +567,14 @@ class ManuscriptAndArchive(Article):
     def test_an_approved_build_that_is_not_stale_closes_it(self):
         self.charter()
         man = manuscript.create(self.db, self.project_id, "main", OWNER)
-        with mock.patch.object(article, "_builds", return_value=[
+        with mock.patch.object(article, "newest_builds", return_value=[
                 {"manuscript_id": man, "id": "bld_1", "stale": 0, "approval_id": "apr_b", "state": "approved"}]):
             self.assertEqual((self.phase(8).state, self.phase(8).ids), ("closed", ("bld_1", "apr_b")))
-        with mock.patch.object(article, "_builds", return_value=[
+        with mock.patch.object(article, "newest_builds", return_value=[
                 {"manuscript_id": man, "id": "bld_1", "stale": 1, "approval_id": "apr_b", "state": "approved"}]):
             self.assertEqual(self.phase(8).state, "open")
             self.assertIn("stale", self.phase(8).what)
-        with mock.patch.object(article, "_builds", return_value=[
+        with mock.patch.object(article, "newest_builds", return_value=[
                 {"manuscript_id": man, "id": "bld_1", "stale": 0, "approval_id": "apr_b", "state": "waiting"}]):
             self.assertEqual(self.phase(8).state, "open")
 

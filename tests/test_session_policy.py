@@ -230,6 +230,18 @@ class SeenFromAContainer(WithWorkspace):
         self.assertDenied("deny:search-over-protected", "Grep", {"pattern": "x", "path": "/work"})
         self.assertAllowed("Grep", {"pattern": "x", "path": "/work/src"})
 
+    def test_a_grep_glob_naming_one_file_starts_at_that_file_under_that_view(self):
+        """Final review R-0942: the file a literal Grep glob names was looked for at '/work/...' on this machine, so the search was taken to start at the given path and a shielded folder beside the file refused it."""
+        (self.workspace / "analyses" / "sub").mkdir()
+        (self.workspace / "analyses" / "sub" / "a.py").write_text("x\n", encoding="utf-8")
+        (self.workspace / "analyses" / "notes").mkdir()
+        self.assertAllowed("Grep", {"pattern": "x", "path": "/work/analyses", "glob": "sub/a.py"})
+        self.assertAllowed("Grep", {"pattern": "x", "path": "analyses", "glob": "sub/a.py"})
+        self.assertDenied("deny:search-over-protected", "Grep",
+                          {"pattern": "x", "path": "/work/analyses", "glob": "sub/b.py"})
+        self.assertDenied("deny:outside-workspace", "Grep",
+                          {"pattern": "x", "path": "/elsewhere", "glob": "sub/a.py"})
+
 
 class Writing(WithWorkspace):
     def test_only_the_programmer_writes_and_only_in_its_working_copy(self):

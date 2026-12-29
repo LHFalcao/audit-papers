@@ -3,7 +3,8 @@
 //   node reach.js direct http://host:port/     a plain HTTP request
 //   node reach.js tunnel host:port             a CONNECT through the proxy in HTTPS_PROXY
 //
-// Prints one line and exits 0 when the other side answered, 1 when it did not.
+// Prints one line and exits 0 when the other side answered, 1 when it did not. When the first
+// word is neither direct nor tunnel it prints a usage line and exits 2.
 "use strict";
 const http = require("http");
 const net = require("net");

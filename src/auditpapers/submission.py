@@ -91,11 +91,11 @@ def checklist(db: Database, project_id: str, manuscript_id: str, home: str | Pat
     def say(key: str, state: str, what: str) -> None:
         items.append({"key": key, "state": state, "what": what})
 
-    build = manuscript_review.newest_build(db, project_id, manuscript_id)
-    if build is None:
+    newest = manuscript_review.newest_build(db, project_id, manuscript_id)
+    if newest is None:
         say("build", FAILED, "the manuscript has no build (`auditpapers manuscript build`)")
         return {"build": None, "items": items, "failed": ["build"]}
-    build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, build["id"]))
+    build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, newest["id"]))
     approved = _approved(db, project_id, build["id"])
     wrong = ([] if approved else ["it is not approved at gate 4"]) + (["it is stale"] if build["stale"] else [])
     say("build", FAILED if wrong else PASSED,
@@ -121,8 +121,9 @@ def checklist(db: Database, project_id: str, manuscript_id: str, home: str | Pat
         terms, listed, unread = (), None, str(error)
     found = file_findings(texts, terms)
     made = json.loads(build["made_from_json"]).get("keep_out") or {}
-    other = "" if listed is None or made.get("record") == listed["id"] else \
-        f" (the build was checked against another list: build again to have it checked against {listed['id']})"
+    other = ""
+    if listed is not None and made.get("record") != listed["id"]:
+        other = f" (the build was checked against another list: build again to have it checked against {listed['id']})"
     if unread:
         say("keep_out", FAILED, unread)
     elif found["keep_out"]:
@@ -157,17 +158,13 @@ def checklist(db: Database, project_id: str, manuscript_id: str, home: str | Pat
     return {"build": build["id"], "items": items, "failed": [item["key"] for item in items if item["state"] == FAILED]}
 
 
-def build_of(db: Database, project_id: str, bundle_id: str) -> str | None:
-    """The build a bundle was copied from, or None when ``bundle_id`` is not a bundle of the project."""
-    row = db.one("SELECT d.depends_on_id AS build FROM artifact a JOIN dependency d ON d.dependent_id = a.id "
-                 "AND d.dependent_type = 'artifact' AND d.depends_on_type = 'manuscript_build' "
-                 "AND d.project_id = a.project_id WHERE a.project_id = ? AND a.id = ? AND a.kind = 'package'",
-                 (project_id, bundle_id))
-    return row and row["build"]
-
-
 def bundles(db: Database, project_id: str) -> list[dict]:
-    """The bundles of the project, oldest first: the artifact, its build and manuscript, whether it is stale."""
+    """The bundles of the project, oldest first: the artifact, its build and manuscript, whether it is stale.
+
+    A bundle and a release are both artifacts of kind `package`. A bundle is the one that depends on a
+    build (its dependency row, which is also how the guard of migration 017 knows it; its format is
+    `folder`); a release has format `release` and depends on nothing, so it never goes stale.
+    """
     return db.query(
         "SELECT a.id AS bundle, a.uri, a.sha256, a.stale, b.id AS build, b.manuscript_id AS manuscript, "
         "b.stale AS build_stale FROM artifact a JOIN dependency d ON d.dependent_id = a.id "
@@ -185,26 +182,34 @@ def bundle(db: Database, project_id: str, manuscript_id: str, home: str | Path, 
     if prov.actor.startswith("agent:"):
         raise SubmissionError("a bundle is exported by a person or a tool, never by an agent")
     home = Path(home)
-    with db.tx():
-        found = checklist(db, project_id, manuscript_id, home)
-        if found["failed"]:
-            said = "; ".join(f"{item['key']}: {item['what']}" for item in found["items"] if item["state"] == FAILED)
-            raise SubmissionError(f"the bundle was not exported: {said}")
-        build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, found["build"]))
-        for row in bundles(db, project_id):
-            folder = home / row["uri"]
-            if row["build"] == build["id"] and not row["stale"] and folder.is_dir() \
-                    and bundle_hash(folder) == row["sha256"]:
-                return {"bundle": row["bundle"], "folder": folder, "sha256": row["sha256"], "build": build["id"],
-                        "already": True}
-        bundle_id = new_id(store._PREFIX["artifact"])
-        folder = home / FOLDER / manuscript_id / bundle_id
-        folder.mkdir(parents=True, exist_ok=False)
-        try:
+    # If the transaction fails, its COMMIT included, the folder made here is removed: no folder is left
+    # that no row names. `written` is set only once that folder exists, so an earlier bundle that
+    # `folder` names in the loop is never removed.
+    written: Path | None = None
+    try:
+        with db.tx():
+            found = checklist(db, project_id, manuscript_id, home)
+            if found["failed"]:
+                said = "; ".join(f"{item['key']}: {item['what']}" for item in found["items"]
+                                 if item["state"] == FAILED)
+                raise SubmissionError(f"the bundle was not exported: {said}")
+            build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?",
+                           (project_id, found["build"]))
+            for row in bundles(db, project_id):
+                folder = home / row["uri"]
+                if row["build"] == build["id"] and not row["stale"] and folder.is_dir() \
+                        and bundle_hash(folder) == row["sha256"]:
+                    return {"bundle": row["bundle"], "folder": folder, "sha256": row["sha256"],
+                            "build": build["id"], "already": True}
+            bundle_id = new_id(store._PREFIX["artifact"])
+            folder = home / FOLDER / manuscript_id / bundle_id
+            folder.mkdir(parents=True, exist_ok=False)
+            written = folder
             for name, uri in zip(FILES, (build["tex_uri"], build["bib_uri"]), strict=True):
                 shutil.copyfile(home / uri, folder / name)
             digest = bundle_hash(folder)
-            maker = Provenance(ACTOR, f"bundle of {build['id']} asked by {prov.actor}", run_ref=prov.run_ref or bundle_id)
+            maker = Provenance(ACTOR, f"bundle of {build['id']} asked by {prov.actor}",
+                               run_ref=prov.run_ref or bundle_id)
             store.insert(db, "artifact", {
                 "id": bundle_id, "project_id": project_id, "run_id": None, "kind": "package",
                 "uri": folder.relative_to(home).as_posix(), "sha256": digest, "format": "folder",
@@ -212,9 +217,10 @@ def bundle(db: Database, project_id: str, manuscript_id: str, home: str | Path, 
             store.insert(db, "dependency", {"project_id": project_id, "dependent_type": "artifact",
                                             "dependent_id": bundle_id, "depends_on_type": "manuscript_build",
                                             "depends_on_id": build["id"]}, maker)
-        except BaseException:
-            shutil.rmtree(folder, ignore_errors=True)
-            raise
+    except BaseException:
+        if written is not None:
+            shutil.rmtree(written, ignore_errors=True)
+        raise
     return {"bundle": bundle_id, "folder": folder, "sha256": digest, "build": build["id"], "already": False}
 
 

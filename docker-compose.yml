@@ -1,6 +1,7 @@
-# NOT VERIFIED: written without Docker available; never started.
-# Only PostgreSQL is needed by the code today. MinIO, MLflow and Phoenix are declared
-# under the "later" profile because nothing in the repository talks to them yet.
+# Never started (README, "Verified and not verified", says what was checked).
+# The code needs none of these services: SQLite is the default and PostgreSQL is optional
+# (the postgres extra and AUDITPAPERS_DB_URL). MinIO, MLflow and Phoenix are declared under
+# the "later" profile because nothing in the repository talks to them.
 #
 #   docker compose up -d postgres
 #   docker compose --profile later up -d

@@ -7,11 +7,12 @@ and what only the owner does.
 
 What it constrains today is what this module checks: its own consistency, the
 fields only the owner fills before it is signed, and, once it is signed and
-recorded (ADR-061), two things in the project it names: a phase its article
-type does not go through is refused (`outside_track`), and a protocol that
-names the article is not signed before the charter is (`without_charter`).
-`article.position` reads the track from it. Its executors, GPU
-ceiling, budget, data classification, third-party rules and writing split are
+recorded (ADR-061), three things in the project it names: a phase its article
+type does not go through is refused (`outside_track`), a protocol that names the
+article is not signed before the charter is (`without_charter`), and no manuscript
+is opened in a project whose protocols name it as their article while it has no
+charter in force (`claimed_without_charter`). `article.position` reads the track
+from it. Its executors, GPU ceiling, budget, data classification, third-party rules and writing split are
 recorded and signed, not enforced. Budgets come from `budget.yaml` through the
 ledger, the data policy from the run context, and the sections an agent may
 write from the manuscript's own rule (ADR-060: methods and results), whatever
@@ -26,7 +27,7 @@ once and records the decision with the lock; `charter sign` calls it through
 
 STATUS: tested on the example charter and on charters written by the tests:
 consistency rules, the fields left to the owner, a body changed after it was
-shown, an edit after signing. The record and the two refusals are tested in
+shown, an edit after signing. The record and the three refusals are tested in
 tests/test_article_charter.py and tests/test_article_refusals.py, on scratch
 databases; no real article has a recorded charter yet.
 """
@@ -66,6 +67,8 @@ class CharterError(ValueError):
 
 @dataclass(frozen=True)
 class Charter:
+    """The body of a charter, its hash, whether the lock signs that hash, by whom and when."""
+
     body: dict
     sha256: str
     signed: bool
@@ -104,6 +107,7 @@ def missing_for_signature(body: dict) -> list[str]:
 
 
 def load(directory: str | Path) -> Charter:
+    """Read and validate charter.yaml and read its lock; `CharterError` on an inconsistency."""
     directory = Path(directory)
     body = validate("charter", yaml.safe_load((directory / FILE_NAME).read_text(encoding="utf-8")))
     problems = _consistency(body)
@@ -124,7 +128,8 @@ def sign(directory: str | Path, signer: str, *, expected_sha256: str | None = No
     """Freeze the charter. Only a human signs, and only a complete charter.
 
     The lock is written in the signer's name, now, even over an earlier signature of the
-    same body, as `charter sign` expects (``signing.sign`` is what refuses to sign twice).
+    same body; ``signing.sign``, the one caller in src, returns before this for a body
+    already signed.
     With ``expected_sha256``, the hash of the body shown and checked, a file that no longer
     has that hash is not signed.
     """

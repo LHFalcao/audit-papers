@@ -202,6 +202,23 @@ class Reviewer(unittest.TestCase):
         out = reviewer.review({}, LEAKY, ctx=context(db, alpha, role="agent:reviewer"), providers=[provider])
         self.assertEqual(out["report"]["verdict"], "fail")
 
+    def test_a_model_finding_more_severe_than_the_checklist_s_on_its_line_is_kept(self):
+        """Final review R-0310: a model's major finding was dropped when the checklist had a minor
+        one of the same category on the same line, so the review passed."""
+        code = "import torch\ntorch.backends.cudnn.benchmark = True\n"
+        db, alpha, _ = world()
+        for severity, verdict, rules in (("major", "fail", ["LLM:R1", "TS011"]),
+                                         ("minor", "pass", ["TS011"])):
+            with self.subTest(severity=severity):
+                item = {"rule": "R1", "category": "nondeterminism", "severity": severity, "line": 2,
+                        "message": "the algorithm is chosen by timing",
+                        "failure_scenario": "two runs with one seed give two results"}
+                provider = FakeProvider(capabilities=SUBSCRIPTION, script=[review_json([item])])
+                out = reviewer.review({}, code, ctx=context(db, alpha, role="agent:reviewer"),
+                                      providers=[provider])
+                self.assertEqual(out["report"]["verdict"], verdict)
+                self.assertEqual(sorted(f["rule"] for f in out["report"]["findings"]), rules)
+
     def test_model_failure_keeps_the_deterministic_report(self):
         db, alpha, _ = world()
         provider = FakeProvider(capabilities=SUBSCRIPTION, script=["garbage", "garbage"])

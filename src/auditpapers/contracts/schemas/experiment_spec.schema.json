@@ -14,14 +14,16 @@
   "properties": {
     "title": {
       "type": "string",
-      "minLength": 3
+      "minLength": 3,
+      "description": "Shown to the owner at gate 1."
     },
     "protocol_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
     "hypothesis": {
-      "type": "string"
+      "type": "string",
+      "description": "In the planner's words, for the owner at gate 1; no code reads it."
     },
     "steps": {
       "type": "array",
@@ -35,7 +37,8 @@
       "minItems": 1,
       "items": {
         "type": "string"
-      }
+      },
+      "description": "In the planner's words, for the owner at gate 1; no code reads it."
     },
     "estimated_cost_usd": {
       "type": "number",
@@ -45,7 +48,8 @@
       "type": "array",
       "items": {
         "type": "string"
-      }
+      },
+      "description": "Anything the request asks that the protocol does not cover. It is reported here and not folded into the plan."
     }
   }
 }

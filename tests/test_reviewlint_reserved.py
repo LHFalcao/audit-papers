@@ -83,6 +83,20 @@ class FakeReserved(unittest.TestCase):
             self.assertNotIn(revealing, text)
 
 
+class TheFolder(unittest.TestCase):
+    def test_an_empty_variable_keeps_the_default_folder_and_not_the_working_one(self):
+        """Final review R-0856: an empty AUDITPAPERS_HOLDOUT_DIR made the working folder the
+        reserved split."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("AUDITPAPERS_HOLDOUT_DIR", None)
+            default = benchmark.holdout_dir()
+            for empty in ("", "  "):
+                with self.subTest(value=repr(empty)):
+                    os.environ["AUDITPAPERS_HOLDOUT_DIR"] = empty
+                    self.assertEqual(benchmark.holdout_dir(), default)
+        self.assertEqual(default.name, "reviewer_holdout")
+
+
 class TheBenchmark(FakeReserved):
     def test_cases_of_the_reserved_split_are_read_only_when_asked_for(self):
         _, cases = benchmark.load_cases()
@@ -94,8 +108,7 @@ class TheBenchmark(FakeReserved):
     def test_the_benchmark_runs_the_development_split_only_and_prints_nothing_of_the_reserved_one(self):
         report = benchmark.evaluate(silent)
         self.assertEqual({case["split"] for case in report["cases"]}, {"dev"})
-        self.assertEqual(report["per_split"]["holdout"]["scripts"], 0)
-        self.assertEqual(report["per_split"]["all"]["scripts"], report["per_split"]["dev"]["scripts"])
+        self.assertEqual(set(report), {"dev", "cases"})
         text = benchmark.render(report)
         self.assertIn("critical miss: b01_scaler_full_sklearn.py:13 (scaler_leak)", text)   # public: listed
         self.assertNothingOfTheReservedCases(text.replace("b01_scaler_full_sklearn.py:13 (scaler_leak)", ""))
@@ -113,7 +126,7 @@ class TheOwnersSummary(FakeReserved):
     def test_it_holds_counts_and_shares_and_no_file_line_or_category(self):
         summary = benchmark.reserved_summary(silent)
         self.assertEqual((summary["scripts"], summary["clean_scripts"], summary["planted_bugs"]), (2, 1, 1))
-        self.assertEqual((summary["detected"], summary["recall"], summary["critical_misses"]), (0, 0.0, 1))
+        self.assertEqual((summary["detected"], summary["recall"], summary["critical_miss_count"]), (0, 0.0, 1))
         self.assertEqual(summary["verdict"], "fail: critical leak missed")
         self.assertEqual(summary["detected_before_and_missed_now"], 1)
         text = benchmark.render_reserved(summary)
@@ -123,7 +136,7 @@ class TheOwnersSummary(FakeReserved):
 
     def test_a_reviewer_that_finds_the_reserved_bug_shows_in_the_counts(self):
         summary = benchmark.reserved_summary(sharp)
-        self.assertEqual((summary["detected"], summary["recall"], summary["critical_misses"]), (1, 1.0, 0))
+        self.assertEqual((summary["detected"], summary["recall"], summary["critical_miss_count"]), (1, 1.0, 0))
         self.assertEqual((summary["verdict"], summary["detected_before_and_missed_now"]), ("pass", 0))
         self.assertEqual(summary["false_positives_on_clean"], 0)
 

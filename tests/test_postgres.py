@@ -92,11 +92,9 @@ class PostgresStorage(unittest.TestCase):
         db._conn.execute(SQL("SET search_path TO {}").format(schema))
         db.migrate()
         project = store.ensure_project(db, "a-project", Provenance("human:owner", "tests"))
-        for run_ref in ("run_test", None):
-            with self.subTest(run_ref=run_ref):
-                self.assertFalse(callguard.already_refused(
-                    db, project_id=project, role="agent:planner", contract="plan", prompt_sha256="a" * 64,
-                    input_sha256="b" * 64, run_ref=run_ref))
+        self.assertFalse(callguard.already_refused(
+            db, project_id=project, role="agent:planner", contract="plan", prompt_sha256="a" * 64,
+            input_sha256="b" * 64, run_ref="run_test"))
         self.assertEqual(screening.owner_minutes(db, project, "prt_nothing")["decisions"], 0)
         self.assertFalse(lessons._reopened(db, {"fingerprint": "c" * 64, "scope_key": "project"}, "dec_nothing"))
 

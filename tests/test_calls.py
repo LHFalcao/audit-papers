@@ -8,6 +8,7 @@ refuses what the code should never write.
 
 import json
 import sqlite3
+import time
 import unittest
 from unittest import mock
 
@@ -15,6 +16,7 @@ from _util import HUMAN, world
 
 from auditpapers import answers, audit, calls, contracts, ledger, store, tool_log
 from auditpapers.hashing import sha256_json, sha256_text_normalized
+from auditpapers.ids import utcnow
 from auditpapers.provenance import PermissionDenied, Provenance
 from auditpapers.providers.base import (
     Capabilities,
@@ -148,6 +150,57 @@ class Dispatch(unittest.TestCase):
                 self.assertIsNone(row["output_json"])
                 self.assertIn(raised.__name__, row["error"])
 
+    def test_the_attempts_of_a_failed_call_are_the_prompts_sent(self):
+        """Final review R-0364: the attempts of a failed call were rebuilt from its status, so a
+        prompt never sent counted one and a chain that sent twice counted one."""
+        small = Capabilities(billing="subscription", family="anthropic",
+                             auth_context="cli-login", max_prompt_chars=5)
+        with self.assertRaises(ProviderError):
+            self.call(FakeProvider(capabilities=small, script=[spec()]), prompt="far too long")
+        self.assertEqual((tasks(self.db)[-1]["status"], tasks(self.db)[-1]["attempts"]),
+                         ("error", 0))
+        exhausted = FakeProvider(name="first", capabilities=SUBSCRIPTION,
+                                 script=[QuotaExceeded("usage limit")])
+        slow = FakeProvider(name="second", capabilities=SUBSCRIPTION,
+                            script=[ProviderTimeout("no answer")])
+        with self.assertRaises(ProviderTimeout):
+            calls.dispatch(context(self.db, self.alpha), [exhausted, slow], "plan it",
+                           "experiment_spec", prompt_sha256=PROMPT_V1)
+        self.assertEqual((tasks(self.db)[-1]["status"], tasks(self.db)[-1]["attempts"]),
+                         ("timeout", 2))
+
+    def test_the_attempts_of_an_answered_call_count_every_prompt_sent(self):
+        """Final review R-0364: an answered row counted the attempts on the provider that
+        answered only, a failed row every prompt sent; the column now means the second."""
+        exhausted = FakeProvider(name="first", capabilities=SUBSCRIPTION,
+                                 script=[QuotaExceeded("usage limit")])
+        working = FakeProvider(name="second", capabilities=SUBSCRIPTION, script=[spec()])
+        out = calls.dispatch(context(self.db, self.alpha), [exhausted, working], "plan it",
+                             "experiment_spec", prompt_sha256=PROMPT_V1)
+        self.assertEqual(out.attempts, 1)                       # the router's own count
+        (row,) = tasks(self.db)
+        self.assertEqual((row["status"], row["provider"], row["attempts"]), ("ok", "second", 2))
+
+    def test_each_cost_entry_is_stamped_when_its_answer_came_back(self):
+        """Final review R-0800: every cost entry of a call carried the moment before the first
+        send, so a second attempt was dated, and counted in the month, of the first."""
+        answered_at, script = [], ["not json", spec()]
+
+        class Slow:
+            name, model, capabilities = "slow", "s-1", SUBSCRIPTION
+
+            def generate(self, prompt, schema, *, timeout_s):
+                time.sleep(0.01)
+                answered_at.append(utcnow())
+                return script.pop(0), Usage(10, 2)
+
+        self.call(Slow())
+        stamped = [row["created_at"] for row in
+                   self.db.query("SELECT created_at FROM cost_entry ORDER BY created_at")]
+        self.assertEqual(len(stamped), 2)
+        for entry, answered in zip(stamped, answered_at, strict=True):
+            self.assertGreaterEqual(entry, answered)
+
     def test_an_answer_only_python_reads_as_json_is_invalid_and_leaves_its_row(self):
         # Python's json reads NaN, Infinity and a number too large for a float (as infinity),
         # and the schema's `minimum` lets them through; the record cannot hash them. A string
@@ -211,6 +264,19 @@ class Dispatch(unittest.TestCase):
                 self.assertIs(caught.exception, surprise)
                 self.assertEqual(record.call_count, 1)          # the row was tried
 
+    def test_a_refusal_by_a_lock_is_raised_even_when_its_row_cannot_be_written(self):
+        """Final review R-0363: a database error on the row of a refused call replaced the
+        CallLimitReached, which the loops of a batch stop on."""
+        refusal = calls.callguard.CallLimitReached("too many calls in this run",
+                                                   lock=calls.callguard.RUN)
+        locked = sqlite3.OperationalError("database is locked")
+        with mock.patch.object(calls.callguard, "check", side_effect=refusal), \
+                mock.patch.object(calls, "record_task", side_effect=locked) as record, \
+                self.assertRaises(calls.callguard.CallLimitReached) as caught:
+            self.call(FakeProvider(capabilities=SUBSCRIPTION, script=[spec()]))
+        self.assertIs(caught.exception, refusal)
+        self.assertEqual(record.call_count, 1)                  # the row was tried
+
     def test_an_answer_whose_record_cannot_be_written_leaves_an_error_row(self):
         real = calls.canonical_json
 
@@ -266,7 +332,7 @@ class Dispatch(unittest.TestCase):
         self.assertGreater(paid["usd"], 0)
         self.assertEqual(included["usd"], 0.0)
 
-    def test_the_attempts_of_a_cycle_can_be_counted(self):
+    def test_each_call_of_a_cycle_is_recorded_with_its_cycle_and_a_cached_one_is_not_fresh(self):
         provider = FakeProvider(capabilities=SUBSCRIPTION,
                                 script=["not json", "{}", spec(), spec()])
         with self.assertRaises(InvalidOutput):
@@ -274,8 +340,9 @@ class Dispatch(unittest.TestCase):
         self.call(provider, prompt="try 2", cycle="fix-7", attempt_no=2)
         self.call(provider, prompt="try 2", cycle="fix-7", attempt_no=3)     # cached
         self.call(provider, prompt="elsewhere", cycle="fix-8")
-        self.assertEqual(calls.attempts_in_cycle(self.db, self.alpha, "fix-7"), 2)
-        self.assertEqual(calls.attempts_in_cycle(self.db, self.beta, "fix-7"), 0)
+        fresh = [(row["project_id"], row["attempt_no"]) for row in tasks(self.db)
+                 if row["cycle"] == "fix-7" and row["mode"] == "fresh"]
+        self.assertEqual(fresh, [(self.alpha, 1), (self.alpha, 2)])
 
 
 class TaskGuards(unittest.TestCase):

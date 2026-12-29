@@ -5,7 +5,12 @@
   procedural  approved lessons (see lessons.py)
 
 Reads are always scoped to one project. Agent context is assembled from
-approved material only and is cut to a token budget.
+approved material only and holds as many approved lessons as fit a token budget.
+
+Status: the program calls two of these functions, `agent_context` (the planner's worker,
+orchestration/workers.py) and `estimate_tokens` (the size of a prompt, roles). `observe`,
+`consolidate`, `link` and `timeline` are called by tests only: the modules that write
+observations (conclusions, gridrun, pilot, review_conclusions) use `store.insert` directly.
 """
 
 from __future__ import annotations
@@ -68,10 +73,12 @@ def estimate_tokens(text: str) -> int:
 
 
 def agent_context(db: Database, project_id: str, actor: str, token_limit: int = 1500) -> dict:
-    """Minimal context for an agent: protocol summary and applicable lessons, within a token budget.
+    """Minimal context for an agent: the protocol summary, always, whatever its size; then each
+    applicable lesson, in order, that still fits the token budget.
 
-    Proposed, rejected, revoked and conflicting lessons never appear. Nothing
-    from another project appears.
+    A lesson that does not fit is left out and counted in `lessons_dropped_for_budget`; a
+    shorter one after it may still be included. Proposed, rejected, revoked and conflicting
+    lessons never appear. Nothing from another project appears.
     """
     check_read(actor, "protocol")
     parts: list[dict] = []

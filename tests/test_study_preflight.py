@@ -78,6 +78,26 @@ class TheModels(World):
                       found)
         self.assertEqual(gridrun.run(memory_db(), self.root / "home", self.directory, limit=1)["remote"], 4)
 
+    def test_a_batch_size_that_is_not_a_whole_number_is_a_problem(self):
+        """Final review R-0081: a batch size written as text ended the check in a TypeError instead of a problem line."""
+        written = _study.body()
+        written["models"][0]["configuration"]["batch_size"] = "32"
+        mixed = _study.body(tuned=True)
+        mixed["models"][0]["tuning"]["space"] = {"batch_size": [32, "64"]}
+        for body in (written, mixed):
+            for folder in (True, False):
+                self.assertIn("models.DLinear: batch_size must be a whole number above 0",
+                              self.said(copy.deepcopy(body), folder=folder))
+
+    def test_a_space_that_does_not_list_its_batch_values_is_a_problem(self):
+        """Final review R-0081: a space value that is not a list ended the check in a TypeError instead of a problem line."""
+        for name, value in (("batch_size", 64), ("drop_last_train", True)):
+            body = _study.body(tuned=True)
+            body["models"][0]["tuning"]["space"] = {name: value}
+            for folder in (True, False):
+                self.assertIn(f"models.DLinear: tuning.space.{name} must list its values",
+                              self.said(copy.deepcopy(body), folder=folder))
+
 
 class TheTests(World):
     def test_a_statistic_this_code_does_not_have(self):
@@ -114,6 +134,24 @@ class TheFiles(World):
             item["configuration"]["drop_last_train"] = False
         self.assertEqual(self.said(body, data), "")
 
+    def test_the_batch_checked_is_the_smallest_of_the_points_the_budget_keeps(self):
+        """Final review R-0172: the batch was read from the whole space, one name at a time, so a point the budget
+        cuts off hid the batch of the points it keeps."""
+        few = _study.manifest()  # 25 training windows for the cell synth-24-12
+        few["split"] = {"scheme": "written for the test", "train": [0, 60], "val": [60, 800], "test": [800, 1000]}
+        body = _study.body(tuned=True)
+        for item in body["models"][:2]:
+            item["tuning"]["space"] = {"drop_last_train": [True, False], "batch_size": [64, 128]}
+        self.assertIn("synth-24-12: the train range holds 25 complete windows, fewer than one training batch of "
+                      "models.DLinear (64)", self.said(body, few))
+        some = _study.manifest()  # 65 training windows for the cell synth-24-12
+        some["split"] = {"scheme": "written for the test", "train": [0, 100], "val": [100, 800], "test": [800, 1000]}
+        body = _study.body(tuned=True)
+        for item in body["models"][:2]:
+            item["tuning"].update(budget_runs=1, space={"batch_size": [256, 32]})
+        self.assertIn("synth-24-12: the train range holds 65 complete windows, fewer than one training batch of "
+                      "models.DLinear (256)", self.said(body, some))
+
     def test_a_range_outside_the_rows_of_the_dataset(self):
         data = _study.manifest()
         data["split"] = {"scheme": "written for the test", "train": [0, 600], "val": [600, 800], "test": [800, 1200]}
@@ -133,8 +171,8 @@ class TheFiles(World):
 
 
 class TheCommands(World):
-    """`study check` and `study sign` call `design.problems` and `design.file_problems`: through the
-    second, they say what `design.preflight` says of a study in its folder."""
+    """`study check` and `study sign` call `design.preflight` with the study's folder, so they say
+    what it says of a study in its folder."""
 
     def commands(self, body=None, data=None):
         self.said(body, data)

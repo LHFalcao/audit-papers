@@ -32,6 +32,22 @@ class Checklist(unittest.TestCase):
         self.assertIn("no_seed", rules("import numpy as np\nw = np.random.randn(3)\n"))
         self.assertNotIn("no_seed", rules("import numpy as np\nnp.random.seed(1)\nw = np.random.randn(3)\n"))
 
+    def test_a_seed_is_a_value_given_by_position_or_by_keyword(self):
+        """Final review R-0197: a generator seeded by keyword, or `random.Random(42)`, was taken for
+        randomness with no seed, and a seed call given no value was taken for a seed."""
+        for seeded in ("import numpy as np\nrng = np.random.default_rng(seed=0)\nw = rng.normal(size=3)\n",
+                       "import random\nrng = random.Random(42)\nw = rng.random()\n",
+                       "import random\nrandom.seed(a=1)\nw = random.random()\n",
+                       "import torch\ng = torch.Generator()\ng.manual_seed(seed)\nw = torch.randn(3, generator=g)\n"):
+            with self.subTest(seeded=seeded):
+                self.assertNotIn("no_seed", rules(seeded))
+        for unseeded in ("import numpy as np\nnp.random.seed()\nw = np.random.randn(3)\n",
+                         "import numpy as np\nnp.random.seed(None)\nw = np.random.randn(3)\n",
+                         "import numpy as np\nrng = np.random.default_rng(seed=None)\nw = rng.normal(size=3)\n",
+                         "import random\nrng = random.Random()\nw = rng.random()\n"):
+            with self.subTest(unseeded=unseeded):
+                self.assertIn("no_seed", rules(unseeded))
+
     def test_window_constants_that_contradict_the_protocol(self):
         self.assertTrue(rules("seq_len = 96\npred_len = 96\n"))
         self.assertEqual(rules("seq_len = 336\npred_len = 96\n"), set())
@@ -133,18 +149,18 @@ class ReviewerBenchmark(unittest.TestCase):
         self.assertIn("/private/", (ROOT / ".gitignore").read_text(encoding="utf-8"))
 
     def test_the_report_holds_the_development_split_only(self):
-        self.assertEqual(self.report["per_split"]["holdout"]["scripts"], 0)
+        self.assertEqual(set(self.report), {"dev", "cases"})
         self.assertTrue(all(row["file"] in {c["file"] for c in self.cases if c["split"] == "dev"}
                             for row in self.report["cases"]))
 
     def test_no_false_alarm_on_correct_scripts(self):
-        self.assertEqual(self.report["per_split"]["all"]["false_positives_on_clean"], 0)
+        self.assertEqual(self.report["dev"]["false_positives_on_clean"], 0)
 
     def test_dev_split_is_fully_detected(self):
         # b31 came from the audit of c03 (ADR-039). Until 2026-12-13 the checklist had no rule
         # for it; the narrow rule TS012 was then written at the owner's decision. A public case
         # that the checklist was written after seeing says little about cases it has not seen.
-        dev = self.report["per_split"]["dev"]
+        dev = self.report["dev"]
         self.assertEqual(dev["critical_misses"], [])
         self.assertEqual(dev["recall"], 1.0)
 
@@ -175,9 +191,7 @@ class ReviewerBenchmark(unittest.TestCase):
                       "planted bugs of the reserved split detected before are missed now (count only)")
 
     def test_report_says_when_the_reserved_split_is_absent(self):
-        empty = {**self.report, "per_split": {**self.report["per_split"],
-                                              "holdout": {**self.report["per_split"]["dev"], "scripts": 0}}}
-        self.assertIn("reserved split not present", benchmark.render(empty))
+        self.assertIn("reserved split not present", benchmark.render(self.report))
 
     def test_no_regression_against_the_stored_baseline(self):
         self.assertEqual(benchmark.compare_with_baseline(self.report, self.baseline), [])
@@ -185,14 +199,14 @@ class ReviewerBenchmark(unittest.TestCase):
     def test_a_reviewer_that_finds_nothing_is_a_regression(self):
         silent = benchmark.evaluate(lambda code, spec: [])
         self.assertTrue(benchmark.compare_with_baseline(silent, self.baseline))
-        self.assertEqual(silent["per_split"]["all"]["recall"], 0.0)
+        self.assertEqual(silent["dev"]["recall"], 0.0)
 
     def test_a_reviewer_that_flags_everything_loses_precision(self):
         noisy = benchmark.evaluate(lambda code, spec: [
             {"rule": "X", "category": "scaler_leak", "severity": "critical", "line": n, "message": "m"}
             for n in range(1, len(code.splitlines()) + 1)])
-        self.assertLess(noisy["per_split"]["all"]["precision"], 0.5)
-        self.assertGreater(noisy["per_split"]["all"]["false_positives_on_clean"], 0)
+        self.assertLess(noisy["dev"]["precision"], 0.5)
+        self.assertGreater(noisy["dev"]["false_positives_on_clean"], 0)
 
 
 class PromptSafety(unittest.TestCase):

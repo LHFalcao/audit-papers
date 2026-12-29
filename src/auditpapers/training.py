@@ -9,6 +9,11 @@ the cell, the seed, the model's configuration and the training settings).
 windows are cut again from the local copy of the dataset, their hash is compared with the
 one the job recorded, and the metrics are computed from the returned predictions.
 
+`compare_returns` and `measurements` read several checked returns of the same job, run in
+several places. `compare_returns` says how far apart their predictions are; `measurements`
+gives the three measurements of ADR-041 (the same executor twice, across seeds, between
+executors) and applies the rule of ADR-057 to them under ``agreement``. Neither trains anything.
+
 Nothing here writes to the database: `deeprun.record` turns a checked return into a run.
 A return is not a result of a protocol until a protocol says what it is compared with.
 """
@@ -118,12 +123,13 @@ def patchtst_package(root: str | Path, home: str | Path, *, code_manifest: str |
     (code / "apdata" / "__init__.py").write_text(
         '"""The loading, scaling and windowing code of audit.papers, copied unchanged."""\n',
         encoding="utf-8", newline="\n")
+    # Copied alone into the job as `apdata/`: these two files import nothing of this package but each other.
     for name in ("windows.py", "ett.py"):
         shutil.copyfile(_HERE / "data" / name, code / "apdata" / name)
     third_party.unpack(code_manifest, home, code, download=download)
     shutil.copyfile(dataset_path, data / description["dataset"]["file"])
     if sha256_file(data / description["dataset"]["file"]) != dataset["sha256"]:
-        raise ExecutorError("the stored dataset file does not have the hash of its manifest")
+        raise ExecutorError("the copy of the dataset file does not have the hash of its manifest")
     (data / "job.json").write_text(json.dumps(description, indent=1, sort_keys=True), encoding="utf-8",
                                    newline="\n")
     return JobSpec(run_id=f"patchtst-{dataset['name'].lower()}-{lookback}-{horizon}-s{description['seed']}",
@@ -170,8 +176,7 @@ def patchtst_return(returned_dir: str | Path, package_root: str | Path, home: st
     if not np.isfinite(returned).all():
         raise ExecutorError("the returned predictions hold NaN or infinity")
     epochs = log.get("epochs") or []
-    return {"description": description, "values": values, "prepared": prepared, "origins": origins,
-            "targets": targets, "predictions": returned, "log": log, "machine": machine, "summary": {
+    summary = {
         "predictions_sha256": sha256_file(returned_dir / "predictions.npy"),
         "cell": description["cell"], "seed": description["seed"], "windows": int(targets.shape[0]),
         "mse": metrics.mse(targets, returned), "mae": metrics.mae(targets, returned),
@@ -181,7 +186,24 @@ def patchtst_return(returned_dir: str | Path, package_root: str | Path, home: st
         "stopped_early": bool(log.get("stopped_early")), "seconds": log.get("seconds"),
         "parameters": log.get("parameters"), "machine": machine,
         "deterministic": log.get("deterministic"),
-    }}
+    }
+    return {"description": description, "values": values, "prepared": prepared, "origins": origins,
+            "targets": targets, "predictions": returned, "log": log, "machine": machine, "summary": summary}
+
+
+def _load_predictions(folder: str | Path, who: str) -> np.ndarray:
+    """The ``predictions.npy`` in ``folder`` as float64; ``who`` names the run in the refusal."""
+    try:
+        return np.load(Path(folder) / "predictions.npy", allow_pickle=False).astype(np.float64)
+    except (OSError, ValueError) as error:
+        raise ExecutorError(f"the predictions of {who} cannot be read: {error}") from error
+
+
+def _gap(one: np.ndarray, two: np.ndarray) -> dict:
+    """How far apart two prediction arrays of the same shape are, element by element."""
+    gap = np.abs(one - two)
+    return {"identical": bool(not gap.any()), "max_abs_difference": float(gap.max()),
+            "mean_abs_difference": float(gap.mean())}
 
 
 def compare_returns(returned: dict[str, str | Path]) -> dict:
@@ -191,12 +213,7 @@ def compare_returns(returned: dict[str, str | Path]) -> dict:
     reported as they are: whether a difference is small enough is decided by a tolerance
     written in a protocol, not here.
     """
-    arrays = {}
-    for label, folder in returned.items():
-        try:
-            arrays[label] = np.load(Path(folder) / "predictions.npy", allow_pickle=False).astype(np.float64)
-        except (OSError, ValueError) as error:
-            raise ExecutorError(f"the predictions of {label} cannot be read: {error}") from error
+    arrays = {label: _load_predictions(folder, label) for label, folder in returned.items()}
     labels = sorted(arrays)
     if len(labels) < 2:
         raise ExecutorError("a comparison needs the predictions of at least two runs")
@@ -205,28 +222,18 @@ def compare_returns(returned: dict[str, str | Path]) -> dict:
         for second in labels[index + 1:]:
             if arrays[first].shape != arrays[second].shape:
                 raise ExecutorError(f"{first} and {second} have predictions of different shapes")
-            gap = np.abs(arrays[first] - arrays[second])
-            pairs.append({"first": first, "second": second, "identical": bool(not gap.any()),
-                          "max_abs_difference": float(gap.max()), "mean_abs_difference": float(gap.mean()),
-                          "mse_between": float(np.mean(gap ** 2))})
+            pairs.append({"first": first, "second": second, **_gap(arrays[first], arrays[second]),
+                          "mse_between": float(np.mean((arrays[first] - arrays[second]) ** 2))})
     return {"runs": labels, "pairs": pairs}
 
 
-def _predictions(row: dict) -> np.ndarray:
-    try:
-        return np.load(Path(row["folder"]) / "predictions.npy", allow_pickle=False).astype(np.float64)
-    except (OSError, ValueError) as error:
-        raise ExecutorError(f"the predictions of {row['label']}, seed {row['seed']}, cannot be read: {error}") from error
-
-
 def _distance(first: dict, second: dict) -> dict:
-    one, two = _predictions(first), _predictions(second)
+    one = _load_predictions(first["folder"], f"{first['label']}, seed {first['seed']},")
+    two = _load_predictions(second["folder"], f"{second['label']}, seed {second['seed']},")
     if one.shape != two.shape:
         raise ExecutorError(f"{first['label']} and {second['label']} have predictions of different shapes")
-    gap = np.abs(one - two)
-    return {"first": first["label"], "second": second["label"], "identical": bool(not gap.any()),
+    return {"first": first["label"], "second": second["label"], **_gap(one, two),
             "machines": [first.get("machine") or {}, second.get("machine") or {}],
-            "max_abs_difference": float(gap.max()), "mean_abs_difference": float(gap.mean()),
             "mse_difference": abs(first["mse"] - second["mse"]), "mae_difference": abs(first["mae"] - second["mae"])}
 
 
@@ -272,11 +279,11 @@ def _agreement(pair: dict, twice: list[dict], seeds: list[dict]) -> dict:
         if not all(row["identical"] for row in repeats):
             return {**said, "against": executor, "agree": False,
                     "reason": f"{executor} did not repeat itself: it agrees with no executor"}
-        metrics = {name: {"difference": pair[f"{name}_difference"], "spread": spread[name]["std"],
-                          "smaller": _smaller(pair[f"{name}_difference"], spread[name]["std"])}
-                   for name in RULE_METRICS}
-        return {**said, "against": executor, "seeds": spread["n"], "metrics": metrics,
-                "agree": all(found["smaller"] for found in metrics.values())}
+        verdicts = {name: {"difference": pair[f"{name}_difference"], "spread": spread[name]["std"],
+                           "smaller": _smaller(pair[f"{name}_difference"], spread[name]["std"])}
+                    for name in RULE_METRICS}
+        return {**said, "against": executor, "seeds": spread["n"], "metrics": verdicts,
+                "agree": all(found["smaller"] for found in verdicts.values())}
     return {**said, "agree": None, "reason": "; ".join(reasons)}
 
 
@@ -313,18 +320,18 @@ def measurements(checked: list[dict]) -> dict:
              for (executor, seed), found in attempts.items() for other in found[1:]]
     seeds = []
     for executor in sorted({executor for executor, _ in attempts}):
-        first = [found[0] for (name, _), found in attempts.items() if name == executor]
-        if len(first) > 1:
-            seeds.append({"executor": executor, "seeds": [row["seed"] for row in first], "n": len(first),
-                          "devices": sorted({_device(row)[0] for row in first}),
-                          "mse": _spread([row["mse"] for row in first]),
-                          "mae": _spread([row["mae"] for row in first]),
+        firsts_of_executor = [found[0] for (name, _), found in attempts.items() if name == executor]
+        if len(firsts_of_executor) > 1:
+            seeds.append({"executor": executor, "seeds": [row["seed"] for row in firsts_of_executor], "n": len(firsts_of_executor),
+                          "devices": sorted({_device(row)[0] for row in firsts_of_executor}),
+                          "mse": _spread([row["mse"] for row in firsts_of_executor]),
+                          "mae": _spread([row["mae"] for row in firsts_of_executor]),
                           "note": "the first attempt of each seed; std is the sample standard deviation"})
     between = []
     for seed in sorted({seed for _, seed in attempts}):
-        first = [found[0] for (_, value), found in attempts.items() if value == seed]
-        for index, one in enumerate(first):
-            between += [{"seed": seed, **_distance(one, two)} for two in first[index + 1:]]
+        firsts_of_seed = [found[0] for (_, value), found in attempts.items() if value == seed]
+        for index, one in enumerate(firsts_of_seed):
+            between += [{"seed": seed, **_distance(one, two)} for two in firsts_of_seed[index + 1:]]
     return {"same_executor_twice": twice, "across_seeds": seeds, "between_executors": between,
             "agreement": [_agreement(pair, twice, seeds) for pair in between],
             "left_out": left_out,

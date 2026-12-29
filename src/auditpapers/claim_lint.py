@@ -40,12 +40,18 @@ _OUTSIDE = re.compile(
     r"|\bthe (?:former|latter)\b"
     r"|\b(?:aforementioned|above-mentioned)\b",
     re.IGNORECASE)
+# Case-sensitive on purpose: a claim is expected to open with a capital, as every text the code
+# writes does, and a lower-case opening ("this beats ...") is not looked for.
 _OPENING = re.compile(r"\s*(It|Its|This|These|They|Their|Them|That|Those|Such|He|She)\b")
-_MEASUREMENT = re.compile(r"\d+\.\d+|\d+(?:\.\d+)?\s?%")
+# The percentage comes first, so that "2.5%" is quoted with its sign and not as the decimal 2.5.
+_MEASUREMENT = re.compile(r"\d+(?:\.\d+)?\s?%|\d+\.\d+")
 
 
 @dataclass(frozen=True)
 class Finding:
+    """One finding: its rule, a sentence for the owner, and the words of the text it points at (empty
+    when the finding is of something missing)."""
+
     rule: str
     message: str
     excerpt: str
@@ -72,7 +78,9 @@ def check(text: str, *, model: str | None = None, dataset: str | None = None, ho
     for what, name in known:
         if name and not _named(name, text, any_case=False):
             found.append(Finding("C003", f"does not name the {what} '{name}' of its cell", ""))
-    if horizon is not None and not re.search(rf"(?<![\d.]){int(horizon)}(?![\d.]\d|\d)", text):
+    # The horizon counts whole: no letter, digit or dot before it ("ETTh1" does not name horizon 1),
+    # and no digit after it, alone or after a dot ("96-step" and "96." at a sentence end do name 96).
+    if horizon is not None and not re.search(rf"(?<![A-Za-z0-9.]){int(horizon)}(?![\d.]\d|\d)", text):
         found.append(Finding("C003", f"does not name the horizon {int(horizon)} of its cell", ""))
     measurement = _MEASUREMENT.search(text)
     names = [name for name in (metrics or []) if name] or list(METRICS)

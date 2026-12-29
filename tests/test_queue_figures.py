@@ -260,6 +260,18 @@ class Figures(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             figures.forecast_example(self.db, o.project_id, run["run_id"], self.home)
 
+    def test_a_prediction_table_no_longer_in_the_home_is_refused_in_words(self):
+        """Final review R-0599: a missing prediction table ended `figures forecast` in a FileNotFoundError traceback."""
+        o = self.outcome
+        run = o.runs[1]
+        table = Path(self.home) / run["predictions_uri"]
+        aside = table.with_name(table.name + ".aside")
+        table.rename(aside)
+        self.addCleanup(aside.rename, table)
+        with self.assertRaises(RuntimeError) as raised:
+            figures.forecast_example(self.db, o.project_id, run["run_id"], self.home)
+        self.assertIn("no longer in the home", str(raised.exception))
+
     def test_unknown_experiment_or_run(self):
         with self.assertRaises(ValueError):
             figures.metric_by_run(self.db, self.outcome.project_id, "exp_none", self.home)
