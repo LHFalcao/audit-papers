@@ -3,6 +3,57 @@
 The migration files of the database: `core/` is read by both engines, `sqlite/` and
 `postgres/` hold what each engine writes in its own way.
 
+## The order the files are applied in
+
+`Database.migrate` (`db.py`) applies every pending file of `core/` by name, then every pending
+file of the engine's folder by name. The number in a name orders the files inside one folder
+only: on a new database `core/020` runs before `sqlite/002`.
+
+So one core file meets two orders. On a new database it runs before every guard of the engine;
+on a database that already holds earlier migrations it runs after all the guards those applied.
+A core file must work in both: it does not rely on a trigger of the engine, and it does not do
+what an existing trigger would refuse or lose. Updating rows of a guarded table is refused only
+where the guard is already there, and rebuilding a table on SQLite drops its triggers, which the
+engine's files, already applied, will not create again. `tests/test_coretests_history.py`
+rehearses the second order.
+
+## What the numbers pair
+
+From 005 on, a core file and the engine file of the same number belong together: the core file
+creates tables or columns, the engine file guards them (`core/005_literature.sql` and
+`005_literature_guards.sql`). A number may exist on one side only: 006 and 009 add a column that
+needs no guard, and the three files numbered 014 are guards over tables of earlier migrations.
+
+Below 005 the numbers pair nothing:
+
+- `002_guards.sql` of each engine guards the tables of `core/001_core.sql`.
+- `core/003_submission_spec.sql` adds `submission.spec_sha256`; `postgres/003_metric_precision.sql`
+  widens `metric.value` (see below). SQLite has no 003.
+- `core/004_experiment_lineage.sql` adds `experiment.protocol_signed` and rebuilds the lineage
+  view; `004_claim_evidence.sql` of each engine, which has no header, refuses a row of
+  `claim_evidence` whose claim, metric or artifact is of another project.
+
+## Which definition is in force
+
+An applied file is never edited: `migrate` keeps the hash of its text and refuses the file if any
+of it changed, a comment included. A correction is therefore a new file, and an old file may
+show a definition that no longer holds. The rule: of the files that create a name, the last one
+applied is in force (search the folder for the name). The cases today:
+
+- `v_claim_lineage` is created in `core/001_core.sql` and rebuilt in
+  `core/004_experiment_lineage.sql`. The one in force is that of 004: its `protocol_signed` is
+  what the experiment recorded when it ran (the protocol's own flag where nothing was recorded),
+  and it has a `WHERE` that keeps only rows of the claim's own project and the predictions file
+  of the same run. The comment at the top of 004 speaks of the new column only.
+- `binding_names_a_record` is created in `013_manuscript_guards.sql` and replaced in
+  `019_review_product_guards.sql`: SQLite drops the trigger and creates it again, PostgreSQL
+  keeps the trigger and replaces the function it calls.
+- The guards of one table may be spread over two files, and a comment of the first may say less
+  than both do together. `002_guards.sql` freezes the identity of a run and says that only
+  `status` and `finished_at` move; `014_state_guards.sql` adds that `actor`, `source` and
+  `run_ref` are frozen too, that a run which ended keeps how it ended and that no run is
+  deleted. The same two files hold the guards of `claim`, `approval` and `lesson`.
+
 ## A check on who wrote a row
 
 A check that tells a person from an agent or a tool reads the prefix of `actor`. The checks of

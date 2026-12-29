@@ -12,7 +12,10 @@
 - Fetching twice stores nothing twice. A stored file whose hash no longer matches is an
   error, never a silent re-download.
 
-Reading the PDF (turning it into text and passages) is another step: see ``literature``.
+This module works from a paper row of the literature (``literature fetch-pdf`` and
+``literature add-pdf``). The paper of a reproduction protocol, listed in a manifest, takes
+the other path, in ``data.fetch``. Reading the PDF (turning it into text and passages) is
+another step: see ``extraction``.
 """
 
 from __future__ import annotations

@@ -5,6 +5,7 @@ with what the records say of it, and where the next move is. It never shows a ph
 because a later one started, and it says so when no record can close a phase or no code runs it.
 """
 import datetime
+import json
 import os
 from pathlib import Path
 from unittest import mock
@@ -819,7 +820,6 @@ class TheCommand(Article):
         self.assertRegex(done.output, r"phase 11 peer-review response +not started")
         self.assertIn("next      human:owner", done.output)
         as_json = self.cli("article", "status", "--project", NAME, "--json")
-        import json
         self.assertEqual(json.loads(as_json.output)["at"], 1)
 
     def test_a_project_that_is_not_an_article_is_said_so(self):
@@ -833,6 +833,19 @@ class TheCommand(Article):
         self.assertEqual(done.exit_code, 0, done.output)
         self.assertIn("not an article", done.output)
         self.assertNotEqual(self.cli("article", "status", "--project", "nobody").exit_code, 0)
+
+    def test_as_json_a_project_that_is_not_an_article_is_null(self):
+        """Final review R-0056: `article status --json` printed a sentence, which no reader of JSON can
+        parse, for a project with no signed charter."""
+        self.sign_on_disk()
+        db = connect(f"sqlite:///{(Path(self.home) / 'auditpapers.sqlite').as_posix()}")
+        try:
+            store.ensure_project(db, "a-pilot", OWNER)
+        finally:
+            db.close()
+        done = self.cli("article", "status", "--project", "a-pilot", "--json")
+        self.assertEqual(done.exit_code, 0, done.output)
+        self.assertIsNone(json.loads(done.output))
 
     def test_status_has_a_line_for_each_article(self):
         self.sign_on_disk()

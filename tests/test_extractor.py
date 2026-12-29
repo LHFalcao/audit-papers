@@ -562,6 +562,36 @@ class CommandLine(World):
         self.assertIn("code_released: not reported  [claude-code/default]", shown.output)
         self.assertNotIn("mse", shown.output)
 
+    def test_an_answer_read_from_an_earlier_text_is_shown_as_such(self):
+        """Final review R-0595: `literature fields` showed the passage number of an answer read from an
+        earlier text of the paper as if it were a number of the newest text, which is the text
+        `literature field --passage` counts in."""
+        self.assertEqual(CliRunner().invoke(main, ["init"], env=self.env).exit_code, 0)
+        db = connect(f"sqlite:///{(self.home / 'auditpapers.sqlite').as_posix()}")
+        self.addCleanup(db.close)
+        project = store.ensure_project(db, self.proto().body["id"], HUMAN)
+        out = lit.record_search(db, project_id=project, protocol=self.proto(), registry="openalex", query=QUERY,
+                                records=[record()], prov=tool(name="tool:openalex"))
+        (paper,) = out["paper_ids"]
+
+        def read(text, version):
+            lit.add_document(db, project_id=project, paper_id=paper, text=text, version=version,
+                             extractor="pdftotext", access="open", prov=tool(name="tool:reader"))
+
+        read(TEXT, "arxiv:2205.13504v3")
+        include(db, project, out["protocol_id"], paper)
+        extractor.extract_paper(db, project, out["protocol_id"], paper, run_ref="run_test",
+                                providers=[provider(answer(DATASET, NOT_SAID))])
+        self.assertIn('page 2, passage 2: "On ETTh1', self.run_cli("fields", paper).output)
+        read("A cover page added by the publisher.\n\n" + TEXT, "arxiv:2205.13504v4")    # every number moves by one
+        shown = self.run_cli("fields", paper)
+        self.assertIn('page 2, passage 2 of an earlier text: "On ETTh1', shown.output)
+        extractor.owner_answer(db, project, out["protocol_id"], paper, "dataset", prov=HUMAN, value="ETTh1",
+                               passage=3, quote=DATASET["quote"])                         # the owner: the newest text
+        rows = extractor.answers(db, project, out["protocol_id"], paper)
+        self.assertEqual([(row["actor"], row["passage"], row["older_text"]) for row in rows if row["reported"]],
+                         [("agent:extractor", 2, True), ("human:owner", 3, False)])
+
 
 if __name__ == "__main__":
     unittest.main()

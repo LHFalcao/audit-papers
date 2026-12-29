@@ -98,6 +98,11 @@ class CallLimitReached(BudgetExceeded):
         return self.lock in (RUN, DAY)
 
 
+# How the text of a recorded refusal opens (`recorded_text` writes it, `recorded_refusal`
+# and `already_refused` read it).
+_RECORDED_AS = f"{CallLimitReached.__name__}: "
+
+
 @dataclass(frozen=True)
 class CallLimits:
     """The numbers of the three locks. A caller may tighten them, never loosen them.
@@ -216,19 +221,26 @@ def after_failure(error: Exception, *, gave_no: str, stop_at_failure: bool = Fal
     return False, plain[:300]
 
 
+def recorded_text(error: CallLimitReached) -> str:
+    """The text a refusal is recorded with: 'CallLimitReached: <message>'.
+
+    The session runner and `calls.dispatch` write it into the error of the task row;
+    `recorded_refusal` and `already_refused` find the refusal again by its opening.
+    """
+    return f"{_RECORDED_AS}{error}"
+
+
 def recorded_refusal(text: str | None) -> CallLimitReached | None:
     """The refusal a record keeps as text, rebuilt with its lock; None for any other text.
 
-    The session runner and `calls.dispatch` write a refusal into the task row's error as
-    'CallLimitReached: <message>'. A session's caller gets that row, not the exception, and
-    reads the refusal back here. A message that begins with none of the known words is
+    The inverse of `recorded_text`. A session's caller gets the task row, not the exception,
+    and reads the refusal back here. A message that begins with none of the known words is
     taken as holding the run: when which limit was reached cannot be told, nothing that
     follows is asked.
     """
-    prefix = f"{CallLimitReached.__name__}: "
-    if not text or not text.startswith(prefix):
+    if not text or not text.startswith(_RECORDED_AS):
         return None
-    message = text[len(prefix):]
+    message = text[len(_RECORDED_AS):]
     lock = next((name for name, opening in _OPENINGS.items() if message.startswith(opening)), RUN)
     return CallLimitReached(message, lock=lock)
 
@@ -242,10 +254,11 @@ def already_refused(db: Database, *, project_id: str, role: str, contract: str, 
     write a 'blocked' row at every refused start, because their caller reads the refusal
     back from that row (`recorded_refusal`).
     """
-    # The pattern goes as a parameter: PostgreSQL's driver reads a literal `%` as a placeholder.
+    # The pattern ('CallLimitReached:%') goes as a parameter: PostgreSQL's driver reads a
+    # literal `%` as a placeholder.
     row = db.one(
         "SELECT COUNT(*) AS n FROM task WHERE project_id = ? AND role = ? AND contract = ? "
         "AND prompt_sha256 = ? AND input_sha256 = ? AND status = 'blocked' AND run_ref = ? "
         "AND error LIKE ?",
-        (project_id, role, contract, prompt_sha256, input_sha256, run_ref, "CallLimitReached:%"))
+        (project_id, role, contract, prompt_sha256, input_sha256, run_ref, f"{_RECORDED_AS.rstrip()}%"))
     return int(row["n"]) > 0

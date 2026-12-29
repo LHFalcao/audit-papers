@@ -75,16 +75,18 @@ def problems(body: dict) -> list[str]:
     return wrong
 
 
-def predictions(db: Database, home: Path, project_id: str, plan_key: str):
+def predictions(db: Database, home: Path, project_id: str, plan_key: str, use: str = "tested"):
     """The completed run that answers a planned run (the first, if repeated) and its prediction table,
-    read only when the file is the one that was recorded."""
+    read only when the file is the one that was recorded. ``use`` is the word of the refusal for what
+    the caller would have done with the table ("nothing is tested from it"; the error analysis says
+    "analysed")."""
     run = results.first_completed(db, project_id, plan_key)
     kept = db.one("SELECT uri, sha256 FROM artifact WHERE project_id = ? AND run_id = ? AND kind = 'predictions' "
                   "ORDER BY created_at, id LIMIT 1", (project_id, run["id"]))
     path = home / kept["uri"] if kept else None
     if path is None or not path.exists() or sha256_file(path) != kept["sha256"]:
         raise HypothesisError(f"the prediction table of run {run['id']} is not the file that was recorded: "
-                              "nothing is tested from it")
+                              f"nothing is {use} from it")
     return run["id"], read_table(path)
 
 

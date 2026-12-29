@@ -152,6 +152,8 @@ class Database:
         runs before any guard, and on a database that exists it runs after every guard applied earlier:
         a core file is written to work in both orders, and tests/test_coretests_history.py is where the
         second order is rehearsed.
+        ``sql/README.md`` says what the numbers pair and which definition is in force when a later
+        file replaced an earlier one.
         """
         if self._depth:
             raise RuntimeError("migrations run on their own, outside any transaction")

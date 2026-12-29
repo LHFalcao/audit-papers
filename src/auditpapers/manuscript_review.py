@@ -127,6 +127,20 @@ def newest_build(db: Database, project_id: str, manuscript_id: str) -> dict | No
     return {**build, "approval": asked and asked["id"], "state": asked and asked["state"]}
 
 
+def build_to_read(db: Database, project_id: str, manuscript_id: str, build_id: str | None = None) -> str:
+    """The id of the build a reviewer is to read: the one given, if it is a build of this
+    manuscript, or the manuscript's newest. Refused when there is none."""
+    if build_id is None:
+        newest = newest_build(db, project_id, manuscript_id)
+        if newest is None:
+            raise ReviewError("the manuscript has no build to read: `auditpapers manuscript build`")
+        return newest["id"]
+    if db.one("SELECT id FROM manuscript_build WHERE project_id = ? AND manuscript_id = ? AND id = ?",
+              (project_id, manuscript_id, build_id)) is None:
+        raise ReviewError(f"{build_id} is not a build of this manuscript")
+    return build_id
+
+
 # -- who wrote the text, and what a comment may point at ---------------------------------------
 
 def writers(db: Database, project_id: str, build_id: str) -> dict:

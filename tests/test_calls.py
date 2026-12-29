@@ -431,13 +431,13 @@ class ToolCalls(unittest.TestCase):
                         "role": "agent:programmer", "run_ref": "run_test"}
 
     def decide(self, call_ref, decision="allowed", tool="Bash", tool_input=None, **kwargs):
-        return calls.record_tool_decision(
+        return tool_log.record_tool_decision(
             self.db, call_ref=call_ref, tool=tool, decision=decision,
             tool_input=tool_input if tool_input is not None else {"command": "ls"},
             **{**self.session, **kwargs})
 
     def result(self, call_ref, outcome="ok", **kwargs):
-        return calls.record_tool_result(
+        return tool_log.record_tool_result(
             self.db, call_ref=call_ref, tool="Bash", tool_input={"command": "ls"},
             outcome=outcome, **{**self.session, **kwargs})
 
@@ -502,7 +502,7 @@ class ToolCalls(unittest.TestCase):
                            {"command": "x" * 70 + " " + key + " " + "y" * 6000},
                            "x" * 390 + " " + key):
             with self.subTest(tool_input=str(tool_input)[:20]):
-                summary, _ = calls.summarize_input(tool_input)
+                summary, _ = tool_log.summarize_input(tool_input)
                 self.assertNotIn(key[:5], summary)
                 self.assertNotIn("Zq7", summary)
         self.decide("call_1", tool_input={"command": "x" * 70 + " " + key})
@@ -514,9 +514,9 @@ class ToolCalls(unittest.TestCase):
                              ("git diff " + "p/" * 3000, ("git diff " + "p/" * 40)[:77] + "..."),
                              ("ls -la", "ls -la"), ("a" * 80, "a" * 80)):
             with self.subTest(value=value[:12]):
-                self.assertEqual(calls.summarize_input({"command": value})[0], f"command={shown}")
+                self.assertEqual(tool_log.summarize_input({"command": value})[0], f"command={shown}")
         key = "-----BEGIN RSA PRIVATE " + "KEY-----\n" + "A" * 9000   # redacted to its end
-        summary, _ = calls.summarize_input({"content": key})
+        summary, _ = tool_log.summarize_input({"content": key})
         self.assertNotIn("AAAA", summary)
         self.assertTrue(summary.endswith("..."), summary)      # shorter now, and still cut
 
@@ -525,15 +525,15 @@ class ToolCalls(unittest.TestCase):
         # a value that cannot be in the 400 characters of the summary is not redacted at all.
         tool_input = {f"field_{number}": "a." * 5000 for number in range(200)}
         with mock.patch.object(tool_log, "redact", wraps=tool_log.redact) as redacted:
-            summary, digest = calls.summarize_input(tool_input)
+            summary, digest = tool_log.summarize_input(tool_input)
         self.assertLess(redacted.call_count, 10)
         self.assertEqual(len(summary), 400)
         self.assertTrue(summary.startswith("field_0=" + "a." * 38 + "a...; field_1=a.a."), summary)
         self.assertTrue(summary.endswith("..."), summary)
         self.assertEqual(digest, sha256_json(tool_input))      # the hash is of the whole input
-        self.assertNotEqual(digest, calls.summarize_input({**tool_input, "field_199": "b"})[1])
+        self.assertNotEqual(digest, tool_log.summarize_input({**tool_input, "field_199": "b"})[1])
         # A few values that fit are all there, as before.
-        self.assertEqual(calls.summarize_input({"a": "1", "b": "2", "c": "3"})[0], "a=1; b=2; c=3")
+        self.assertEqual(tool_log.summarize_input({"a": "1", "b": "2", "c": "3"})[0], "a=1; b=2; c=3")
 
     def test_long_values_that_redaction_makes_short_are_read_five_at_most(self):
         # A long value redacted to a few characters leaves the summary far from its 400, so
@@ -542,18 +542,18 @@ class ToolCalls(unittest.TestCase):
         for count in (5, 6, 200):
             tool_input = {f"k{number}": address for number in range(count)}
             with self.subTest(count=count), mock.patch.object(tool_log, "redact", wraps=tool_log.redact) as redacted:
-                summary, digest = calls.summarize_input(tool_input)
+                summary, digest = tool_log.summarize_input(tool_input)
                 self.assertLessEqual(redacted.call_count, 6)   # five values, and the summary once
                 self.assertTrue(summary.startswith("; ".join(f"k{number}=[REDACTED:email]" for number in range(5))),
                                 summary)
                 self.assertNotIn("a.a.", summary)
                 self.assertEqual(digest, sha256_json(tool_input))
         # A sixth long value keeps its name and says it was cut; a short one after it is whole.
-        summary, _ = calls.summarize_input({**{f"k{number}": address for number in range(6)}, "timeout": 30})
+        summary, _ = tool_log.summarize_input({**{f"k{number}": address for number in range(6)}, "timeout": 30})
         self.assertTrue(summary.endswith("k4=[REDACTED:email]; k5=...; timeout=30"), summary)
         # Five long values that stay long fill the summary by themselves: nothing changes for them.
         plain = {f"k{number}": "b" * 200 for number in range(7)}
-        self.assertEqual(calls.summarize_input(plain)[0],
+        self.assertEqual(tool_log.summarize_input(plain)[0],
                          ("; ".join(f"k{number}={'b' * 77}..." for number in range(5)))[:397] + "...")
 
     def test_a_summary_that_left_values_out_says_so_even_when_redaction_made_it_short(self):
@@ -561,13 +561,22 @@ class ToolCalls(unittest.TestCase):
         # like keys fill the 400 characters, values after them are left out, and the summary
         # that remains is short. It still ends as a cut record does.
         names = ["sk-" + "Zq7" * 14 + str(number) for number in range(40)]     # made up
-        summary, _ = calls.summarize_input(dict.fromkeys(names, 1))
+        summary, _ = tool_log.summarize_input(dict.fromkeys(names, 1))
         self.assertNotIn("Zq7", summary)
         self.assertLess(len(summary), 400)
         self.assertTrue(summary.startswith("[REDACTED:openai_key]=1; [REDACTED:openai_key]=1"), summary)
         self.assertTrue(summary.endswith("=1..."), summary)
-        whole, _ = calls.summarize_input(dict.fromkeys(names[:3], 1))            # nothing left out
+        whole, _ = tool_log.summarize_input(dict.fromkeys(names[:3], 1))            # nothing left out
         self.assertEqual(whole, "; ".join(["[REDACTED:openai_key]=1"] * 3))
+
+    def test_a_very_long_field_name_is_read_no_further_than_a_long_value(self):
+        """Final review R-1020: a name of any length was redacted whole, and the session hook waited for it."""
+        name = "word " * 80_000
+        with mock.patch.object(tool_log, "redact", wraps=tool_log.redact) as redact:
+            summary, _ = tool_log.summarize_input({name: 1})
+        self.assertLessEqual(max(len(call.args[0]) for call in redact.call_args_list), 400 + tool_log.READ_PAST_CUT)
+        self.assertEqual(len(summary), 400)
+        self.assertTrue(summary.startswith("word word") and summary.endswith("..."), summary)
 
     def test_a_result_may_name_the_rule_that_ended_the_call(self):
         # session-P9: the hook allowed the call and the harness then refused it.
@@ -583,12 +592,12 @@ class ToolCalls(unittest.TestCase):
         seen = set()
         for n, tool_input in enumerate([{"command": "ls"}, {"command": "ls -la"}, "plain text",
                                         ["a", 1], None, {"nested": {"k": [1, 2]}}]):
-            summary, digest = calls.summarize_input(tool_input)
+            summary, digest = tool_log.summarize_input(tool_input)
             self.assertIsInstance(summary, str)
             seen.add(digest)
             self.decide(f"call_{n}", tool_input=tool_input)
         self.assertEqual(len(seen), 6)
-        self.assertEqual(calls.summarize_input({1, 2})[1], calls.summarize_input({2, 1})[1])
+        self.assertEqual(tool_log.summarize_input({1, 2})[1], tool_log.summarize_input({2, 1})[1])
 
     def test_rows_cannot_be_changed_removed_or_written_by_an_agent(self):
         self.decide("call_1", decision="blocked", rule="deny:push")
@@ -600,16 +609,6 @@ class ToolCalls(unittest.TestCase):
         with self.assertRaises(PermissionDenied):
             store.insert(self.db, "tool_call", {"project_id": self.alpha}, agent)
         self.assertEqual(len(self.rows()), 1)
-
-    def test_blocked_attempts_are_counted_by_rule(self):
-        for n, rule in enumerate(["deny:private", "deny:push", "deny:private"]):
-            self.decide(f"call_{n}", decision="blocked", rule=rule)
-        self.decide("call_9")
-        self.decide("call_1", decision="blocked", rule="deny:push", session_id="ses_2")
-        self.assertEqual(calls.blocked_calls(self.db, self.alpha, "ses_1"),
-                         [{"rule": "deny:private", "n": 2}, {"rule": "deny:push", "n": 1}])
-        self.assertEqual(sum(row["n"] for row in calls.blocked_calls(self.db, self.alpha)), 4)
-        self.assertEqual(calls.blocked_calls(self.db, self.beta), [])
 
     def test_every_row_is_in_the_audit_chain(self):
         self.decide("call_1")

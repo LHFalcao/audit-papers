@@ -980,7 +980,9 @@ def tier_counts(db: Database, *, project_id: str, protocol_id: str, stage: str) 
 
 # --- extraction ------------------------------------------------------------
 
-_TYPES = {"string": str, "number": (int, float), "boolean": bool, "list": list}
+# The Python type of a value for each type a field of the form can declare. A boolean is an int
+# to Python, so a check of "number" has to refuse it apart.
+VALUE_TYPES = {"string": str, "number": (int, float), "boolean": bool, "list": list}
 
 
 def extract(
@@ -1006,7 +1008,7 @@ def extract(
            "reported": reported, "value_json": None, "passage_id": None, "quote": None}
     if reported:
         kind = fields[field]
-        if not isinstance(value, _TYPES[kind]) or (kind == "number" and isinstance(value, bool)):
+        if not isinstance(value, VALUE_TYPES[kind]) or (kind == "number" and isinstance(value, bool)):
             raise LiteratureError(f"'{field}' is declared as {kind}")
         passage = db.one(
             "SELECT ps.text FROM passage ps JOIN document d ON d.id = ps.document_id "

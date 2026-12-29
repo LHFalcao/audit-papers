@@ -75,9 +75,10 @@ from pathlib import Path
 from .. import agentrun, approvals, audit, callguard, flow, memory, roles
 from .. import protocol as protocol_mod
 from ..agents import reviewer
+from ..codestate import working_copy_sha256
 from ..db import Database
 from ..flow import PLANNER, PROGRAMMER, REVIEWER, Position
-from ..hashing import sha256_file, sha256_tree
+from ..hashing import sha256_file
 from ..ids import new_id
 from ..provenance import Provenance
 from ..providers.base import (
@@ -314,7 +315,7 @@ def _window(setup: Setup, name: str) -> dict:
 def _review(setup: Setup, position: Position) -> None:
     code = approvals.get(setup.db, position.ids["code"])
     code_sha = code["bundle"]["code"]
-    if sha256_tree(setup.workspace, patterns=("**/*.py",)) != code_sha:
+    if working_copy_sha256(setup.workspace) != code_sha:
         raise WorkerFailed("the working copy is not the code that was proposed")
     specification = _specification(setup, position.ids["plan"])
     try:

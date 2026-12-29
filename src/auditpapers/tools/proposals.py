@@ -29,7 +29,8 @@ from pathlib import Path
 
 from .. import answers, approvals, contracts, flow, store
 from .. import protocol as protocol_mod
-from ..hashing import sha256_file, sha256_json, sha256_tree
+from ..codestate import working_copy_sha256
+from ..hashing import sha256_file, sha256_json
 from ..provenance import Provenance
 from ..security.static_checks import check_code
 from ..session.policy import READ_ONLY
@@ -196,7 +197,7 @@ def _code_propose(session: Session, arguments: dict) -> dict:
                            "Leave this for the owner.")
     findings = []
     for name in changed:
-        # Strict, as Python reads a source file and as sha256_tree hashes it below: a file that is not
+        # Strict, as Python reads a source file and as working_copy_sha256 hashes it below: a file that is not
         # UTF-8 is a finding the agent can fix, not a failure of the tool.
         try:
             text = (workspace / name).read_bytes().decode("utf-8")
@@ -210,7 +211,7 @@ def _code_propose(session: Session, arguments: dict) -> dict:
                       retry="Fix exactly these lines, then call this tool again.",
                       stop="Stop after three refused proposals.")
     bundle = json.loads(plan["bundle_json"])
-    code_sha = sha256_tree(workspace, patterns=("**/*.py",))
+    code_sha = working_copy_sha256(workspace)
     approval_id = approvals.request(
         db, project_id=project_id, gate=2, action="approve_code", subject_type="branch",
         subject_id=arguments["branch"],

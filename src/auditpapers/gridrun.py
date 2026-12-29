@@ -108,7 +108,7 @@ RULE = ("the completed tuning run with the lowest best validation loss, read fro
         "manifest; ties go to the point written first; the test metrics are not read")
 _TRAINING = ("learning_rate", "batch_size", "max_epochs", "early_stopping_patience", "drop_last_train")
 # The models this code runs, by name, with every value each takes. `Linear` is DLinear with a
-# moving average of width 1: the remainder is zero and one linear map is left.
+# moving average of width 1: the trend is the input up to rounding, so in effect one linear map is left.
 TAKES = {"DLinear": ("moving_average_kernel", *_TRAINING), "Linear": _TRAINING, "Repeat": ()}
 # The models this code packages for another machine, by name.
 PACKAGED = ("PatchTST",)
@@ -656,7 +656,8 @@ def run(db: Database, home: str | Path, directory: str | Path, *, limit: int | N
     (``new`` when this call wrote it); ``remote`` counts those left unpackaged because the
     study is not signed. ``runner`` says why the runs of models written by an agent were left
     (the runner could not start a job, its image holds another harness, or a job failed
-    outside its model), None otherwise. ``leak_findings`` lists what the leak checks of each cell find.
+    outside its model), None otherwise. ``leak_findings`` lists what the leak checks of each cell find, as sentences each
+    starting with its cell (and its run), not the finding objects `deeprun.record` returns.
     ``download`` fetches third-party code in tests.
     """
     log = log or (lambda message: None)

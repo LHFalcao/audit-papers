@@ -91,6 +91,9 @@ uv sync --locked --extra dev --extra figures --extra orchestration
 uv run auditpapers init
 ```
 
+The package runs from a checkout (an editable install): it reads `protocols/` and `benchmarks/`
+beside `src/`, which a built wheel does not carry.
+
 `--extra orchestration` is what `auditpapers flow run` needs (it is what the hosted checks install);
 `--extra postgres` is needed only for a PostgreSQL database.
 
@@ -1650,7 +1653,7 @@ src/auditpapers/
   training.py        a training job for a remote machine, and the check of what it returns
   jobs/              scripts that run on the remote machine and stand alone there
   providers/ agents/ provider layer and the agents
-  calls.py           record of every agent call (also a cache) and of every tool call
+  calls.py           record of every agent call (also a cache)
   answers.py         the shape of a tool's answer: status, summary, ids, next step
   tools/             what an agent session may call: role check, input check, record, answer
   session/           what else a session may do: the policy, the hook that applies it,

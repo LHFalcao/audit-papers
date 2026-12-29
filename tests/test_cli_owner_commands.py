@@ -67,6 +67,33 @@ class WrongIds(Refusal):
         self.assertIn("metric mape", done.output)
         self.assertIn("has no formula in this code now: nothing was recomputed", done.output)
 
+    def test_a_missing_formula_is_not_told_as_a_file_someone_changed(self):
+        """Final review R-0050: a metric whose formula is gone was refused as an 'integrity alarm' that
+        sent the owner to find out who changed a file, although no file had changed."""
+        run = self.world_run()
+        table = self.home / "runs" / "predictions.csv"
+        table.parent.mkdir(parents=True)
+        table.write_text("y_true,y_pred\n1,1\n", encoding="utf-8")
+        artifact = store.insert(self.db, "artifact", {
+            "project_id": self.project, "run_id": run, "kind": "predictions", "uri": "runs/predictions.csv",
+            "sha256": "0" * 64, "format": "csv", "bytes": table.stat().st_size}, tool())
+        store.insert(self.db, "metric", {
+            "project_id": self.project, "run_id": run, "predictions_artifact_id": artifact, "name": "mape",
+            "value": 0.0, "scale": "normalized", "n_obs": 1, "formula_ref": "metrics.mape",
+            "formula_sha256": "a" * 64}, tool(name="tool:metrics"))
+        done = self.refused(["metrics", "recompute", run, "--project", "alpha"], "has no formula in this code now")
+        self.assertNotIn("integrity alarm", done.output)
+        self.assertNotIn("who changed the file", done.output)
+
+    def test_a_run_with_no_current_metric_is_said_to_have_had_nothing_recomputed(self):
+        """Final review R-0050: `metrics recompute` of a run with no metric said the stored metrics
+        match the saved predictions, although nothing had been compared."""
+        run = self.world_run()
+        done = self.runner.invoke(main, ["metrics", "recompute", run, "--project", "alpha"])
+        self.assertEqual(done.exit_code, 0, done.output)
+        self.assertIn(f"run {run} has no current metric: nothing was recomputed", done.output)
+        self.assertNotIn("match", done.output)
+
     def world_run(self):
         from _runs import a_run
         return a_run(self.db, self.project)

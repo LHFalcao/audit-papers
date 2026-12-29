@@ -1,5 +1,8 @@
 """Submission of an article to its venue (phase 10): the checklist, the bundle, the owner's record.
 
+The table of this module is `venue_submission`; table `submission` holds remote jobs and
+belongs to `execution.py`.
+
 Code prepares and checks. It never submits, sends or contacts a venue: the owner submits by hand
 and records that he did. No gate is added: the text was approved at gate 4 as a build.
 
@@ -173,7 +176,8 @@ def bundle(db: Database, project_id: str, manuscript_id: str, home: str | Path, 
     """Export the newest build of the manuscript as a submission bundle, or refuse and write nothing.
 
     A second export of the same build returns the bundle already made, when it still holds.
-    Returns the artifact's id, the folder, its hash, the build, and ``already``.
+    Returns the artifact's id, the folder, its hash, the build, ``already``, and ``owners``: how
+    many items of the checklist it ran are left to the owner's judgment.
     """
     if prov.actor.startswith("agent:"):
         raise SubmissionError("a bundle is exported by a person or a tool, never by an agent")
@@ -189,6 +193,7 @@ def bundle(db: Database, project_id: str, manuscript_id: str, home: str | Path, 
                 said = "; ".join(f"{item['key']}: {item['what']}" for item in found["items"]
                                  if item["state"] == FAILED)
                 raise SubmissionError(f"the bundle was not exported: {said}")
+            owners = sum(item["state"] == OWNERS for item in found["items"])
             build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?",
                            (project_id, found["build"]))
             for row in bundles(db, project_id):
@@ -196,7 +201,7 @@ def bundle(db: Database, project_id: str, manuscript_id: str, home: str | Path, 
                 if row["build"] == build["id"] and not row["stale"] and folder.is_dir() \
                         and bundle_hash(folder) == row["sha256"]:
                     return {"bundle": row["bundle"], "folder": folder, "sha256": row["sha256"],
-                            "build": build["id"], "already": True}
+                            "build": build["id"], "already": True, "owners": owners}
             bundle_id = store.new_row_id("artifact")
             folder = home / FOLDER / manuscript_id / bundle_id
             folder.mkdir(parents=True, exist_ok=False)
@@ -217,7 +222,8 @@ def bundle(db: Database, project_id: str, manuscript_id: str, home: str | Path, 
         if written is not None:
             shutil.rmtree(written, ignore_errors=True)
         raise
-    return {"bundle": bundle_id, "folder": folder, "sha256": digest, "build": build["id"], "already": False}
+    return {"bundle": bundle_id, "folder": folder, "sha256": digest, "build": build["id"], "already": False,
+            "owners": owners}
 
 
 def record(db: Database, project_id: str, bundle_id: str, submitted_on: str, home: str | Path, prov: Provenance, *,

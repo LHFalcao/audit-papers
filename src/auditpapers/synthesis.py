@@ -125,6 +125,20 @@ _KEY_SHAPED = re.compile(r"(?<!\w)[^\W\d_]+(?:19|20)\d{2}[^\W\d_]{0,2}(?!\w)")
 _ET_AL = re.compile(r"\bet\.?\s+al\b", re.IGNORECASE)
 
 
+def keys_not_given(text: str, keys) -> list[str]:
+    """The words of `text` shaped like a paper's key that are not among `keys`, in the order they appear.
+
+    A word counts when it starts with a capital letter, as every key does. `keys` is only asked
+    whether it holds a word, so a set or a dict of keys both serve.
+    """
+    return [word for word in _KEY_SHAPED.findall(text) if word[0].isupper() and word not in keys]
+
+
+def names_et_al(text: str) -> bool:
+    """Whether `text` names a paper the way prose does, as "et al.", instead of by a key."""
+    return _ET_AL.search(text) is not None
+
+
 def _letter(count: int, rule: int) -> str:
     """The suffix of the paper that comes ``count``-th to one base: none, b to z, then ba, bb ..."""
     if count == 0:
@@ -250,10 +264,10 @@ def check_statement(statement: dict, shown: dict) -> str | None:
     if not any(item["relation"] == "supports" for item in statement["evidence"]):
         return ("no passage is cited in support: 'contradicts' is for a passage that says the opposite "
                 "of the statement; a statement that two papers differ is supported by each paper's passage")
-    if any(word[0].isupper() and word not in keys for word in _KEY_SHAPED.findall(text)):
+    if keys_not_given(text, keys):
         return ("the statement names a paper by a key that is not in the evidence (a name and a year): "
                 "name only papers of the evidence, by the keys given")
-    if _ET_AL.search(text):
+    if names_et_al(text):
         return "the statement names a paper as 'et al.': name a paper by its key, and only a paper of the evidence"
     named = {key for key in keys if re.search(r"(?<![\w])" + re.escape(key) + r"(?![\w])", text)}
     if not named:

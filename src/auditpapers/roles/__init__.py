@@ -40,13 +40,13 @@ from .. import calls, contracts
 from ..db import Database
 from ..hashing import sha256_json, sha256_text_normalized
 from ..providers.base import Generation, RunContext, StructuredProvider
+from ..providers.router import CALL_TIMEOUT_S, MAX_ATTEMPTS
 from ..security.prompts import build_prompt, estimate_tokens
 
 ROLE_DIR = Path(__file__).parent
 
-# What a contract's budget leaves unsaid.
-MAX_ATTEMPTS = 2           # structured role: attempts of one call
-CALL_TIMEOUT_S = 120       # structured role: seconds of one provider call
+# What a contract's budget leaves unsaid. A structured role then runs with the router's own
+# defaults: MAX_ATTEMPTS attempts of one call, CALL_TIMEOUT_S seconds of one provider call.
 SESSION_WALL_S = 1800      # session role: seconds of the whole session
 SESSION_SILENCE_S = 600    # session role: seconds without output before the session is stopped
 

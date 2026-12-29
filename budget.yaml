@@ -11,7 +11,7 @@ currency: USD
 global:
   api: 16.00           # incremental spend through paid APIs (see the note above)
   gpu: 0.00            # paid compute (Modal and similar)
-  subscription: null   # a flat fee is not a ceiling; a value here is reported by `auditpapers budget apply` as not applied
+  subscription: null   # flat fees already paid: not a ceiling and not stored (a value here is reported by `budget apply` as not applied)
 per_project:
   dlinear-etth1-h96:
     api: 0.00

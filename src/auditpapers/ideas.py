@@ -212,10 +212,10 @@ def _rejected(db: Database, project_id: str) -> dict[str, str]:
 
 def _named_papers(text: str, keys) -> str | None:
     """Why these words name a paper they may not name, or None."""
-    other = [word for word in synthesis._KEY_SHAPED.findall(text) if word[0].isupper() and word not in keys]
+    other = synthesis.keys_not_given(text, keys)
     if other:
         return f"names a paper in its words by a key it was not given: {other[0]}"
-    if synthesis._ET_AL.search(text):
+    if synthesis.names_et_al(text):
         return "names a paper in its words as 'et al.'"
     return None
 

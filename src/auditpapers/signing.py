@@ -7,9 +7,9 @@ when) and a decision row in the database. A sign command goes through here so th
 
   - the body signed is the body shown. The person saw a hash and the command's checks ran
     on that body: a file that no longer has the hash is not signed, and ``check`` runs
-    again on the body that is about to be signed (cli-M1).
+    again on the body that is about to be signed.
   - a body already signed is not signed again. The lock keeps who signed it and when, and
-    no second decision is recorded (cli-P3). Whether a re-signature is ever wanted is the
+    no second decision is recorded. Whether a re-signature is ever wanted is the
     owner's decision; there is no way to ask for one here. This check is made here, not in
     `protocol.sign` and `charter.sign`: those lower-level helpers write the lock in the
     signer's name each time they are called directly.
@@ -51,7 +51,8 @@ from . import charter, protocol, store
 from .db import Database
 from .provenance import Provenance
 
-# The rationale of the decision row, as the sign commands have always written it.
+# The rationale of the decision row. These words are recorded and read back (flow, article and
+# article_acts find a signature by them), and rows already written carry them: do not reword.
 RATIONALE = {"protocol": "protocol signed", "review_protocol": "review protocol signed",
              "study_protocol": "study protocol signed", "charter": "charter signed"}
 

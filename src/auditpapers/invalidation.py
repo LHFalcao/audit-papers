@@ -20,6 +20,8 @@ from .hashing import sha256_file
 from .provenance import Provenance
 from .tables import read_table
 
+# The actor a recomputation of a run's metrics is recorded under.
+ACTOR = "tool:metrics"
 # The kinds whose table has a stale column; the kind is the name of the table.
 _STALE_KINDS = frozenset({"claim", "artifact", "statement", "manuscript_build"})
 # The kinds a change reaches when it touches only what a manuscript says: the manuscript text
@@ -163,11 +165,20 @@ def correct_metric(
     return new_id, stale
 
 
+class FormulaGone(RuntimeError):
+    """A current metric is named after a formula this code no longer has, so it cannot be recomputed.
+
+    It is a stop like a prediction table that changed (a ``RuntimeError``), with another cause: no
+    file is involved, and a caller that tells the owner what to do next must tell the two apart.
+    """
+
+
 def recompute_run(db: Database, project_id: str, run_id: str, home: str | Path, prov: Provenance) -> list[dict]:
     """Recompute a run's metrics from its saved predictions with the current formulas.
 
     A metric whose value or formula changed is superseded and its dependents invalidated. A metric
-    whose name has no formula in this code now stops the call before anything is recomputed. Each
+    whose name has no formula in this code now stops the call before anything is recomputed
+    (``FormulaGone``). Each
     prediction table is hashed and read once. Each correction is its own transaction: a table that
     no longer matches its recorded hash stops the call there, and the corrections made before it
     in the same call stay on record.
@@ -180,8 +191,8 @@ def recompute_run(db: Database, project_id: str, run_id: str, home: str | Path, 
     )
     unknown = sorted({row["name"] for row in rows} - set(metrics.METRICS))
     if unknown:
-        raise RuntimeError(f"metric {', '.join(unknown)} of run {run_id} has no formula in this code now: "
-                           "nothing was recomputed and no file was read")
+        raise FormulaGone(f"metric {', '.join(unknown)} of run {run_id} has no formula in this code now: "
+                          "nothing was recomputed and no file was read")
     # Two artifact rows may name one file with different recorded hashes: each pair is checked.
     frames: dict[tuple[str, str], object] = {}
     for row in rows:

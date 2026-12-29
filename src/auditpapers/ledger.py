@@ -1,8 +1,8 @@
 """Cost ledger and budgets.
 
 Three billing kinds are tracked and never added together:
-  subscription  usage inside a flat fee already paid (tokens are recorded, the
-                fee is apportioned afterwards)
+  subscription  usage inside a flat fee already paid (tokens are recorded; no
+                command splits the fee, `apportion_subscription` computes the shares)
   api           incremental spend through paid APIs
   gpu           paid compute minutes
 
@@ -46,8 +46,9 @@ PAID = tuple(kind for kind in BILLING if kind != "subscription")
 PROJECT_STATUS = ("active", "paused", "archived")
 BUDGET_KEYS = ("period", "currency", "global", "per_project", "active_projects_limit", "decided_by")
 _FLAT_FEE = ("a flat fee is not a ceiling: subscription use is recorded in tokens, not capped in dollars "
-             "(`authorize` lets every subscription call through), and the fee is apportioned with "
-             "`apportion_subscription`; nothing was stored")
+             "(`authorize` lets every subscription call through), and no command splits the fee "
+             "(`ledger.apportion_subscription` computes each project's share by tokens when called from Python); "
+             "nothing was stored")
 
 
 class BudgetExceeded(RuntimeError):

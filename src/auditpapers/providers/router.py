@@ -69,14 +69,20 @@ def _extract_json(raw) -> dict:
     return value
 
 
+# What a call runs with when its caller does not say (roles/__init__.py: a role contract
+# whose budget leaves them out).
+MAX_ATTEMPTS = 2           # sends to one provider before its answers count as invalid
+CALL_TIMEOUT_S = 120       # seconds one provider may take over one send
+
+
 def generate_structured(
     ctx: RunContext,
     providers: list[StructuredProvider],
     prompt: str,
     contract: str,
     *,
-    max_attempts: int = 2,
-    timeout_s: int = 120,
+    max_attempts: int = MAX_ATTEMPTS,
+    timeout_s: int = CALL_TIMEOUT_S,
 ) -> Generation:
     """Send `prompt` to the providers in order until one gives an answer that fits `contract`.
 

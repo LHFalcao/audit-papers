@@ -87,8 +87,8 @@ def _described(db: Database, project_id: str, key: str, kind: str, record: str, 
     return {"key": key, "kind": "citation", **writer.about_citation(db, project_id, record)}
 
 
-def shown(db: Database, project_id: str, build_id: str, profile: str) -> dict:
-    """The inputs of one reading: the lens, the sections, the statements and their records, as texts."""
+def build_inputs(db: Database, project_id: str, build_id: str) -> dict:
+    """What a build shows a reader, whatever the profile: its sections, its statements and their records, as texts."""
     build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, build_id))
     record = json.loads(build["made_from_json"])
     outline = json.loads(db.one("SELECT body_json FROM manuscript_outline WHERE project_id = ? AND id = ?",
@@ -104,13 +104,17 @@ def shown(db: Database, project_id: str, build_id: str, profile: str) -> dict:
             # A key names one record across a build, so a record is described once, where it first appears.
             if key not in records:
                 records[key] = _described(db, project_id, key, kind, bound, field, value)
-    inputs = {
-        "lens": manuscript_review.PROFILES[profile],
+    return {
         "sections": json.dumps([{"key": section["key"], "title": section["title"], "says": section["says"]}
                                 for section in outline["sections"]], indent=2, ensure_ascii=False),
         "text": json.dumps(statements, indent=2, ensure_ascii=False),
         "records": json.dumps(list(records.values()), indent=2, ensure_ascii=False),
     }
+
+
+def shown(db: Database, project_id: str, build_id: str, profile: str) -> dict:
+    """The inputs of one reading: the lens of the profile, then what the build shows, and the board's rubric."""
+    inputs = {"lens": manuscript_review.PROFILES[profile], **build_inputs(db, project_id, build_id)}
     questions = manuscript_review.rubric(db, project_id) if profile == manuscript_review.BOARD else []
     if questions:
         inputs["rubric"] = json.dumps(questions, indent=2, ensure_ascii=False)

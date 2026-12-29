@@ -23,21 +23,17 @@ from __future__ import annotations
 import json
 
 from .. import contracts, ideas, roles
-from ..db import Database
 from ..providers.base import RunContext, StructuredProvider
 
 ROLE = ideas.ROLE
 
 
-def _inputs(given: dict) -> dict:
+def inputs(given: dict) -> dict:
+    """The inputs of one call, from what `ideas.shown` returned: the statements that may be shown,
+    and the limits (how many ideas the contract lets the model propose)."""
     most = contracts.schema(ideas.CONTRACT)["properties"]["ideas"]["maxItems"]
     return {"statements": json.dumps(given["statements"], ensure_ascii=False),
             "limits": f"Propose at most {most} ideas. Fewer, or none, is an answer."}
-
-
-def shown(db: Database, project_id: str) -> dict:
-    """The inputs of one call: the statements that may be shown, and the limits."""
-    return _inputs(ideas.shown(db, project_id))
 
 
 def propose(ctx: RunContext, providers: list[StructuredProvider]) -> dict:
@@ -50,7 +46,7 @@ def propose(ctx: RunContext, providers: list[StructuredProvider]) -> dict:
     if ctx.agent != ROLE:
         raise PermissionError(f"the ideator runs as {ROLE}")
     given = ideas.shown(ctx.db, ctx.project_id)                    # before any call: it refuses when nothing can be shown
-    generation, hits = roles.run_structured(ctx, providers, roles.load("ideator"), _inputs(given), fresh=True)
+    generation, hits = roles.run_structured(ctx, providers, roles.load("ideator"), inputs(given), fresh=True)
     found = ideas.record_proposals(ctx.db, ctx.project_id, generation.data, given, run_ref=ctx.run_id)
     return {**found, "shown": len(given["statements"]), "left_out": given["left_out"], "reviews": given["reviews"],
             "provider": generation.provider, "summary": generation.data["summary"], "injection_hits": hits}

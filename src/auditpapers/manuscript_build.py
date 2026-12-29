@@ -372,3 +372,14 @@ def verify(db: Database, project_id: str, build_id: str, home: str | Path) -> li
         elif current["stale"]:
             wrong.append(f"statement {item['statement']} is stale: {current['stale_reason']}")
     return wrong
+
+
+def shown_at_gate(db: Database, row: dict, home: str | Path) -> dict | None:
+    """The build a request of gate 4 is about: where its two files are under ``home`` and what no
+    longer holds of it (``verify``). None when the request names no build of its project."""
+    stored = db.one("SELECT tex_uri, bib_uri FROM manuscript_build WHERE project_id = ? AND id = ?",
+                    (row["project_id"], row["subject_id"]))
+    if stored is None:
+        return None
+    return {"tex": Path(home) / stored["tex_uri"], "bib": Path(home) / stored["bib_uri"],
+            "problems": verify(db, row["project_id"], row["subject_id"], home)}

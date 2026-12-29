@@ -512,6 +512,8 @@ def _response(db: Database, project_id: str, project: str) -> Act | None:
         missing = at["missing"]
         if not missing:
             continue
+        # The sentences are those response.state writes in `missing`; the act is chosen by the
+        # first words of the first one, so a sentence reworded there is reworded here too.
         first = missing[0]
         if first.startswith("no response item"):
             answered = {item["review"] for item in response.items(db, project_id)}

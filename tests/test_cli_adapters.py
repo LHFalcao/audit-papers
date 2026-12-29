@@ -105,6 +105,14 @@ class ClaudeCode(Scripted):
         raw, usage = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
         self.assertEqual((json.loads(raw), usage.tokens_in, usage.tokens_out), ({"answer": "yes"}, 11, 0))
 
+    def test_a_token_count_worded_otherwise_is_zero_and_the_answer_is_kept(self):
+        """Final review R-0103: a count that was no number ended the reading with a ValueError or an AttributeError."""
+        for usage in ({"input_tokens": 11, "output_tokens": "1.2k"}, [1], "many"):
+            with self.subTest(usage=usage):
+                self.script(stdout=envelope(structured_output={"answer": "yes"}, usage=usage))
+                raw, spent = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+                self.assertEqual((json.loads(raw), spent.tokens_out), ({"answer": "yes"}, 0))
+
     def test_the_prompt_goes_in_on_standard_input_and_never_on_the_command_line(self):
         self.script(stdout=envelope(structured_output={"answer": "yes"}))
         self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
@@ -319,6 +327,15 @@ class Codex(Scripted):
         self.script(stdout=events(message("{}"), done), answer='{"answer": "yes"}')
         raw, usage = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
         self.assertEqual((json.loads(raw), usage.tokens_in, usage.tokens_out), ({"answer": "yes"}, 0, 0))
+
+    def test_a_token_count_worded_otherwise_is_zero_and_the_answer_is_kept(self):
+        """Final review R-0103, the same for this CLI."""
+        for usage in ({"input_tokens": "1.2k", "output_tokens": 9}, [1], "many"):
+            with self.subTest(usage=usage):
+                done = {"type": "turn.completed", "usage": usage}
+                self.script(stdout=events(message("{}"), done), answer='{"answer": "yes"}')
+                raw, spent = self.provider().generate(PROMPT, SCHEMA, timeout_s=30)
+                self.assertEqual((json.loads(raw), spent.tokens_in), ({"answer": "yes"}, 0))
 
     def test_the_prompt_is_standard_input_and_the_schema_is_a_file(self):
         self.script(stdout=events(message("{}"), DONE), answer='{"answer": "yes"}')

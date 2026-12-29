@@ -237,6 +237,17 @@ def outline(db: Database, project_id: str, manuscript_id: str) -> dict | None:
             "body_sha256": row["body_sha256"]}
 
 
+def outline_at_gate(db: Database, row: dict) -> dict | None:
+    """The outline a request of gate 1 is about, as it is stored, approved or not: its version, its
+    sections and the open list. None when the request names no outline of its project."""
+    stored = db.one("SELECT version, body_json FROM manuscript_outline WHERE project_id = ? AND id = ?",
+                    (row["project_id"], row["subject_id"]))
+    if stored is None:
+        return None
+    body = json.loads(stored["body_json"])
+    return {"version": stored["version"], "sections": body.get("sections", []), "open": body.get("open") or []}
+
+
 # -- reading what is recorded ------------------------------------------------------------------
 
 _CURRENT = ("NOT EXISTS (SELECT 1 FROM statement n WHERE n.supersedes_id = s.id) AND s.withdrawn = 0")

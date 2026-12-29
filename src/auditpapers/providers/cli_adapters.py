@@ -253,6 +253,21 @@ def _with_schema(prompt: str, schema: dict) -> str:
             f"and nothing else:\n{json.dumps(schema)}")
 
 
+def whole_count(value) -> int:
+    """A token count of a harness as a whole number; what is not one counts as none.
+
+    A harness that words a count otherwise must not end the reading of a call that did run: its
+    answer would be lost and its tokens left out of the ledger.
+    """
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _usage_of(holder: dict) -> dict:
+    """The `usage` object of an envelope or an event; an empty one when it holds no object there."""
+    usage = holder.get("usage")
+    return usage if isinstance(usage, dict) else {}
+
+
 def _fail(name: str, message: str) -> ProviderError:
     if any(hint in message.lower() for hint in _QUOTA_HINTS):
         return QuotaExceeded(f"{name}: quota reached")
@@ -268,11 +283,8 @@ def claude_input_tokens(usage: dict) -> int:
     from the cache (first real programmer session, 2026-12-06: 14 uncached, 48,695 written
     to the cache, 223,098 read from it), so the three are added up here.
     """
-    counts = (usage.get(name) for name in
-              ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-    # What is not a whole number counts as none: a harness that words a count otherwise must not end
-    # the reading of a call that did run (it left no task row).
-    return sum(count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count > 0)
+    return sum(whole_count(usage.get(name)) for name in
+               ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
 
 
 @dataclass
@@ -329,8 +341,8 @@ class ClaudeCodeProvider:
             raise ProviderError("claude: output was not the expected JSON envelope")
         if envelope.get("is_error"):
             raise _fail("claude", str(envelope.get("result") or envelope.get("subtype") or ""))
-        usage = envelope.get("usage") or {}
-        spent = Usage(claude_input_tokens(usage), int(usage.get("output_tokens") or 0))
+        usage = _usage_of(envelope)
+        spent = Usage(claude_input_tokens(usage), whole_count(usage.get("output_tokens")))
         if envelope.get("structured_output") is not None:
             return json.dumps(envelope["structured_output"]), spent
         # No structured output (none, or null, read as agy's is): the run ended without one
@@ -498,8 +510,8 @@ def _read_codex_events(out: str) -> tuple[str | None, Usage]:
             if item.get("type") == "agent_message":
                 last = str(item.get("text", ""))
         elif kind == "turn.completed":
-            usage = event.get("usage") or {}
-            spent = Usage(int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0))
+            usage = _usage_of(event)
+            spent = Usage(whole_count(usage.get("input_tokens")), whole_count(usage.get("output_tokens")))
     return last, spent
 
 

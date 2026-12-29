@@ -338,7 +338,8 @@ def run_pilot(
         if "SeasonalNaive" in model_ids:
             execute("SeasonalNaive", 0, lambda: (seasonal_naive(x_test, horizon, SEASON), None), exploratory=True)
         for seed in seeds:
-            # A moving average of width 1 returns the input: the remainder is zero and one linear map is left.
+            # Width 1 makes the trend the input up to rounding, so the seasonal branch sees only
+            # rounding residue: in effect one linear map, with both branches still trained.
             execute("Linear", seed, trainer(seed, 1), run_kernel=1, trained=True, exploratory=True)
         extra = [r for r in outcome.runs if r["exploratory"]]
         summary = {}

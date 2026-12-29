@@ -237,6 +237,32 @@ def is_study(db: Database, project_id: str) -> bool:
     return False
 
 
+def project_problem(db: Database, project: str, pilot_project: str, home: Path) -> str | None:
+    """Why the agents' flow may not work in this project, or None (security-P4, ADR-027).
+
+    The programmer's tools read the test metrics of the runs of the session's project, and its
+    role contract says it loads no result of an earlier run. So the flow keeps to a project of
+    its own: never the pilot's (named after its protocol, or after the article the protocol names:
+    `store.project_name`), and never one that held runs before the flow asked for an execution at
+    gate 3. Runs after that request may be the flow's own.
+
+    The second test reads `position`: its ids hold ``execution`` once the flow asked for an
+    execution at gate 3, and the flow writes a run only after that request was approved. So
+    runs in a project whose position has no ``execution`` were made by something else.
+    """
+    if project == pilot_project:
+        return (f"'{project}' is the pilot's project of this protocol: the agents' flow "
+                "runs in a project of its own (ADR-027); name another project")
+    row = db.one("SELECT id FROM project WHERE name = ?", (project,))
+    if row is None:
+        return None
+    runs = db.one("SELECT COUNT(*) AS n FROM run WHERE project_id = ?", (row["id"],))["n"]
+    if runs and "execution" not in position(db, row["id"], home).ids:
+        return (f"project '{project}' already holds {runs} run(s) that the flow did not make: the programmer "
+                "would be served their test metrics; name a new project")
+    return None
+
+
 def position(db: Database, project_id: str, home: Path) -> Position:
     """Where the project's experiment stands and whose move it is."""
     plan = _plan(db, project_id)

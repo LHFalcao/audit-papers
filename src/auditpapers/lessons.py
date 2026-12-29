@@ -42,6 +42,9 @@ _STOP = frozenset(
     ["a", "o", "os", "as", "um", "uma", "de", "do", "da", "dos", "das", "e", "em", "no", "na", "nos", "nas", "para", "por", "com", "que", "se", "ao", "aos", "the", "an", "of", "and", "in", "on", "to", "for", "with", "that", "is", "are", "be", "it", "this", "at", "by", "or"]
 )
 RESEMBLANCE_THRESHOLD = 0.6
+# The statuses a lesson may have (the CHECK of the table `lesson`), and the two a decision of gate 5 gives.
+STATUSES = ("proposed", "approved", "rejected", "revoked")
+VERDICTS = ("approved", "rejected")
 
 
 class LessonError(RuntimeError):
@@ -188,6 +191,14 @@ def _tombstone(db: Database, lesson: dict, prov: Provenance) -> None:
                                           "lesson_id": lesson["id"], "tokens_json": sorted(set(tokens(lesson["text"])))}, prov)
 
 
+def listed(db: Database, status: str | None = None) -> list[dict]:
+    """The lessons, all or of one status, in the order they were made."""
+    sql, params = "SELECT id, scope, status, in_conflict, version, text FROM lesson", []
+    if status:
+        sql, params = sql + " WHERE status = ?", [status]
+    return db.query(sql + " ORDER BY created_at, id", params)
+
+
 def _set_status(db: Database, lesson_id: str, status: str, prov: Provenance, reason: str | None) -> dict:
     """Check who decides and that the status may change so, record the human decision, move the status.
 
@@ -224,7 +235,7 @@ def decide(db: Database, lesson_id: str, verdict: str, prov: Provenance, reason:
     Approving a new version revokes the approved lesson it supersedes, with this human's
     decision and a tombstone, as ``revoke`` would.
     """
-    if verdict not in ("approved", "rejected"):
+    if verdict not in VERDICTS:
         raise LessonError("verdict must be 'approved' or 'rejected'")
     with db.tx():
         lesson = _set_status(db, lesson_id, verdict, prov, reason)

@@ -866,6 +866,15 @@ class TheCommand(Next):
             out = self.run_cli("article", "next", "--project", NAME)
         self.assertIn(f"'{NAME}' is not an article", out.output)
 
+    def test_as_json_a_project_that_is_not_an_article_is_null(self):
+        """Final review R-0056: `article next --json` printed a sentence, which no reader of JSON can
+        parse, for a project with no signed charter."""
+        self.a_charter()
+        with mock.patch.object(article_acts, "next_act", return_value=None):
+            out = self.run_cli("article", "next", "--project", NAME, "--json")
+        self.assertEqual(out.exit_code, 0, out.output)
+        self.assertIsNone(json.loads(out.output))
+
 
 class WhereItDiffersFromThePosition(Next):
     def test_the_command_says_both_when_the_position_names_another_mover(self):

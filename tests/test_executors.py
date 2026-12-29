@@ -46,6 +46,15 @@ class DockerCommand(unittest.TestCase):
         self.assertEqual(self._value("--pull"), ["never"])
         self.assertLess(self.command.index("--pull"), self.command.index("--network"))
 
+    def test_a_deadline_without_the_python_entrypoint_is_refused(self):
+        """Final review R-0575: deadline_s was dropped without a word when python_entrypoint was off."""
+        spec = _spec(self.tmp / "code")
+        with self.assertRaises(ValueError):
+            local_docker.build_command(spec, self.tmp / "out", "k" * 40, deadline_s=60)
+        command = local_docker.build_command(spec, self.tmp / "out", "k" * 40, deadline_s=60,
+                                             python_entrypoint=True)
+        self.assertIn("timeout", command)
+
     def test_no_network_no_privileges_non_root_read_only(self):
         self.assertEqual(self._value("--network"), ["none"])
         self.assertEqual(self._value("--cap-drop"), ["ALL"])

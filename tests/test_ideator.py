@@ -56,7 +56,7 @@ class WhatItIsShown(Asking):
         self.assertEqual((found["reviews"], found["left_out"]), (1, 2))
 
     def test_each_statement_comes_with_a_reference_and_the_keys_of_its_papers_and_nothing_else_of_a_paper(self):
-        inputs = ideator.shown(self.db, self.project_id)
+        inputs = ideator.inputs(ideas.shown(self.db, self.project_id))
         self.assertEqual(sorted(inputs), ["limits", "statements"])
         self.assertEqual(json.loads(inputs["statements"]), [{"ref": "S1", "text": ZENG, "papers": ["Zeng2023"]}])
         self.assertIn("at most 5 ideas", inputs["limits"])

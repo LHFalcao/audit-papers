@@ -312,7 +312,7 @@ def _record_signed_review(db, directory: str, loaded) -> bool:
 
 
 def _sign(directory: str, loaded, contract: str, question: str | None, check=None) -> None:
-    """Sign the body shown, once, through signing.sign (cli-P3, cli-M1).
+    """Sign the body shown, once, through signing.sign.
 
     A body already signed is said before any prompt, and nothing is written. Otherwise the
     person is asked about the hash shown; a body that changed meanwhile, or that fails
@@ -587,9 +587,17 @@ def metrics_recompute(run_id: str, project: str) -> None:
     project_id = _project(db, project)
     if db.one("SELECT id FROM run WHERE id = ? AND project_id = ?", (run_id, project_id)) is None:
         raise click.ClickException(f"run {run_id} not found in project '{project}': nothing was checked")
-    prov = Provenance("tool:metrics", f"run:{run_id}", run_ref=new_id("rec"))
+    # A run with no current metric (a failed run) has nothing to compare: "no change" would claim a match.
+    if db.one("SELECT id FROM metric WHERE project_id = ? AND run_id = ? AND status = 'current'",
+              (project_id, run_id)) is None:
+        click.echo(f"run {run_id} has no current metric: nothing was recomputed")
+        return
+    prov = Provenance(invalidation.ACTOR, f"run:{run_id}", run_ref=new_id("rec"))
     try:
         corrections = invalidation.recompute_run(db, project_id, run_id, _home(), prov)
+    except invalidation.FormulaGone as error:
+        # No file changed: the sentence below about a changed file would send the owner the wrong way.
+        raise click.ClickException(str(error)) from error
     except (RuntimeError, OSError) as error:
         raise click.ClickException(f"integrity alarm for run {run_id}: {error}. The recomputation stopped "
                                    "there; find out who changed the file before anything else") from error
@@ -696,43 +704,36 @@ def inbox_show(approval_id: str) -> None:
     if row["subject_type"] == ideas.SUBJECT:
         _echo_idea(ideas.shown_at_gate(db, row))
     if row["subject_type"] == manuscript.OUTLINE_SUBJECT:
-        _echo_outline(db, row)
+        _echo_outline(manuscript.outline_at_gate(db, row))
     if row["subject_type"] == manuscript_build.SUBJECT:
-        _echo_build(db, row)
+        _echo_build(manuscript_build.shown_at_gate(db, row, _home()))
 
 
-def _echo_outline(db, row: dict) -> None:
+def _echo_outline(found: dict | None) -> None:
     """The outline a request of gate 1 is about, as it is stored: its sections and what each is to say."""
-    stored = db.one("SELECT version, body_json FROM manuscript_outline WHERE project_id = ? AND id = ?",
-                    (row["project_id"], row["subject_id"]))
-    if stored is None:
+    if found is None:
         click.echo("outline    not found in this project")
         return
-    body = json.loads(stored["body_json"])
-    click.echo(f"outline    version {stored['version']}, {len(body.get('sections', []))} section(s)")
-    for section in body.get("sections", []):
+    click.echo(f"outline    version {found['version']}, {len(found['sections'])} section(s)")
+    for section in found["sections"]:
         click.echo(f"  {_shown(str(section.get('key')))}  [{_shown(str(section.get('role')))}]  "
                    f"{_shown(str(section.get('title')))}")
         for line in str(section.get("says") or "").splitlines():
             click.echo(f"      {_shown(line)}")
-    for line in body.get("open") or []:
+    for line in found["open"]:
         click.echo(f"  open: {_shown(str(line))}")
 
 
-def _echo_build(db, row: dict) -> None:
+def _echo_build(found: dict | None) -> None:
     """The build a request of gate 4 is about: where its files are, and whether it still holds."""
-    stored = db.one("SELECT tex_uri, bib_uri FROM manuscript_build WHERE project_id = ? AND id = ?",
-                    (row["project_id"], row["subject_id"]))
-    if stored is None:
+    if found is None:
         click.echo("build      not found in this project")
         return
-    home = _home()
-    click.echo(f"build      text          {Path(home) / stored['tex_uri']}")
-    click.echo(f"           bibliography  {Path(home) / stored['bib_uri']}")
-    problems = manuscript_build.verify(db, row["project_id"], row["subject_id"], home)
-    if not problems:
+    click.echo(f"build      text          {found['tex']}")
+    click.echo(f"           bibliography  {found['bib']}")
+    if not found["problems"]:
         click.echo("           the build holds: its files are the ones built and no statement of it is stale")
-    for problem in problems:
+    for problem in found["problems"]:
         click.echo(f"           PROBLEM  {problem}")
 
 
@@ -1582,15 +1583,8 @@ def manuscript_review_command(project: str, name: str, profile: str, build: str 
     db = _db()
     project_id = _project(db, project)
     manuscript_id = _manuscript_id(db, project_id, name)
-    if build is None:
-        newest = manuscript_review.newest_build(db, project_id, manuscript_id)
-        if newest is None:
-            raise click.ClickException("the manuscript has no build to read: `auditpapers manuscript build`")
-        build = newest["id"]
-    elif db.one("SELECT id FROM manuscript_build WHERE project_id = ? AND manuscript_id = ? AND id = ?",
-                (project_id, manuscript_id, build)) is None:
-        raise click.ClickException(f"{build} is not a build of this manuscript")
     try:
+        build = manuscript_review.build_to_read(db, project_id, manuscript_id, build)
         ctx = RunContext(db=db, run_id=new_id("rvw"), project_id=project_id, agent=manuscript_reviewer.ROLE)
         found = manuscript_reviewer.read(ctx, [adapter], build, profile)
     except (manuscript_review.ReviewError, ProviderError, ledger.BudgetExceeded, roles.ContractViolation) as error:
@@ -1665,13 +1659,10 @@ def lessons_group() -> None:
 
 
 @lessons_group.command("list")
-@click.option("--status", default=None, type=click.Choice(["proposed", "approved", "rejected", "revoked"]))
+@click.option("--status", default=None, type=click.Choice(lessons.STATUSES))
 def lessons_list(status: str | None) -> None:
     """List the lessons, all or of one status, one line each."""
-    sql, params = "SELECT id, scope, status, in_conflict, version, text FROM lesson", []
-    if status:
-        sql, params = sql + " WHERE status = ?", [status]
-    rows = _db().query(sql + " ORDER BY created_at, id", params)
+    rows = lessons.listed(_db(), status)
     if not rows:
         click.echo(f"no lesson with status {status}" if status else "no lesson recorded")
     for row in rows:
@@ -1711,7 +1702,7 @@ def lessons_propose(project: str | None, text: str, conditions: str, evidence: t
 
 @lessons_group.command("decide")
 @click.argument("lesson_id")
-@click.argument("verdict", type=click.Choice(["approved", "rejected"]))
+@click.argument("verdict", type=click.Choice(lessons.VERDICTS))
 @click.option("--reason", default=None)
 def lessons_decide(lesson_id: str, verdict: str, reason: str | None) -> None:
     """Approve or reject a lesson at gate 5, in your name."""
@@ -1774,6 +1765,9 @@ def article_status(project: str, as_json: bool) -> None:
     finally:
         db.close()
     if found is None:
+        if as_json:
+            click.echo(json.dumps(None))      # `null`: a reader of JSON gets JSON for "no article" too
+            return
         click.echo(f"'{project}' is not an article: no signed charter is recorded in it. "
                    "`auditpapers charter sign` records one (ADR-061).")
         return
@@ -1819,6 +1813,9 @@ def article_next(project: str, review_dir: str | None, study_dirs: tuple, as_jso
     finally:
         db.close()
     if found is None:
+        if as_json:
+            click.echo(json.dumps(None))      # `null`: a reader of JSON gets JSON for "no article" too
+            return
         click.echo(f"'{project}' is not an article: no signed charter is recorded in it. "
                    "`auditpapers charter sign` records one (ADR-061).")
         return
@@ -1917,13 +1914,11 @@ def article_bundle(project: str, name: str) -> None:
     manuscript_id = _manuscript_id(db, project_id, name)
     try:
         found = submission.bundle(db, project_id, manuscript_id, _home(), _human())
-        items = submission.checklist(db, project_id, manuscript_id, _home())["items"]
     except submission.SubmissionError as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"bundle {found['bundle']} of the build {found['build']}: {found['folder']} "
                f"(sha256 {found['sha256'][:12]}){', already exported' if found['already'] else ''}")
-    yours = [item for item in items if item["state"] == submission.OWNERS]
-    click.echo(f"{len(yours)} item(s) of the checklist are yours to judge before you submit "
+    click.echo(f"{found['owners']} item(s) of the checklist are yours to judge before you submit "
                f"(`auditpapers article checklist --project {project} --manuscript {name}`)")
     click.echo(f"next: submit by hand, then `auditpapers article submitted --project {project} "
                f"--bundle {found['bundle']} --on YYYY-MM-DD`")
@@ -2960,7 +2955,9 @@ def literature_fields(paper_id: str, directory: str) -> None:
             _say(f"{row['field']}: not reported  [{who}]{stands}")
             continue
         _say(f"{row['field']}: {row['value_json']}  [{who}]{stands}")
-        _say(f"    page {row['page'] or '?'}, passage {row['passage']}: \"{row['quote'][:300]}\"")
+        # `literature field --passage` counts in the newest text: a number of another text is marked.
+        earlier = " of an earlier text" if row["older_text"] else ""
+        _say(f"    page {row['page'] or '?'}, passage {row['passage']}{earlier}: \"{row['quote'][:300]}\"")
 
 
 def _field_value(kind: str, values: tuple[str, ...]):
@@ -2988,7 +2985,8 @@ def _field_value(kind: str, values: tuple[str, ...]):
 @click.option("--dir", "directory", required=True)
 @click.option("--value", "values", multiple=True,
               help="the value as you read it (repeat it for each item of a list field)")
-@click.option("--passage", type=int, default=None, help="the passage number, as `literature fields` shows it")
+@click.option("--passage", type=int, default=None, help="the passage number in the newest text of the paper (`literature fields` marks a number of an "
+                   "earlier text)")
 @click.option("--quote", default=None, help="the exact words of that passage the value is read from")
 @click.option("--not-reported", is_flag=True, help="the paper does not report this field")
 @click.option("--confirm", "confirm_id", default=None, help="take this recorded answer as your own")
@@ -3951,7 +3949,7 @@ def study_run(directory: str, limit: int | None) -> None:
         click.echo(f"{len(found['packaged'])} package(s) to run by hand; nothing was sent. Each holds the dataset "
                    "file as published: it is for you to run, not to pass on. Bring a return back with "
                    "`auditpapers study record`")
-    for finding in found["leak_findings"]:
+    for finding in found["leak_findings"]:     # sentences from gridrun.run, not finding objects
         click.echo(f"leak check: {finding}")
     click.echo("no claim was written: a run of the grid concludes nothing")
     if found["failed"]:
@@ -4038,7 +4036,7 @@ def study_submit(directory: str) -> None:
                   "recorded in the main database yet")
     db = _db()
     try:
-        found = conclude.submit(db, _home(), directory)
+        found = conclude.submit(db, directory)
     except (conclude.ConcludeError, OSError, ValueError) as error:
         raise click.ClickException(str(error)) from error
     count = len(found["claims"])
@@ -5404,28 +5402,6 @@ def flow_status(project: str) -> None:
     _show_position(found.to_dict())
 
 
-def _flow_project_problem(db, project: str, pilot_project: str, home: Path) -> str | None:
-    """Why the agents' flow may not work in this project, or None (security-P4, ADR-027).
-
-    The programmer's tools read the test metrics of the runs of the session's project, and its
-    role contract says it loads no result of an earlier run. So the flow keeps to a project of
-    its own: never the pilot's (named after its protocol, or after the article the protocol names:
-    `store.project_name`), and never one that held runs before the flow asked for an execution at
-    gate 3. Runs after that request may be the flow's own.
-    """
-    if project == pilot_project:
-        return (f"'{project}' is the pilot's project of this protocol: the agents' flow "
-                "runs in a project of its own (ADR-027); name another project")
-    row = db.one("SELECT id FROM project WHERE name = ?", (project,))
-    if row is None:
-        return None
-    runs = db.one("SELECT COUNT(*) AS n FROM run WHERE project_id = ?", (row["id"],))["n"]
-    if runs and "execution" not in flow.position(db, row["id"], home).ids:
-        return (f"project '{project}' already holds {runs} run(s) that the flow did not make: the programmer "
-                "would be served their test metrics; name a new project")
-    return None
-
-
 @flow_group.command("init")
 @click.option("--project", required=True, help="Name of the project to create or complete.")
 @click.option("--protocol-dir", required=True, type=click.Path(exists=True, file_okay=False))
@@ -5444,7 +5420,7 @@ def flow_init(project: str, protocol_dir: str, data_kind: str) -> None:
         inputs = _inputs(protocol_dir, home, data=data_kind)
         # The flow's project is opened at the phase of its protocol (study design).
         problem = (charter.outside_track(db, project, signing.PHASE["protocol"])
-                   or _flow_project_problem(db, project, store.project_name(inputs.body), home))
+                   or flow.project_problem(db, project, store.project_name(inputs.body), home))
         if problem:
             raise click.ClickException(problem)
         ids = agentrun.setup_project(db, project, inputs)
@@ -5605,7 +5581,7 @@ def flow_run(project: str, protocol_dir: str, data_kind: str, job_runner: str,
             return
         inputs = _inputs(protocol_dir, home, data=data_kind)
         problem = (charter.outside_track(db, project, signing.PHASE["protocol"])
-                   or _flow_project_problem(db, project, store.project_name(inputs.body), home))
+                   or flow.project_problem(db, project, store.project_name(inputs.body), home))
         if problem:
             raise click.ClickException(problem)
         setup = flow_workers.Setup(

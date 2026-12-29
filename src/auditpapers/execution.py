@@ -1,5 +1,9 @@
 """Submitting approved work, idempotently.
 
+No command reaches this module yet (the queue is not wired; see `queue add`). It is not the
+execution of the flow at gate 3, which is `agentrun.execute`. Its table `submission` holds
+remote jobs and is not `venue_submission`, the table of `submission.py`.
+
 Order of operations for a submission:
   1. inside one transaction: check the approval still covers the artifact,
      move it to 'executing' and write the submission row in state 'intent';

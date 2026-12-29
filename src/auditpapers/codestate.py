@@ -44,6 +44,16 @@ def code_state(repo_root: str | Path | None = None) -> dict:
     return {"commit": commit, "dirty": dirty, "tree_sha256": sha256_tree(PACKAGE_DIR)}
 
 
+def working_copy_sha256(workspace: str | Path) -> str:
+    """The hash of the code of an agents' working copy: every .py file under ``workspace``.
+
+    The one statement of what the approval of gate 2 covers. The request of the gate, the review
+    of the code and the authorization of an execution all compare this value, so the code that
+    runs is the code that was proposed, reviewed and approved.
+    """
+    return sha256_tree(workspace, patterns=("**/*.py",))
+
+
 def _scipy() -> str | None:
     """The release of SciPy the statistical tests run on (ADR-042), or None where it cannot be imported."""
     try:

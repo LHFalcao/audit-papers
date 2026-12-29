@@ -21,7 +21,7 @@ from auditpapers.hashing import sha256_json
 
 class World(Concluding):
     def submitted(self):
-        return conclude.submit(self.db, self.home, self.directory)
+        return conclude.submit(self.db, self.directory)
 
     def approvals(self):
         return [dict(row) for row in self.db.query("SELECT * FROM approval ORDER BY created_at, id")]

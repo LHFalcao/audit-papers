@@ -504,11 +504,12 @@ def _concluded(db: Database, home: Path, directory: str | Path, found: protocol_
             "leaks": leaks, "sources": sources}
 
 
-def submit(db: Database, home: str | Path, directory: str | Path, *, run_ref: str | None = None) -> dict:
+def submit(db: Database, directory: str | Path, *, run_ref: str | None = None) -> dict:
     """Send the conclusions of a concluded study to gate 4. Sending twice gives the same request.
 
     Refused when the study was not concluded under the protocol as it is now, or when a claim
-    has no assessment. The request is made of what `run` recorded: nothing is judged here.
+    has no assessment. The request is made of what `run` recorded: nothing is judged here, and
+    nothing is read but the protocol and the database, so unlike `run` it takes no home.
 
     Only the claims that stand are sent. A claim that went stale after the conclusion (a corrected
     metric) and that `run` has not written again is not among them: ``stale`` names each one by

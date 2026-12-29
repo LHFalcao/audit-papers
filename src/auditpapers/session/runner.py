@@ -73,6 +73,7 @@ from ..providers.cli_adapters import (
     envelope_message,
     resolve_launcher,
     said_limit,
+    whole_count,
 )
 from ..providers.environment import agent_environment
 from ..security.redact import redact_and_cut
@@ -202,7 +203,7 @@ def begin(db: Database, *, project: str, role: str, prompt: str, prompt_sha256: 
                         prompt_sha256=prompt_sha256, input_sha256=record["input_sha256"],
                         run_ref=record["run_ref"], billing="subscription")
     except callguard.CallLimitReached as error:
-        return record, not_started, not_started("blocked", f"{type(error).__name__}: {error}")
+        return record, not_started, not_started("blocked", callguard.recorded_text(error))
     return record, not_started, None
 
 
@@ -393,17 +394,12 @@ def unfinished(db: Database, record: dict, outcome: Outcome, usage: Usage):
         raise
 
 
-def _whole(value) -> int:
-    """A token count of the harness as a whole number; what is not one counts as none."""
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
-
-
 def _usage(envelope: dict | None) -> Usage:
     """The tokens the harness's envelope reports; none when there is no envelope."""
     counted = (envelope or {}).get("usage")
     if not isinstance(counted, dict):
         return Usage()
-    return Usage(claude_input_tokens(counted), _whole(counted.get("output_tokens")))
+    return Usage(claude_input_tokens(counted), whole_count(counted.get("output_tokens")))
 
 
 def _read(outcome: Outcome) -> tuple[str, str | None, Usage, str | None]:

@@ -830,6 +830,9 @@ def state(db: Database, project_id: str) -> dict:
         again = _answered(db, project_id, submission_id)
         missing, since, resubmitted = [], [], None
         bare = [row["id"] for row in mine if not any(item["review"] == row["id"] for item in its)]
+        # The first words of each sentence of `missing` are read by article_acts._response to choose
+        # the next act ("no response item", "wait for your decision", "no build of the manuscript
+        # newer", "no resubmission is recorded"): reword a sentence here and its test there together.
         if again is None:
             if not its:
                 missing.append("no response item was written (`auditpapers article respond`, "

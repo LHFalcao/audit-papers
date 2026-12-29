@@ -45,10 +45,9 @@ def _one(db: Database, home: Path, project_id: str, body: dict, cell: design.Cel
             failed.append(item.seed)
             continue
         try:
-            run_id, frame = hypotheses.predictions(db, home, project_id, item.key)
+            run_id, frame = hypotheses.predictions(db, home, project_id, item.key, use="analysed")
         except hypotheses.HypothesisError as error:
-            raise ErrorAnalysisError(str(error).replace("nothing is tested from it",
-                                                        "nothing is analysed from it")) from error
+            raise ErrorAnalysisError(str(error)) from error
         runs.append(run_id)
         seeds.append(item.seed)
         frames.append(frame)

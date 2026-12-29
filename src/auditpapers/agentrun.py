@@ -115,14 +115,14 @@ from . import (
     store,
 )
 from . import protocol as protocol_mod
-from .codestate import code_state, environment
+from .codestate import code_state, environment, working_copy_sha256
 from .data import fetch
 from .data.ett import ETT_COLUMNS, load_ett
 from .data.synthetic import make_series
 from .data.windows import Split, prepare, proportional_split
 from .db import Database
 from .executors.base import JobSpec
-from .executors.local_docker import _name, build_command
+from .executors.local_docker import _name, ask_docker, build_command
 from .hashing import sha256_bytes, sha256_file, sha256_tree
 from .ids import new_id
 from .models.naive import repeat_last
@@ -158,8 +158,6 @@ Talk = Callable[[BinaryIO, BinaryIO], None]
 # reader asks for these attributes with `getattr` and a default.
 Runner = Callable[[Path, Path, Path, Talk], bool]
 _STDERR_KEPT = 64 * 1024              # the end of what a job writes to standard error
-# How long a question or an order to docker is waited for (kill, rm, inspect).
-DOCKER_ASK_S = 60
 # The signals a process is stopped with from outside in ordinary use: hangup, interrupt, quit,
 # kill, terminate (`docker stop` sends 15, then 9; the kernel's memory killer sends 9). A process
 # ended by one of them was stopped, as far as the host can tell. A fault of the process's own
@@ -595,8 +593,7 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
                     build_command(spec, out_dir, key, image=image, python_entrypoint=True,
                                   deadline_s=deadline, interactive=True, out_tmpfs_mb=JOB_OUT_MB),
                     talk, limit_s=deadline + 60,
-                    stop=lambda: subprocess.run(["docker", "kill", _name(key)],  # nosec B603 B607
-                                                capture_output=True, check=False, timeout=DOCKER_ASK_S))
+                    stop=lambda: ask_docker(["docker", "kill", _name(key)]))
                 # Read while the container still exists: its memory report is asked of docker.
                 cause, account, error, where = _container_end(
                     code, took=time.monotonic() - started, deadline=deadline, late=late,
@@ -608,9 +605,8 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
                 cause, account = "start", f"docker could not be started: {failure}"
                 error, where = "JobFailed", "container"
             finally:
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    subprocess.run(["docker", "rm", "--force", _name(key)],  # nosec B603 B607
-                                   capture_output=True, check=False, timeout=DOCKER_ASK_S)
+                with contextlib.suppress(OSError):
+                    ask_docker(["docker", "rm", "--force", _name(key)])
             return _ended(out_dir, code, said, broken, account=account, cause=cause, error=error,
                           where=where)
 
@@ -675,32 +671,35 @@ def _container_end(code: int, *, took: float, deadline: int, late: bool, loading
     return "exit", None, "JobFailed", "container"
 
 
+def _answer(done) -> str:
+    """What docker printed in answer to a question, as text without the spaces around it."""
+    said = done.stdout
+    if isinstance(said, bytes):
+        return said.decode("utf-8", "replace").strip()
+    return str(said or "").strip()
+
+
 def image_id(image: str) -> str | None:
     """The id Docker gives the image a tag names now (`sha256:...`), or None when it cannot be
     asked. A tag moves at every build; the id says which build ran. Nothing is pulled."""
     try:
-        done = subprocess.run(  # nosec B603 B607 - fixed argv
-            ["docker", "image", "inspect", "--format", "{{.Id}}", image], capture_output=True,
-            check=False, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+        done = ask_docker(["docker", "image", "inspect", "--format", "{{.Id}}", image])
+    except OSError:
         return None
-    said = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) \
-        else str(done.stdout or "")
-    said = said.strip()
+    if done is None:
+        return None
+    said = _answer(done)
     return said[:80] if done.returncode == 0 and said.startswith("sha256:") else None
 
 
 def _killed_for_memory(key: str) -> bool:
     """Whether Docker says the container of ``key`` was killed by its memory limit."""
     try:
-        done = subprocess.run(  # nosec B603 B607 - fixed argv
-            ["docker", "inspect", "--type", "container", "--format", "{{.State.OOMKilled}}",
-             _name(key)], capture_output=True, check=False, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+        done = ask_docker(["docker", "inspect", "--type", "container", "--format",
+                           "{{.State.OOMKilled}}", _name(key)])
+    except OSError:
         return False
-    said = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) \
-        else str(done.stdout or "")
-    return done.returncode == 0 and said.strip() == "true"
+    return done is not None and done.returncode == 0 and _answer(done) == "true"
 
 
 def job_files(workspace: str | Path) -> list[Path]:
@@ -759,7 +758,7 @@ def _approved_copy(workspace: Path, kept: Path, approved_sha256: str) -> Path:
     (kept / MODEL_DIR).mkdir(parents=True, mode=0o700)
     for path in job_files(workspace):
         shutil.copyfile(path, kept / MODEL_DIR / path.name)
-    if sha256_tree(workspace, patterns=("**/*.py",)) != approved_sha256:
+    if working_copy_sha256(workspace) != approved_sha256:
         raise AgentRunError("the working copy changed after the execution was authorized: "
                             "the files copied for the job are not known to be the approved code")
     return kept
@@ -797,7 +796,7 @@ def execute(db: Database, home: str | Path, project_id: str, approval_id: str,
         raise AgentRunError(f"the metrics are computed on the {localrun.SCALE} series: labelled '{scale}', "
                             "they would claim a scale the numbers are not on")
     prov = Provenance(ACTOR, f"execution:{approval_id}", run_ref=new_id("pip"))
-    bundle = {**approval["bundle"], "code": sha256_tree(workspace, patterns=("**/*.py",)),
+    bundle = {**approval["bundle"], "code": working_copy_sha256(workspace),
               "data": inputs.dataset_sha256}
     # A working copy, a dataset or a protocol that changed since the approval cancels it.
     approvals.authorize_execution(db, approval_id, bundle=bundle, cost_usd=0.0,

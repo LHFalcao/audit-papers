@@ -20,6 +20,11 @@ five are read. A later long value shows as its name and the three dots alone. Fi
 values that stay long fill the summary by themselves, so the second bound changes a
 summary only when redaction made one of them short.
 
+The names of the fields are not shortened one by one: they are redacted with the summary,
+once it is joined. The joined summary is itself read only 4096 characters past its 400, so
+a name of any length costs no more than one long value, and a summary longer than that
+always ends in the three dots.
+
 A result may name a rule too: the harness can refuse a call after the hook allowed it, and
 the result then says by what the call ended (session/runner.py, `harness:permission`).
 
@@ -60,7 +65,7 @@ def summarize_input(tool_input) -> tuple[str, str]:
     except TypeError:
         digest = sha256_bytes(repr(tool_input).encode("utf-8"))
     if not isinstance(tool_input, dict):
-        return _clean(_cut(_flat(tool_input), _SUMMARY_LIMIT), _SUMMARY_LIMIT), digest
+        return redacted_line(_cut(_flat(tool_input), _SUMMARY_LIMIT), _SUMMARY_LIMIT), digest
     # size: the length of the parts once joined (the first part has no separator before it)
     parts, size, left_out, long_values = [], -len(_SEPARATOR), False, 0
     for name, value in tool_input.items():
@@ -81,7 +86,7 @@ def summarize_input(tool_input) -> tuple[str, str]:
             shown = CUT if not_read else _cut(text, _VALUE_LIMIT)
         parts.append(f"{name}={shown}")
         size += len(parts[-1]) + len(_SEPARATOR)
-    summary = _clean(_SEPARATOR.join(parts), _SUMMARY_LIMIT)
+    summary = redacted_line(_SEPARATOR.join(parts), _SUMMARY_LIMIT)
     # Both endings are the same three dots on purpose: a last value that was cut and fields that
     # were left out both mean "the record ends here", and the judges read them alike.
     if left_out and not summary.endswith(CUT):
@@ -122,17 +127,6 @@ def _tool_row(db: Database, *, project_id, session_id, call_ref, role, tool, too
     return store.insert(db, "tool_call", row, prov, audit_action=action)
 
 
-def blocked_calls(db: Database, project_id: str, session_id: str | None = None) -> list[dict]:
-    """Blocked attempts, by rule: how often each rule was tested by a session."""
-    sql = ("SELECT rule, COUNT(*) AS n FROM tool_call WHERE project_id = ? "
-           "AND decision = 'blocked'")
-    params: list = [project_id]
-    if session_id:
-        sql += " AND session_id = ?"
-        params.append(session_id)
-    return db.query(sql + " GROUP BY rule ORDER BY n DESC, rule", params)
-
-
 def _flat(value) -> str:
     """A value as one line of text."""
     if isinstance(value, str):
@@ -155,6 +149,6 @@ def _cut(text: str, limit: int) -> str:
     return shown[: limit - len(CUT)] + CUT
 
 
-def _clean(text: str, limit: int) -> str:
-    text = redact(" ".join(str(text).split()))[0]
-    return text if len(text) <= limit else text[: limit - len(CUT)] + CUT
+def redacted_line(text: str, limit: int) -> str:
+    """A text on one line, redacted and cut; read no further past its cut than `_cut` reads."""
+    return _cut(" ".join(str(text).split()), limit)

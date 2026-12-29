@@ -6,6 +6,9 @@ Files are stored in the bronze layer under their hash and are immutable.
 
 Paywalled papers are never downloaded here. The owner downloads them by hand
 and registers the local file (see ``register_manual_paper``).
+
+This path serves the papers and data of a manifest (a reproduction protocol). The PDF of a
+paper row of the literature is fetched by ``documents``.
 """
 
 from __future__ import annotations

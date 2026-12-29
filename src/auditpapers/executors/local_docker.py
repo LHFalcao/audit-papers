@@ -80,9 +80,9 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
 
     ``python_entrypoint`` replaces the image's own entry point with `python`: needed for an
     image that starts another program by default (the project's image starts its CLI).
-    ``deadline_s`` (with ``python_entrypoint``) puts the time limit inside the container:
-    the entry point becomes `timeout`, which ends the job by itself, so that a job does
-    not outlive its limit when the process that started it is gone (seen on 2026-12-06:
+    ``deadline_s`` (refused without ``python_entrypoint``) puts the time limit inside the
+    container: the entry point becomes `timeout`, which ends the job by itself, so that a job
+    ends at its limit even when the process that started it is gone (seen on 2026-12-06:
     a submitter was killed and its container kept a processor busy).
     ``interactive`` keeps the container's standard input open (no terminal): the job of an
     agent-written model is sent its test inputs through it (`agentjob`). ``out_tmpfs_mb``
@@ -92,6 +92,8 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     The isolation flags are ``ISOLATION``, shared with the PDF reader (`extraction.command`);
     the session container (`session/container.py`) builds its own.
     """
+    if deadline_s and not python_entrypoint:
+        raise ValueError("deadline_s needs python_entrypoint: the limit is the container's entry point")
     if out_tmpfs_mb:
         # Owned by the container's user: a folder that is not in the image is made root's, 0755.
         memory = (f"/work/out:rw,noexec,nosuid,size={int(out_tmpfs_mb)}m,"
@@ -131,7 +133,7 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
 DOCKER_ASK_S = 60       # how long an order or a question to docker is waited for
 
 
-def _docker(argv: list[str], *, text: bool = False):
+def ask_docker(argv: list[str], *, text: bool = False):
     """Run one docker helper command with a limit. None when docker did not answer in time: a
     daemon that hangs must not hold the caller without end."""
     try:
@@ -191,7 +193,7 @@ class LocalDockerExecutor:
                 state = "failed"
             (directory / "stderr.txt").write_text(_bounded_stderr(_text(done.stderr)), encoding="utf-8")
         except subprocess.TimeoutExpired as expired:
-            killed = _docker(["docker", "kill", _name(idempotency_key)])
+            killed = ask_docker(["docker", "kill", _name(idempotency_key)])
             said = _bounded_stderr(_text(expired.stderr)) + f"\n[stopped after the {spec.timeout_s} s limit]\n"
             if killed is None or killed.returncode:
                 said += "[the container could not be confirmed stopped]\n"
@@ -204,7 +206,7 @@ class LocalDockerExecutor:
     @staticmethod
     def _remove_container(key: str) -> None:
         # --force also stops a container that is still running (a kill that was not answered).
-        _docker(["docker", "rm", "--force", _name(key)])
+        ask_docker(["docker", "rm", "--force", _name(key)])
 
     def find(self, idempotency_key: str) -> str | None:
         return idempotency_key if self._dir(idempotency_key).is_dir() else None
@@ -216,7 +218,7 @@ class LocalDockerExecutor:
         marker = directory / "STATE"
         if marker.exists():
             return JobStatus(job_id, marker.read_text(encoding="utf-8").strip())
-        inspected = _docker(
+        inspected = ask_docker(
             ["docker", "inspect", "--type", "container", "--format", "{{json .State}}", _name(job_id)], text=True)
         if inspected is None or inspected.returncode:
             raise ExecutorError("cannot establish Docker job state; automatic resubmission is blocked")
@@ -229,7 +231,7 @@ class LocalDockerExecutor:
         return JobStatus(job_id, "queued" if info["Status"] == "created" else "running")
 
     def cancel(self, job_id: str) -> None:
-        stopped = _docker(["docker", "kill", _name(job_id)])
+        stopped = ask_docker(["docker", "kill", _name(job_id)])
         if stopped is None or stopped.returncode:
             raise ExecutorError("could not confirm Docker cancellation")
         # The submitter may still record the exit code from the same successful kill.

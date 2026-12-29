@@ -1,16 +1,13 @@
-"""Records of what the agents were asked and what their sessions did.
+"""The record of what the agents were asked.
 
-Two tables, both evidence about the system itself, both written by code and never by
-an agent:
+One table, evidence about the system itself, written by code and never by an agent (what
+a session did with its tools is the table `tool_call`, written by tool_log.py):
 
   task        one row per agent call, written when the call ends, however it ends.
               It is also a cache: with `fresh=False`, the same role, provider, model,
               contract, prompt version and input is answered from the stored row instead
               of a new call. Only tests ask for it: `roles.run_structured`, the one caller
               in src, asks for a fresh call, so no command reads the cache.
-  tool_call   what a session tried to do with a tool: a 'decision' row before the call
-              (allowed or blocked, and by which rule) and a 'result' row after an
-              allowed one. A blocked attempt is a data point, not only a refusal.
 
 The columns of `task` that are not obvious:
 
@@ -58,20 +55,8 @@ from .providers.base import (
     StructuredProvider,
     Usage,
 )
-from .providers.router import generate_structured
-from .tool_log import (
-    HOOKS,
-    _clean,
-    blocked_calls,
-    record_tool_decision,
-    record_tool_result,
-    summarize_input,
-)
-
-# The tool-call half lives in tool_log.py, which the session hook can import cheaply. It
-# stays reachable from here, where the rest of the code looks for it.
-__all__ = ["HOOKS", "RUNNER", "blocked_calls", "cached", "dispatch", "record_task",
-           "record_tool_decision", "record_tool_result", "summarize_input"]
+from .providers.router import CALL_TIMEOUT_S, MAX_ATTEMPTS, generate_structured
+from .tool_log import redacted_line
 
 RUNNER = "tool:runner"
 _ERROR_LIMIT = 500
@@ -95,7 +80,7 @@ def record_task(
         "mode": mode, "cached_from": cached_from, "status": status,
         "output_json": canonical_json(output) if output is not None else None,
         "output_sha256": sha256_json(output) if output is not None else None,
-        "error": _clean(error, _ERROR_LIMIT) if error else None,
+        "error": redacted_line(error, _ERROR_LIMIT) if error else None,
         "call_id": call_id, "attempts": attempts, "cycle": cycle, "attempt_no": attempt_no,
         "session_id": session_id, "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out,
         "usd": usage.usd, "duration_ms": max(0, int(duration_ms)),
@@ -132,7 +117,8 @@ def cached(
 def dispatch(
     ctx: RunContext, providers: list[StructuredProvider], prompt: str, contract: str, *,
     prompt_sha256: str, fresh: bool = False, cycle: str | None = None, attempt_no: int = 1,
-    session_id: str | None = None, max_attempts: int = 2, timeout_s: int = 120,
+    session_id: str | None = None, max_attempts: int = MAX_ATTEMPTS,
+    timeout_s: int = CALL_TIMEOUT_S,
     input_sha256: str | None = None,
 ) -> Generation:
     """Call an agent and record the call.
@@ -151,6 +137,8 @@ def dispatch(
     whose prompt carries something random (the boundary around untrusted text) gives the
     hash of the inputs themselves, so that the same inputs find the same cached answer.
     """
+    # The router refuses an empty chain too; it is refused here first because the lock below
+    # reads the first provider before the router is reached.
     if not providers:
         raise ProviderError("no provider configured")
     input_sha256 = input_sha256 or sha256_text_normalized(prompt)
@@ -183,7 +171,7 @@ def dispatch(
         with contextlib.suppress(Exception):
             if not callguard.already_refused(ctx.db, run_ref=ctx.run_id, **key):
                 row(provider=providers[0].name, model=providers[0].model, status="blocked",
-                    error=f"{type(error).__name__}: {error}", attempts=0)
+                    error=callguard.recorded_text(error), attempts=0)
         ctx.emit("call_limit", reason=str(error))
         raise
 

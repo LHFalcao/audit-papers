@@ -61,7 +61,6 @@ CHECKS = 3
 MIN_QUOTE = 15
 _SOURCE = "extractor:"
 _NOT_IN_QUOTE = "not written in the quote"
-_TYPES = {"string": str, "number": (int, float), "boolean": bool, "list": list}
 
 
 def _source(provider: str, model: str) -> str:
@@ -131,7 +130,8 @@ def check(answer: dict, kinds: dict, by_ordinal: dict, flagged: set) -> tuple[di
             return None, "an answer marked not reported carries a value, a passage or a quote"
         return {"field": name, "reported": False, "value": None, "passage_id": None, "quote": None}, None
     value, kind = answer.get("value"), kinds[name]
-    if value is None or not isinstance(value, _TYPES[kind]) or (kind == "number" and isinstance(value, bool)):
+    wrong_type = not isinstance(value, literature.VALUE_TYPES[kind]) or (kind == "number" and isinstance(value, bool))
+    if value is None or wrong_type:
         return None, f"the value is not a {kind}"
     passage = by_ordinal.get(answer.get("passage"))
     if passage is None:
@@ -322,8 +322,8 @@ def owner_answer(
     """The owner's own answer for one field: a value with the words it is read from, or not reported.
 
     It stands over every extractor's answer for that field (``literature.extraction_status``).
-    ``passage`` is a number of the paper's newest text, as ``answers`` and the extractor give
-    it. The checks of the words are the extractor's (``literature.extract``): the words are in
+    ``passage`` is a number of the paper's newest text, as the extractor gives it; ``answers``
+    marks the numbers that are of an earlier text (``older_text``). The checks of the words are the extractor's (``literature.extract``): the words are in
     that passage, whole, a number is written in them and every item of a list is written in them
     as whole words. The minimum quote length and the refusal of a passage with instruction-like
     text are the extractor's only: the owner reads the passage himself. Leave value, passage and quote out for "not reported". Returns the row id.
@@ -358,9 +358,20 @@ def confirm(db: Database, project_id: str, protocol_id: str, extraction_id: str,
 
 
 def answers(db: Database, project_id: str, protocol_id: str, paper_id: str) -> list[dict]:
-    """Every answer recorded for a paper, newest last: field, value, words, page, by whom."""
-    return db.query(
+    """Every answer recorded for a paper, newest last: field, value, words, page, by whom.
+
+    ``passage`` is the number of the passage in the text the answer was read from (``document_id``).
+    ``older_text`` says that text is not the paper's newest one, where the same number is another
+    passage: ``owner_answer`` counts in the newest text only.
+    """
+    rows = db.query(
         "SELECT e.id, e.field, e.reported, e.value_json, e.quote, e.actor, e.source, e.created_at, "
-        "ps.ordinal AS passage, ps.page FROM extraction e LEFT JOIN passage ps ON ps.id = e.passage_id "
+        "ps.ordinal AS passage, ps.page, ps.document_id FROM extraction e "
+        "LEFT JOIN passage ps ON ps.id = e.passage_id "
         "WHERE e.project_id = ? AND e.protocol_id = ? AND e.paper_id = ? ORDER BY e.id",
         (project_id, protocol_id, paper_id))
+    newest = db.one("SELECT id FROM document WHERE project_id = ? AND paper_id = ? "
+                    "ORDER BY created_at DESC, id DESC", (project_id, paper_id))
+    for row in rows:
+        row["older_text"] = row["document_id"] is not None and row["document_id"] != newest["id"]
+    return rows
