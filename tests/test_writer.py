@@ -14,7 +14,7 @@ from test_manuscript import HUMAN, World, a_claim, a_metric, a_test
 
 from auditpapers import invalidation, manuscript, roles, store
 from auditpapers import literature as lit
-from auditpapers.agents import writer
+from auditpapers.agents import build_content, writer
 from auditpapers.providers.base import FakeProvider, RunContext
 
 ROLE = "agent:writer"
@@ -83,7 +83,7 @@ class TheRecordsItIsGiven(Writing):
             "project_id": self.alpha, "kind": "confirmatory", "test": "hypothesis_test", "design_json": {},
             "result_json": {"p_value": 0.01, "alpha": 0.05, "result": {"statistic": 2.5, "n": 50}},
             "protocol_sha256": "9" * 64, "deviation": None}, tool())
-        about = writer.about_test(self.db, self.alpha, confirmatory, "p_value")
+        about = build_content.about_test(self.db, self.alpha, confirmatory, "p_value")
         self.assertNotIn("EXPLORATORY", about)
 
     def test_a_record_the_manuscript_binds_keeps_its_key(self):

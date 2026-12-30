@@ -41,7 +41,7 @@ from pathlib import Path
 from .contracts import load_yaml
 from .db import Database
 from .ids import utcnow
-from .protocol import body_hash
+from .protocol import body_hash, body_of, read_lock
 
 FILE_NAME = "charter.yaml"
 LOCK_NAME = "charter.lock.json"
@@ -115,7 +115,7 @@ def load(directory: str | Path) -> Charter:
     lock_path = directory / LOCK_NAME
     signed, signed_by, signed_at = False, None, None
     if lock_path.exists():
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        lock = read_lock(lock_path)
         signed = lock.get("sha256") == digest
         signed_by = lock.get("signed_by") if signed else None
         signed_at = lock.get("signed_at") if signed else None
@@ -209,11 +209,8 @@ def claimed_without_charter(db: Database, project_id: str) -> str | None:
     project = db.one("SELECT name FROM project WHERE id = ?", (project_id,))
     for row in db.query("SELECT name, body_json FROM protocol WHERE project_id = ? ORDER BY created_at, id",
                         (project_id,)):
-        try:
-            body = json.loads(row["body_json"] or "{}")
-        except ValueError:
-            continue
-        if project and isinstance(body, dict) and body.get("article") == project["name"]:
+        body = body_of(row)
+        if project and body is not None and body.get("article") == project["name"]:
             return (f"the protocol '{row['name']}' names '{project['name']}' as its article, and the article has "
                     "no signed charter in the database: sign its charter first (`auditpapers charter sign`) "
                     "(ADR-061)")

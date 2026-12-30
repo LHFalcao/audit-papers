@@ -57,6 +57,8 @@ from .provenance import Provenance
 from .security.prompts import scan_injection
 from .security.untrusted_files import read_plain
 
+# The actor a reading is recorded under: the text document and the passages `read_pdf` writes.
+ACTOR = "tool:reader"
 IMAGE = "auditpapers-extract:1"
 DEADLINE_S = 120      # the container is stopped after this many seconds
 MEMORY_MB = 1024      # and may use this much memory

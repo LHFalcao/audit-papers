@@ -91,16 +91,6 @@ class ConcludeError(RuntimeError):
     """This study cannot be concluded here."""
 
 
-def _experiment(db: Database, body: dict, sha256: str) -> tuple[str | None, str | None]:
-    """The project of the study and the experiment of this version of its protocol, if recorded."""
-    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
-    experiment = project and db.one(
-        "SELECT e.id FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.project_id = ? "
-        "AND e.name = ? AND p.project_id = ? AND p.sha256 = ?",
-        (project["id"], hypotheses.EXPERIMENT, project["id"], sha256))
-    return (project["id"] if project else None), (experiment["id"] if experiment else None)
-
-
 def other_versions(db: Database, found: protocol_mod.Protocol) -> tuple[list[str], int]:
     """The planned final runs answered by a run made under another version of the protocol, and how
     many final runs are planned. None is said when the study cannot be tested for another reason:
@@ -110,7 +100,7 @@ def other_versions(db: Database, found: protocol_mod.Protocol) -> tuple[list[str
     if design.problems(body) or hypotheses.problems(body):
         return [], 0
     final = [item for item in grid.state(db, body).runs if item.kind == "final"]
-    project_id, experiment_id = _experiment(db, body, found.sha256)
+    project_id, experiment_id = grid.experiment_of(db, body, found.sha256)
     if experiment_id is None or any(item.status not in grid.REPORTED for item in final):
         return [], len(final)
     keys = []
@@ -435,7 +425,7 @@ def _concluded(db: Database, home: Path, directory: str | Path, found: protocol_
     except hypotheses.HypothesisError as error:
         raise ConcludeError(str(error)) from error
     body = found.body
-    project_id, experiment_id = _experiment(db, body, found.sha256)
+    project_id, experiment_id = grid.experiment_of(db, body, found.sha256)
     final = [item for item in grid.state(db, body).runs if item.kind == "final"]
     rows = _rows(db, project_id, experiment_id, final)
     built, sources = _built(found, rows), _sources(body, rows)
@@ -520,18 +510,13 @@ def submit(db: Database, directory: str | Path, *, run_ref: str | None = None) -
     """
     found = protocol_mod.load(directory, hypotheses.CONTRACT)
     body = found.body
-    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
-    experiment = project and db.one(
-        "SELECT e.id FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.project_id = ? "
-        "AND e.name = ? AND p.project_id = ? AND p.sha256 = ?",
-        (project["id"], hypotheses.EXPERIMENT, project["id"], found.sha256))
-    tested = experiment and db.one(
+    project_id, experiment_id = grid.experiment_of(db, body, found.sha256)
+    tested = experiment_id and db.one(
         "SELECT COUNT(*) AS n FROM analysis WHERE project_id = ? AND experiment_id = ? AND test = ? "
-        "AND protocol_sha256 = ?", (project["id"], experiment["id"], hypotheses.TEST, found.sha256))["n"]
+        "AND protocol_sha256 = ?", (project_id, experiment_id, hypotheses.TEST, found.sha256))["n"]
     if not tested:
         raise ConcludeError(f"{body['id']} was not concluded under this protocol: run `auditpapers study conclude` "
                             "first")
-    project_id, experiment_id = project["id"], experiment["id"]
     recorded = _recorded(db, project_id, experiment_id)
     claims = [_told(db, project_id, {"claim_id": recorded[(cell.id, kind, model["name"])], "kind": kind,
                                      "cell": cell.id, "model": model["name"]})

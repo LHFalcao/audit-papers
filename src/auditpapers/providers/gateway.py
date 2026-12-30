@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 
 from ..http_open import open_without_redirect
 from .base import Capabilities, ProviderError, ProviderTimeout, QuotaExceeded, Usage
+from .cli_adapters import whole_count
 
 
 @dataclass
@@ -86,8 +87,11 @@ class GatewayProvider:
             content = payload["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
             raise ProviderError("gateway answered without a message") from error
-        usage = payload.get("usage") or {}
-        tokens_in = int(usage.get("prompt_tokens") or 0)
-        tokens_out = int(usage.get("completion_tokens") or 0)
+        # A gateway that words its counts otherwise still answered: the answer is kept, the count is none.
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        tokens_in = whole_count(usage.get("prompt_tokens"))
+        tokens_out = whole_count(usage.get("completion_tokens"))
         cost = tokens_in / 1000 * self.usd_per_1k_in + tokens_out / 1000 * self.usd_per_1k_out
         return content, Usage(tokens_in, tokens_out, cost)

@@ -21,7 +21,7 @@ What the build does, in order, inside one transaction:
    binding and that it depends on each statement, and asks for approval at gate 4. The record
    of what the build was made from (`made_from_json`) holds each statement with its bindings,
    each binding as the list [kind, record, field, printed]; it is read by
-   `manuscript_review.targets`, `agents/manuscript_reviewer.shown`, `response.compare` and the
+   `manuscript_review.targets`, `agents/build_content.content`, `response.compare` and the
    release.
 
 A build that holds a statement that goes stale goes stale with it (`invalidation.propagate`),
@@ -341,16 +341,33 @@ def build(db: Database, project_id: str, manuscript_id: str, home: str | Path, p
             subject_id=build_id,
             bundle={"code": sha256_bytes(tex_bytes), "data": sha256_json(record),
                     "config": sha256_bytes(bib_bytes)},
-            max_budget_usd=0.0, protocol_sha256=manuscript._protocol_of(db, project_id), prov=builder)
+            max_budget_usd=0.0, protocol_sha256=manuscript.protocol_of(db, project_id), prov=builder)
     return {"build": build_id, "tex": folder / "main.tex", "bib": folder / "references.bib",
             "tex_sha256": sha256_bytes(tex_bytes), "approval": approval, "values": values}
 
 
-def verify(db: Database, project_id: str, build_id: str, home: str | Path) -> list[str]:
-    """What no longer holds of a build: its files changed, a statement went stale. Empty when all holds."""
-    row = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, build_id))
+def newest(db: Database, project_id: str, manuscript_id: str) -> dict | None:
+    """The newest build of a manuscript, with the newest request on it at gate 4: ``approval`` is the id
+    of that request and ``state`` its state, both None when none was made. None when there is no build."""
+    row = db.one("SELECT id, stale, stale_reason FROM manuscript_build WHERE project_id = ? AND manuscript_id = ? "
+                 "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id, manuscript_id))
     if row is None:
-        return [f"{build_id} is not a build of this project"]
+        return None
+    asked = db.one("SELECT id, state FROM approval WHERE project_id = ? AND gate = ? AND subject_type = ? "
+                   "AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                   (project_id, GATE, SUBJECT, row["id"]))
+    return {**row, "approval": asked and asked["id"], "state": asked and asked["state"]}
+
+
+def approved(db: Database, project_id: str, build_id: str) -> bool:
+    """Whether a request on this build was approved at gate 4."""
+    return db.one("SELECT 1 AS yes FROM approval WHERE project_id = ? AND gate = ? AND subject_type = ? "
+                  "AND subject_id = ? AND state = 'approved'", (project_id, GATE, SUBJECT, build_id)) is not None
+
+
+def file_problems(row: dict, home: str | Path) -> list[str]:
+    """What no longer holds of the two files of a build (``row`` of manuscript_build): the text or the
+    bibliography is missing under ``home``, or is no longer the bytes the build wrote."""
     wrong = []
     for name, uri, digest in (("text", row["tex_uri"], row["tex_sha256"]),
                               ("bibliography", row["bib_uri"], row["bib_sha256"])):
@@ -359,8 +376,13 @@ def verify(db: Database, project_id: str, build_id: str, home: str | Path) -> li
             wrong.append(f"the {name} {uri} is missing")
         elif sha256_bytes(path.read_bytes()) != digest:
             wrong.append(f"the {name} {uri} changed after the build")
-    if row["stale"]:
-        wrong.append(f"the build is stale: {row['stale_reason']}")
+    return wrong
+
+
+def record_problems(db: Database, project_id: str, row: dict) -> list[str]:
+    """What no longer holds of the record of what a build was made from: the record does not match
+    its hash, or a statement it names is gone from the database or went stale."""
+    wrong = []
     record = json.loads(row["made_from_json"])
     if sha256_json(record) != row["made_from_sha256"]:
         wrong.append("the record of what the build was made from does not match its hash")
@@ -372,6 +394,16 @@ def verify(db: Database, project_id: str, build_id: str, home: str | Path) -> li
         elif current["stale"]:
             wrong.append(f"statement {item['statement']} is stale: {current['stale_reason']}")
     return wrong
+
+
+def verify(db: Database, project_id: str, build_id: str, home: str | Path) -> list[str]:
+    """What no longer holds of a build, in this order: its two files (``file_problems``), the build
+    itself gone stale, its record and statements (``record_problems``). Empty when all holds."""
+    row = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, build_id))
+    if row is None:
+        return [f"{build_id} is not a build of this project"]
+    stale = [f"the build is stale: {row['stale_reason']}"] if row["stale"] else []
+    return file_problems(row, home) + stale + record_problems(db, project_id, row)
 
 
 def shown_at_gate(db: Database, row: dict, home: str | Path) -> dict | None:

@@ -27,13 +27,13 @@ from auditpapers import (
     ledger,
     lessons,
     literature_gate,
+    literature_report,
     manuscript,
     manuscript_build,
     protocol,
     release,
     response,
     review_conclusions,
-    review_report,
     signing,
     store,
     submission,
@@ -323,7 +323,7 @@ class SurveyConclusions(Literature):
         """One statement of the review, judged by the owner, graded, with a report that is current."""
         link = self.judged()
         review_conclusions.conclude(self.db, self.project_id, self.pid, OWNER)
-        review_report.report(self.db, self.project_id, self.pid, OWNER)
+        literature_report.report(self.db, self.project_id, self.pid, OWNER)
         return link
 
     def ask_four(self):

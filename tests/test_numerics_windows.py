@@ -60,7 +60,7 @@ class ProportionalSplit(unittest.TestCase):
         self.assertEqual(proportional_split(10**9 - 1, (0.123456789, 0.5, 0.376543211)).train, (0, 123_456_788))
 
     def test_the_default_ratios_give_the_borders_they_always_gave(self):
-        # pilot.py, agentrun.py and remote.py call it with the default: their splits do not move.
+        # pilot.py, agentrun.py and remote_smoke.py call it with the default: their splits do not move.
         # Every size up to 30,000 and a fixed sample up to 300,000 (all of 1..300,000 were checked
         # once when the change was made, in 9 seconds: none moved).
         sizes = list(range(1, 30_001)) + list(np.random.default_rng(7).integers(30_001, 300_001, size=3_000))

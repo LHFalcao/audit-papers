@@ -62,9 +62,24 @@ def validate(name: str, payload: Any) -> Any:
     return payload
 
 
+def yaml_problem(error: yaml.YAMLError) -> str:
+    """One line for a YAML syntax error: what the parser met and, when it says so, on which line."""
+    said = [part for part in (getattr(error, "context", None), getattr(error, "problem", None)) if part]
+    line = ": ".join(said) or (str(error).splitlines() or ["the file cannot be parsed"])[0]
+    mark = getattr(error, "problem_mark", None)
+    return f"{line} (line {mark.line + 1})" if mark is not None else line
+
+
 def load_yaml(path: str | Path, contract: str) -> dict:
-    """Read a YAML file and validate it. YAML is loaded with the safe loader."""
-    payload = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    """Read a YAML file and validate it. YAML is loaded with the safe loader.
+
+    A file that is not YAML breaks its contract like any other: the syntax error is raised as
+    ContractError (a ValueError), so a caller that refuses a bad file refuses this one too.
+    """
+    try:
+        payload = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise ContractError(contract, [f"{Path(path).name} is not YAML: {yaml_problem(error)}"]) from error
     return validate(contract, payload)
 
 

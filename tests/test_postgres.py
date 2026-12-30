@@ -596,10 +596,10 @@ class PostgresStorage(unittest.TestCase):
 
         from auditpapers import (
             approvals,
+            literature_report,
             manuscript,
             manuscript_build,
             protocol,
-            review_report,
             store,
             synthesis,
         )
@@ -644,9 +644,9 @@ class PostgresStorage(unittest.TestCase):
             synthesis.judge(db, project, link["claim_passage_id"], supports=True, prov=owner)
             graded = conclusions.conclude(db, project, pid, owner)
             self.assertEqual([item["grade"] for item in graded["statements"]], ["supported"])
-            first = review_report.report(db, project, pid, owner)
+            first = literature_report.report(db, project, pid, owner)
             counts = {item["name"]: item["id"] for item in first["counts"]}
-            self.assertFalse(review_report.report(db, project, pid, owner)["written"])
+            self.assertFalse(literature_report.report(db, project, pid, owner)["written"])
 
             for sql in ("UPDATE review_count SET value = value", "DELETE FROM review_count",
                         "TRUNCATE review_count"):
@@ -688,7 +688,7 @@ class PostgresStorage(unittest.TestCase):
             lit.screen(db, project_id=project, protocol_id=pid, paper_id=nie, stage="title_abstract",
                        verdict="exclude", criterion="E1", prov=owner)        # included goes from two to one
             self.assertEqual(conclusions.changed(db, approvals.get(db, asked)), ["the counts of the review"])
-            second = review_report.report(db, project, pid, owner)
+            second = literature_report.report(db, project, pid, owner)
             self.assertEqual(second["stale"], [("statement", written), ("manuscript_build", made["build"])])
             self.assertEqual(approvals.get(db, made["approval"])["state"], "cancelled")
             self.assertEqual([db.one("SELECT stale FROM statement WHERE id = ?", (row,))["stale"]
@@ -698,7 +698,7 @@ class PostgresStorage(unittest.TestCase):
             with self.assertRaisesRegex(RaiseException, "a report is written once"):
                 db.execute(count(report=f"'{first['report']}'", state=f"'{first['state_sha256']}'"))
             again = next(item["id"] for item in second["counts"] if item["name"] == "included")
-            self.assertEqual(review_report.count_problem(db, project, counts["included"]),
+            self.assertEqual(literature_report.count_problem(db, project, counts["included"]),
                              f"the count {counts['included']} (included) is of a former report: the newest report "
                              f"holds it as {again}; say the statement again with that count")
 

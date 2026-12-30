@@ -17,6 +17,7 @@ from test_synthesis import ZENG_MSE, build, provider, statement
 
 from auditpapers import conclusions, roles, store, synthesis
 from auditpapers import manuscript_review as review
+from auditpapers.agents import build_content
 from auditpapers.agents import manuscript_reviewer as reviewer
 from auditpapers.provenance import Provenance
 from auditpapers.providers.base import (
@@ -47,7 +48,7 @@ class AStatementOfAReview(AReview):
         self.link = self.db.one("SELECT id FROM claim_passage WHERE claim_id = ?", (self.claim,))["id"]
 
     def record(self):
-        return reviewer._described(self.db, self.a, "c1", "claim", self.claim, None, None)
+        return build_content.record_shown(self.db, self.a, "c1", "claim", self.claim, None, None)
 
     def test_it_comes_with_the_papers_and_the_words_it_cites_and_no_reasons_of_a_judge_it_never_had(self):
         found = self.record()

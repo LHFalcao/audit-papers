@@ -90,7 +90,7 @@ from ..providers.base import (
 from ..review import checklist
 from ..tools import Refusal, Registry, Session
 from ..tools.experiment import register
-from ..tools.proposals import _changed_files
+from ..tools.proposals import changed_files
 from . import ACTOR, WorkerFailed, Workers
 
 CHECKLIST = "tool:checklist"                  # who wrote a review no reviewer agent contributed to
@@ -280,7 +280,7 @@ def _files_to_review(workspace: Path) -> list[str]:
     Python files directly in the model folder, no link), whether committed or not: a file kept
     with a commit between proposal and review is still under review. Relative, forward slashes.
     """
-    changed = {name for name in _changed_files(workspace) if name.endswith(".py")}
+    changed = {name for name in changed_files(workspace) if name.endswith(".py")}
     run = {f"{agentrun.MODEL_DIR}/{path.name}" for path in agentrun.job_files(workspace)}
     return sorted(changed | run)
 
@@ -343,7 +343,7 @@ def _review(setup: Setup, position: Position) -> None:
         # the limit stopped it (orchestration.advance).
         if found["model_error"]:
             not_reviewed[name] = f"the reviewer agent did not answer: {found['model_error']}"[:300]
-        elif not any(source.startswith("model:") for source in found["sources"]):
+        elif not flow.agent_among(found["sources"]):
             not_reviewed[name] = "no reviewer agent was given"
         findings += [{"file": name, **item} for item in found["report"]["findings"]]
         sources.update(found["sources"])
@@ -366,7 +366,7 @@ def _review(setup: Setup, position: Position) -> None:
         report["not_reviewed_by_agent"] = not_reviewed
     # A report no reviewer agent contributed to is the checklist's: it is recorded in the name of
     # the tool, so that nothing counts it as an agent's act.
-    by_agent = any(source.startswith("model:") for source in sources)
+    by_agent = flow.agent_among(sources)
     flow.record_review(setup.db, setup.project_id, setup.home, code_sha, report,
                        Provenance(REVIEWER if by_agent else CHECKLIST, f"code:{code_sha}", run_ref=setup.run_ref))
 

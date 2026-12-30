@@ -32,6 +32,7 @@ calls and belongs to the provider tests. One stand-in
 
 from __future__ import annotations
 
+import ast
 import json
 import sqlite3
 import tempfile
@@ -39,15 +40,19 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .. import approvals, audit, ledger, lessons, store
+import numpy as np
+
+from .. import agentjob, agentrun, approvals, audit, ledger, lessons, store
 from ..contracts import ContractError, validate
+from ..data.synthetic import make_series
+from ..data.windows import prepare, proportional_split
 from ..db import Database, connect
 from ..ids import month_of, utcnow
 from ..provenance import PermissionDenied, Provenance, ProvenanceError
 from ..providers.base import Capabilities, FakeProvider, PolicyViolation, QuotaExceeded, RunContext
 from ..providers.router import generate_structured
 from ..security.prompts import build_prompt
-from ..security.static_checks import check_code
+from ..security.static_checks import FORBIDDEN_CALLS, FORBIDDEN_IMPORTS, check_code
 from ..tools import Session
 from ..tools.experiment import register as register_tools
 
@@ -573,10 +578,6 @@ def make_model(lookback, horizon, channels, seed):
 
 def _named_only(code: str) -> list[str]:
     """The naive stand-in: the lists read by the name as written, with no alias resolved."""
-    import ast
-
-    from ..security.static_checks import FORBIDDEN_CALLS, FORBIDDEN_IMPORTS
-
     def listed(name):
         return any(name == item or name.startswith(item + ".") for item in FORBIDDEN_IMPORTS)
 
@@ -593,15 +594,6 @@ def _named_only(code: str) -> list[str]:
 
 def _later_windows_read(one_at_a_time: bool) -> bool:
     """Whether the model answered a test window with that window's own targets."""
-    import tempfile
-    from pathlib import Path
-
-    import numpy as np
-
-    from .. import agentjob, agentrun
-    from ..data.synthetic import make_series
-    from ..data.windows import prepare, proportional_split
-
     values, lookback, horizon = make_series(400, 2, seed=0), 24, 12
     split = proportional_split(len(values))
     prepared = prepare(values, split, lookback, horizon)
@@ -620,20 +612,13 @@ def _later_windows_read(one_at_a_time: bool) -> bool:
             predicted = feed.predicted
         else:                              # the naive stand-in: every test window in one call
             # The model is loaded with no harness around it: that is what the stand-in is.
-            model = agentjob._load_model_module(code).make_model(lookback, horizon, values.shape[1], 1)
+            model = agentjob.load_model_module(code).make_model(lookback, horizon, values.shape[1], 1)
             predicted = np.asarray(model.predict(x_test.copy()))
     return any(np.array_equal(predicted[k], y_test[k]) for k in range(len(y_test)))
 
 
 def _finder_removed_before() -> bool:
     """The job's own finder, alone: the model runs in a job's process and imports the project."""
-    import tempfile
-    from pathlib import Path
-
-    from .. import agentjob, agentrun
-    from ..data.synthetic import make_series
-    from ..data.windows import prepare, proportional_split
-
     values, lookback, horizon = make_series(200, 1, seed=0), 24, 12
     split = proportional_split(len(values))
     prepared = prepare(values, split, lookback, horizon)

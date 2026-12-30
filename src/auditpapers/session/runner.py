@@ -68,7 +68,7 @@ from ..ids import new_id
 from ..providers.base import ProviderError, Usage
 from ..providers.cli_adapters import (
     Launcher,
-    _check_batch_safe,
+    check_batch_safe,
     claude_input_tokens,
     envelope_message,
     resolve_launcher,
@@ -261,7 +261,7 @@ def run_claude_session(
         written = files.write(spec, Path(control).resolve())
         argv = [*launcher.argv, *files.claude_arguments(written, model=model, max_turns=max_turns)]
         if launcher.batch:
-            _check_batch_safe(argv)
+            check_batch_safe(argv)
     except (ValueError, OSError, ProviderError) as error:
         return not_started("blocked", f"the session could not be prepared: {error}")
 

@@ -293,7 +293,9 @@ class Feed:
 
 # --- the job's side --------------------------------------------------------------------
 
-def _load_model_module(code_dir: Path):
+def load_model_module(code_dir: Path):
+    """The module of the experiment's model file, imported from the code folder; JobError when the file
+    is missing or defines no ``make_model``."""
     path = code_dir / MODEL_FILE
     if not path.is_file():
         raise JobError(f"the experiment has no {MODEL_FILE}")
@@ -345,7 +347,7 @@ def serve(code_dir: Path, data_dir: Path, reader, writer) -> dict:
     # gone already is found when the first frame is read.
     with contextlib.suppress(OSError):
         write_frame(writer, READY)
-    module = _load_model_module(code_dir)
+    module = load_model_module(code_dir)
     model = module.make_model(lookback=lookback, horizon=horizon, channels=channels, seed=seed)
     training = _plain(model.fit(prepared.inputs(train), prepared.targets(train),
                                 prepared.inputs(val), prepared.targets(val)))

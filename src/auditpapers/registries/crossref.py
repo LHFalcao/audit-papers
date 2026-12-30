@@ -21,8 +21,9 @@ import json
 import re
 import urllib.parse
 
-from ..literature import LiteratureError, normalize_doi, title_key
-from .base import USER_AGENT, Lookup, RegistryError, Transport, http_get
+from .. import USER_AGENT
+from ..literature_text import LiteratureError, normalize_doi, title_key
+from .base import Lookup, RegistryError, Transport, http_get
 
 NAME = "crossref"
 API = "https://api.crossref.org/works"

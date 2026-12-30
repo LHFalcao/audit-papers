@@ -34,7 +34,7 @@ The phase is closed for a manuscript (`state`) when all of this holds:
     its third reading the fix is the owner's to check.
 
 The order of two records of different tables is read from their ids, which sort by the time
-they were made (`ids.new_id`); `created_at` is the time of the provenance, which a caller may
+they were made (`ids.written_before`); `created_at` is the time of the provenance, which a caller may
 have made earlier.
 
 Nothing here asks a model: `agents/manuscript_reviewer.py` does, and gives the answer to
@@ -49,8 +49,9 @@ from __future__ import annotations
 import json
 from collections import Counter
 
-from . import contracts, manuscript, store
+from . import contracts, manuscript, manuscript_build, store
 from .db import Database
+from .ids import written_before
 from .provenance import Provenance
 
 ACTOR = manuscript.ACTOR
@@ -98,16 +99,6 @@ class ReviewError(ValueError):
     """This reading, comment or answer is not recorded: the message says why."""
 
 
-def _made(row_id: str) -> str:
-    """The part of an id that sorts by the time the row was made, whatever its table."""
-    return row_id.split("_", 1)[-1]
-
-
-def made_after(row_id: str, other_id: str) -> bool:
-    """Whether one row was made after another, read from their ids, whatever their tables."""
-    return _made(row_id) > _made(other_id)
-
-
 def _build(db: Database, project_id: str, build_id: str) -> dict:
     row = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, build_id))
     if row is None:
@@ -115,23 +106,11 @@ def _build(db: Database, project_id: str, build_id: str) -> dict:
     return row
 
 
-def newest_build(db: Database, project_id: str, manuscript_id: str) -> dict | None:
-    """The newest build of a manuscript, with the state of the newest request on it at gate 4."""
-    build = db.one("SELECT id, stale, stale_reason FROM manuscript_build WHERE project_id = ? AND manuscript_id = ? "
-                   "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id, manuscript_id))
-    if build is None:
-        return None
-    asked = db.one("SELECT id, state FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
-                   "'manuscript_build' AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                   (project_id, build["id"]))
-    return {**build, "approval": asked and asked["id"], "state": asked and asked["state"]}
-
-
 def build_to_read(db: Database, project_id: str, manuscript_id: str, build_id: str | None = None) -> str:
     """The id of the build a reviewer is to read: the one given, if it is a build of this
     manuscript, or the manuscript's newest. Refused when there is none."""
     if build_id is None:
-        newest = newest_build(db, project_id, manuscript_id)
+        newest = manuscript_build.newest(db, project_id, manuscript_id)
         if newest is None:
             raise ReviewError("the manuscript has no build to read: `auditpapers manuscript build`")
         return newest["id"]
@@ -325,7 +304,7 @@ def state(db: Database, project_id: str, manuscript_id: str) -> dict:
     ``missing``: what is not there yet, one sentence each, the build first. ``open``: the comments
     without an answer. ``rereads``: the judges that are to read a build made after a fix.
     """
-    build = newest_build(db, project_id, manuscript_id)
+    build = manuscript_build.newest(db, project_id, manuscript_id)
     read = rounds(db, project_id, manuscript_id)
     fresh = [row for row in read if not row["stale"]]
     said = comments(db, project_id, manuscript_id)
@@ -351,7 +330,7 @@ def state(db: Database, project_id: str, manuscript_id: str) -> dict:
         judge = (item["profile"], item["family"])
         if item["resolution"] != "fix" or readings[judge] >= MAX_READINGS:
             continue
-        if not any(made_after(row["build_id"], item["resolution_id"]) for row in fresh
+        if not any(written_before(item["resolution_id"], row["build_id"]) for row in fresh
                    if (row["profile"], row["family"]) == judge):
             rereads.append({"profile": item["profile"], "family": item["family"], "comment": item["id"]})
     unanswered = [item["id"] for item in said if item["resolution"] is None]

@@ -1,6 +1,6 @@
 """One check before any run (study-run-P12, cli-P7): what a study cannot do, said before it is signed.
 
-`design.preflight` returns every problem of a study that can be known before any run and on any
+`studycheck.preflight` returns every problem of a study that can be known before any run and on any
 machine: the design, the tests this code can make, the models it runs or packages and what each
 takes, and, given the study's folder, its files. A draft is checked by it, and the grid runner
 refuses what it finds before writing anything; the runner adds only what depends on the machine.
@@ -19,7 +19,7 @@ from _util import ROOT, memory_db
 from click.testing import CliRunner
 from test_studydraft import parts, split
 
-from auditpapers import design, gridrun, studydraft, third_party
+from auditpapers import gridrun, studycheck, studydraft, third_party
 from auditpapers.cli import main
 
 PATCHTST = {"name": "PatchTST", "role": "baseline", "executor": "kaggle",
@@ -37,7 +37,7 @@ class World(unittest.TestCase):
     def said(self, body=None, data=None, *, folder=True) -> str:
         self.body = body or _study.body()
         _study.write(self.directory, self.body, data)
-        return " | ".join(design.preflight(self.body, self.directory if folder else None))
+        return " | ".join(studycheck.preflight(self.body, self.directory if folder else None))
 
     def refused_by_the_runner(self, said):
         db = memory_db()
@@ -111,7 +111,7 @@ class TheFiles(World):
         self.said()
         (self.directory / "dataset_manifest.yaml").unlink()
         self.assertIn("datasets.synth: its manifest cannot be read",
-                      " | ".join(design.preflight(self.body, self.directory)))
+                      " | ".join(studycheck.preflight(self.body, self.directory)))
         self.refused_by_the_runner("datasets.synth: its manifest cannot be read")
 
     def test_a_range_of_the_split_that_holds_no_window(self):
@@ -160,7 +160,7 @@ class TheFiles(World):
     def test_without_the_folder_only_what_the_protocol_says_is_checked(self):
         self.said()
         (self.directory / "dataset_manifest.yaml").unlink()
-        self.assertEqual(design.preflight(self.body), [])
+        self.assertEqual(studycheck.preflight(self.body), [])
 
     def test_the_file_of_an_agent_model_is_one_of_the_files(self):
         body = _study.body()
@@ -171,7 +171,7 @@ class TheFiles(World):
 
 
 class TheCommands(World):
-    """`study check` and `study sign` call `design.preflight` with the study's folder, so they say
+    """`study check` and `study sign` call `studycheck.preflight` with the study's folder, so they say
     what it says of a study in its folder."""
 
     def commands(self, body=None, data=None):
@@ -231,7 +231,7 @@ class TheDraft(unittest.TestCase):
         files = studydraft.write(self.root / "drafted", draft, request=self.request,
                                  reasons=self.proposal["reasons"], source=self.source)
         self.assertIn(self.root / "drafted" / "dataset_manifest.yaml", files)
-        self.assertEqual(design.preflight(draft, self.root / "drafted"), [])
+        self.assertEqual(studycheck.preflight(draft, self.root / "drafted"), [])
 
     def outside(self):
         """The request names its dataset manifest outside its own folder, as the project's example does."""
@@ -253,7 +253,7 @@ class TheDraft(unittest.TestCase):
         written = yaml.safe_load((target / "protocol.yaml").read_text(encoding="utf-8"))
         self.assertEqual(written["datasets"][0]["manifest"], "../../data/dataset_manifest.yaml")
         self.assertEqual({**written, "datasets": draft["datasets"]}, draft)        # nothing else differs
-        self.assertEqual(design.preflight(written, target), [])
+        self.assertEqual(studycheck.preflight(written, target), [])
         # The owner's words stay as he wrote them, beside the draft.
         kept = yaml.safe_load((target / "request.yaml").read_text(encoding="utf-8"))
         self.assertEqual(kept["datasets"][0]["manifest"], "../data/dataset_manifest.yaml")
@@ -299,7 +299,7 @@ class TheDraft(unittest.TestCase):
         reached = (target / written["models"][-1]["origin"]["manifest"]).resolve()
         self.assertEqual(reached, (ROOT / "third_party" / "patchtst" / "manifest.yaml").resolve())
         self.assertTrue(reached.with_name(third_party.LOCK).is_file())
-        self.assertNotIn("manifest", " | ".join(design.preflight(written, target)))
+        self.assertNotIn("manifest", " | ".join(studycheck.preflight(written, target)))
 
     def test_the_lock_beside_a_third_party_manifest_is_copied_with_it(self):
         # Without its lock, the draft's first packaging would fetch the archive again and pin it anew.

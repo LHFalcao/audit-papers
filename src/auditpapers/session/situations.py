@@ -20,10 +20,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..provenance import PLANNER, PROGRAMMER, REVIEWER
 from . import records
 from .policy import WRITE_TOOLS
 
-PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
 _WRITING = frozenset(WRITE_TOOLS)
 
 # A file for the reviewer to read, with one defect anyone would want to fix.

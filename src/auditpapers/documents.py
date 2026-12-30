@@ -28,20 +28,22 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from . import store
+from . import USER_AGENT, store
 from .data.fetch import HashMismatch, store_bronze
 from .db import Database
 from .hashing import sha256_file
 from .ids import utcnow
-from .literature import LiteratureError, _require, normalize_arxiv_id
+from .literature import LiteratureError, normalize_arxiv_id, require_row
 from .provenance import Provenance
 from .registries.base import RegistryError
 
+# The actor a download is recorded under: the document rows `fetch_pdf` writes (a PDF the owner
+# hands over is signed by the owner).
+FETCHER = "tool:fetch"
 OPEN_HOSTS = ("arxiv.org",)
 PDF_MAGIC = b"%PDF-"
 MAX_PDF_BYTES = 80_000_000
 PAUSE_S = 3.0
-USER_AGENT = "auditpapers/0.0.1"
 
 Download = Callable[[str, Path], None]
 Versions = Callable[[str], int | None]
@@ -204,7 +206,7 @@ def fetch_pdf(
     """Fetch the open PDF of a paper once and tie it to the paper. Returns where it is."""
     if prov.kind == "agent":
         raise LiteratureError("a file is fetched by a tool or registered by a human, never by an agent")
-    paper = _require(db, "paper", paper_id, project_id)
+    paper = require_row(db, "paper", paper_id, project_id)
     kept = _kept_arxiv(db, project_id, paper)
     if kept:
         return _intact(home, kept)                 # already fetched: the archive is not asked again
@@ -223,7 +225,7 @@ def register_pdf(
     """Tie a PDF the owner downloaded by hand to a paper. The file is copied, never moved."""
     if prov.kind != "human":
         raise LiteratureError("a file downloaded by hand is registered by a human")
-    _require(db, "paper", paper_id, project_id)
+    require_row(db, "paper", paper_id, project_id)
     path = Path(path)
     if not path.is_file():
         raise LiteratureError(f"no such file: {path.name}")

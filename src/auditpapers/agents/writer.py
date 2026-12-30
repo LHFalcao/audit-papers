@@ -23,19 +23,17 @@ import re
 from collections.abc import Callable
 from functools import partial
 
-from .. import literature, manuscript, review_report, roles
+from .. import literature, literature_report, manuscript, roles
 from ..db import Database
 from ..provenance import Provenance
 from ..providers.base import RunContext, StructuredProvider
+from .build_content import about_citation, about_metric, about_test
 
 ROLE = "agent:writer"
 ROUNDS = 2   # the proposal, and one more when a statement is refused
 # The key of each number of a test: t<n>-<suffix>.
 FIELD_KEYS = {"p_value": "p", "adjusted_p_value": "padj", "statistic": "stat", "mean_difference": "diff", "n": "n",
               "alpha": "alpha"}
-FIELD_WORDS = {"p_value": "the p-value", "adjusted_p_value": "the p-value adjusted for multiple comparisons",
-               "statistic": "the test statistic", "mean_difference": "the mean difference of the losses",
-               "n": "the number of units the test compared", "alpha": "the significance level"}
 
 
 class WriterError(ValueError):
@@ -85,53 +83,10 @@ def _free(prefix: str, used: set[str]) -> str:
     return f"{prefix}{number}"
 
 
-def about_metric(db: Database, project_id: str, metric_id: str) -> str:
-    """What a metric is, in words and without its value: the measure, the model, the dataset, the cell, the seed."""
-    row = db.one("SELECT m.name, m.scale, r.seed, r.plan_key, r.config_json, mo.name AS model, d.name AS dataset "
-                 "FROM metric m JOIN run r ON r.id = m.run_id JOIN model mo ON mo.id = r.model_id "
-                 "JOIN dataset d ON d.id = r.dataset_id WHERE m.project_id = ? AND m.id = ?", (project_id, metric_id))
-    config = json.loads(row["config_json"] or "{}")
-    cell = ", ".join(f"{name} {config[name]}" for name in ("lookback", "horizon") if config.get(name) is not None)
-    return (f"the {row['name']} ({row['scale']} scale) of {row['model']} on {row['dataset']}"
-            + (f", {cell}" if cell else "") + f", seed {row['seed']}")
-
-
-def about_test(db: Database, project_id: str, analysis_id: str, field: str) -> str:
-    """What one number of a test is, in words and without its value, with the kind of the test when not confirmatory."""
-    row = db.one("SELECT test, kind, deviation, design_json FROM analysis WHERE project_id = ? AND id = ?",
-                 (project_id, analysis_id))
-    said = json.loads(row["design_json"] or "{}")
-    models = said.get("models") or []
-    what = f"{FIELD_WORDS[field]} of the {row['test'].replace('_', ' ')}"
-    if said.get("hypothesis"):
-        what += f" of hypothesis {said['hypothesis']}"
-    if len(models) == 2:
-        what += f", {models[0]} against {models[1]}"
-    if said.get("metric"):
-        what += f" on {said['metric']}"
-    if said.get("dataset"):
-        what += f", {said['dataset']}" + (f", horizon {said['horizon']}" if said.get("horizon") else "")
-    if row["kind"] != "confirmatory":
-        # Whoever writes or reads a sentence on this number is told what kind of test it is of:
-        # a deviation from the protocol does not reach the article as a confirmatory result.
-        what += f" ({row['kind'].upper()}, not a confirmatory test"
-        what += f": {' '.join(row['deviation'].split())[:200]})" if row["deviation"] else ")"
-    return what
-
-
 def _about_claim(db: Database, project_id: str, claim_id: str) -> str:
     """What a claim is: how the project judged it, and its words."""
     row = db.one("SELECT text, assessment FROM claim WHERE project_id = ? AND id = ?", (project_id, claim_id))
     return f"a claim the project judged {row['assessment']}: {row['text']}"
-
-
-def about_citation(db: Database, project_id: str, claim_passage_id: str) -> dict:
-    """What a citation is: the title and year of the paper it quotes, the claim it is for, and the words quoted."""
-    row = db.one("SELECT p.title, p.year, c.text AS claim, cp.quote FROM claim_passage cp "
-                 "JOIN claim c ON c.id = cp.claim_id JOIN passage g ON g.id = cp.passage_id "
-                 "JOIN document d ON d.id = g.document_id JOIN paper p ON p.id = d.paper_id "
-                 "WHERE cp.project_id = ? AND cp.id = ?", (project_id, claim_passage_id))
-    return {"paper": row["title"], "year": row["year"], "claim": row["claim"], "words": row["quote"]}
 
 
 def _citation_text(db: Database, project_id: str, claim_passage_id: str) -> str:
@@ -145,7 +100,7 @@ def records(db: Database, project_id: str, manuscript_id: str, *, metrics: tuple
     """The records the writer may rest statements on, by key: ``{key: {kind, record, field, about}}``.
 
     ``tests`` gives every number of each test that can be printed. ``counts`` are counts of a
-    review (`review_report`), each under a key ``n<number>``. A record the current
+    review (`literature_report`), each under a key ``n<number>``. A record the current
     statements of the manuscript already bind keeps its key. A record that may not be bound now
     is refused here, with the reason: the writer is given nothing the manuscript would refuse.
     """
@@ -188,7 +143,7 @@ def records(db: Database, project_id: str, manuscript_id: str, *, metrics: tuple
         take("claim", claim, None, partial(_about_claim, db, project_id, claim), key)
     for count in dict.fromkeys(counts):
         key = by_record.get(("count", count, None)) or _free("n", used)
-        take("count", count, None, partial(review_report.about, db, project_id, count), key)
+        take("count", count, None, partial(literature_report.about, db, project_id, count), key)
     papers: dict[str, str] = {}
     for link in dict.fromkeys(citations):
         paper_id = manuscript.paper_of(db, project_id, link)

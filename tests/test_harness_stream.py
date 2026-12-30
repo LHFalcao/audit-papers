@@ -385,7 +385,7 @@ class TheNumbersOfAnHonestModel(unittest.TestCase):
         (folder / agentjob.MODEL_FILE).write_text(text, encoding="utf-8")
         prepared = prepare(self.values, self.split, self.LOOKBACK, self.HORIZON)
         train, val = prepared.origins("train"), prepared.origins("val")
-        model = agentjob._load_model_module(folder).make_model(
+        model = agentjob.load_model_module(folder).make_model(
             lookback=self.LOOKBACK, horizon=self.HORIZON, channels=3, seed=self.SEED)
         model.fit(prepared.inputs(train), prepared.targets(train), prepared.inputs(val),
                   prepared.targets(val))

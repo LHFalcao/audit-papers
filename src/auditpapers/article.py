@@ -62,7 +62,6 @@ the tests. Never run on a real article.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -77,12 +76,14 @@ from . import (
     hypotheses,
     ideas,
     literature_gate,
+    manuscript_build,
     manuscript_review,
     release,
     response,
     review_conclusions,
     submission,
 )
+from . import protocol as protocol_mod
 from .db import Database
 from .signing import RATIONALE
 
@@ -98,6 +99,9 @@ _STAGE = {key: number for number, keys in _FLOW for key in keys}
 # A decision of the owner on the conclusions closes phase 7 either way, as it ends the agents' flow.
 _CONCLUSIONS_CLOSED = ("approved", "rejected")
 _NO_CLOSING = "no record closes this phase yet"
+# How the position of a study says that claims stand and no request of gate 4 was made for them.
+# `article_acts` advises `study submit` by these words.
+CLAIMS_NOT_SENT = "written and not sent to gate 4"
 
 
 @dataclass(frozen=True)
@@ -287,11 +291,8 @@ def studies(db: Database, project_id: str) -> dict[str, dict]:
         study["signed_sha256"].add(row["subject_sha256"])
     for row in db.query("SELECT id, name, sha256, signed, body_json FROM protocol WHERE project_id = ? "
                         "ORDER BY created_at, id", (project_id,)):
-        try:
-            body = json.loads(row["body_json"] or "{}")
-        except ValueError:
-            continue
-        if isinstance(body, dict) and "hypotheses" in body:
+        body = protocol_mod.body_of(row)
+        if body is not None and protocol_mod.kind_of(body) == "study":
             found.setdefault(row["name"], {"signed": [], "signed_sha256": set(), "protocol": None})["protocol"] = {
                 **row, "body": body}
     return found
@@ -337,7 +338,7 @@ def study_line(db: Database, project_id: str, name: str, study: dict) -> dict[in
     claims = experiment and db.one("SELECT COUNT(*) AS n FROM claim WHERE project_id = ? AND experiment_id = ? "
                                    "AND stale = 0", (project_id, experiment["id"]))["n"]
     if not asked and claims:
-        conclusions = _phase(7, OPEN, f"study {name}: {claims} claim(s) written and not sent to gate 4 "
+        conclusions = _phase(7, OPEN, f"study {name}: {claims} claim(s) {CLAIMS_NOT_SENT} "
                                       "(`study submit`)", mover=OWNER)
     elif not asked:
         conclusions = _phase(7, NOT_STARTED, f"study {name}: no conclusions were written (`study conclude`)",
@@ -369,10 +370,6 @@ def _together(number: int, lines: list[dict[int, Phase]]) -> Phase:
                   closes=all(part.closes for part in parts), mover=movers[0] if movers else None)
 
 
-# What `review_conclusions.problems` says when the missing thing is a command of the owner that calls no model.
-_HIS_COMMANDS = ("run `literature conclude`", "run `literature report`", "run `literature report` again")
-
-
 def _survey_conclusions(db: Database, project_id: str) -> Phase:
     """The conclusions of an article with no experiment: what its reviews say, graded by code from the
     owner's judgments and approved by him at gate 4 (`review_conclusions`)."""
@@ -391,7 +388,7 @@ def _survey_conclusions(db: Database, project_id: str) -> Phase:
         sentence, his = _gate_line(
             f"the conclusions of {review['review']}", review_conclusions.GATE, review, review_conclusions.PART,
             partial(review_conclusions.problems, db, project_id, review["protocol_id"]),
-            lambda lines: all(line.endswith(_HIS_COMMANDS) for line in lines))
+            lambda lines: all(line.endswith(tuple(review_conclusions.HIS_COMMANDS)) for line in lines))
         said.append(sentence)
         owner = owner or his
     return _phase(7, OPEN, "; ".join(said), ids, mover=OWNER if owner else None)
@@ -408,15 +405,10 @@ def newest_builds(db: Database, project_id: str) -> list[dict]:
     """The newest build of each manuscript of the project, with the newest request on it, if any."""
     found = []
     for row in db.query("SELECT id FROM manuscript WHERE project_id = ? ORDER BY created_at, id", (project_id,)):
-        build = db.one("SELECT id, stale FROM manuscript_build WHERE project_id = ? AND manuscript_id = ? "
-                       "ORDER BY created_at DESC, id DESC LIMIT 1", (project_id, row["id"]))
-        if build is None:
-            continue
-        asked = db.one("SELECT id, state FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
-                       "'manuscript_build' AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                       (project_id, build["id"]))
-        found.append({"manuscript_id": row["id"], "id": build["id"], "stale": build["stale"],
-                      "approval_id": asked and asked["id"], "state": asked and asked["state"]})
+        build = manuscript_build.newest(db, project_id, row["id"])
+        if build is not None:
+            found.append({"manuscript_id": row["id"], "id": build["id"], "stale": build["stale"],
+                          "approval_id": build["approval"], "state": build["state"]})
     return found
 
 

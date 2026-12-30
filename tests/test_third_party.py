@@ -89,6 +89,22 @@ class Pinned(unittest.TestCase):
         with self.assertRaisesRegex(third_party.ThirdPartyError, "another commit"):
             third_party.fetch(self.path, self.home, download=Archive(top="somemodel-" + "b" * 40))
 
+    def test_a_lock_that_is_not_the_object_this_code_writes_is_refused_and_nothing_is_pinned_again(self):
+        """Final review R-0099: a lock without one of its keys was a KeyError, and an empty one (`{}`, `[]`)
+        counted as no lock, so the code was silently pinned again."""
+        third_party.fetch(self.path, self.home, download=Archive())
+        written = json.loads(self.lock.read_text(encoding="utf-8"))
+        damaged = ["{", "[]", "{}", "null", json.dumps({k: v for k, v in written.items() if k != "files"}),
+                   json.dumps({k: v for k, v in written.items() if k != "archive_sha256"}),
+                   json.dumps(dict(written, files=[]))]
+        for text in damaged:
+            with self.subTest(text=text[:40]):
+                self.lock.write_text(text, encoding="utf-8")
+                github = Archive()
+                with self.assertRaisesRegex(third_party.ThirdPartyError, "manifest.lock.json is not a lock file"):
+                    third_party.fetch(self.path, self.home, download=github)
+                self.assertEqual((github.urls, self.lock.read_text(encoding="utf-8")), ([], text))
+
     def test_what_is_not_the_expected_archive_is_refused(self):
         for github in (Archive({k: v for k, v in FILES.items() if k != "pkg/layers/block.py"}),
                        lambda url, target: Path(target).write_text("<html>Sign in</html>", encoding="utf-8")):

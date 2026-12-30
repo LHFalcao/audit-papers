@@ -75,8 +75,9 @@ TOKENS_PER_DAY = 7_000_000
 WINDOW_HOURS = 24
 # The three locks, as a refusal names them.
 SAME_CALL, RUN, DAY = "same_call", "run", "day"
-# How each lock's refusal begins (see `check`). A refusal kept as text, such as the error
-# of a session's task row, is read back by these words, so that it keeps its lock.
+# How each lock's refusal begins: `check` opens its message with these words, and a refusal
+# kept as text, such as the error of a session's task row, is read back by them
+# (`recorded_refusal`), so that it keeps its lock.
 _OPENINGS = {SAME_CALL: "this same call of ", RUN: "this run already made ",
              DAY: "the subscription calls of all projects "}
 
@@ -88,7 +89,7 @@ class CallLimitReached(BudgetExceeded):
     again by it (`already_refused`).
     """
 
-    def __init__(self, message: str = "", lock: str = SAME_CALL):
+    def __init__(self, message: str = "", *, lock: str):
         super().__init__(message)
         self.lock = lock
 
@@ -179,16 +180,16 @@ def check(db: Database, *, project_id: str, role: str, contract: str, prompt_sha
     hours = limits.window_hours
     if found["same_call_failures"] >= limits.same_call_failures:
         raise CallLimitReached(
-            f"this same call of {role} failed {found['same_call_failures']} time(s) in the last {hours} "
+            f"{_OPENINGS[SAME_CALL]}{role} failed {found['same_call_failures']} time(s) in the last {hours} "
             f"hours (limit {limits.same_call_failures}): it is not asked again until the input changes "
             "or the window passes", lock=SAME_CALL)
     if found["calls_in_run"] >= limits.calls_per_run:
         raise CallLimitReached(
-            f"this run already made {found['calls_in_run']} agent calls (limit {limits.calls_per_run}): "
+            f"{_OPENINGS[RUN]}{found['calls_in_run']} agent calls (limit {limits.calls_per_run}): "
             "the work that is left is started again on purpose, as another run", lock=RUN)
     if billing == "subscription" and found["tokens_in_window"] >= limits.tokens_per_day:
         raise CallLimitReached(
-            f"the subscription calls of all projects used {found['tokens_in_window']} tokens in the last "
+            f"{_OPENINGS[DAY]}used {found['tokens_in_window']} tokens in the last "
             f"{hours} hours (limit {limits.tokens_per_day}): nothing more is asked until the window "
             "passes or the owner records a higher limit", lock=DAY)
     return found

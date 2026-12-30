@@ -28,14 +28,15 @@ import urllib.parse
 import xml.etree.ElementTree as ET  # nosec B405 - a DTD or an entity is refused before parsing
 from collections.abc import Callable
 
-from ..literature import (
+from .. import USER_AGENT
+from ..literature_text import (
     LiteratureError,
     join_arxiv_id,
     normalize_arxiv_id,
     normalize_doi,
     title_key,
 )
-from .base import USER_AGENT, Lookup, RegistryError, SearchResult, Transport, http_get, short_note
+from .base import Lookup, RegistryError, SearchResult, Transport, http_get, short_note
 
 NAME = "arxiv"
 API = "https://export.arxiv.org/api/query"

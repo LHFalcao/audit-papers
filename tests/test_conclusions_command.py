@@ -11,7 +11,7 @@ from _util import HUMAN
 from click.testing import CliRunner
 from test_study_submit import World as Submitting
 
-from auditpapers import conclusions, store
+from auditpapers import conclusions, grid, store
 from auditpapers.cli import main
 from auditpapers.db import connect
 
@@ -38,7 +38,7 @@ class World(Submitting):
 class TheGridOfAStudy(World):
     def test_the_study_of_an_experiment_is_the_one_its_runs_carry(self):
         self.made()
-        self.assertEqual(conclusions.study_of(self.db, self.grid()), self.body["id"])
+        self.assertEqual(grid.study_of(self.db, self.grid()), self.body["id"])
 
     def test_it_is_refused_and_the_commands_of_a_study_are_named(self):
         self.made().concluded()
@@ -76,7 +76,7 @@ class AnotherExperiment(World):
             "project_id": project, "name": "pilot", "protocol_id": protocol}, HUMAN)
 
     def test_it_has_no_study(self):
-        self.assertIsNone(conclusions.study_of(self.db, self.other()))
+        self.assertIsNone(grid.study_of(self.db, self.other()))
 
     def test_it_is_judged_as_before(self):
         experiment = self.other()

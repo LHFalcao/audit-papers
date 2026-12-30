@@ -34,87 +34,17 @@ from __future__ import annotations
 
 import json
 
-from .. import conclusions, manuscript, manuscript_review, review_report, roles, synthesis
+from .. import manuscript_review, roles
 from ..db import Database
 from ..providers.base import RunContext, StructuredProvider
-from . import writer
+from . import build_content
 
 ROLE = manuscript_review.ROLE
 
 
-def _cites(db: Database, project_id: str, claim_id: str) -> list[dict]:
-    """The passages a statement of a review cites: the paper, the relation recorded, the words quoted and
-    the owner's own judgment of the citation. A second reader's verdict is a proposal and is not shown as his."""
-    out = []
-    for link in db.query("SELECT claim_passage_id, paper_title, paper_year, relation, quote FROM v_claim_sources "
-                         "WHERE project_id = ? AND claim_id = ? ORDER BY claim_passage_id", (project_id, claim_id)):
-        found = synthesis.fourth_check(db, link["claim_passage_id"])
-        judged = "not yet"
-        if found and found["by"] == "owner":
-            judged = "supports" if found["outcome"] == "pass" else "does not support"
-        out.append({"paper": link["paper_title"], "year": link["paper_year"], "relation": link["relation"],
-                    "words": link["quote"], "the_owner_judged": judged})
-    return out
-
-
-def _described(db: Database, project_id: str, key: str, kind: str, record: str, field: str | None,
-               value: str | None) -> dict:
-    """What the model is shown of one record a statement is bound to."""
-    if kind not in manuscript.KINDS:
-        raise ValueError(f"'{kind}' is not a kind of record a statement is bound to")
-    if kind == "metric":
-        run = db.one("SELECT run_id FROM metric WHERE project_id = ? AND id = ?", (project_id, record))
-        return {"key": key, "kind": "metric", "record": record, "value": value, "run": run and run["run_id"],
-                "what": writer.about_metric(db, project_id, record)}
-    if kind == "analysis":
-        return {"key": key, "kind": "test", "record": record, "value": value,
-                "what": writer.about_test(db, project_id, record, field)}
-    if kind == "claim":
-        row = db.one("SELECT text, assessment FROM claim WHERE project_id = ? AND id = ?", (project_id, record))
-        cites = _cites(db, project_id, record)
-        if cites:
-            # A statement of a literature review: its grounds are its citations and the owner's judgment of each.
-            # The judge of gate 4 never read it, so an empty "against" would read as "nothing supports it".
-            return {"key": key, "kind": "claim", "record": record, "judged": row["assessment"], "cites": cites,
-                    "words": row["text"]}
-        # The grade with its grounds: "refuted" alone reads as a result contradicted, and the judge of gate 4
-        # also refutes for what the run is (synthetic data, a leak). Only the judge's own record is read.
-        return {"key": key, "kind": "claim", "record": record, "judged": row["assessment"],
-                "against": conclusions.arguments_of(db, project_id, record), "words": row["text"]}
-    if kind == "count":
-        return {"key": key, "kind": "count", "record": record, "value": value,
-                "what": review_report.about(db, project_id, record)}
-    return {"key": key, "kind": "citation", **writer.about_citation(db, project_id, record)}
-
-
-def build_inputs(db: Database, project_id: str, build_id: str) -> dict:
-    """What a build shows a reader, whatever the profile: its sections, its statements and their records, as texts."""
-    build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, build_id))
-    record = json.loads(build["made_from_json"])
-    outline = json.loads(db.one("SELECT body_json FROM manuscript_outline WHERE project_id = ? AND id = ?",
-                                (project_id, build["outline_id"]))["body_json"])
-    statements, records = [], {}
-    for item in record["statements"]:
-        text = db.one("SELECT text FROM statement WHERE project_id = ? AND id = ?",
-                      (project_id, item["statement"]))["text"]
-        # The keys of its records go with the statement: a claim prints no macro, so its binding is not in the words.
-        statements.append({"statement": item["statement"], "section": item["section"], "text": text,
-                           "rests_on": sorted(item["bindings"])})
-        for key, (kind, bound, field, value) in item["bindings"].items():
-            # A key names one record across a build, so a record is described once, where it first appears.
-            if key not in records:
-                records[key] = _described(db, project_id, key, kind, bound, field, value)
-    return {
-        "sections": json.dumps([{"key": section["key"], "title": section["title"], "says": section["says"]}
-                                for section in outline["sections"]], indent=2, ensure_ascii=False),
-        "text": json.dumps(statements, indent=2, ensure_ascii=False),
-        "records": json.dumps(list(records.values()), indent=2, ensure_ascii=False),
-    }
-
-
 def shown(db: Database, project_id: str, build_id: str, profile: str) -> dict:
     """The inputs of one reading: the lens of the profile, then what the build shows, and the board's rubric."""
-    inputs = {"lens": manuscript_review.PROFILES[profile], **build_inputs(db, project_id, build_id)}
+    inputs = {"lens": manuscript_review.PROFILES[profile], **build_content.content(db, project_id, build_id)}
     questions = manuscript_review.rubric(db, project_id) if profile == manuscript_review.BOARD else []
     if questions:
         inputs["rubric"] = json.dumps(questions, indent=2, ensure_ascii=False)

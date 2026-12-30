@@ -37,7 +37,7 @@ runs first), each through `localrun.execute`, each carrying its plan key (ADR-05
   a call that stops early is taken up by the next one: finished runs are never made again
 
 What a study must say to be run here, checked before anything is written: first what
-`study check` and `study sign` check (`design.file_problems`, through `static_problems`), but
+`study check` and `study sign` check (`studycheck.file_problems`, through `static_problems`), but
 the tests it asks for, which `study conclude` refuses (`hypotheses.problems`): its
 data come from the dataset manifests it names (split and columns), each range of a split
 inside the dataset and holding a complete window where a run needs one; every value a
@@ -72,6 +72,7 @@ import numpy as np
 
 from . import (
     agentjob,
+    agentrun,
     charter,
     contracts,
     deeprun,
@@ -101,8 +102,8 @@ from .models.naive import repeat_last
 from .provenance import Provenance
 
 ACTOR = "tool:gridrun"
-CONTRACT = "study_protocol"
-EXPERIMENT = "grid"
+CONTRACT = design.CONTRACT
+EXPERIMENT = grid.EXPERIMENT
 SELECTION = grid.SELECTION
 RULE = ("the completed tuning run with the lowest best validation loss, read from its recorded run "
         "manifest; ties go to the point written first; the test metrics are not read")
@@ -254,7 +255,7 @@ def static_problems(body: dict, directory: str | Path | None = None, *, packaged
     (its look-back) and the dataset manifests (a model trained elsewhere needs a dataset file;
     each range of a split must lie inside the dataset and hold a complete window where a run
     needs one). ``packaged=False`` leaves the models trained elsewhere out: `run` counts them
-    and leaves them while the study is not signed. `design.file_problems` calls this.
+    and leaves them while the study is not signed. `studycheck.file_problems` calls this.
     """
     said, manifests = [], {}
     if directory is not None:
@@ -382,8 +383,6 @@ def _agent_predictor(job: Path, source: Path, sha256: str, values: np.ndarray, s
     are scored outside it, like those of any local model.
     """
     def run_job():
-        from . import agentrun  # the runners' module; it does not import this one
-
         code, data, out = agentrun.job_folders(job)
         shutil.copyfile(source, code / agentjob.MODEL_FILE)
         if sha256_file(code / agentjob.MODEL_FILE) != sha256:
@@ -425,7 +424,7 @@ def _checked(home: Path, directory: Path) -> tuple[protocol_mod.Protocol, dict[s
     wrong = design.problems(found.body)
     if wrong:
         raise GridError("the design has problems: " + "; ".join(wrong))
-    # What `study check` and `study sign` say too (`design.file_problems`), then what depends on this machine.
+    # What `study check` and `study sign` say too (`studycheck.file_problems`), then what depends on this machine.
     # The tests the study asks for are not looked at here: `hypotheses` and `conclude` refuse them.
     wrong = [*design.agent_file_problems(found.body, directory),
              *static_problems(found.body, directory, packaged=found.signed)]
@@ -517,8 +516,6 @@ def _cannot_start(job: Path, runner) -> tuple[str | None, dict | None]:
     file the job wrote is read, and the folder is removed. With what the image said goes the id of
     the image (``image_id``) when the runner can give it (`agentrun.docker_runner`).
     """
-    from . import agentrun  # the runners' module; it does not import this one
-
     try:
         try:
             code, data, out = agentrun.job_folders(job)

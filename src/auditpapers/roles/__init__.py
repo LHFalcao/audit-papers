@@ -42,6 +42,8 @@ from ..hashing import sha256_json, sha256_text_normalized
 from ..providers.base import Generation, RunContext, StructuredProvider
 from ..providers.router import CALL_TIMEOUT_S, MAX_ATTEMPTS
 from ..security.prompts import build_prompt, estimate_tokens
+from ..session import runner
+from ..session.supervisor import Budget
 
 ROLE_DIR = Path(__file__).parent
 
@@ -174,9 +176,6 @@ def run_session(db: Database, contract: RoleContract, inputs: dict, *, home: Pat
                 workspace: Path, control: Path, cycle: str | None = None, attempt_no: int = 1,
                 run_ref: str | None = None, **options):
     """One recorded agent session of a session role, under the rails (session/runner.py)."""
-    from ..session import runner
-    from ..session.supervisor import Budget
-
     if contract.kind != "session":
         raise ContractViolation(f"{contract.role} is run as one call, not as a session")
     prompt, _ = render(contract, inputs)

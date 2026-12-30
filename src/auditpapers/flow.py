@@ -59,10 +59,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import approvals, conclusions, store
+from . import protocol as protocol_mod
 from . import results as results_mod
 from .db import Database
 from .hashing import sha256_file, sha256_json
-from .provenance import Provenance
+from .provenance import PLANNER, PROGRAMMER, REVIEWER, Provenance
 from .session import records as session_records
 from .signing import RATIONALE
 
@@ -73,9 +74,10 @@ PLAN_ACTION = "approve_plan"     # the action of a request on a plan of the agen
 _CANCELLED_CHARS = 200
 MODEL_FAILED = "ModelFailed:"       # how agentrun.execute starts the reason of such a failure
 OWNER, CODE, RUN = "human:owner", "code", "run"
-PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
+AGENT_SOURCE = "model:"             # how a source of a review that is a reviewer agent starts
 STUDY = "study"                     # the phase of a study's project, which this flow does not run
 STUDY_SIGNED = RATIONALE["study_protocol"]   # the rationale of the decision `study sign` records
+PASSED = ("approved", "executing", "completed")   # a request whose gate the owner passed
 _CLOSED = ("rejected", "cancelled", "failed")
 
 
@@ -177,6 +179,28 @@ def latest_review(db: Database, project_id: str, home: Path, code_sha256: str) -
             "findings": len(report.get("findings") or []), "report": report}
 
 
+def agent_among(sources) -> bool:
+    """Whether a reviewer agent is among the sources of a review.
+
+    The reviewer names each source of its findings; an agent's is "model:<provider>"
+    (``agents.reviewer.review``), the checklist's is not.
+    """
+    return any(str(source).startswith(AGENT_SOURCE) for source in sources or ())
+
+
+def reviewed_by_an_agent(review: dict | None) -> bool:
+    """Whether a recorded review passed and a reviewer agent took part (ADR-046).
+
+    ``review`` is what ``latest_review`` returns. A pass of the checklist alone, or one that
+    carries the mark of a file no agent answered for, is not an agent's review.
+    """
+    if review is None:
+        return False
+    report = review["report"]
+    return (report.get("verdict") == "pass" and not report.get("not_reviewed_by_agent")
+            and agent_among(report.get("sources")))
+
+
 def plan_at_gate(db: Database, row: dict, home: Path) -> dict | None:
     """The plan a request of gate 1 was made for, read from its file in the home.
 
@@ -213,7 +237,7 @@ def is_study(db: Database, project_id: str) -> bool:
     """Whether the project is a study's: the owner's signature of a study protocol is recorded
     in it (`study sign`), a protocol it recorded states hypotheses (the study_protocol
     contract), one of its runs answers a key of a study's plan (ADR-054), or one names its
-    study in its configuration (as `conclusions.study_of` reads it)."""
+    study in its configuration (as `grid.study_of` reads it)."""
     if db.one("SELECT 1 AS yes FROM decision WHERE project_id = ? AND subject_type = 'protocol' "
               "AND rationale = ? LIMIT 1", (project_id, STUDY_SIGNED)):
         return True
@@ -228,11 +252,8 @@ def is_study(db: Database, project_id: str) -> bool:
         if isinstance(config, dict) and config.get("study"):
             return True
     for row in db.query("SELECT body_json FROM protocol WHERE project_id = ?", (project_id,)):
-        try:
-            body = json.loads(row["body_json"] or "{}")
-        except ValueError:
-            continue
-        if isinstance(body, dict) and "hypotheses" in body:
+        body = protocol_mod.body_of(row)
+        if body is not None and protocol_mod.kind_of(body) == "study":
             return True
     return False
 
@@ -382,7 +403,7 @@ def _changed_since(db: Database, conclusion: dict, stale: int) -> str:
     `conclusions.shown` is the reader of the request's hashes here too.
     """
     if (conclusion["state"], conclusion["action"], conclusion["subject_type"]) != (
-            "approved", "approve_conclusions", "experiment"):
+            "approved", *approvals.CONCLUSIONS[1:]):
         return ""
     changed = conclusions.shown(db, approvals.get(db, conclusion["id"]))["changed"]
     if not changed:

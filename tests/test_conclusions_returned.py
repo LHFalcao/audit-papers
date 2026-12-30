@@ -23,7 +23,7 @@ from _util import ROOT, memory_db
 from test_conclusions_selfcontained import Judged
 from test_conclusions_study import GOOD, STUDY, A, B, World, cell, target
 
-from auditpapers import conclude, conclusions, design, gridrun, invalidation, pilot, protocol
+from auditpapers import conclude, conclusions, design, grid, gridrun, invalidation, pilot, protocol
 from auditpapers.data.ett import load_ett
 from auditpapers.data.fetch import locate
 from auditpapers.data.windows import Split, prepare
@@ -170,7 +170,7 @@ class WhatTheEvidenceSays(unittest.TestCase):
 
     def test_the_study_of_a_grid_trained_elsewhere_is_known(self):
         world = Returned(("Studied", "Ablated", "Naive"), cell(A))
-        self.assertEqual(conclusions.study_of(world.db, world.experiment), "s")
+        self.assertEqual(grid.study_of(world.db, world.experiment), "s")
 
 
 _CODE_STATE = None

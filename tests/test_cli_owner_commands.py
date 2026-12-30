@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
 from _util import DRAFT_PROTOCOL_DIR, tool
 from test_cli_flow import WithHome
 
@@ -186,6 +187,41 @@ class Tracebacks(Refusal):
                 self.refused(words, "protocol.yaml")
         if study.is_dir():
             self.refused(["protocol", "show", "--dir", str(study)], "Error:")
+
+    def test_a_dataset_manifest_with_a_syntax_error_is_refused_in_one_line_by_data_fetch(self):
+        """Final review R-0013: a YAML syntax error in a manifest ended `data fetch` in a traceback, since
+        yaml.YAMLError is not among the errors the command holds."""
+        folder = self.home / "edited"
+        shutil.copytree(DRAFT_PROTOCOL_DIR, folder)
+        name = yaml.safe_load((folder / "protocol.yaml").read_text(encoding="utf-8"))["dataset"]
+        (folder / name).write_text("name: [unclosed\nsha256: null\n", encoding="utf-8")
+        self.refused(["data", "fetch", "--protocol-dir", str(folder)], f"{Path(name).name} is not YAML")
+
+    def test_a_protocol_lock_that_is_not_the_object_this_code_writes_is_refused_in_one_line(self):
+        """Final review R-0099: a protocol.lock.json that is not JSON, or JSON that is not an object, ended
+        `protocol show` and `protocol sign` in a traceback."""
+        folder = self.home / "damaged"
+        shutil.copytree(DRAFT_PROTOCOL_DIR, folder)
+        for text in ("{", "[]", "null"):
+            (folder / "protocol.lock.json").write_text(text, encoding="utf-8")
+            for words in (["protocol", "show", "--dir", str(folder)],
+                          ["protocol", "sign", "--dir", str(folder), "--yes"]):
+                with self.subTest(text=text, words=words[:2]):
+                    self.refused(words, "protocol.lock.json is not a lock file")
+            self.assertEqual((folder / "protocol.lock.json").read_text(encoding="utf-8"), text)
+
+    def test_a_protocol_folder_that_cannot_be_read_is_refused_in_one_line_by_the_commands_that_run_it(self):
+        """Final review R-0011: `pilot run` held PilotError only and the commands of the flow held no
+        ValueError, so a mistyped folder or a damaged lock ended them in a traceback."""
+        damaged = self.home / "damaged"
+        shutil.copytree(DRAFT_PROTOCOL_DIR, damaged)
+        (damaged / "protocol.lock.json").write_text("{", encoding="utf-8")
+        self.refused(["pilot", "run", "--smoke", "--protocol-dir", str(self.home / "typo")], "cannot be read")
+        for words in (["pilot", "run", "--smoke", "--protocol-dir", str(damaged)],
+                      ["flow", "init", "--project", "p", "--protocol-dir", str(damaged), "--data", "synthetic"]):
+            with self.subTest(words=words[:2]):
+                self.refused(words, "protocol.lock.json is not a lock file")
+        self.assertEqual(self.db.query("SELECT id FROM run"), [])
 
     def test_folders_that_hold_no_package_are_refused_by_apuana_validate(self):
         package, returned = self.home / "package", self.home / "returned"

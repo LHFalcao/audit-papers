@@ -802,16 +802,16 @@ class Launchers(unittest.TestCase):
     def test_through_a_batch_file_an_argument_the_interpreter_would_misread_is_refused(self):
         for word in ('{"a": 1}', "a&b", "a|b", "100%", "a^b", "<in", "out>", "two\nlines", ""):
             with self.assertRaises(ProviderError, msg=word):
-                cli_adapters._check_batch_safe(["tool.cmd", "--flag", word])
-        cli_adapters._check_batch_safe(["tool.cmd", "-p", cli_adapters._INSTRUCTION, "*",
+                cli_adapters.check_batch_safe(["tool.cmd", "--flag", word])
+        cli_adapters.check_batch_safe(["tool.cmd", "-p", cli_adapters._INSTRUCTION, "*",
                                         r"D:\work dir\tmp\x\schema.json"])
 
     def test_every_fixed_word_of_both_command_lines_is_safe_through_a_batch_file(self):
         batch = Launcher(("tool.cmd",), batch=True)
-        cli_adapters._check_batch_safe(ClaudeCodeProvider(model="sonnet").command({}, batch))
-        cli_adapters._check_batch_safe(
+        cli_adapters.check_batch_safe(ClaudeCodeProvider(model="sonnet").command({}, batch))
+        cli_adapters.check_batch_safe(
             CodexProvider(model="m").command(batch, "schema.json", "answer.txt"))
-        cli_adapters._check_batch_safe(
+        cli_adapters.check_batch_safe(
             AntigravityProvider(model=MODEL).command(batch, "settings.json", "schema.json", 30))
 
 

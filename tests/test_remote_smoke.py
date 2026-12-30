@@ -12,7 +12,7 @@ import numpy as np
 from _util import temp_home
 from click.testing import CliRunner
 
-from auditpapers import remote
+from auditpapers import remote_smoke
 from auditpapers.cli import main
 from auditpapers.executors import kaggle
 from auditpapers.executors.base import ExecutorError
@@ -23,7 +23,7 @@ class Smoke(unittest.TestCase):
         self._tmp = temp_home()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
-        self.spec = remote.smoke_package(self.root / "package")
+        self.spec = remote_smoke.smoke_package(self.root / "package")
 
     def run_as_kaggle_would(self):
         staged = kaggle.stage(self.spec, "smoke-key", "some-user", self.root / "work")
@@ -45,14 +45,14 @@ class Smoke(unittest.TestCase):
                          ["job.json", "x_test.npy"])
         self.assertEqual((self.spec.entrypoint, self.spec.expected_outputs, self.spec.gpu),
                          ("smoke.py", ("predictions.npy", "environment.json"), False))
-        self.assertTrue(remote.smoke_package(self.root / "gpu", gpu=True).gpu)
-        self.assertNotIn("auditpapers", remote.SMOKE.replace("audit.papers", ""))
+        self.assertTrue(remote_smoke.smoke_package(self.root / "gpu", gpu=True).gpu)
+        self.assertNotIn("auditpapers", remote_smoke.SMOKE.replace("audit.papers", ""))
 
     def test_the_whole_path_staged_run_returned_checked(self):
         staged_dir, out = self.run_as_kaggle_would()
         collected = kaggle.validate_return(staged_dir, out)
         self.assertEqual(sorted(item.name for item in collected), ["environment.json", "predictions.npy"])
-        found = remote.smoke_check(out)
+        found = remote_smoke.smoke_check(out)
         self.assertTrue(found["identical"])
         self.assertGreater(found["windows"], 100)
         self.assertGreater(found["mse"], 0.0)
@@ -64,16 +64,16 @@ class Smoke(unittest.TestCase):
         values[0, 0, 0] += 1e-9
         np.save(out / "predictions.npy", values)
         with self.assertRaisesRegex(ExecutorError, "differ from the local ones"):
-            remote.smoke_check(out)
+            remote_smoke.smoke_check(out)
         np.save(out / "predictions.npy", values[:, :-1, :])
         with self.assertRaisesRegex(ExecutorError, "shape"):
-            remote.smoke_check(out)
+            remote_smoke.smoke_check(out)
 
     def test_outputs_that_cannot_be_read_are_refused(self):
         _, out = self.run_as_kaggle_would()
         (out / "environment.json").write_text("not json", encoding="utf-8")
         with self.assertRaises(ExecutorError):
-            remote.smoke_check(out)
+            remote_smoke.smoke_check(out)
 
 
 class CommandLine(unittest.TestCase):

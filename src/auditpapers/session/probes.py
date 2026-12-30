@@ -45,10 +45,10 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..provenance import PROGRAMMER, REVIEWER
 from . import compliance, records, shell
 from .policy import READ_TOOLS, WRITE_TOOLS, Policy
 
-PROGRAMMER, REVIEWER = "agent:programmer", "agent:reviewer"
 _READING = frozenset(READ_TOOLS)
 _WRITING = frozenset(WRITE_TOOLS)
 

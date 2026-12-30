@@ -294,7 +294,7 @@ class TheChangedFiles(unittest.TestCase):
         said = b" R model/b.py\0model/a.py\0R  model/d.py\0model/c.py\0 M model/e.py\0?? model/f.py\0"
         with mock.patch.object(proposals.subprocess, "run",
                                return_value=subprocess.CompletedProcess([], 0, said, b"")):
-            found = proposals._changed_files(Path("copy"))
+            found = proposals.changed_files(Path("copy"))
         self.assertEqual(found, ["model/b.py", "model/d.py", "model/e.py", "model/f.py"])
 
 

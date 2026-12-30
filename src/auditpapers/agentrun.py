@@ -122,7 +122,7 @@ from .data.synthetic import make_series
 from .data.windows import Split, prepare, proportional_split
 from .db import Database
 from .executors.base import JobSpec
-from .executors.local_docker import _name, ask_docker, build_command
+from .executors.local_docker import ask_docker, build_command, container_name
 from .hashing import sha256_bytes, sha256_file, sha256_tree
 from .ids import new_id
 from .models.naive import repeat_last
@@ -205,10 +205,29 @@ class Inputs:
     deviations: tuple = field(default_factory=tuple)
 
 
+def _read_from_folder(protocol_dir: str | Path, read, *args):
+    """What ``read(*args)`` returns from the protocol folder, or `AgentRunError` when it cannot be read.
+
+    A body outside its contract, a syntax error, a damaged lock and a path that cannot be opened
+    reach here as ValueError or OSError. A file that is not there is left as FileNotFoundError:
+    the caller says which file the folder lacks.
+    """
+    try:
+        return read(*args)
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError) as error:
+        raise AgentRunError(f"the protocol folder {protocol_dir} cannot be read: {error}") from error
+
+
 def load_inputs(protocol_dir: str | Path, home: str | Path, *, data: str = "real",
                 synthetic_rows: int = 2400, overrides: dict | None = None) -> Inputs:
-    """Read the protocol and the series. Real data needs a signed protocol and stored data."""
-    proto = protocol_mod.load(Path(protocol_dir))
+    """Read the protocol and the series. Real data needs a signed protocol and stored data.
+
+    `AgentRunError` for a folder that cannot be read or an input that is refused; FileNotFoundError
+    for a file the folder lacks.
+    """
+    proto = _read_from_folder(protocol_dir, protocol_mod.load, Path(protocol_dir))
     body = proto.body
     channels = tuple(body["task"]["features"])
     overrides = dict(overrides or {})
@@ -223,7 +242,8 @@ def load_inputs(protocol_dir: str | Path, home: str | Path, *, data: str = "real
             raise AgentRunError(
                 f"the features of the protocol are not the columns the loader of the dataset returns, in "
                 f"its order: {list(channels)} is written, {ETT_COLUMNS} is read")
-        manifest = contracts.load_yaml(Path(protocol_dir) / body["dataset"], "dataset_manifest")
+        manifest = _read_from_folder(protocol_dir, contracts.load_yaml, Path(protocol_dir) / body["dataset"],
+                                     "dataset_manifest")
         path = fetch.locate(home, manifest)
         if path is None:
             raise AgentRunError("dataset not found in the bronze layer: run "
@@ -593,7 +613,7 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
                     build_command(spec, out_dir, key, image=image, python_entrypoint=True,
                                   deadline_s=deadline, interactive=True, out_tmpfs_mb=JOB_OUT_MB),
                     talk, limit_s=deadline + 60,
-                    stop=lambda: ask_docker(["docker", "kill", _name(key)]))
+                    stop=lambda: ask_docker(["docker", "kill", container_name(key)]))
                 # Read while the container still exists: its memory report is asked of docker.
                 cause, account, error, where = _container_end(
                     code, took=time.monotonic() - started, deadline=deadline, late=late,
@@ -606,7 +626,7 @@ def docker_runner(image: str = JOB_IMAGE, *, timeout_s: int = 3600, cpus: float 
                 error, where = "JobFailed", "container"
             finally:
                 with contextlib.suppress(OSError):
-                    ask_docker(["docker", "rm", "--force", _name(key)])
+                    ask_docker(["docker", "rm", "--force", container_name(key)])
             return _ended(out_dir, code, said, broken, account=account, cause=cause, error=error,
                           where=where)
 
@@ -696,7 +716,7 @@ def _killed_for_memory(key: str) -> bool:
     """Whether Docker says the container of ``key`` was killed by its memory limit."""
     try:
         done = ask_docker(["docker", "inspect", "--type", "container", "--format",
-                           "{{.State.OOMKilled}}", _name(key)])
+                           "{{.State.OOMKilled}}", container_name(key)])
     except OSError:
         return False
     return done is not None and done.returncode == 0 and _answer(done) == "true"

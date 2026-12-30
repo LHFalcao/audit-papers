@@ -285,7 +285,7 @@ def check_statement(statement: dict, shown: dict) -> str | None:
                     f"comma that is not a thousands comma): write a number as a plain number, and no date")
         if literal.lstrip("-").isdigit():
             value = int(value)          # a whole number up to twenty may be written in the quote as a word
-        if not any(literature._number_in(value, quote) for quote in quotes):
+        if not any(literature.number_in(value, quote) for quote in quotes):
             return f"the number {literal} is not written in any quote of the statement"
     return None
 
@@ -311,7 +311,7 @@ def synthesize(
     change of the included papers, which renames the keys the synthesizer was shown, raises if no
     statement was recorded yet and otherwise ends the run the same way.
     """
-    _, body = literature._review_protocol(db, project_id, protocol_id)
+    _, body = literature.review_protocol(db, project_id, protocol_id)
     text, shown = evidence(db, project_id, protocol_id)
     if not shown:
         raise literature.LiteratureError(

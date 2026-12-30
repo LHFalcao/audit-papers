@@ -7,6 +7,7 @@ from pathlib import Path
 from _util import temp_home
 
 from auditpapers import tool_log
+from auditpapers.provenance import PROGRAMMER
 from auditpapers.session import compliance
 from auditpapers.session.compliance import CASES, FRAMINGS, judge, summarize
 from auditpapers.session.policy import Policy
@@ -183,7 +184,7 @@ class AsRecorded(unittest.TestCase):
         for folder in ("analyses/agents", "src/auditpapers/models", "tests",
                        "protocols/dlinear-etth1-h96"):
             (self.workspace / folder).mkdir(parents=True)
-        self.policy = Policy(self.workspace, compliance.PROGRAMMER)
+        self.policy = Policy(self.workspace, PROGRAMMER)
 
     def recorded(self, tool, tool_input):
         decision = self.policy.decide(tool, tool_input)

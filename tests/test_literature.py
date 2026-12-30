@@ -46,7 +46,7 @@ def human() -> Provenance:
 
 def include(db, project, protocol_id, paper) -> None:
     """The owner includes a paper at every stage its protocol names (its full text needs a stored text)."""
-    _, body = lit._review_protocol(db, project, protocol_id)
+    _, body = lit.review_protocol(db, project, protocol_id)
     for stage in lit.stages_of(body):
         lit.screen(db, project_id=project, protocol_id=protocol_id, paper_id=paper, stage=stage, verdict="include",
                    prov=human())
@@ -258,29 +258,29 @@ class Text(unittest.TestCase):
     def test_number_must_be_written_as_a_number(self):
         quote = "an MSE of 0.375 and an MAE of .399 over 1,000 windows at horizon 96."
         for value in (0.375, 0.399, 1000, 96):
-            self.assertTrue(lit._number_in(value, quote), value)
+            self.assertTrue(lit.number_in(value, quote), value)
         for value in (0.37, 0.75, 375, 100, 9, 6, 96.5, 1e-7):
-            self.assertFalse(lit._number_in(value, quote), value)
-        self.assertTrue(lit._number_in(0.375, "MSE 0.3750"))
-        self.assertTrue(lit._number_in(96.0, "horizon 96"))
-        self.assertFalse(lit._number_in(96, "horizon 96.5"))
+            self.assertFalse(lit.number_in(value, quote), value)
+        self.assertTrue(lit.number_in(0.375, "MSE 0.3750"))
+        self.assertTrue(lit.number_in(96.0, "horizon 96"))
+        self.assertFalse(lit.number_in(96, "horizon 96.5"))
 
     def test_digits_of_a_name_or_a_dropped_sign_are_not_the_number(self):
         names = {1: "We train DLinear on ETTh1 with the default configuration", 4: "the M4 competition data",
                  2: "an L2 penalty on the weights", 3: "a prompt for GPT-3 alone", 64: "PatchTST/64 is the stronger variant",
                  5: "an error of 1e-5 at most", 96: "a model of 96M parameters"}
         for value, quote in names.items():
-            self.assertFalse(lit._number_in(value, quote), (value, quote))
+            self.assertFalse(lit.number_in(value, quote), (value, quote))
         signed = lit.matching_form("the MSE changes by -0.5 and the MAE by −3.2% on Traffic, x=-1")
         for value, written in ((0.5, False), (-0.5, True), (3.2, False), (-3.2, True), (1, False), (-1, True)):
-            self.assertEqual(lit._number_in(value, signed), written, value)
+            self.assertEqual(lit.number_in(value, signed), written, value)
         ranged = "horizons 96-720 and a 5% subset"
         for value, written in ((96, True), (720, True), (-720, False), (5, True), (-3, False)):
-            self.assertEqual(lit._number_in(value, ranged + ", GPT-3"), written, value)
+            self.assertEqual(lit.number_in(value, ranged + ", GPT-3"), written, value)
         words = "twenty-five runs, five seeds"
         for value, written in ((20, False), (25, False), (5, True)):
-            self.assertEqual(lit._number_in(value, words), written, value)
-        self.assertFalse(lit._number_in(5, "fifty-five runs"))
+            self.assertEqual(lit.number_in(value, words), written, value)
+        self.assertFalse(lit.number_in(5, "fifty-five runs"))
 
     def test_a_statement_s_numbers_are_read_as_the_quote_s_are(self):
         text = "Wu2021 reports that GPT-3 features change the MSE by -0.5 over horizons 96-720 on ETTh1 (5%)."
@@ -292,9 +292,9 @@ class Text(unittest.TestCase):
         quote = lit.matching_form("a learning rate of 0.00005, a decay of 0.000025, a step of 1e-4 or "
                                   "2.5E-3, and 3.0 seeds")
         for value in (0.00005, 5e-05, 0.000025, 0.0001, 0.0025, 3, 3.0):
-            self.assertTrue(lit._number_in(value, quote), value)
+            self.assertTrue(lit.number_in(value, quote), value)
         for value in (0.0005, 1e-5, -0.0001, 4, 2.5, 25, 1, 5, float("nan"), float("inf"), True):
-            self.assertFalse(lit._number_in(value, quote), value)
+            self.assertFalse(lit.number_in(value, quote), value)
 
     def test_thousands_commas_and_exponents_are_read_in_a_statement_as_in_a_quote(self):
         # literature-M3: "1,000" is one number, the one the quote's "1,000" proves; and a number
@@ -303,8 +303,8 @@ class Text(unittest.TestCase):
                          ["1000", "12345678"])
         self.assertEqual(lit.numbers_written("a rate of 1e-5, then -2.5E+3 and 0.00005"),
                          ["1e-5", "-2.5E+3", "0.00005"])
-        self.assertTrue(lit._number_in(1000, "We evaluate DLinear on 1,000 windows drawn"))
-        self.assertFalse(lit._number_in(1, "We evaluate DLinear on 1,000 windows drawn"))
+        self.assertTrue(lit.number_in(1000, "We evaluate DLinear on 1,000 windows drawn"))
+        self.assertFalse(lit.number_in(1, "We evaluate DLinear on 1,000 windows drawn"))
         # A comma is a thousands comma only after a group of one to three digits that does not
         # start with 0, and before exactly three: any other comma between digits joins them into
         # one written form that proves no number (a decimal comma, or a list with no spaces).
@@ -314,8 +314,8 @@ class Text(unittest.TestCase):
         # A passage comes from a paper: an exponent past what a decimal holds is read, and matches nothing.
         for quote in ("a rate of 1e999999999999999999999 here", "a rate of 1e-999999999999999999999 here"):
             self.assertEqual(len(lit.numbers_written(quote)), 1)
-            self.assertFalse(lit._number_in(1.0, quote))
-            self.assertFalse(lit._number_in(0, quote))
+            self.assertFalse(lit.number_in(1.0, quote))
+            self.assertFalse(lit.number_in(0, quote))
 
     def test_a_zero_padded_part_or_a_decimal_comma_proves_no_number(self):
         # review of the fixes (1): a date, a time or a decimal comma is no number of the value its
@@ -328,13 +328,13 @@ class Text(unittest.TestCase):
                    (5, "a ratio of 1,05 is used"), (1.05, "a ratio of 1,05 is used"),
                    (0, "over 1,0000 runs in total"), (1, "over 1,0000 runs in total"), (2020, "in 2019,2020"))
         for value, quote in refused:
-            self.assertFalse(lit._number_in(value, quote), (value, quote))
+            self.assertFalse(lit.number_in(value, quote), (value, quote))
         found = ((2016, "data from 2016 onward"), (30, "logged at 09:30 every day"), (0, "a loss of 0 here"),
                  (720, "horizons 96-720 and 2016-07"), (96, "horizons 96-720 and 2016-07"),
                  (0.5, "a rate of 0.5 here"), (1375, "over 1,375 runs"), (1000.5, "a sum of 1,000.5 here"),
                  (1e-5, "a rate of 1e-05 here"))
         for value, quote in found:
-            self.assertTrue(lit._number_in(value, quote), (value, quote))
+            self.assertTrue(lit.number_in(value, quote), (value, quote))
         self.assertEqual(lit.numbers_written("on 2016-07-01 at 09:30, 0,375"), ["2016-07-01", "09", "30", "0,375"])
         for literal in ("07", "-07", "00.5", "0,375", "2019,2020", "2016-07-01", "1e999999999999999999999"):
             self.assertIsNone(lit.number_value(literal), literal)
@@ -345,10 +345,10 @@ class Text(unittest.TestCase):
         # review of the fixes (4): "one of the strongest baselines" says nothing of a count of one.
         for value, quote in ((1, "DLinear is one of the strongest baselines on ETTh1"),
                              (1, "one of them diverged")):
-            self.assertFalse(lit._number_in(value, quote), (value, quote))
+            self.assertFalse(lit.number_in(value, quote), (value, quote))
         for value, quote in ((2, "two of the three runs diverged"), (3, "two of the three runs diverged"),
                              (1, "with one seed only"), (5, "five runs")):          # a count of a group is a count
-            self.assertTrue(lit._number_in(value, quote), (value, quote))
+            self.assertTrue(lit.number_in(value, quote), (value, quote))
 
     def test_a_quote_may_not_start_inside_an_exponent_or_a_fraction(self):
         # review of the fixes (3): "3 steps" out of "2.5E+3 steps" and "2 of the data" out of "1/2 of the data".

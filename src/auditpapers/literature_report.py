@@ -64,7 +64,7 @@ class ReportError(ValueError):
 
 def _review(db: Database, project_id: str, protocol_id: str) -> tuple[dict, dict]:
     try:
-        return literature._review_protocol(db, project_id, protocol_id)
+        return literature.review_protocol(db, project_id, protocol_id)
     except literature.LiteratureError as error:
         raise ReportError(str(error)) from error
 

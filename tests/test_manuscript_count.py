@@ -15,8 +15,8 @@ from test_literature_gate import approve
 from test_manuscript import raw_insert
 from test_review_grades import Survey
 
-from auditpapers import approvals, manuscript, manuscript_build, review_report
-from auditpapers.agents import manuscript_reviewer, writer
+from auditpapers import approvals, literature_report, manuscript, manuscript_build
+from auditpapers.agents import build_content, manuscript_reviewer, writer
 
 INCLUDED = r"The review included \res{n1} papers."
 OUT_OF_DATE = "the review changed since this count: run `literature report` again"
@@ -24,7 +24,7 @@ OUT_OF_DATE = "the review changed since this count: run `literature report` agai
 
 class Counted(Survey):
     def report(self):
-        return {item["name"]: item["id"] for item in review_report.report(self.db, self.a, self.pid, HUMAN)["counts"]}
+        return {item["name"]: item["id"] for item in literature_report.report(self.db, self.a, self.pid, HUMAN)["counts"]}
 
     def bound(self, record, key="n1", **more):
         return {"key": key, "kind": "count", "record": record, **more}
@@ -190,7 +190,7 @@ class ANewReport(Counted):
         approve(self.db, made["approval"])
         self.exclude(self.nie)                                 # included goes from two to one
         self.assertEqual((self.stale("statement", changes), self.stale("manuscript_build", made["build"])), (0, 0))
-        out = review_report.report(self.db, self.a, self.pid, HUMAN)
+        out = literature_report.report(self.db, self.a, self.pid, HUMAN)
         self.assertEqual(out["stale"], [("statement", changes), ("manuscript_build", made["build"])])
         self.assertEqual((self.stale("statement", changes), self.stale("statement", stays)), (1, 0))
         self.assertEqual(approvals.get(self.db, made["approval"])["state"], "cancelled")
@@ -204,7 +204,7 @@ class ANewReport(Counted):
         made = self.build()
         approve(self.db, made["approval"])
         self.search([])                                        # another search that brings no paper
-        out = review_report.report(self.db, self.a, self.pid, HUMAN)
+        out = literature_report.report(self.db, self.a, self.pid, HUMAN)
         self.assertEqual((out["written"], out["stale"]), (True, []))
         self.assertEqual((self.stale("statement", written), approvals.get(self.db, made["approval"])["state"]),
                          (0, "approved"))
@@ -212,10 +212,10 @@ class ANewReport(Counted):
     def test_decisions_that_return_to_what_was_counted_need_no_new_report(self):
         counts = self.report()
         self.exclude(self.nie)
-        self.assertFalse(review_report.current(self.db, self.a, counts["included"]))
+        self.assertFalse(literature_report.current(self.db, self.a, counts["included"]))
         include(self.db, self.a, self.pid, self.nie)           # he includes it again: the state is what was counted
-        self.assertTrue(review_report.current(self.db, self.a, counts["included"]))
-        self.assertFalse(review_report.report(self.db, self.a, self.pid, HUMAN)["written"])
+        self.assertTrue(literature_report.current(self.db, self.a, counts["included"]))
+        self.assertFalse(literature_report.report(self.db, self.a, self.pid, HUMAN)["written"])
 
     def test_a_number_that_changes_two_reports_later_still_reaches_the_statement(self):
         counts = self.report()
@@ -224,7 +224,7 @@ class ANewReport(Counted):
         self.report()                                          # the same number: the statement stays
         self.assertEqual(self.stale("statement", written), 0)
         self.exclude(self.nie)
-        out = review_report.report(self.db, self.a, self.pid, HUMAN)
+        out = literature_report.report(self.db, self.a, self.pid, HUMAN)
         self.assertEqual((out["stale"], self.stale("statement", written)), ([("statement", written)], 1))
 
 
@@ -240,7 +240,7 @@ class TheAgents(Counted):
 
     def test_a_kind_the_reviewer_does_not_know_is_not_read_as_a_citation(self):
         with self.assertRaises(ValueError) as raised:
-            manuscript_reviewer._described(self.db, self.a, "x1", "rumour", "rec_1", None, None)
+            build_content.record_shown(self.db, self.a, "x1", "rumour", "rec_1", None, None)
         self.assertIn("'rumour' is not a kind of record", str(raised.exception))
 
     def test_the_writer_is_given_a_count_under_a_key_with_its_words(self):

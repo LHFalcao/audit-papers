@@ -79,6 +79,15 @@ class SchemaValidation(unittest.TestCase):
         with self.assertRaises(KeyError):
             contracts.schema("does_not_exist")
 
+    def test_a_file_that_is_not_yaml_breaks_its_contract(self):
+        """Final review R-0013: a YAML syntax error left the reader as yaml.YAMLError, which is not a
+        ValueError, so the commands that hold ContractError or ValueError ended in a traceback."""
+        with temp_home() as tmp:
+            path = Path(tmp) / "dataset_manifest.yaml"
+            path.write_text("name: [unclosed\nsha256: null\n", encoding="utf-8")
+            with self.assertRaisesRegex(contracts.ContractError, r"dataset_manifest\.yaml is not YAML.*line 2"):
+                contracts.load_yaml(path, "dataset_manifest")
+
 
 class LimitsWrittenTwice(unittest.TestCase):
     def test_a_limit_the_code_holds_as_a_constant_is_the_one_its_schema_states(self):

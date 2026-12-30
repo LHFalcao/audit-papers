@@ -50,14 +50,13 @@ from __future__ import annotations
 
 import json
 
-from . import audit, invalidation, literature_gate, review_report, store, synthesis
+from . import approvals, audit, invalidation, literature_gate, literature_report, store, synthesis
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
 
-GATE = 4
-ACTION = "approve_synthesis"
-SUBJECT = "review_conclusions"            # the subject id is the protocol row of the review
+# The kind of the request, written once in approvals.py; the subject id is the protocol row of the review.
+GATE, ACTION, SUBJECT = approvals.SYNTHESIS
 PART = "conclusions"                      # `literature submit --part conclusions`
 ACTOR = literature_gate.ACTOR             # the requester, as for the two requests of gate 6
 GRADER = "tool:review-conclusions"        # who a grade is written by
@@ -70,6 +69,13 @@ _HASHED = {"code": "the statements and their grades",
 # What a grade that changed reaches: the text written on it and the builds made from that text.
 _REACHES = invalidation.MANUSCRIPT_TEXT
 NOT_ASKED = literature_gate.NOT_ASKED
+# How `problems` ends a sentence whose missing thing is a command of the owner that calls no
+# model, and the `literature` command each names. `article` reads the endings to say whose move
+# the conclusions are, `article_acts` to advise the command.
+RUN_CONCLUDE = "run `literature conclude`"
+RUN_REPORT = "run `literature report`"
+RUN_REPORT_AGAIN = f"{RUN_REPORT} again"
+HIS_COMMANDS = {RUN_CONCLUDE: "conclude", RUN_REPORT: "report", RUN_REPORT_AGAIN: "report"}
 
 
 class ConclusionsError(ValueError):
@@ -82,7 +88,7 @@ class ConclusionsError(ValueError):
 
 def _review(db: Database, project_id: str, protocol_id: str) -> dict:
     try:
-        return literature_gate._review(db, project_id, protocol_id)
+        return literature_gate.review_row(db, project_id, protocol_id)
     except literature_gate.GateError as error:
         raise ConclusionsError(str(error)) from error
 
@@ -289,13 +295,13 @@ def bundle(db: Database, project_id: str, protocol_id: str) -> dict:
     report with the protocol and the state of the review now."""
     row = _review(db, project_id, protocol_id)
     found = graded(db, project_id, protocol_id)
-    last = review_report.newest(db, project_id, protocol_id)
+    last = literature_report.newest(db, project_id, protocol_id)
     return {"code": sha256_json([[item["claim_id"], item["text"], item["stored"], item["stale"]] for item in found]),
             "data": literature_gate.hashed_links(found),
             "config": sha256_json({
                 "protocol": row["sha256"], "report": last and last["report"],
                 "counts": last and [[item["name"], item["value"]] for item in last["counts"]],
-                "state": review_report.state_sha256(db, project_id, protocol_id)})}
+                "state": literature_report.state_sha256(db, project_id, protocol_id)})}
 
 
 def problems(db: Database, project_id: str, protocol_id: str) -> list[str]:
@@ -309,14 +315,14 @@ def problems(db: Database, project_id: str, protocol_id: str) -> list[str]:
         if item["stored"] != item["grade"]:
             held = "has no grade" if item["stored"] == UNGRADED else f"is graded {item['stored']}"
             found.append(f"{item['claim_id']} {held} and the records now give {_named(item['grade'])}: "
-                         "run `literature conclude`")
+                         f"{RUN_CONCLUDE}")
     if not any(item["grade"] != UNGRADED for item in fresh):
         found.append("no statement of the newest synthesis can be given a grade: `literature conclude` says why")
-    last = review_report.newest(db, project_id, protocol_id)
+    last = literature_report.newest(db, project_id, protocol_id)
     if last is None:
-        found.append("no report of the review is recorded: run `literature report`")
-    elif last["state_sha256"] != review_report.state_sha256(db, project_id, protocol_id):
-        found.append("the review changed since its report: run `literature report` again")
+        found.append(f"no report of the review is recorded: {RUN_REPORT}")
+    elif last["state_sha256"] != literature_report.state_sha256(db, project_id, protocol_id):
+        found.append(f"the review changed since its report: {RUN_REPORT_AGAIN}")
     return found
 
 
@@ -390,7 +396,7 @@ def shown(db: Database, row: dict) -> dict:
                          "usable": sum(1 for link in item["citations"] if link["usable"])},
             "citations": [{key: link[key] for key in ("claim_passage_id", "relation", "paper", "quote", "left_out",
                                                       "owner", "on_list", "usable")} for link in item["citations"]]})
-    last = review_report.newest(db, project_id, protocol_id)
+    last = literature_report.newest(db, project_id, protocol_id)
     return {"review": review["name"], "version": review["version"], "same": not different, "changed": different,
             "problems": problems(db, project_id, protocol_id), "statements": statements, "left_out": left_out,
             "report": last and last["report"], "counts": last["counts"] if last else []}

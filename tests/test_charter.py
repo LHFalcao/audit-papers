@@ -170,6 +170,20 @@ class CommandLine(Directory):
         self.assertNotIn("ideation", shown.output)
         self.assertIn("to sign   fill in: venue.ai_policy.url", shown.output)
 
+    def test_a_lock_that_is_not_the_object_this_code_writes_is_refused_in_one_line(self):
+        """Final review R-0099: a charter.lock.json that is JSON but not an object ended every charter
+        command in a traceback (AttributeError), and one that is not JSON did not name the file."""
+        directory = str(self.write(complete()))
+        for text in ("[]", "null", "{"):
+            (self.dir / charter.LOCK_NAME).write_text(text, encoding="utf-8")
+            for words in (("show", "--dir", directory), ("sign", "--dir", directory, "--yes")):
+                with self.subTest(text=text, words=words[0]):
+                    done = self.run_cli(*words)
+                    self.assertEqual(done.exit_code, 1, done.output)
+                    self.assertIsInstance(done.exception, SystemExit, done.exception)
+                    self.assertIn("charter.lock.json is not a lock file", done.output)
+            self.assertEqual((self.dir / charter.LOCK_NAME).read_text(encoding="utf-8"), text)
+
     def test_sign_is_refused_until_the_policy_is_recorded_then_recorded_as_a_decision(self):
         directory = str(self.write(body()))
         refused = self.run_cli("sign", "--dir", directory, "--yes")

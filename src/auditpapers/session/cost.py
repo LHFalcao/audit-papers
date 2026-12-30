@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .. import store
 from ..db import connect, home_url
-from ..provenance import Provenance
+from ..provenance import PROGRAMMER, Provenance
 from . import files, hook, runner
 
 # Kind of call: tool, input, and the exit code the hook must give for it.
@@ -50,7 +50,7 @@ def measure(runs: int = 20, env: dict | None = None) -> list[dict]:
         db = connect(home_url(home))
         store.ensure_project(db, "hook-cost", Provenance("human:owner", "hook cost measurement"))
         db.close()
-        spec = files.SessionSpec(project="hook-cost", role="agent:programmer",
+        spec = files.SessionSpec(project="hook-cost", role=PROGRAMMER,
                                  session_id="ses_cost", workspace=workspace, home=home)
         pre_tool_use = files.settings(spec)["hooks"]["PreToolUse"]
         # The one matcher and its one hook: the command a session's harness starts.

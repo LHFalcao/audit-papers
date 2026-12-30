@@ -332,7 +332,7 @@ class Studies(WithProject):
         self.assertEqual(flow.position(self.db, self.alpha, self.home).phase, "study")
 
     def test_runs_whose_configuration_names_their_study_make_a_study_s_project_too(self):
-        # As conclusions.study_of reads them: older grid runs carry no plan key.
+        # As grid.study_of reads them: older grid runs carry no plan key.
         Records(self.db, self.alpha).run("DLinear", 1, {"mse": 0.4}, config={"study": "a-study", "lookback": 96})
         self.assertEqual(flow.position(self.db, self.alpha, self.home).phase, "study")
         Records(self.db, self.beta).run("DLinear", 1, {"mse": 0.4}, config={"lookback": 96, "note": "study"})

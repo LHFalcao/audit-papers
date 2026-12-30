@@ -73,11 +73,6 @@ def bundle_hash(folder: str | Path) -> str:
                         if path.is_file()})
 
 
-def _approved(db: Database, project_id: str, build_id: str) -> bool:
-    return db.one("SELECT 1 AS yes FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
-                  "'manuscript_build' AND subject_id = ? AND state = 'approved'", (project_id, build_id)) is not None
-
-
 def checklist(db: Database, project_id: str, manuscript_id: str, home: str | Path) -> dict:
     """The items of the submission checklist for the newest build of a manuscript. Writes nothing.
 
@@ -90,17 +85,17 @@ def checklist(db: Database, project_id: str, manuscript_id: str, home: str | Pat
     def say(key: str, state: str, what: str) -> None:
         items.append({"key": key, "state": state, "what": what})
 
-    newest = manuscript_review.newest_build(db, project_id, manuscript_id)
+    newest = manuscript_build.newest(db, project_id, manuscript_id)
     if newest is None:
         say("build", FAILED, "the manuscript has no build (`auditpapers manuscript build`)")
         return {"build": None, "items": items, "failed": ["build"]}
     build = db.one("SELECT * FROM manuscript_build WHERE project_id = ? AND id = ?", (project_id, newest["id"]))
-    approved = _approved(db, project_id, build["id"])
+    approved = manuscript_build.approved(db, project_id, build["id"])
     wrong = ([] if approved else ["it is not approved at gate 4"]) + (["it is stale"] if build["stale"] else [])
     say("build", FAILED if wrong else PASSED,
         f"the newest build is {build['id']}: " + ("; ".join(wrong) if wrong else "approved at gate 4, not stale"))
-    changed = [problem for problem in manuscript_build.verify(db, project_id, build["id"], home)
-               if not problem.startswith("the build is stale")]
+    # a stale build already failed the item `build` above: `files` is its two files and its record
+    changed = manuscript_build.file_problems(build, home) + manuscript_build.record_problems(db, project_id, build)
     say("files", FAILED if changed else PASSED,
         "; ".join(changed) if changed else "the text and the bibliography are the files the build wrote")
     review = manuscript_review.state(db, project_id, manuscript_id)
@@ -248,7 +243,7 @@ def record(db: Database, project_id: str, bundle_id: str, submitted_on: str, hom
             raise SubmissionError(f"{bundle_id} is already recorded as submitted")
         if row["stale"] or row["build_stale"]:
             raise SubmissionError(f"the build of {bundle_id} went stale: build again, have it read, export a new bundle")
-        if not _approved(db, project_id, row["build"]):
+        if not manuscript_build.approved(db, project_id, row["build"]):
             raise SubmissionError(f"the build of {bundle_id} is not approved at gate 4")
         folder = Path(home) / row["uri"]
         if not folder.is_dir() or bundle_hash(folder) != row["sha256"]:
@@ -270,7 +265,7 @@ def state(db: Database, project_id: str) -> dict:
         "SELECT s.id, s.bundle_id AS bundle, s.build_id AS build, s.venue, s.submitted_on, s.reference, "
         "b.stale AS build_stale FROM venue_submission s JOIN manuscript_build b ON b.id = s.build_id "
         "WHERE s.project_id = ? ORDER BY s.created_at, s.id", (project_id,))
-    holds = [row for row in rows if not row["build_stale"] and _approved(db, project_id, row["build"])]
+    holds = [row for row in rows if not row["build_stale"] and manuscript_build.approved(db, project_id, row["build"])]
     return {"bundles": exported, "submissions": rows, "holding": holds, "closed": bool(holds)}
 
 

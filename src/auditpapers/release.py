@@ -210,11 +210,11 @@ def _approved_builds(db: Database, project_id: str, home: Path) -> tuple[dict[st
     files: dict[str, bytes] = {}
     builds = db.query(
         "SELECT b.* FROM manuscript_build b JOIN approval a ON a.subject_id = b.id AND a.project_id = b.project_id "
-        "AND a.gate = 4 AND a.subject_type = 'manuscript_build' AND a.state = 'approved' "
-        "WHERE b.project_id = ? ORDER BY b.created_at, b.id", (project_id,))
+        "AND a.gate = ? AND a.subject_type = ? AND a.state = 'approved' "
+        "WHERE b.project_id = ? ORDER BY b.created_at, b.id",
+        (manuscript_build.GATE, manuscript_build.SUBJECT, project_id))
     for row in builds:
-        changed = [problem for problem in manuscript_build.verify(db, project_id, row["id"], home)
-                   if "missing" in problem or "changed after the build" in problem]
+        changed = manuscript_build.file_problems(row, home)
         if changed:
             raise ReleaseError(f"the approved build {row['id']} is not released as it is: " + "; ".join(changed))
         files[f"builds/{row['id']}/main.tex"] = (home / row["tex_uri"]).read_bytes()
@@ -292,8 +292,9 @@ def not_in(db: Database, project_id: str, release_row: dict, home: str | Path) -
     if manifest is None:
         return None
     held = {item["path"].split("/")[1] for item in manifest["items"] if item["path"].startswith("builds/")}
-    approved = db.query("SELECT subject_id FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
-                        "'manuscript_build' AND state = 'approved' ORDER BY created_at, id", (project_id,))
+    approved = db.query("SELECT subject_id FROM approval WHERE project_id = ? AND gate = ? AND subject_type = ? "
+                        "AND state = 'approved' ORDER BY created_at, id",
+                        (project_id, manuscript_build.GATE, manuscript_build.SUBJECT))
     return [row["subject_id"] for row in approved if row["subject_id"] not in held]
 
 

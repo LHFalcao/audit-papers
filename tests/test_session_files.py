@@ -18,7 +18,7 @@ from _util import HUMAN, ROOT, temp_home
 
 from auditpapers import store
 from auditpapers.db import connect
-from auditpapers.providers.cli_adapters import _check_batch_safe
+from auditpapers.providers.cli_adapters import check_batch_safe
 from auditpapers.session import files, policy
 from auditpapers.session.files import TICKET_VARIABLE, ServiceLink, SessionSpec
 from auditpapers.session.service import Served, SessionService
@@ -384,7 +384,7 @@ class CommandLine(WithSpec):
 
     def test_every_fixed_word_survives_a_batch_file(self):
         plain = files.SessionFiles(Path("control/ses.settings.json"), Path("control/ses.mcp.json"))
-        _check_batch_safe(["claude.cmd", *files.claude_arguments(plain, model="sonnet",
+        check_batch_safe(["claude.cmd", *files.claude_arguments(plain, model="sonnet",
                                                                   max_turns=5)])
 
     def test_only_a_version_with_every_key_used_here_may_start_a_session(self):

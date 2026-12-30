@@ -11,6 +11,11 @@ from dataclasses import dataclass, field
 
 from .ids import utcnow
 
+# The three roles of the cell that plans, writes and reviews the code of an experiment. Every
+# module that names one takes it from here; `session/policy.py`, which the hook loads and which
+# imports nothing of the package, writes the programmer's name itself.
+PLANNER, PROGRAMMER, REVIEWER = "agent:planner", "agent:programmer", "agent:reviewer"
+
 _ACTOR = re.compile(r"^(human|agent|tool):[a-z0-9][a-z0-9_.-]{0,62}$")
 
 

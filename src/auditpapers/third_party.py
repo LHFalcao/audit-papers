@@ -27,6 +27,7 @@ from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
+from . import USER_AGENT
 from .contracts import load_yaml
 from .data.fetch import HashMismatch, received, store_bronze
 from .hashing import sha256_bytes, sha256_file
@@ -35,7 +36,6 @@ from .ids import utcnow
 LOCK = "manifest.lock.json"
 HOSTS = ("github.com", "codeload.github.com")
 MAX_ARCHIVE_BYTES = 200_000_000
-USER_AGENT = "auditpapers/0.0.1"
 
 Download = Callable[[str, Path], None]
 
@@ -119,6 +119,28 @@ def _stored_archive(home: str | Path, name: str, manifest: dict, lock: dict) -> 
     return None
 
 
+def _read_lock(path: Path) -> dict | None:
+    """The lock beside a manifest as `fetch` wrote it, or None when the code was never pinned.
+
+    A lock that is not an object holding the commit, the archive hash and the hash of every file
+    used is refused, and never read as "no lock": pinning again is a decision, made by removing
+    the file on purpose.
+    """
+    if not path.is_file():
+        return None
+    try:
+        lock = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        lock = None
+    whole = (isinstance(lock, dict) and isinstance(lock.get("commit"), str)
+             and isinstance(lock.get("archive_sha256"), str) and isinstance(lock.get("files"), dict))
+    if not whole:
+        raise ThirdPartyError(f"{path.name} is not a lock file this code wrote (a JSON object with `commit`, "
+                              "`archive_sha256` and `files`): restore it, or remove it on purpose to pin the "
+                              "code again")
+    return lock
+
+
 def fetch(manifest_path: str | Path, home: str | Path, *, download: Download | None = None) -> dict:
     """Fetch the pinned commit once, check the files used against the lock, or write the lock.
 
@@ -127,7 +149,7 @@ def fetch(manifest_path: str | Path, home: str | Path, *, download: Download | N
     manifest_path = Path(manifest_path)
     manifest = load(manifest_path)
     lock_path = manifest_path.with_name(LOCK)
-    lock = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path.is_file() else None
+    lock = _read_lock(lock_path)
     if lock and lock.get("commit") != manifest["origin"]["commit"]:
         raise ThirdPartyError("the lock was written for another commit: a new commit is a new decision; "
                               "remove the lock on purpose to pin it again")

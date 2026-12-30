@@ -100,17 +100,33 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import approvals, callguard, flow, ledger, roles
+from . import (
+    agentjob,
+    agentrun,
+    approvals,
+    callguard,
+    flow,
+    ledger,
+    literature,
+    metrics,
+    orchestration,
+    roles,
+    screening,
+    synthesis,
+)
 from . import results as results_mod
 from .agents import reviewer
 from .db import Database
 from .hashing import sha256_file, sha256_json, sha256_text_normalized
 from .ids import new_id, utcnow
+from .orchestration import conductor
+from .orchestration import workers as cell_workers
 from .provenance import Provenance
 from .providers.base import ProviderError, RunContext, StructuredProvider
 from .review import benchmark, checklist
 
-REVIEWER = "agent:reviewer"
+# The actor a measurement is recorded under: the scratch project `measure` commands create.
+ACTOR = "tool:measure"
 SCRIPT_REASON = "approved by the measurement script in a scratch home, not reviewed by a person"
 MAX_STEPS = 40
 BASELINE = Path(__file__).resolve().parents[2] / "benchmarks" / "agents_v0" / "baseline.json"
@@ -170,7 +186,7 @@ def reviewer_reliability(db: Database, project_id: str, providers: list[Structur
         by_checklist = [f.to_dict() for f in checklist.review(case["code"], labels["spec"])]
         runs = []
         for number in range(1, repeats + 1):
-            ctx = RunContext(db=db, run_id=run_ref, project_id=project_id, agent=REVIEWER)
+            ctx = RunContext(db=db, run_id=run_ref, project_id=project_id, agent=flow.REVIEWER)
             try:
                 generation, hits = roles.run_structured(
                     ctx, providers, contract,
@@ -447,13 +463,11 @@ def require_scratch(home: Path, why: str = "gates are approved by a script") -> 
 def cell_run(db: Database, home: Path, project_id: str, workers, *,
              max_steps: int = MAX_STEPS) -> dict:
     """Run one flow to its end with the gates approved by the script. Scratch homes only."""
-    from .orchestration import advance
-
     home = require_scratch(home)
     by_script = _by_script()
     trace, approved, ended = [], [], "step limit"
     for _ in range(max_steps):
-        step = advance(db, project_id, home, workers)
+        step = orchestration.advance(db, project_id, home, workers)
         if step.did:
             trace.append({"worker": step.did, "note": step.note})
         if step.note:
@@ -504,10 +518,7 @@ def cell_repeat(setup) -> dict:
     what `cell_run` found, with the project's name, the summary of its results beside the
     published numbers and the hash of the model the programmer left in the working copy.
     """
-    from . import agentjob, agentrun
-    from .orchestration import workers
-
-    found = cell_run(setup.db, setup.home, setup.project_id, workers.build(setup))
+    found = cell_run(setup.db, setup.home, setup.project_id, cell_workers.build(setup))
     found["project"] = setup.project
     found["results"] = cell_summary(setup.db, setup.home, setup.project_id, setup.inputs.body["targets"],
                                     model=setup.inputs.body["model"]["name"])
@@ -530,8 +541,6 @@ def cell_summary(db: Database, home: Path, project_id: str, targets: list, *, mo
     request `measure cell` gives the agents (cli._CELL_REQUEST) still asks for DLinear in words,
     whatever `model` is.
     """
-    from . import agentrun, metrics
-
     found = {(row["model"], row["metric"]): row
              for row in results_mod.summary(results_mod.final_metrics(db, project_id))}
     cells, missing = [], []
@@ -590,8 +599,6 @@ def conductor_choices(db: Database, project_id: str, providers: list[StructuredP
     which is what the flow would have done, and is left out of `stable` and `as_expected`. A
     case with no answered repeat is named in `no_answer` and not scored.
     """
-    from .orchestration import conductor
-
     if repeats < 1:
         raise ValueError("at least one repeat")
     run_ref = new_id("mea")
@@ -644,8 +651,6 @@ def review_standin(db: Database, home: Path, project_id: str, protocol_id: str, 
     Each row says in its own text that a script wrote it. Nothing here is a judgment: it
     makes the later steps run, and no accuracy can be measured against it.
     """
-    from . import literature, screening, synthesis
-
     require_scratch(home, "the owner's place is taken by a script")
     by_script = _by_script()
     done: dict[str, int] = {}

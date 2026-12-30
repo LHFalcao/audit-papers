@@ -30,13 +30,13 @@ from auditpapers import (
     keepout,
     ledger,
     lessons,
+    literature_report,
     manuscript,
     manuscript_build,
     protocol,
     release,
     response,
     review_conclusions,
-    review_report,
     store,
     submission,
     synthesis,
@@ -145,7 +145,7 @@ class Next(base.Article):
         """A survey whose phases 1 and 7 are closed: the next act is in the manuscript."""
         self.literature_closed()
         review_conclusions.conclude(self.db, self.project_id, self.pid, OWNER)
-        review_report.report(self.db, self.project_id, self.pid, OWNER)
+        literature_report.report(self.db, self.project_id, self.pid, OWNER)
         self.approve(review_conclusions.submit(self.db, self.project_id, self.pid, OWNER))
         self.assertEqual(self.phase(7).state, "closed")
 
@@ -514,7 +514,7 @@ class ASurvey(Next):
         act = self.act(review="r")
         self.assertEqual((act.name, act.kind, act.command),
                          ("survey.report", "code", "auditpapers literature report --dir r"))
-        review_report.report(self.db, self.project_id, self.pid, OWNER)
+        literature_report.report(self.db, self.project_id, self.pid, OWNER)
         act = self.act(review="r")
         self.assertEqual((act.name, act.kind, act.command),
                          ("survey.submit", "owner", "auditpapers literature submit --part conclusions --dir r"))
@@ -765,7 +765,8 @@ class TheAnswerToReviewers(Next):
         got = self.received()
         waiting = {"rounds": [{"missing": ["1 item(s) wait for your decision: rsp_1"], "waiting": ["rsp_1"],
                                "reviews": [got["review"]], "manuscript": self.manuscript_id, "build": "bld"}]}
-        standin = types.SimpleNamespace(state=lambda db, project_id: waiting, items=response.items)
+        # The module as it is, its names of the sentences included, with another `state`.
+        standin = types.SimpleNamespace(**{**vars(response), "state": lambda db, project_id: waiting})
         with mock.patch.object(article_acts, "response", standin):    # the position reads the records as they are
             act = self.act()
         self.assertEqual((act.name, act.kind, act.ids), ("response.decide", "owner", ("rsp_1",)))

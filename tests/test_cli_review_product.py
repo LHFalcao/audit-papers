@@ -13,7 +13,7 @@ from test_cli_literature_gate import ONE, CommandLine
 from test_manuscript import OUTLINE
 from test_synthesis import NIE_MSE, ZENG_MSE, build, provider, statement
 
-from auditpapers import approvals, manuscript, manuscript_build, review_report, synthesis
+from auditpapers import approvals, literature_report, manuscript, manuscript_build, synthesis
 from auditpapers import literature as lit
 from auditpapers import review_conclusions as conclusions
 from auditpapers.cli import main
@@ -285,5 +285,5 @@ class ACountInAManuscript(Product):
         answers.write_text(json.dumps([{"statements": [], "missing": []}]), encoding="utf-8")
         said = self.refused("manuscript", "write", *self.ON, "--section", "results", "--count",
                             self.counts["included"], "--provider", "answers", "--answers", str(answers))
-        self.assertIn(review_report.OUT_OF_DATE, said)
+        self.assertIn(literature_report.OUT_OF_DATE, said)
         self.assertEqual(self.file_db.one("SELECT COUNT(*) AS n FROM statement")["n"], 0)

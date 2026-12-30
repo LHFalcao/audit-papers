@@ -145,14 +145,9 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     if unfinished:
         raise ErrorAnalysisError(f"the grid is not finished: {len(unfinished)} of {len(final)} final runs are "
                                  "neither completed nor reported as failed")
-    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
-    experiment = project and db.one(
-        "SELECT e.id FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.project_id = ? "
-        "AND e.name = ? AND p.project_id = ? AND p.sha256 = ?",
-        (project["id"], hypotheses.EXPERIMENT, project["id"], found.sha256))
-    if not experiment:
+    project_id, experiment_id = grid.experiment_of(db, body, found.sha256)
+    if experiment_id is None:
         raise ErrorAnalysisError("no run of this version of the study protocol is recorded: nothing to analyse")
-    project_id = project["id"]
 
     missing = [{"cell": cell.id, "model": model["name"]} for cell in design.cells(body) for model in body["models"]
                if any((item.model, item.cell) == (model["name"], cell.id) for item in final)
@@ -170,7 +165,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
         with db.tx():
             for row in rows:
                 store.insert(db, "analysis", {
-                    "project_id": project_id, "experiment_id": experiment["id"], "kind": "exploratory", "test": TEST,
+                    "project_id": project_id, "experiment_id": experiment_id, "kind": "exploratory", "test": TEST,
                     "design_json": row["design"], "result_json": row["result"], "protocol_sha256": found.sha256,
                     "deviation": WHY}, prov)
         written = len(rows)

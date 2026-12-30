@@ -1,6 +1,6 @@
 """Extraction by a model: what one paper reports for each field of the protocol.
 
-(``extraction.py`` turns a PDF into passages. This module asks a model to read them.)
+(``pdf_reading.py`` turns a PDF into passages. This module asks a model to read them.)
 
 An extractor is asked about one paper in a call with no tools. It is given the fields of
 the signed protocol and the passages of the paper, numbered, and nothing else. For each
@@ -144,7 +144,7 @@ def check(answer: dict, kinds: dict, by_ordinal: dict, flagged: set) -> tuple[di
         return None, f"the quote is not in passage {passage['ordinal']} character for character"
     except literature.LiteratureError as error:
         return None, str(error)
-    if kind == "number" and not literature._number_in(value, quote):
+    if kind == "number" and not literature.number_in(value, quote):
         return None, "the number is not written in the quote"
     if kind == "list":
         if not value or not all(isinstance(item, str) and item.strip() for item in value):
@@ -170,8 +170,8 @@ def extract_paper(
     again after the report when it ends the run (``callguard.ends_a_batch``), so that ``extract_waiting``
     stops there.
     """
-    _, body = literature._review_protocol(db, project_id, protocol_id)
-    literature._require(db, "paper", paper_id, project_id)
+    _, body = literature.review_protocol(db, project_id, protocol_id)
+    literature.require_row(db, "paper", paper_id, project_id)
     document, passages = _document(db, project_id, paper_id)
     kinds = {item["name"]: item["type"] for item in body["extraction_fields"]}
     by_ordinal = {row["ordinal"]: row for row in passages}

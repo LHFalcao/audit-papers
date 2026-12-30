@@ -94,8 +94,8 @@ class Numbers(unittest.TestCase):
                 quote = f"the model reaches {form} on ETTh1 after tuning"
                 self.assertEqual([Decimal(literal) for literal in lit.numbers_written(quote)],
                                  [Decimal(repr(value))], (value, form))
-                self.assertTrue(lit._number_in(value, quote), (value, form))
-                self.assertFalse(lit._number_in(-value, quote), (value, form))      # the sign is the number's
+                self.assertTrue(lit.number_in(value, quote), (value, form))
+                self.assertFalse(lit.number_in(-value, quote), (value, form))      # the sign is the number's
 
     def test_another_number_is_not_found(self):
         for _ in range(400):
@@ -103,19 +103,19 @@ class Numbers(unittest.TestCase):
             if Decimal(repr(value)) == Decimal(repr(other)):
                 continue
             for form in _forms(other):
-                self.assertFalse(lit._number_in(value, f"the model reaches {form} on ETTh1"), (value, form))
+                self.assertFalse(lit.number_in(value, f"the model reaches {form} on ETTh1"), (value, form))
 
     def test_the_digits_of_a_name_are_no_number_and_a_range_is_two(self):
         for _ in range(200):
             first, second = self.rng.randint(1, 999), self.rng.randint(1000, 9999)
             named = f"runs of GPT-{first}, ETTh{first}, PatchTST/{first}, v{first}.2 and a {first}M model"
             self.assertEqual(lit.numbers_written(named), [], named)
-            self.assertFalse(lit._number_in(first, named), named)
+            self.assertFalse(lit.number_in(first, named), named)
             spanned = f"over the {first}-{second} horizons"
-            self.assertTrue(lit._number_in(first, spanned) and lit._number_in(second, spanned), spanned)
-            self.assertFalse(lit._number_in(-second, spanned), spanned)
+            self.assertTrue(lit.number_in(first, spanned) and lit.number_in(second, spanned), spanned)
+            self.assertFalse(lit.number_in(-second, spanned), spanned)
             dropped = f"the error changes by -{first} points"
-            self.assertEqual((lit._number_in(first, dropped), lit._number_in(-first, dropped)), (False, True))
+            self.assertEqual((lit.number_in(first, dropped), lit.number_in(-first, dropped)), (False, True))
 
     def test_a_zero_padded_part_or_a_decimal_comma_is_no_number(self):
         for _ in range(200):
@@ -127,7 +127,7 @@ class Numbers(unittest.TestCase):
                 for value in (small, other, -small, small / 10, other / 1000):
                     if value in (2016, 30):                     # the year and the minutes are written whole
                         continue
-                    self.assertFalse(lit._number_in(value, quote), (value, quote))
+                    self.assertFalse(lit.number_in(value, quote), (value, quote))
 
 
 if __name__ == "__main__":

@@ -112,7 +112,7 @@ class TwoStudiesOfOneArticle(Runner):
         self.assertEqual([row["name"] for row in rows], ["first-study", "second-study"])
         self.assertTrue(flow.is_study(self.db, project_id))
         signed = [row["sha256"] for row in rows if row["signed"]]
-        self.assertEqual(manuscript._protocol_of(self.db, project_id), signed[-1] if signed else "unsigned")
+        self.assertEqual(manuscript.protocol_of(self.db, project_id), signed[-1] if signed else "unsigned")
 
     def test_a_study_that_names_no_article_keeps_the_project_of_its_id(self):
         self.study()

@@ -151,7 +151,9 @@ def _npm_target(shim: Path, executable: str, package: str) -> Path | None:
     return target
 
 
-def _check_batch_safe(argv: list[str]) -> None:
+def check_batch_safe(argv: list[str]) -> None:
+    """Refuse a command for a batch file when an argument is empty or holds a character the Windows command
+    interpreter would read as its own: such a file is run through it, so the word would not arrive as written."""
     for word in argv[1:]:
         if not word or _BATCH_UNSAFE & set(word):
             raise ProviderError(
@@ -328,7 +330,7 @@ class ClaudeCodeProvider:
         argv = self.command(schema, launcher)
         native = "--json-schema" in argv      # what command() decided for this launcher
         if launcher.batch:
-            _check_batch_safe(argv)
+            check_batch_safe(argv)
         with tempfile.TemporaryDirectory(prefix="auditpapers-claude-") as empty:
             out = _run(argv, timeout_s=timeout_s, cwd=empty,
                        stdin=prompt if native else _with_schema(prompt, schema),
@@ -455,7 +457,7 @@ class CodexProvider:
             argv = self.command(launcher, str(schema_path) if schema_path else None,
                                 str(answer_path))
             if launcher.batch:
-                _check_batch_safe(argv)
+                check_batch_safe(argv)
             out = _run(argv, timeout_s=timeout_s, cwd=str(empty),
                        stdin=prompt if self.native_schema else _with_schema(prompt, schema),
                        extra_env=self.extra_env, explain=_codex_said)
@@ -666,7 +668,7 @@ class AntigravityProvider:
                 schema_path.write_text(json.dumps(schema), encoding="utf-8")
             argv = self.command(launcher, str(settings_path), str(schema_path) if schema_path else None, timeout_s)
             if launcher.batch:
-                _check_batch_safe(argv)
+                check_batch_safe(argv)
             said = prompt if self.native_schema else _with_schema(prompt, schema)
             line = json.dumps({"event": "user", "message": {"content": said}}) + "\n"
             try:

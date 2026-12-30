@@ -108,6 +108,13 @@ class Job(TrainingWorld, unittest.TestCase):
         with self.assertRaisesRegex(ExecutorError, "cannot be read"):
             self.check(out)
 
+    def test_a_dataset_manifest_that_is_not_yaml_is_refused(self):
+        """Final review R-0013: a syntax error in the dataset manifest left the job code as yaml.YAMLError,
+        which no caller holds, where the refusal of the executors belongs."""
+        self.dataset_manifest.write_text("name: [unclosed\nsha256: null\n", encoding="utf-8")
+        with self.assertRaisesRegex(ExecutorError, "dataset_manifest.yaml is not YAML"):
+            self.check(self.returned())
+
 
 class TheRealManifest(unittest.TestCase):
     def test_the_configuration_of_patchtst_names_every_field_the_job_needs(self):

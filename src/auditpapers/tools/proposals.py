@@ -31,18 +31,16 @@ from .. import answers, approvals, contracts, flow, store
 from .. import protocol as protocol_mod
 from ..codestate import working_copy_sha256
 from ..hashing import sha256_file, sha256_json
-from ..provenance import Provenance
+from ..provenance import PLANNER, PROGRAMMER, Provenance
 from ..security.static_checks import check_code
 from ..session.policy import READ_ONLY
 from . import Refusal, Registry, Session, Tool
 
-PLANNER, PROGRAMMER = "agent:planner", "agent:programmer"
 _ID = {"type": "string", "minLength": 1, "maxLength": 80}
 _BRANCH = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$"}
 # Where an experiment's code may not be: the session policy's read-only areas, here as prefixes
 # from the top of the working copy (the policy matches them at any depth and in any case).
 _NOT_EXPERIMENT_CODE = tuple(f"{area}/" for area in READ_ONLY)
-_OPEN = ("approved", "executing", "completed")
 _WAIT = ("Stop here: only the owner decides this request. Do not start the work it would "
          "allow, and do not ask again with other words.")
 
@@ -133,7 +131,7 @@ def _newest_dataset_sha(db, project_id: str) -> str:
     return dataset["sha256"] if dataset else "no-dataset"
 
 
-def _changed_files(workspace: Path) -> list[str]:
+def changed_files(workspace: Path) -> list[str]:
     """Paths git reports as changed or new in a working copy, relative, with forward slashes."""
     try:
         done = subprocess.run(  # nosec B603 B607 - fixed words, no shell
@@ -179,11 +177,11 @@ def _code_propose(session: Session, arguments: dict) -> dict:
                             "(the outline of a manuscript, an idea of an article)",
                       retry="Take the id from approval_status; do not write it from memory.",
                       stop="Stop after one more attempt.")
-    if plan["state"] not in _OPEN:
+    if plan["state"] not in flow.PASSED:
         raise Refusal(f"The plan is {plan['state']}, not approved.",
                       cause="code is proposed only for a plan the owner approved at gate 1",
                       stop="Stop: wait for the owner. Do not propose code for this plan.")
-    changed = [path for path in _changed_files(workspace) if path.endswith(".py")]
+    changed = [path for path in changed_files(workspace) if path.endswith(".py")]
     if not changed:
         raise Refusal("No Python file was written or changed in the working copy.",
                       cause="there is no code to propose",

@@ -19,7 +19,7 @@ from test_manuscript import raw_insert
 
 from auditpapers import extractor, leads, store
 from auditpapers import literature as lit
-from auditpapers import review_report as report
+from auditpapers import literature_report as report
 from auditpapers.provenance import PermissionDenied, Provenance
 
 RELEASED = "We release the code at a public repository"

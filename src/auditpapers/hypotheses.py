@@ -45,9 +45,9 @@ from .stats.contract import run as run_test
 from .tables import read_table
 
 ACTOR = "tool:hypotheses"
-CONTRACT = gridrun.CONTRACT
-EXPERIMENT = gridrun.EXPERIMENT     # the experiment the grid runner records the runs under
-TEST = "hypothesis_test"
+CONTRACT = design.CONTRACT
+EXPERIMENT = grid.EXPERIMENT       # the experiment the grid runner records the runs under
+TEST = design.HYPOTHESIS_TEST
 STATISTICS = ("diebold_mariano",)
 UNITS = ("forecast_origin",)
 LOSS = {"mse": "squared_error", "mae": "absolute_error"}
@@ -279,27 +279,24 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     if unfinished:
         raise HypothesisError(f"the grid is not finished: {len(unfinished)} of {len(final)} final runs are neither "
                               "completed nor reported as failed")
-    project = db.one("SELECT id FROM project WHERE name = ?", (store.project_name(body),))
-    experiment = project and db.one(
-        "SELECT e.id FROM experiment e JOIN protocol p ON p.id = e.protocol_id WHERE e.project_id = ? "
-        "AND e.name = ? AND p.project_id = ? AND p.sha256 = ?", (project["id"], EXPERIMENT, project["id"], found.sha256))
-    if not experiment:
+    project_id, experiment_id = grid.experiment_of(db, body, found.sha256)
+    if experiment_id is None:
         raise HypothesisError("no run of this version of the study protocol is recorded: nothing to test")
     data = gridrun.series(home, found)
     wrong = [item for item in data.values() if isinstance(item, str)]
     if wrong:
         raise HypothesisError("the leak checks of the study cannot be made: " + "; ".join(wrong))
     tables: dict = {}
-    found_leaks = leaks(db, home, body, project["id"], final, data, tables)
+    found_leaks = leaks(db, home, body, project_id, final, data, tables)
 
-    tests = [_one(db, home, project["id"], body, final, hypothesis, cell, found, tables, found_leaks)
+    tests = [_one(db, home, project_id, body, final, hypothesis, cell, found, tables, found_leaks)
              for hypothesis in body["hypotheses"] for cell in design.hypothesis_cells(body, hypothesis)]
     correction = body["analysis"]["multiple_comparisons"]["correction"]
     adjusted = multiple.adjust([1.0 if test["p_value"] is None else test["p_value"] for test in tests], correction)
 
     query = ("SELECT id, kind, deviation, design_json, result_json FROM analysis WHERE project_id = ? AND test = ? "
              "AND protocol_sha256 = ? ORDER BY created_at, id")
-    recorded = db.query(query, (project["id"], TEST, found.sha256))
+    recorded = db.query(query, (project_id, TEST, found.sha256))
     if recorded:
         if [json.loads(row["design_json"]) for row in recorded] != json.loads(json.dumps(
                 [test["design"] for test in tests])):
@@ -311,7 +308,7 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
     with db.tx():
         for test, value in zip(tests, adjusted, strict=True):
             store.insert(db, "analysis", {
-                "project_id": project["id"], "experiment_id": experiment["id"],
+                "project_id": project_id, "experiment_id": experiment_id,
                 "kind": "exploratory" if test["deviations"] else "confirmatory", "test": TEST,
                 "design_json": test["design"],
                 "result_json": {"test": test["design"]["statistic"], "alpha": test["alpha"],
@@ -321,5 +318,5 @@ def run(db: Database, home: str | Path, directory: str | Path, *, run_ref: str |
                                 "sources": test["sources"]},
                 "protocol_sha256": found.sha256, "deviation": "; ".join(test["deviations"]) or None,
             }, prov)
-    return {"tests": _told(db.query(query, (project["id"], TEST, found.sha256))), "written": len(tests),
+    return {"tests": _told(db.query(query, (project_id, TEST, found.sha256))), "written": len(tests),
             "leaks": found_leaks}

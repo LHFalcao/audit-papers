@@ -6,7 +6,7 @@ import unittest
 from _flow_world import FlowWorld
 
 from auditpapers import audit, flow
-from auditpapers.callguard import CallLimitReached
+from auditpapers.callguard import RUN, CallLimitReached
 from auditpapers.flow import Position
 from auditpapers.orchestration import advance, worker_for
 
@@ -79,7 +79,7 @@ class Stepping(WithWorld):
     def test_a_call_a_limit_refuses_ends_the_step_as_a_recorded_stop_and_not_an_error(self):
         def refused(position):
             self.world.calls.append("plan")
-            raise CallLimitReached("this run already made 300 agent calls (limit 300)")
+            raise CallLimitReached("this run already made 300 agent calls (limit 300)", lock=RUN)
 
         self.workers = dataclasses.replace(self.workers, plan=refused)
         step = self.step()

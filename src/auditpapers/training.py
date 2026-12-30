@@ -28,6 +28,7 @@ import numpy as np
 import yaml
 
 from . import metrics, third_party
+from .contracts import yaml_problem
 from .data import fetch
 from .data.ett import load_ett
 from .data.windows import Split, prepare
@@ -49,7 +50,10 @@ REPLACEABLE = tuple(name for name in _MODEL_FIELDS if name != "seq_len") + (
 
 
 def _dataset(home: str | Path, dataset_manifest: str | Path) -> tuple[dict, Path]:
-    manifest = yaml.safe_load(Path(dataset_manifest).read_text(encoding="utf-8"))
+    try:
+        manifest = yaml.safe_load(Path(dataset_manifest).read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise ExecutorError(f"{Path(dataset_manifest).name} is not YAML: {yaml_problem(error)}") from error
     path = fetch.locate(home, manifest)
     if path is None:
         raise ExecutorError("dataset not found in the bronze layer: run `auditpapers data fetch` first")

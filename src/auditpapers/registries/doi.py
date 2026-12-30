@@ -12,8 +12,9 @@ from __future__ import annotations
 import json
 import urllib.parse
 
-from ..literature import normalize_doi
-from .base import USER_AGENT, RegistryError, Transport, http_get
+from .. import USER_AGENT
+from ..literature_text import normalize_doi
+from .base import RegistryError, Transport, http_get
 
 NAME = "doi"
 API = "https://doi.org/api/handles"

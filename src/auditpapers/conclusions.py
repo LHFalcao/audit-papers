@@ -48,7 +48,17 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import approvals, audit, claim_lint, design, invalidation, metrics, results_table, store
+from . import (
+    approvals,
+    audit,
+    claim_lint,
+    design,
+    grid,
+    invalidation,
+    metrics,
+    results_table,
+    store,
+)
 from .db import Database
 from .hashing import sha256_json
 from .provenance import Provenance
@@ -56,7 +66,7 @@ from .results import first_completed_by_key
 
 ACTOR = "tool:advocate"
 ARGUMENTS_AS_TEXT = "text"      # in the bundle of a gate 4 request: its arguments were hashed as recorded text
-STUDY_TEST = "hypothesis_test"      # the analysis rows `hypotheses` writes, one per hypothesis and cell
+STUDY_TEST = design.HYPOTHESIS_TEST  # the analysis rows `hypotheses` writes, one per hypothesis and cell
 UNJUDGED = "proposed"               # what a claim's assessment is until the judge has read it
 ABLATION_RULE = ("the removed component explains the result when the error of the ablation is more than 1% "
                  "above the model's")
@@ -158,36 +168,12 @@ def _baselines_missed(db: Database, project_id: str, experiment_id: str, targets
     return missed
 
 
-def _said(config_json: str | None) -> dict:
-    """What the configuration of a run says of the planned run it answers, read alike for a run made here
-    and for one trained elsewhere.
-
-    A run made here keeps the study, the kind of run, the cell and the origin of its code at the top of
-    its configuration (`gridrun.run`). A run trained elsewhere keeps the job it was sent (`deeprun.record`):
-    the study and the kind are in ``job.plan``, the cell in ``job.cell``, and nothing says an agent wrote it.
-    """
-    try:
-        said = json.loads(config_json or "{}")
-    except (ValueError, TypeError):
-        return {}
-    if not isinstance(said, dict):
-        return {}
-    job = said.get("job")
-    if not isinstance(job, dict):
-        return said
-    plan = job["plan"] if isinstance(job.get("plan"), dict) else {}
-    cell = job["cell"] if isinstance(job.get("cell"), dict) else {}
-    return {"study": plan.get("study"), "kind": plan.get("kind"), "dataset": cell.get("dataset"),
-            "lookback": cell.get("lookback", job.get("lookback")), "horizon": cell.get("horizon", job.get("horizon")),
-            "seed": job.get("seed")}
-
-
 def _known(rows: list[dict]) -> dict:
     """What the evidence of a claim says of it, for the self-containment check: only what all of it agrees on."""
     def one(values: set):
         return next(iter(values)) if len(values) == 1 else None
 
-    horizon = one({_said(row["config_json"]).get("horizon") for row in rows})
+    horizon = one({grid.run_said(row["config_json"]).get("horizon") for row in rows})
     return {"model": one({row["model_name"] for row in rows}), "dataset": one({row["dataset_name"] for row in rows}),
             "horizon": horizon if isinstance(horizon, int) and not isinstance(horizon, bool) else None,
             "metrics": sorted({row["metric_name"] for row in rows})}
@@ -197,17 +183,10 @@ def _agent_code(rows: list[dict]) -> dict:
     """The models of a claim's evidence whose runs say their code was written by an agent, with its hash."""
     found = {}
     for row in rows:
-        said = _said(row["config_json"])
+        said = grid.run_said(row["config_json"])
         if said.get("origin") == "agent":
             found[row["model_name"]] = str(said.get("code_sha256") or "unknown")
     return found
-
-
-def _cell_of(config_json: str | None) -> str | None:
-    """The cell a run of a study was made for, as its configuration names it; None for any other run."""
-    said = _said(config_json)
-    parts = [said.get(name) for name in ("dataset", "lookback", "horizon")]
-    return None if any(part is None for part in parts) else design.id_of_cell(*parts)
 
 
 def _planned_runs(body: dict) -> dict[str, tuple[str, str]]:
@@ -250,31 +229,13 @@ def _others(db: Database, project_id: str, experiment_id: str, metric: str, stor
     for row in rows:
         if row["plan_key"] is not None and answers.get(row["plan_key"]) != row["run_id"]:
             continue
-        kind, where = (planned or {}).get(row["plan_key"]) or (_said(row["config_json"]).get("kind"),
-                                                               _cell_of(row["config_json"]))
+        kind, where = (planned or {}).get(row["plan_key"]) or (grid.run_said(row["config_json"]).get("kind"),
+                                                               grid.cell_of(row["config_json"]))
         wanted = (roles.get(row["name"]) == "reference" if stored_role == "baseline"
                   else roles.get(row["name"]) == "ablation" and ablation_of.get(row["name"]) == claimed)
         if kind == "final" and wanted and cell is not None and where == cell:
             kept.append({"name": row["name"], "value": row["value"]})
     return kept
-
-
-def study_named(config_json: str | None) -> str | None:
-    """The study the configuration of a run names, or None: read alike for a run made here and for one
-    trained elsewhere (`_said`)."""
-    study = _said(config_json).get("study")
-    return str(study) if study else None
-
-
-def study_of(db: Database, experiment_id: str) -> str | None:
-    """The study whose grid this experiment is, or None: the one its runs carry in their configuration,
-    a run made here or one trained elsewhere."""
-    for row in db.query("SELECT config_json FROM run WHERE experiment_id = ? ORDER BY created_at, id",
-                        (experiment_id,)):
-        study = study_named(row["config_json"])
-        if study:
-            return study
-    return None
 
 
 def _argument(level: str, text: str) -> dict:
@@ -682,8 +643,9 @@ def request_gate(
     if unjudged:
         raise ValueError(f"claims not assessed by the judge: {unjudged}")
     prov = Provenance(ACTOR, source or f"experiment:{experiment_id}", run_ref=run_ref)
+    gate, action, subject_type = approvals.CONCLUSIONS
     return approvals.request(
-        db, project_id=project_id, gate=4, action="approve_conclusions", subject_type="experiment",
+        db, project_id=project_id, gate=gate, action=action, subject_type=subject_type,
         subject_id=experiment_id,
         bundle={
             "code": sha256_json([[c["claim_id"], c["text"]] for c in challenges]),

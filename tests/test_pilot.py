@@ -379,6 +379,35 @@ class Guards(unittest.TestCase):
         with temp_home() as tmp, self.assertRaisesRegex(pilot.PilotError, "not signed"):
             _run(tmp, data="real", overrides=None)
 
+    def test_a_protocol_folder_that_cannot_be_read_is_a_refusal_of_the_pilot(self):
+        """Final review R-0011: a folder with no protocol, a protocol that fails its contract, a damaged
+        lock or a manifest with a syntax error left `run_pilot` as OSError or ValueError, which
+        `pilot run` does not hold, so the command ended in a traceback."""
+        import shutil
+
+        def no_protocol(folder):
+            (folder / "protocol.yaml").unlink()
+
+        def outside_the_contract(folder):
+            path = folder / "protocol.yaml"
+            path.write_text(path.read_text(encoding="utf-8") + "\nsurprise: 1\n", encoding="utf-8")
+
+        def damaged_lock(folder):
+            (folder / "protocol.lock.json").write_text("{", encoding="utf-8")
+
+        def manifest_not_yaml(folder):
+            (folder / "dataset_manifest.yaml").write_text("name: [unclosed\nsha256: null\n", encoding="utf-8")
+
+        for damage in (no_protocol, outside_the_contract, damaged_lock, manifest_not_yaml):
+            with self.subTest(damage=damage.__name__), temp_home() as tmp:
+                directory = Path(tmp) / "protocol"
+                shutil.copytree(DRAFT_PROTOCOL_DIR, directory)
+                damage(directory)
+                db = memory_db()
+                with self.assertRaisesRegex(pilot.PilotError, "the protocol folder .* cannot be read"):
+                    _run(tmp, db=db, protocol_dir=directory)
+                self.assertEqual(db.query("SELECT id FROM project"), [])
+
     def test_real_data_needs_target_values_confirmed_by_a_human(self):
         import shutil
 

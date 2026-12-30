@@ -12,11 +12,11 @@ HAS_LANGGRAPH = importlib.util.find_spec("langgraph") is not None
 
 def refused_plan(world):
     """A planner whose call the outer lock refuses, every time it is called."""
-    from auditpapers.callguard import CallLimitReached
+    from auditpapers.callguard import DAY, CallLimitReached
 
     def plan(position):
         world.calls.append("plan")
-        raise CallLimitReached("the subscription calls of all projects used 7000001 tokens")
+        raise CallLimitReached("the subscription calls of all projects used 7000001 tokens", lock=DAY)
 
     return plan
 

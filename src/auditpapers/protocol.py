@@ -70,6 +70,24 @@ def body_hash(body: dict) -> str:
     return sha256_json({k: v for k, v in body.items() if k != "status"})
 
 
+def read_lock(path: Path) -> dict:
+    """The lock file at ``path`` as the object `sign` wrote.
+
+    Only this code writes a lock, so one that is not JSON, or is JSON of another shape, was
+    damaged by hand or by a merge: ValueError naming the file, for the caller to refuse in a
+    sentence. A lock that is an object with another hash is not an error: it is an unsigned body.
+    """
+    try:
+        lock = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"{path.name} is not a lock file this code wrote (it is not JSON: {error}); "
+                         "restore it, or remove it and sign again") from error
+    if not isinstance(lock, dict):
+        raise ValueError(f"{path.name} is not a lock file this code wrote (a JSON object); "  # noqa: TRY004
+                         "restore it, or remove it and sign again")      # a damaged file, refused like bad JSON
+    return lock
+
+
 def load(directory: str | Path, contract: str = "protocol") -> Protocol:
     """Read ``protocol.yaml`` against its contract (``review_protocol`` for a literature review)."""
     directory = Path(directory)
@@ -78,7 +96,7 @@ def load(directory: str | Path, contract: str = "protocol") -> Protocol:
     lock_path = directory / LOCK_NAME
     signed, signed_by, signed_at = False, None, None
     if lock_path.exists():
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        lock = read_lock(lock_path)
         signed = lock.get("sha256") == digest
         signed_by = lock.get("signed_by") if signed else None
         signed_at = lock.get("signed_at") if signed else None
@@ -108,7 +126,30 @@ def sign(directory: str | Path, signer: str, contract: str = "protocol", *,
 
 
 # What tells the three kinds of recorded protocol apart: a key only that contract has.
-_OTHER_KINDS = ("inclusion_criteria", "hypotheses")     # a literature review; a study
+_OTHER_KINDS = {"inclusion_criteria": "review", "hypotheses": "study"}
+
+
+def body_of(row) -> dict | None:
+    """The body of a recorded protocol (a row of the table ``protocol`` with its ``body_json``).
+
+    A row with no body reads as ``{}``. None when the text cannot be parsed or is not a JSON
+    object: every reader passes such a row over or refuses it, none of them breaks on it.
+    """
+    try:
+        body = json.loads(row["body_json"] or "{}")
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def kind_of(body: dict) -> str:
+    """Which kind of protocol a recorded body is: ``review``, ``study`` or ``experiment``.
+
+    A literature review is known by its ``inclusion_criteria`` and a study by its ``hypotheses``;
+    a body with neither is the protocol of an experiment. The keys are looked for in that order.
+    No contract takes a body with both (each refuses the other's key).
+    """
+    return next((kind for key, kind in _OTHER_KINDS.items() if key in body), "experiment")
 
 
 def of_experiment(db, project_id: str) -> dict | None:
@@ -122,11 +163,8 @@ def of_experiment(db, project_id: str) -> dict | None:
     """
     for row in db.query("SELECT name, version, sha256, signed, body_json FROM protocol WHERE project_id = ? "
                         "ORDER BY created_at DESC, id DESC", (project_id,)):
-        try:
-            body = json.loads(row["body_json"] or "{}")
-        except ValueError:
-            continue
-        if isinstance(body, dict) and not any(key in body for key in _OTHER_KINDS):
+        body = body_of(row)
+        if body is not None and kind_of(body) == "experiment":
             return {"name": row["name"], "version": row["version"], "sha256": row["sha256"],
                     "signed": row["signed"], "body": body}
     return None

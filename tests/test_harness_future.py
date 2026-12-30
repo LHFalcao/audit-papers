@@ -63,7 +63,7 @@ class TheFutureChanged(unittest.TestCase):
         (folder / agentjob.MODEL_FILE).write_text(text, encoding="utf-8")
         prepared = prepare(values, self.split, LOOKBACK, HORIZON)
         train, val = prepared.origins("train"), prepared.origins("val")
-        model = agentjob._load_model_module(folder).make_model(
+        model = agentjob.load_model_module(folder).make_model(
             lookback=LOOKBACK, horizon=HORIZON, channels=values.shape[1], seed=SEED)
         model.fit(prepared.inputs(train), prepared.targets(train), prepared.inputs(val),
                   prepared.targets(val))

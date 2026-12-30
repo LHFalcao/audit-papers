@@ -13,7 +13,7 @@ import _study
 from _util import memory_db
 from click.testing import CliRunner
 
-from auditpapers import agentrun, design, gridrun
+from auditpapers import agentrun, design, gridrun, studycheck
 from auditpapers.cli import main
 from auditpapers.contracts import errors_for
 from auditpapers.hashing import sha256_file
@@ -127,16 +127,16 @@ class TheFile(unittest.TestCase):
         return found
 
     def test_the_file_that_was_pinned_has_no_problem(self):
-        self.assertEqual(design.file_problems(self.written(), self.directory), [])
+        self.assertEqual(studycheck.file_problems(self.written(), self.directory), [])
 
     def test_a_file_that_is_not_there(self):
         found = self.written(code=None)
         self.assertIn("models.Written: models/written.py is not in the study's folder",
-                      " ".join(design.file_problems(found, self.directory)))
+                      " ".join(studycheck.file_problems(found, self.directory)))
 
     def test_a_file_that_is_not_the_one_pinned(self):
         found = self.written(pinned="b" * 64)
-        problems = " ".join(design.file_problems(found, self.directory))
+        problems = " ".join(studycheck.file_problems(found, self.directory))
         self.assertIn("models.Written: models/written.py is not the file the protocol pins", problems)
         self.assertIn("b" * 12, problems)
 
@@ -144,7 +144,7 @@ class TheFile(unittest.TestCase):
         # executors-G2: the static check of generated code (threat model: "static check before the gate and
         # a sandbox") is applied to the pinned file, as the agents' flow applies it before gate 2.
         found = self.written(code=REACHES_OUT)
-        problems = design.file_problems(found, self.directory)
+        problems = studycheck.file_problems(found, self.directory)
         said = "(the static check of code written by an agent)"
         # The check is the one of a model file (`static_checks.check_code`, model mode): what a model may
         # import is a short list, and `os` is not on it.
@@ -157,12 +157,12 @@ class TheFile(unittest.TestCase):
             f"models.Written: models/written.py, line 7: reading os.environ is not allowed {said}"])
         self.assertIn(f"'os' is not among them {said}", problems[2])
         self.assertEqual(design.problems(found), [])        # the design itself has nothing wrong
-        self.assertEqual(problems, [item for item in design.preflight(found, self.directory) if "static" in item])
+        self.assertEqual(problems, [item for item in studycheck.preflight(found, self.directory) if "static" in item])
 
     def test_a_file_that_does_not_parse(self):
         found = self.written(code="def make_model(lookback, horizon, channels, seed)\n    return None\n")
         self.assertIn("models.Written: models/written.py, line 1: code does not parse",
-                      " ".join(design.file_problems(found, self.directory)))
+                      " ".join(studycheck.file_problems(found, self.directory)))
 
     def test_the_grid_does_not_run_such_a_file(self):
         self.written(code=REACHES_OUT)
@@ -201,7 +201,7 @@ class TheFile(unittest.TestCase):
         for name, (code, expected) in cases.items():
             with self.subTest(name):
                 found = self.written(code=code)
-                self.assertIn(expected, " ".join(design.file_problems(found, self.directory)))
+                self.assertIn(expected, " ".join(studycheck.file_problems(found, self.directory)))
                 out = CliRunner().invoke(main, ["study", "check", str(self.directory)])
                 self.assertNotEqual(out.exit_code, 0)
                 self.assertIn(expected, out.output)

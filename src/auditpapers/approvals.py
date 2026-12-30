@@ -31,20 +31,22 @@ from .provenance import Provenance
 # gate 6: approve_inclusion). Gate 5 is decided in lessons.py (`lessons.decide`), with no approval row.
 GATES = {1: "plan", 2: "code", 3: "execution", 4: "conclusions", 5: "lessons", 6: "citations"}
 # A request on the conclusions of an experiment: (gate, action, subject_type).
-_CONCLUSIONS = (4, "approve_conclusions", "experiment")
-# The requests of gate 6 (`literature_gate.PARTS`): the inclusion list and the citations of a review.
-_INCLUSION = (6, "approve_inclusion", "inclusion_list")
-_CITATIONS = (6, "approve_citations", "citation_list")
-# A request on the conclusions of a review (`review_conclusions`): its graded statements and its counts.
-_SYNTHESIS = (4, "approve_synthesis", "review_conclusions")
-_LITERATURE = "tool:literature"  # `literature_gate.ACTOR`: the one requester of the three kinds on a review
-_REVIEW = (_INCLUSION, _CITATIONS, _SYNTHESIS)
+CONCLUSIONS = (4, "approve_conclusions", "experiment")
+# The requests of gate 6: the inclusion list and the citations of a review.
+INCLUSION = (6, "approve_inclusion", "inclusion_list")
+CITATIONS = (6, "approve_citations", "citation_list")
+# A request on the conclusions of a review: its graded statements and its counts.
+SYNTHESIS = (4, "approve_synthesis", "review_conclusions")
+LITERATURE_ACTOR = "tool:literature"  # the one requester of the three kinds on a review
+# Who a decision, and the cancelling of a request a newer one replaces, is written by.
+GATES_ACTOR = "tool:gates"
+_REVIEW = (INCLUSION, CITATIONS, SYNTHESIS)
 # The four kinds bound to what they hashed: an experiment's conclusions; a review's inclusion list
 # and citations (gate 6); a review's conclusions (gate 4). A request of one of these kinds is approved
 # only while what it hashed is what the database holds, and a newer request on the same subject
 # cancels the one still waiting. Each says what it is on.
-_BOUND = {_CONCLUSIONS: "these conclusions", _INCLUSION: "this inclusion list", _CITATIONS: "these citations",
-          _SYNTHESIS: "these conclusions of the review"}
+_BOUND = {CONCLUSIONS: "these conclusions", INCLUSION: "this inclusion list", CITATIONS: "these citations",
+          SYNTHESIS: "these conclusions of the review"}
 
 _TRANSITIONS = {
     "waiting": {"approved", "rejected", "cancelled"},
@@ -93,7 +95,7 @@ def bundle_sha256(bundle: dict) -> str:
 def _event(db: Database, approval_id: str, from_state: str | None, to_state: str, reason: str | None, prov: Provenance) -> None:
     # State history is written by the gate itself, on behalf of the actor. Agents have no
     # write access to this table, so they cannot forge a transition.
-    gate_prov = Provenance("tool:gates", f"actor:{prov.actor}", run_ref=prov.run_ref or approval_id)
+    gate_prov = Provenance(GATES_ACTOR, f"actor:{prov.actor}", run_ref=prov.run_ref or approval_id)
     store.insert(db, "approval_event", {"approval_id": approval_id, "from_state": from_state,
                                         "to_state": to_state, "reason": reason}, gate_prov,
                  audit_action=f"approval:{to_state}")
@@ -144,7 +146,7 @@ def request(
     key = idempotency_key or sha256_json(identity)
     kind = (gate, action, subject_type)
     bound = kind in _BOUND
-    if kind in _REVIEW and prov.actor != _LITERATURE:
+    if kind in _REVIEW and prov.actor != LITERATURE_ACTOR:
         raise ApprovalError(f"a request of gate {gate} on a review is made by `literature submit`, on the owner's "
                             "order: it checks that nothing on it waits for him")
     with db.tx():
@@ -199,7 +201,7 @@ def _replace_waiting(db: Database, approval_id: str, project_id: str, kind: tupl
     levels, this is what catches a verdict of the judge that changed alone: its hash cannot be
     computed again at the decision.
     """
-    canceller = Provenance("tool:gates", f"approval:{approval_id}", run_ref=prov.run_ref or approval_id)
+    canceller = Provenance(GATES_ACTOR, f"approval:{approval_id}", run_ref=prov.run_ref or approval_id)
     for row in db.query("SELECT id FROM approval WHERE project_id = ? AND gate = ? AND action = ? AND subject_type = ? "
                         "AND subject_id = ? AND state = 'waiting' AND id <> ?",
                         (project_id, *kind, subject_id, approval_id)):
@@ -245,8 +247,8 @@ def _changed(db: Database, row: dict) -> str | None:
         return None
     # Imported here: the modules that make these requests import this one.
     from . import conclusions, literature_gate, review_conclusions
-    refusal = {_CONCLUSIONS: conclusions.refusal, _SYNTHESIS: review_conclusions.refusal,
-               _INCLUSION: literature_gate.refusal, _CITATIONS: literature_gate.refusal}[kind]
+    refusal = {CONCLUSIONS: conclusions.refusal, SYNTHESIS: review_conclusions.refusal,
+               INCLUSION: literature_gate.refusal, CITATIONS: literature_gate.refusal}[kind]
     return refusal(db, row)
 
 
@@ -254,7 +256,7 @@ def latest_conclusions(db: Database, project_id: str, experiment_id: str) -> dic
     """The newest request on an experiment's conclusions (gate 4), whoever made it and from where."""
     return db.one("SELECT * FROM approval WHERE project_id = ? AND gate = ? AND action = ? AND subject_type = ? "
                   "AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                  (project_id, *_CONCLUSIONS, experiment_id))
+                  (project_id, *CONCLUSIONS, experiment_id))
 
 
 def decide(
@@ -306,7 +308,7 @@ def decide(
                                         "nothing was recorded")
             _event(db, approval_id, "waiting", verdict, rationale, prov)
             return decision_id
-        gate_prov = Provenance("tool:gates", f"actor:{prov.actor}", run_ref=prov.run_ref or approval_id)
+        gate_prov = Provenance(GATES_ACTOR, f"actor:{prov.actor}", run_ref=prov.run_ref or approval_id)
         invalidate(db, approval_id, refusal, gate_prov)
     # Raised after the transaction, so that the cancellation above is committed and not rolled back with it.
     raise StaleApproval(refusal)

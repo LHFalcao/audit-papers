@@ -23,16 +23,16 @@ import re
 
 from .. import answers, flow, metrics, store
 from ..hashing import sha256_file
-from ..provenance import PermissionDenied, check_read
+from ..provenance import PLANNER, PROGRAMMER, REVIEWER, PermissionDenied, check_read
 from ..stats.dm import diebold_mariano
 from ..tables import read_table
 from . import MAX_ROWS, Refusal, Registry, Session, Tool, proposals, trim
 
-EVERY_ROLE = frozenset({"agent:planner", "agent:programmer", "agent:reviewer"})
+EVERY_ROLE = frozenset({PLANNER, PROGRAMMER, REVIEWER})
 # The reviewer reads no metric, no test and no request itself (metrics_compute, stats_dm,
 # approval_status and flow_status are the authors'); project_status tells every role how many
 # runs and requests there are and which wait.
-AUTHORS = frozenset({"agent:planner", "agent:programmer"})
+AUTHORS = frozenset({PLANNER, PROGRAMMER})
 
 _ID = {"type": "string", "minLength": 1, "maxLength": 80}
 _TABLE_NAME = re.compile(r"[a-z_]{1,40}")

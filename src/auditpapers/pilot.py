@@ -140,6 +140,18 @@ def _runs_as_written(body: dict) -> None:
                          f"{body['training']['shuffle_train']}")
 
 
+def _read_from_folder(protocol_dir: Path, read, *args):
+    """What ``read(*args)`` returns from the protocol folder, or `PilotError` when it cannot be read.
+
+    A missing file, a body outside its contract, a syntax error and a damaged lock all reach here
+    as OSError or ValueError; nothing else is turned into a refusal.
+    """
+    try:
+        return read(*args)
+    except (OSError, ValueError) as error:
+        raise PilotError(f"the protocol folder {protocol_dir} cannot be read: {error}") from error
+
+
 def run_pilot(
     db: Database,
     protocol_dir: str | Path,
@@ -173,11 +185,12 @@ def run_pilot(
     log = log or (lambda message: None)
     home = Path(home)
     protocol_dir = Path(protocol_dir)
-    proto = protocol_mod.load(protocol_dir)
+    proto = _read_from_folder(protocol_dir, protocol_mod.load, protocol_dir)
     body = proto.body
     _runs_as_written(body)
-    paper = contracts.load_yaml(protocol_dir / body["paper"], "paper_manifest")
-    manifest = contracts.load_yaml(protocol_dir / body["dataset"], "dataset_manifest")
+    paper = _read_from_folder(protocol_dir, contracts.load_yaml, protocol_dir / body["paper"], "paper_manifest")
+    manifest = _read_from_folder(protocol_dir, contracts.load_yaml, protocol_dir / body["dataset"],
+                                 "dataset_manifest")
     channels = list(body["task"]["features"])
     overrides = dict(overrides or {})
     unknown = set(overrides) - _ALLOWED_OVERRIDES

@@ -39,18 +39,21 @@ from .ids import utcnow
 from .literature import (
     ARXIV_DOI_PREFIX,
     LiteratureError,
-    _require,
     dedup_key,
     join_arxiv_id,
     normalize_arxiv_id,
     normalize_doi,
     register_paper,
+    require_row,
     title_key,
 )
 from .provenance import Provenance, check_write
 from .registries.base import RegistryError
 
 OWNER_CHANNEL = "owner"
+# The actor a resolution is recorded under: the paper and identifier rows `resolve` writes for a
+# lead (the lead itself is signed by whoever gave it).
+RESOLVER = "tool:resolver"
 MIN_TITLE_CHARS = 12
 _CHANNEL = re.compile(r"^[a-z][a-z0-9_.:-]{0,79}$")
 _DOI_IN_URL = re.compile(r"^https?://(?:dx\.)?doi\.org/(.+)$", re.IGNORECASE)
@@ -218,7 +221,7 @@ def resolve(
     """
     if prov.kind == "agent":
         raise LiteratureError("a lead is resolved by a tool that asked a registry, never by an agent")
-    lead = _require(db, "lead", lead_id, project_id)
+    lead = require_row(db, "lead", lead_id, project_id)
     answers: list = []
     try:
         found, reason = _ask(lead, clients, utcnow(), answers)

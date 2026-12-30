@@ -79,8 +79,8 @@ def propose(
     providers: list[StructuredProvider], run_ref: str,
 ) -> dict:
     """Ask a screener about one paper and record its proposal. Returns what was recorded."""
-    _, body = literature._review_protocol(db, project_id, protocol_id)
-    paper = literature._require(db, "paper", paper_id, project_id)
+    _, body = literature.review_protocol(db, project_id, protocol_id)
+    paper = literature.require_row(db, "paper", paper_id, project_id)
     contract = roles.load("screener")
     ctx = RunContext(db=db, run_id=run_ref, project_id=project_id, agent=ROLE)
     generation, hits = roles.run_structured(
@@ -119,12 +119,12 @@ def next_for_owner(db: Database, project_id: str, protocol_id: str) -> dict | No
     The owner's decisions are what the screeners are measured against, so they are made
     before the owner sees what a model proposed for the paper.
     """
-    _, body = literature._review_protocol(db, project_id, protocol_id)
+    _, body = literature.review_protocol(db, project_id, protocol_id)
     listed = literature.screening_status(db, project_id=project_id, protocol_id=protocol_id, stage=STAGE)
     left = [row["paper_id"] for row in listed if not row["verdict"]]
     if not left:
         return None
-    paper = literature._require(db, "paper", left[0], project_id)
+    paper = literature.require_row(db, "paper", left[0], project_id)
     return {"paper_id": left[0], "left": len(left), "paper": paper_text(paper),
             "criteria": criteria_text(body)}
 
@@ -203,7 +203,7 @@ def agreement(db: Database, project_id: str, protocol_id: str) -> dict:
 
     ``disagree`` lists the papers on which two screeners gave different verdicts. For each
     screener, ``against_owner`` counts its proposals on papers the owner decided (a paper with any verdict of his, ``unsure``
-    included: a screener may say ``unsure`` too; ``review_report`` counts only include and
+    included: a screener may say ``unsure`` too; ``literature_report`` counts only include and
     exclude as decided): the same
     verdict, a different one, and the two that matter most apart: a paper the owner
     included that the screener would have excluded (``missed``), and the reverse.

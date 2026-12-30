@@ -69,6 +69,7 @@ from pathlib import Path
 from . import charter, contracts, manuscript, manuscript_build, manuscript_review, store, submission
 from .db import Database
 from .hashing import sha256_bytes, sha256_file
+from .ids import written_before
 from .provenance import Provenance
 from .security.prompts import injection_spans, scan_injection
 
@@ -82,6 +83,12 @@ VERDICTS = ("accepted", "rejected")
 TARGETS = manuscript_review.TARGETS
 MAX_BYTES = 1_000_000
 MIN_QUOTE = 12
+# The words by which a sentence of `missing` (see `state`) names what a round still lacks.
+# `article_acts` chooses the next act of the response by them.
+NO_ITEM = "no response item"
+WAITS_FOR_DECISION = "wait for your decision"
+NO_NEWER_BUILD = "no build of the manuscript newer"
+NO_RESUBMISSION = "no resubmission is recorded"
 
 
 class ResponseError(ValueError):
@@ -100,19 +107,9 @@ def _squeezed(text: str) -> str:
     return " ".join(text.split())
 
 
-def _made(row_id: str) -> str:
-    """The part of an id that sorts by the time the row was made, whatever its table."""
-    return row_id.split("_", 1)[-1]
-
-
 def _plain(text: object) -> str:
     """Words an agent or a file chose, for a sentence shown to a person: no control character, at most 80."""
     return "".join(char if char.isprintable() else "?" for char in str(text))[:80]
-
-
-def _approved(db: Database, project_id: str, build_id: str) -> bool:
-    return db.one("SELECT 1 AS yes FROM approval WHERE project_id = ? AND gate = 4 AND subject_type = "
-                  "'manuscript_build' AND subject_id = ? AND state = 'approved'", (project_id, build_id)) is not None
 
 
 def _answered(db: Database, project_id: str, submission_id: str) -> dict | None:
@@ -633,7 +630,7 @@ def diff(db: Database, project_id: str, from_build: str, to_build: str, home: st
 def _letter(db: Database, project_id: str, letter_id: str) -> tuple[dict | None, str | None]:
     """The newest build of a letter and why it cannot go with a resubmission, or None."""
     name = db.one("SELECT name FROM manuscript WHERE id = ?", (letter_id,))["name"]
-    build = manuscript_review.newest_build(db, project_id, letter_id)
+    build = manuscript_build.newest(db, project_id, letter_id)
     if build is None:
         return None, f"the letter '{name}' has no build"
     if build["stale"]:
@@ -650,8 +647,8 @@ def _revised(db: Database, project_id: str, manuscript_id: str, build_id: str) -
                     "ORDER BY id", (project_id, manuscript_id))
     ids = [row["id"] for row in rows]
     later = rows[ids.index(build_id) + 1:] if build_id in ids else []
-    return next((row["id"] for row in reversed(later) if not row["stale"] and _approved(db, project_id, row["id"])),
-                None)
+    return next((row["id"] for row in reversed(later)
+                 if not row["stale"] and manuscript_build.approved(db, project_id, row["id"])), None)
 
 
 def _round_to_answer(db: Database, project_id: str, rounds: list[dict], answers: str | None) -> dict:
@@ -698,7 +695,7 @@ def _submission_of_answer(db: Database, project_id: str, bundle_id: str, build_i
               (project_id, recorded["id"])) is not None:
         raise ResponseError(f"{bundle_id} was submitted as {recorded['id']}, which already answers the "
                             "review(s) of another submission")
-    if _made(recorded["id"]) < _made(answered_id):
+    if written_before(recorded["id"], answered_id):
         raise ResponseError(f"{bundle_id} was recorded as submitted ({recorded['id']}) before the "
                             f"submission {answered_id} that is answered: it is no answer to it")
     if reference is not None and reference != recorded["reference"]:
@@ -710,7 +707,7 @@ def _submission_of_answer(db: Database, project_id: str, bundle_id: str, build_i
         raise ResponseError(f"{bundle_id} is already recorded as submitted on {recorded['submitted_on']} "
                             f"({recorded['id']}): give that day, and that record is tied to the answer")
     if db.one("SELECT stale FROM manuscript_build WHERE id = ?", (build_id,))["stale"] \
-            or not _approved(db, project_id, build_id):
+            or not manuscript_build.approved(db, project_id, build_id):
         raise ResponseError(f"the build {build_id} went stale or lost its approval since it was "
                             f"submitted as {recorded['id']}: build again, and resubmit that build")
     return {"submission": recorded["id"], "venue": recorded["venue"]}, recorded
@@ -758,7 +755,7 @@ def resubmit(db: Database, project_id: str, bundle_id: str, submitted_on: str, h
                                     "resubmission is of a newer build of the manuscript)")
             if bundle_row["manuscript"] != round_["manuscript"]:
                 raise ResponseError(f"{bundle_id} is a bundle of another manuscript than the one that was submitted")
-            if _made(bundle_row["build"]) < _made(round_["build"]):
+            if written_before(bundle_row["build"], round_["build"]):
                 raise ResponseError(f"{bundle_id} is a bundle of the build {bundle_row['build']}, made before the one "
                                     "that was submitted: a resubmission is of a newer build of the manuscript")
             round_items = [item for item in items(db, project_id) if item["submission"] == round_["submission"]]
@@ -830,29 +827,27 @@ def state(db: Database, project_id: str) -> dict:
         again = _answered(db, project_id, submission_id)
         missing, since, resubmitted = [], [], None
         bare = [row["id"] for row in mine if not any(item["review"] == row["id"] for item in its)]
-        # The first words of each sentence of `missing` are read by article_acts._response to choose
-        # the next act ("no response item", "wait for your decision", "no build of the manuscript
-        # newer", "no resubmission is recorded"): reword a sentence here and its test there together.
+        # article_acts._response chooses the next act by the named words of each sentence.
         if again is None:
             if not its:
-                missing.append("no response item was written (`auditpapers article respond`, "
+                missing.append(f"{NO_ITEM} was written (`auditpapers article respond`, "
                                "`auditpapers article response-item`)")
             elif bare:
-                missing.append(f"no response item was written for {', '.join(bare)}: a resubmission answers at "
+                missing.append(f"{NO_ITEM} was written for {', '.join(bare)}: a resubmission answers at "
                                "least one point of each review")
             if its and waiting:
-                missing.append(f"{len(waiting)} item(s) wait for your decision: {', '.join(waiting)}")
+                missing.append(f"{len(waiting)} item(s) {WAITS_FOR_DECISION}: {', '.join(waiting)}")
             if revised is None:
-                missing.append("no build of the manuscript newer than the one submitted is approved and not stale")
+                missing.append(f"{NO_NEWER_BUILD} than the one submitted is approved and not stale")
             if refused:
                 missing.append(refused)
-            missing.append("no resubmission is recorded (`auditpapers article resubmitted`)")
+            missing.append(f"{NO_RESUBMISSION} (`auditpapers article resubmitted`)")
         else:
             resubmitted = db.one("SELECT id, build_id, submitted_on FROM venue_submission WHERE id = ?",
                                  (again["submission_id"],))
             for what, build in (("revised build", resubmitted["build_id"]), ("letter", again["letter_build_id"])):
                 if db.one("SELECT stale FROM manuscript_build WHERE id = ?", (build,))["stale"] \
-                        or not _approved(db, project_id, build):
+                        or not manuscript_build.approved(db, project_id, build):
                     since.append(f"the {what} {build} went stale or lost its approval")
         rounds.append({
             "submission": submission_id, "manuscript": sent["manuscript_id"], "build": sent["build_id"],

@@ -45,20 +45,25 @@ from __future__ import annotations
 
 import json
 
-from . import approvals, literature, review_report, synthesis
+from . import approvals, literature, literature_report, synthesis
 from .db import Database
 from .hashing import sha256_json
+from .protocol import body_of, kind_of
 from .provenance import Provenance
 
-GATE = 6
-ACTOR = "tool:literature"
+# The kinds of request and their requester are written once, in approvals.py.
+GATE = approvals.INCLUSION[0]
+ACTOR = approvals.LITERATURE_ACTOR
 # part -> (action, subject_type); the subject id is the protocol row of the review.
-PARTS = {"inclusion": ("approve_inclusion", "inclusion_list"), "citations": ("approve_citations", "citation_list")}
+PARTS = {"inclusion": approvals.INCLUSION[1:], "citations": approvals.CITATIONS[1:]}
 NOUN = {"inclusion": "the inclusion list", "citations": "the citations"}
 # What each hash of a request stands for, in the words a refusal uses.
 _HASHED = {"inclusion": {"code": "the owner's decisions", "data": "the papers found and the texts waiting for a decision"},
            "citations": {"code": "the statements", "data": "the checks of the citations"}}
 NOT_ASKED = "not asked"
+# How `problems` ends the sentence of a citation the owner has not judged. `article_acts` counts
+# those sentences to say whether a second reader may read first.
+UNJUDGED = "has no judgment of the owner"
 
 
 class GateError(ValueError):
@@ -77,9 +82,10 @@ def part_of(row: dict) -> str | None:
     return None
 
 
-def _review(db: Database, project_id: str, protocol_id: str) -> dict:
+def review_row(db: Database, project_id: str, protocol_id: str) -> dict:
+    """The row of a review protocol of this project; the refusal of `literature.review_protocol` as a GateError."""
     try:
-        row, _ = literature._review_protocol(db, project_id, protocol_id)
+        row, _ = literature.review_protocol(db, project_id, protocol_id)
     except literature.LiteratureError as error:
         raise GateError(str(error)) from error
     return row
@@ -140,7 +146,7 @@ def bundle(db: Database, project_id: str, protocol_id: str, part: str) -> dict:
     protocol. For the citations: the statements; each citation with its checks, his judgment and
     whether its paper is on the list; the protocol.
     """
-    row = _review(db, project_id, protocol_id)
+    row = review_row(db, project_id, protocol_id)
     if part == "inclusion":
         found = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)
         decided = [[paper["paper_id"], paper["decisions"]] for paper in found["papers"]
@@ -158,7 +164,7 @@ def problems(db: Database, project_id: str, protocol_id: str, part: str) -> list
     """What stops a request of this part, one sentence each; empty when it can be made."""
     if part not in PARTS:
         raise GateError(f"'{part}' is not a part of gate 6 ({', '.join(PARTS)})")
-    found = version_problems(db, project_id, _review(db, project_id, protocol_id))
+    found = version_problems(db, project_id, review_row(db, project_id, protocol_id))
     if part == "inclusion":
         listed = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)
         found += [item["why"] for item in listed["waiting"]]
@@ -169,7 +175,7 @@ def problems(db: Database, project_id: str, protocol_id: str, part: str) -> list
     if not statements:
         return [*found, "no statement of a synthesis is recorded for this review"]
     links = [(item["claim_id"], link) for item in statements for link in item["citations"]]
-    found += [f"the citation {link['claim_passage_id']} of {claim_id} has no judgment of the owner"
+    found += [f"the citation {link['claim_passage_id']} of {claim_id} {UNJUDGED}"
               for claim_id, link in links if link["owner"] is None and link["on_list"]]
     if not any(link["usable"] for _, link in links):
         found.append("no citation is usable")
@@ -209,7 +215,7 @@ def submit(db: Database, project_id: str, protocol_id: str, part: str, prov: Pro
         stopped = problems(db, project_id, protocol_id, part)
         if stopped:
             raise GateError(f"the request for {NOUN[part]} cannot be made: " + "; ".join(stopped), stopped)
-        row = _review(db, project_id, protocol_id)
+        row = review_row(db, project_id, protocol_id)
         kept = bundle(db, project_id, protocol_id, part)
         return ask(db, project_id, protocol_id, prov, kind=(GATE, *PARTS[part]), part=part, review=row, kept=kept,
                    changed=changed)
@@ -243,7 +249,7 @@ def ask(db: Database, project_id: str, protocol_id: str, prov: Provenance, *, ki
     asked = approvals.request(
         db, project_id=project_id, gate=gate, action=action, subject_type=subject, subject_id=protocol_id,
         bundle=kept, max_budget_usd=0.0, protocol_sha256=review["sha256"], prov=requester, idempotency_key=key)
-    canceller = Provenance("tool:gates", f"approval:{asked}", run_ref=prov.run_ref or asked)
+    canceller = Provenance(approvals.GATES_ACTOR, f"approval:{asked}", run_ref=prov.run_ref or asked)
     for old in db.query(
             "SELECT a.id FROM approval a JOIN protocol p ON p.id = a.subject_id WHERE a.project_id = ? AND a.gate = ? "
             "AND a.action = ? AND a.subject_type = ? AND a.state = 'waiting' AND p.name = ? AND p.id <> ? "
@@ -317,7 +323,7 @@ def shown(db: Database, row: dict) -> dict:
                                                       "owner", "on_list", "usable")} for link in item["citations"]],
         } for item in statements]}
     listed = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)
-    excluded = review_report.excluded_by_criterion(listed)
+    excluded = literature_report.excluded_by_criterion(listed)
     searches = [{"registry": run["registry"], "query": run["query"], "found": run["found"]} for run in db.query(
         "SELECT s.registry, s.query, (SELECT COUNT(*) FROM search_hit h WHERE h.search_run_id = s.id) AS found "
         "FROM search_run s WHERE s.project_id = ? AND s.protocol_id = ? ORDER BY s.id", (project_id, protocol_id))]
@@ -332,7 +338,8 @@ def reviews(db: Database, project_id: str) -> list[dict]:
     newest: dict[str, dict] = {}
     for row in db.query("SELECT id, name, version, sha256, signed, body_json FROM protocol WHERE project_id = ? "
                         "ORDER BY id", (project_id,)):     # ids sort in the order rows were written
-        if row["signed"] and "inclusion_criteria" in json.loads(row["body_json"]):
+        body = body_of(row)
+        if row["signed"] and body is not None and kind_of(body) == "review":
             newest[row["name"]] = row
     return [newest[name] for name in sorted(newest)]
 

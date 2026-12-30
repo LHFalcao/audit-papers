@@ -185,6 +185,22 @@ class Built(World):
         self.assertEqual(manuscript_build.verify(self.db, self.alpha, found["build"], self.home),
                          [f"the text manuscripts/{self.paper}/{found['build']}/main.tex changed after the build"])
 
+    def test_the_files_and_the_record_are_checked_apart_and_verify_says_both(self):
+        """Final review R-0818: the release and the checklist each picked lines of ``verify`` by
+        their words, so a stale reason holding the word "missing" counted as a missing file."""
+        self.draft()
+        found = self.build()
+        invalidation.correct_metric(self.db, self.alpha, self.metric, 0.40, "a seed was missing", tool())
+        row = self.db.one("SELECT * FROM manuscript_build WHERE id = ?", (found["build"],))
+        self.assertEqual(manuscript_build.file_problems(row, self.home), [])
+        record = manuscript_build.record_problems(self.db, self.alpha, row)
+        self.assertTrue(record and all(line.startswith("statement ") for line in record), record)
+        self.assertEqual(manuscript_build.verify(self.db, self.alpha, found["build"], self.home),
+                         [f"the build is stale: {row['stale_reason']}"] + record)
+        found["bib"].unlink()
+        self.assertEqual(manuscript_build.file_problems(row, self.home),
+                         [f"the bibliography {row['bib_uri']} is missing"])
+
     def test_nothing_is_written_when_the_manuscript_has_a_problem(self):
         empty = manuscript.create(self.db, self.alpha, "empty", HUMAN)
         with self.assertRaises(BuildError) as raised:

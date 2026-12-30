@@ -182,7 +182,7 @@ class AJobThatFailsOrHangs(unittest.TestCase):
             said = (executor._dir("job-a") / "stderr.txt").read_text(encoding="utf-8")
             self.assertEqual(executor.status("job-a").state, "failed")
         self.assertIn("[the container could not be confirmed stopped]", said)
-        self.assertEqual(asked[-1], ["docker", "rm", "--force", local_docker._name("job-a")])
+        self.assertEqual(asked[-1], ["docker", "rm", "--force", local_docker.container_name("job-a")])
 
 
 class TheGatewayAddress(unittest.TestCase):
@@ -219,6 +219,17 @@ class TheGatewayAddress(unittest.TestCase):
             with self.subTest(answer):
                 out, _ = self.ask("https://example.org", answer)
                 self.assertIsInstance(out, ProviderError)
+
+    def test_a_token_count_the_gateway_words_otherwise_is_zero_and_the_answer_is_kept(self):
+        """Final review R-0103: a count that is no whole number, or a `usage` that is no object, ended the call in a traceback."""
+        for usage in ({"prompt_tokens": "1.2k", "completion_tokens": 3}, [1], "many",
+                      {"prompt_tokens": True, "completion_tokens": -4}):
+            with self.subTest(usage):
+                answer = json.dumps({"choices": [{"message": {"content": "{}"}}], "usage": usage}).encode()
+                (raw, spent), _ = self.ask("http://localhost:4000", answer)
+                self.assertEqual(raw, "{}")
+                self.assertEqual(spent.tokens_in, 0)
+                self.assertEqual(spent.tokens_out, 3 if usage == {"prompt_tokens": "1.2k", "completion_tokens": 3} else 0)
 
     def test_a_gateway_that_answers_with_a_redirect_is_refused_and_its_key_goes_nowhere_else(self):
         """Final review R-0798: a redirect was followed, and the bearer key went with it to the new address."""

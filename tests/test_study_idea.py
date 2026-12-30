@@ -10,7 +10,16 @@ from _ideation import OWNER, Ideation
 from _util import tool
 from test_article_position import NAME
 
-from auditpapers import approvals, contracts, design, ideas, protocol, signing, store, studydraft
+from auditpapers import (
+    approvals,
+    contracts,
+    ideas,
+    protocol,
+    signing,
+    store,
+    studycheck,
+    studydraft,
+)
 
 IDEA = "ide_0123456789abcdefghijkl"
 
@@ -125,7 +134,7 @@ class Signing(Naming):
 
     def test_the_design_checks_know_nothing_of_the_idea(self):
         folder = self.a_study(self.idea_id)
-        self.assertEqual(design.preflight(protocol.load(folder, "study_protocol").body, folder), [])
+        self.assertEqual(studycheck.preflight(protocol.load(folder, "study_protocol").body, folder), [])
 
 
 class ADraft(Naming):

@@ -27,7 +27,7 @@ from pathlib import Path
 from .. import response, roles
 from ..db import Database
 from ..providers.base import RunContext, StructuredProvider
-from . import manuscript_reviewer
+from . import build_content
 
 ROLE = response.ROLE
 
@@ -37,7 +37,7 @@ def shown(db: Database, project_id: str, review_id: str, home: str | Path) -> di
     words = response.text(db, project_id, review_id, home)
     build = db.one("SELECT s.build_id FROM review_received r JOIN venue_submission s ON s.id = r.submission_id "
                    "WHERE r.project_id = ? AND r.id = ?", (project_id, review_id))["build_id"]
-    return {"review": words, **manuscript_reviewer.build_inputs(db, project_id, build),
+    return {"review": words, **build_content.content(db, project_id, build),
             "protocols": json.dumps(response.protocols(db, project_id), ensure_ascii=False)}
 
 

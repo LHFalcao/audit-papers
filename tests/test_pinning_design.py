@@ -6,7 +6,7 @@ import test_design_agent_model as agent_model
 from click.testing import CliRunner
 from test_design_agent_model import CODE, body, said
 
-from auditpapers import design
+from auditpapers import studycheck
 from auditpapers.cli import main
 
 
@@ -36,12 +36,12 @@ class TheFileOnDisk(unittest.TestCase):
         found = self.written()
         (self.directory.parent / "outside.py").write_text(CODE + "# another file\n", encoding="utf-8")
         found["models"][-1]["origin"]["file"] = "../outside.py"    # design.problems refuses the path
-        self.assertEqual(design.file_problems(found, self.directory), [])
+        self.assertEqual(studycheck.file_problems(found, self.directory), [])
 
     def test_an_origin_without_its_hash_is_said_by_study_check_not_a_crash(self):  # DS20
         found = self.written()
         del found["models"][-1]["origin"]["sha256"]
-        self.assertEqual(design.file_problems(found, self.directory), [])
+        self.assertEqual(studycheck.file_problems(found, self.directory), [])
         _study.write(self.directory, found)
         out = CliRunner().invoke(main, ["study", "check", str(self.directory)])
         self.assertNotEqual(out.exit_code, 0)
@@ -51,7 +51,7 @@ class TheFileOnDisk(unittest.TestCase):
         found = self.written(code=None)
         (self.directory / "models" / "written.py").mkdir()
         self.assertIn("models.Written: models/written.py is not in the study's folder",
-                      " ".join(design.file_problems(found, self.directory)))
+                      " ".join(studycheck.file_problems(found, self.directory)))
 
 
 if __name__ == "__main__":

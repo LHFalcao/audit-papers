@@ -12,7 +12,7 @@ code between them, and calls no model:
 - a proposal may use only the datasets, the models and the executors the request allows, and
   must give each hypothesis exactly one test, of a kind this code can run;
 - what is put together is a study protocol marked as a draft, checked by the study contract and
-  by `design.preflight` without the folder (the design, the metrics, the tests, the models and
+  by `studycheck.preflight` without the folder (the design, the metrics, the tests, the models and
   what each takes): what `study check` and `study sign` say of a protocol before they read its
   folder. It is never signed here.
 
@@ -41,11 +41,11 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
-from . import design, third_party
+from . import design, studycheck, third_party
 from .contracts import errors_for
 from .hashing import sha256_file
 
-REQUEST, PROPOSAL, PROTOCOL = "study_request", "study_proposal", "study_protocol"
+REQUEST, PROPOSAL, PROTOCOL = "study_request", "study_proposal", design.CONTRACT
 # The choices of a proposal that come with a reason.
 REASONS = ("grid", "models", "seeds", "metrics", "tests", "analysis", "stopping_rule")
 _COPIED = ("article", "idea", "paper", "normalization", "evaluation_mode", "deviations_from_paper", "notes")
@@ -154,7 +154,7 @@ def assemble(request: dict, proposal: dict) -> tuple[dict | None, list[str]]:
         return draft, said
     said = [f"protocol: {error}" for error in errors_for(PROTOCOL, draft)]
     if not said:
-        said = design.preflight(draft)      # what check and sign say of the protocol itself
+        said = studycheck.preflight(draft)      # what check and sign say of the protocol itself
     return draft, said
 
 
@@ -175,12 +175,12 @@ def write(directory: str | Path, draft: dict, *, request: dict, reasons: dict,
     (`third_party.LOCK`: the hashes of the files the owner pinned). A manifest outside the request's
     folder is not copied: the protocol written names it by the path that reaches it from the new
     folder (`relocated`); the request beside it keeps the owner's words. Whatever is neither copied
-    nor reached, `study check` says is missing (`design.file_problems`).
+    nor reached, `study check` says is missing (`studycheck.file_problems`).
     """
     directory = Path(directory)
     if in_use(directory):
         raise StudyDraftError(f"{directory} holds something already: a draft is written in a new folder")
-    wrong = [*errors_for(PROTOCOL, draft)] or design.preflight(draft)
+    wrong = [*errors_for(PROTOCOL, draft)] or studycheck.preflight(draft)
     if draft.get("status") != "draft":
         wrong.append("status: what is written here is a draft")
     if wrong:

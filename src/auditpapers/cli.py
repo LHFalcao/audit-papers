@@ -45,7 +45,6 @@ from . import (
     deeprun,
     design,
     documents,
-    extraction,
     extractor,
     flow,
     grid,
@@ -59,19 +58,21 @@ from . import (
     lineage,
     literature,
     literature_gate,
+    literature_report,
     manuscript,
     manuscript_build,
     manuscript_review,
     measure,
+    pdf_reading,
     release,
-    remote,
+    remote_smoke,
     response,
     review_conclusions,
-    review_report,
     roles,
     screening,
     signing,
     store,
+    studycheck,
     studydraft,
     submission,
     synthesis,
@@ -91,7 +92,7 @@ from . import (
     queue as queue_mod,
 )
 from .agents import ideator, manuscript_reviewer, responder, study_planner, writer
-from .contracts import ContractError
+from .contracts import ContractError, load_yaml
 from .data import fetch as fetch_mod
 from .data.windows import LEAK_VARIANTS
 from .db import DEFAULT_URL, Database, connect, database_url, home_file, home_url
@@ -397,7 +398,7 @@ def _load_protocol(directory: str):
         return protocol_mod.load(directory)
     except FileNotFoundError as error:
         raise click.ClickException(f"no protocol.yaml in {directory}") from error
-    except (ContractError, yaml.YAMLError, OSError, UnicodeDecodeError) as error:
+    except (OSError, ValueError) as error:       # a broken contract, a syntax error, a damaged lock
         raise click.ClickException(f"{directory}/protocol.yaml cannot be read as a pilot protocol: "
                                    f"{error}") from error
 
@@ -449,7 +450,7 @@ def data_fetch(protocol_dir: str) -> None:
     proto = _load_protocol(protocol_dir)
     manifest_path = Path(protocol_dir) / proto.body["dataset"]
     try:
-        was_pinned = bool((yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}).get("sha256"))
+        was_pinned = bool(load_yaml(manifest_path, "dataset_manifest").get("sha256"))
         path = fetch_mod.fetch(manifest_path, _home())
     except (fetch_mod.HashMismatch, fetch_mod.NotOpenAccess, OSError, ValueError) as error:
         raise click.ClickException(str(error)) from error
@@ -654,7 +655,7 @@ def inbox_list(do_notify: bool) -> None:
     home = _home().resolve()
     for row in rows:
         mark = ""
-        if row["gate"] == 2 and not _reviewed_by_an_agent(
+        if row["gate"] == 2 and not flow.reviewed_by_an_agent(
                 flow.latest_review(db, row["project_id"], home, row["bundle"].get("code", ""))):
             mark = "  [no passing review by an agent]"
         click.echo(f"{row['id']}  gate {row['gate']} ({row['gate_name']:11s}) {row['project_name']:24s} "
@@ -867,15 +868,6 @@ def _echo_review_conclusions(found: dict, row: dict) -> None:
 def _grade(value: str) -> str:
     """A grade of a review statement in words: the stored value of one with no grade is `proposed`."""
     return "no grade" if value == review_conclusions.UNGRADED else value
-
-
-def _reviewed_by_an_agent(review: dict | None) -> bool:
-    """Whether a recorded review passed and a reviewer agent took part (ADR-046)."""
-    if review is None:
-        return False
-    report = review["report"]
-    return (report.get("verdict") == "pass" and not report.get("not_reviewed_by_agent")
-            and any(str(source).startswith("model:") for source in report.get("sources") or []))
 
 
 def _echo_plan(plan: dict | None) -> None:
@@ -1243,7 +1235,7 @@ def conclusions_challenge(project: str, experiment: str, request_gate: bool) -> 
     if db.one("SELECT id FROM experiment WHERE id = ? AND project_id = ?", (experiment, project_id)) is None:
         raise click.ClickException(f"experiment {experiment} not found in project '{project}': "
                                    "nothing was challenged and no gate was asked for")
-    study = conclusions.study_of(db, experiment)
+    study = grid.study_of(db, experiment)
     if study:
         raise click.ClickException(
             f"experiment {experiment} is the grid of the study '{study}': its claims are judged within their "
@@ -1835,7 +1827,8 @@ def article_next(project: str, review_dir: str | None, study_dirs: tuple, as_jso
         click.echo(f"look      {command}")
     if act.ids:
         click.echo(f"records   {', '.join(act.ids)}")
-    if found.position_at != act.phase or (found.position_next == article.OWNER) != (act.kind in ("owner", "gate")):
+    his = act.kind in (article_acts.KIND_OWNER, article_acts.KIND_GATE)
+    if found.position_at != act.phase or (found.position_next == article.OWNER) != his:
         named = (f"phase {found.position_at} {charter.PHASES[found.position_at]}, by {found.position_next}"
                  if found.position_at is not None else "no phase")
         click.echo(f"status    `article status` names {named} for the next move: it reads who types a command, "
@@ -2707,7 +2700,7 @@ def literature_add(identifier: str, directory: str) -> None:
     try:
         lead_id = leads.add(db, project_id, channel=leads.OWNER_CHANNEL, given=identifier, prov=owner)
         out = leads.resolve(db, project_id, lead_id, clients=_resolvers(), home=_home(),
-                            prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=new_id("lit")))
+                            prov=Provenance(leads.RESOLVER, f"lead:{lead_id}", run_ref=new_id("lit")))
     except literature.LiteratureError as error:
         raise click.ClickException(str(error)) from error
     except ContractError as error:
@@ -2731,7 +2724,7 @@ def literature_resolve(directory: str) -> None:
     for lead_id in waiting:
         try:
             resolved = leads.resolve(db, project_id, lead_id, clients=clients, home=_home(),
-                                     prov=Provenance("tool:resolver", f"lead:{lead_id}", run_ref=run_ref))
+                                     prov=Provenance(leads.RESOLVER, f"lead:{lead_id}", run_ref=run_ref))
         except literature.LiteratureError as error:
             raise click.ClickException(str(error)) from error
         except ContractError as error:
@@ -2779,7 +2772,7 @@ def literature_fetch_pdf(paper_id: str | None, directory: str, every: bool) -> N
     wanted = documents.waiting(db, project_id) if every else [paper_id]
     if not wanted:
         _say("no paper is waiting for its file")
-    prov = Provenance("tool:fetch", "open-archive", run_ref=new_id("lit"))
+    prov = Provenance(documents.FETCHER, "open-archive", run_ref=new_id("lit"))
     versions = documents.current_version(arxiv.Arxiv())
     for number, wanted_id in enumerate(wanted):
         if number:
@@ -2811,14 +2804,14 @@ def literature_read(paper_id: str | None, directory: str, every: bool) -> None:
     proto = _review(directory)
     db = _db()
     project_id = _project(db, store.project_name(proto.body))
-    wanted = extraction.waiting(db, project_id) if every else [paper_id]
+    wanted = pdf_reading.waiting(db, project_id) if every else [paper_id]
     if not wanted:
         _say("no stored PDF is waiting to be read")
-    reader = extraction.docker_reader()
-    prov = Provenance("tool:reader", extraction.IMAGE, run_ref=new_id("lit"))
+    reader = pdf_reading.docker_reader()
+    prov = Provenance(pdf_reading.ACTOR, pdf_reading.IMAGE, run_ref=new_id("lit"))
     for wanted_id in wanted:
         try:
-            out = extraction.read_pdf(db, project_id, wanted_id, home=_home(), prov=prov, reader=reader)
+            out = pdf_reading.read_pdf(db, project_id, wanted_id, home=_home(), prov=prov, reader=reader)
         except (literature.LiteratureError, fetch_mod.HashMismatch, OSError) as error:
             if not every:
                 raise click.ClickException(str(error)) from error
@@ -3214,7 +3207,7 @@ def literature_conclude(directory: str, yes: bool) -> None:
 
 @literature_group.command("report")
 @click.option("--dir", "directory", required=True)
-def literature_report(directory: str) -> None:
+def literature_report_command(directory: str) -> None:
     """Count the flow of a review and record each count, so that a manuscript can print it.
 
     The counts are computed by code from the records: what each search returned (the registry's
@@ -3232,8 +3225,8 @@ def literature_report(directory: str) -> None:
     db = _db()
     project_id, protocol_id = _review_ids(db, proto, record=False)
     try:
-        found = review_report.report(db, project_id, protocol_id, _human())
-    except (review_report.ReportError, literature_gate.GateError) as error:
+        found = literature_report.report(db, project_id, protocol_id, _human())
+    except (literature_report.ReportError, literature_gate.GateError) as error:
         raise click.ClickException(str(error)) from error
     _say(f"report   {found['report']}  " + ("recorded" if found["written"] else
                                              "nothing changed since it was recorded; nothing was written"))
@@ -3289,7 +3282,7 @@ def literature_judge(citation_id: str, verdict: str, directory: str, note: str |
     """Your judgment of one citation: does the passage say what the statement claims it says?
 
     This is the fourth check, and the only one that makes a citation usable. Read the whole
-    sentence first: `literature trace <claim id> --project <review id>`.
+    sentence first: `literature trace <claim id> --project <the name of the article, or the review id when it names none>`.
 
     Refusing a citation a manuscript already cites marks the statements that cite it stale, with
     the builds made from them, and cancels the approvals of those builds. That is not undone by
@@ -3662,7 +3655,7 @@ def study_group() -> None:
     """
 
 
-STUDY_CONTRACT = "study_protocol"
+STUDY_CONTRACT = design.CONTRACT
 
 
 def _study(directory: str):
@@ -3702,7 +3695,7 @@ def study_check(directory: str) -> None:
         # A check reads one file and opens no database: whether the idea is approved is seen at signing.
         click.echo(f"idea {found.body['idea']}: the idea is verified at signing (`study sign` signs only under an "
                    "idea you approved at gate 1 in the article this study names)")
-    problems = design.preflight(found.body, directory)
+    problems = studycheck.preflight(found.body, directory)
     for problem in problems:
         click.echo(f"problem: {problem}")
     if problems:
@@ -3721,13 +3714,13 @@ def study_sign(directory: str, yes: bool) -> None:
     """
     found = _study(directory)
     if not found.signed:
-        problems = design.preflight(found.body, directory)
+        problems = studycheck.preflight(found.body, directory)
         if problems:
             raise click.ClickException("the design cannot be signed: " + "; ".join(problems))
     _sign(directory, found, STUDY_CONTRACT, None if yes else
           f"Sign study protocol {found.body['id']} ({found.sha256[:16]}...)? The hypotheses, the "
           "budgets and the stopping rule are yours: after signing, any edit un-signs it.",
-          check=lambda loaded: design.preflight(loaded.body, directory))
+          check=lambda loaded: studycheck.preflight(loaded.body, directory))
 
 
 @study_group.command("draft")
@@ -4312,14 +4305,14 @@ def remote_try_kaggle(step: str, user: str, gpu: bool, attempt: int) -> None:
             if sent is not None:
                 click.echo(f"already sent before: {sent}; nothing was sent now")
             else:
-                spec = remote.smoke_package(work / "smoke-package" / key, gpu=gpu)
+                spec = remote_smoke.smoke_package(work / "smoke-package" / key, gpu=gpu)
                 click.echo(f"submitted {executor.submit(spec, key)}")
             click.echo("then: the same command with status, and with collect once it says completed")
             return
         returned = _kaggle_status_or_collect(executor, key, step, work)
         if returned is None:
             return
-        found = remote.smoke_check(returned)
+        found = remote_smoke.smoke_check(returned)
     except ExecutorError as error:
         raise click.ClickException(str(error)) from error
     click.echo(f"predictions equal to the local ones on {found['windows']} windows")
@@ -4505,7 +4498,7 @@ def remote_record(returned: str, package: str, protocol_dir: str, executor: str,
         _, folder = manual_executor.accept(staged, returned)
     except ExecutorError as error:
         raise click.ClickException(f"this return cannot be recorded: {error}") from error
-    contract = "study_protocol" if plan_key is not None else "protocol"
+    contract = STUDY_CONTRACT if plan_key is not None else "protocol"
     try:
         found = deeprun.record(_db(), _home(), folder, package, dataset_manifest=dataset_manifest,
                                protocol_dir=protocol_dir, executor=executor, key=key, plan_key=plan_key,
@@ -5090,7 +5083,7 @@ def measure_reviewer(repeats: int, cli_name: str, reserved: bool,
     db = _scratch_db(scratch)
     try:
         project_id = store.ensure_project(
-            db, "measures", Provenance("tool:measure", "cli", run_ref=new_id("mea")))
+            db, "measures", Provenance(measure.ACTOR, "cli", run_ref=new_id("mea")))
         provider = ClaudeCodeProvider() if cli_name == "claude" else CodexProvider()
         found = measure.reviewer_reliability(db, project_id, [provider], repeats=repeats,
                                              split="holdout" if reserved else "dev")
@@ -5153,7 +5146,7 @@ def measure_conductor(repeats: int) -> None:
     db = _scratch_db(scratch)
     try:
         project_id = store.ensure_project(
-            db, "measures", Provenance("tool:measure", "cli", run_ref=new_id("mea")))
+            db, "measures", Provenance(measure.ACTOR, "cli", run_ref=new_id("mea")))
         found = measure.conductor_choices(db, project_id, [ClaudeCodeProvider()],
                                           repeats=repeats)
     finally:

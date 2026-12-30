@@ -500,7 +500,8 @@ Not executed, or not yet shown:
 - **The internal review of a manuscript (ADR-062).** A build of the manuscript is read by judges, each
   through one profile: statistician, results auditor, reproducibility assessor, devil's
   advocate, board, and (optional) language editor (`manuscript_review.py`,
-  `agents/manuscript_reviewer.py`, role `manuscript-reviewer`). A judge is shown the
+  `agents/manuscript_reviewer.py`, role `manuscript-reviewer`; what a build shows a reader is put
+  together in `agents/build_content.py`, which the responder reads too). A judge is shown the
   statements of the build with the values the build printed, the records they are bound to,
   the lens of its profile and, for the board, the appraisal questions of the review protocol
   when the article has one; it is not shown who wrote each statement, nor what another
@@ -878,7 +879,7 @@ Not executed, or not yet shown:
   predictions back to the original scale), a dataset, look-back or horizon a hypothesis
   names that the grid lacks or an exclusion removes, and the file of a model written by
   an agent in which the static check of generated code finds something. `study check` and
-  `study sign` apply the whole preflight of `design.py`: also the tests and the models this
+  `study sign` apply the whole preflight of `studycheck.py`: also the tests and the models this
   code has, readable manifests and a complete window in each range of a split; `study run`
   applies all of it but the tests, which `study conclude` refuses. `study grid` lists every planned
   run with a key that depends only on what the run is, the tuning runs first: the points
@@ -1352,7 +1353,7 @@ auditpapers literature conclude --dir <your review>                  # grade eac
 auditpapers literature report --dir <your review>                    # count the flow of the review; a manuscript prints a count
 auditpapers literature submit --dir <your review> --part conclusions # gate 4: ask for your approval of the graded statements and the counts
 auditpapers literature status --dir <your review>   # searches, screening, each second reader's agreement with you
-auditpapers literature trace  <claim id> --project <review id>
+auditpapers literature trace  <claim id> --project <article name, or review id when it names no article>
 ```
 
 ### The literature flow, end to end: first run
@@ -1618,18 +1619,20 @@ src/auditpapers/
   article.py         where an article stands: the phases of its track, read from the records
   article_acts.py    the one next act of an article and the command that does it: advice, nothing is run
   literature.py      sources, screening, extraction and the four citation checks
+  literature_text.py the pure text of the literature: the key of a paper, identifiers, quotes, numbers, the errors
   screening.py       screening by a model: one paper, one question, one proposal
   extractor.py       extraction by a model: what one paper reports for each field of the protocol
   synthesis.py       statements about what the included papers report, and a second reading of each citation
   literature_gate.py gate 6: what the owner approves of a review, and what closes the literature phase
   leads.py           a suggestion that a paper exists, and the issuer's answer
   documents.py       the PDF of a paper: fetched when open, registered by hand when not
-  extraction.py      a stored PDF read into passages, in a container
+  pdf_reading.py     a stored PDF read into passages, in a container
   registries/        bibliographic registry clients (OpenAlex, arXiv, Crossref, doi.org)
   executors/         executor contract, local Docker, manual cluster package, Kaggle, run by hand
-  remote.py          a first job on a remote executor, whose answer is known
+  remote_smoke.py    a first job on a remote executor, whose answer is known
   third_party.py     someone else's code used by a job: pinned commit, licence, files used
   design.py          a study's design: the checks the schema cannot make, the grid, the run keys
+  studycheck.py      everything of a study that can be known before any run, in one list (the preflight)
   callguard.py       the outer locks on agent calls: the same failing call, a run, a day
   failures.py        what to do when an agent call fails, and how often each role does
   manuscript_lint.py checks on a manuscript's LaTeX text: numbers, citations, quotations
@@ -1646,7 +1649,7 @@ src/auditpapers/
   submission.py      the submission checklist, the bundle of a build, the owner's record
   release.py         the release bundle of an article: a folder, a manifest, a hash for every item
   response.py        the answer to reviewers: the review received, the items, the diff, the resubmission
-  review_report.py   the counts of the flow of a literature review, recorded so a manuscript can print one
+  literature_report.py the counts of the flow of a literature review, recorded so a manuscript can print one
   review_conclusions.py the grade of a review statement from the owner's judgments, and gate 4 on a review
   ideas.py           the ideas of an article of a new method, what each rests on, and gate 1 on one
   results_table.py   a table from metric rows, each number traceable to its rows

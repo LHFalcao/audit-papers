@@ -16,7 +16,7 @@ import unittest
 import yaml
 from _util import ROOT
 
-from auditpapers import agentrun, conclude, extraction, grid, lineage, literature, synthesis
+from auditpapers import agentrun, conclude, grid, lineage, literature, pdf_reading, synthesis
 from auditpapers.cli import main
 from auditpapers.executors import kaggle, local_docker
 from auditpapers.redteam import battery
@@ -155,7 +155,7 @@ class BeforeYouStart(unittest.TestCase):
         section = readme[start:readme.index("\n## ", start + 1)]
         made = {local_docker.DEFAULT_IMAGE: f"docker pull {local_docker.DEFAULT_IMAGE}",
                 agentrun.JOB_IMAGE: f"docker build -t {agentrun.JOB_IMAGE} .",
-                extraction.IMAGE: f"docker build -t {extraction.IMAGE} docker/extract",
+                pdf_reading.IMAGE: f"docker build -t {pdf_reading.IMAGE} docker/extract",
                 container.IMAGE: f"docker build -t {container.IMAGE} docker/session"}
         for image, command in made.items():
             with self.subTest(image=image):
@@ -404,7 +404,7 @@ class Security(unittest.TestCase):
 
     def test_the_reader_s_cap_is_per_file_only(self):
         row = _row(self.security, "Papers from outside")
-        self.assertIn(f"{extraction.READING_LIMIT // (1024 * 1024)} MiB", row)
+        self.assertIn(f"{pdf_reading.READING_LIMIT // (1024 * 1024)} MiB", row)
         self.assertIn("number of files is not", row)
         self.assertIn("standard error", row)
 

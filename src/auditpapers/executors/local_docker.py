@@ -63,7 +63,8 @@ def _text(said: bytes | str | None) -> str:
     return said or ""
 
 
-def _name(key: str) -> str:
+def container_name(key: str) -> str:
+    """The name of the container of a job, and of its work folder: a hash of the job's idempotency key."""
     return "ap-" + sha256_bytes(key.encode("utf-8"))
 
 
@@ -89,7 +90,7 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     puts /work/out in memory, at most that many megabytes, instead of mounting
     ``output_dir``: what the job writes there cannot fill the host's disk, and nothing the
     job leaves (a link, a FIFO, a file of its choice) is ever in a folder the host reads.
-    The isolation flags are ``ISOLATION``, shared with the PDF reader (`extraction.command`);
+    The isolation flags are ``ISOLATION``, shared with the PDF reader (`pdf_reading.command`);
     the session container (`session/container.py`) builds its own.
     """
     if deadline_s and not python_entrypoint:
@@ -104,7 +105,7 @@ def build_command(spec: JobSpec, output_dir: str | Path, idempotency_key: str, *
     command = [
         "docker", "run",
         *(["--interactive"] if interactive else []),
-        "--name", _name(idempotency_key),
+        "--name", container_name(idempotency_key),
         "--label", f"{_LABEL}={idempotency_key}",
         *ISOLATION,
         "--pids-limit", "256",
@@ -154,7 +155,7 @@ class LocalDockerExecutor:
             raise ExecutorError("docker is not installed or not on PATH")
 
     def _dir(self, key: str) -> Path:
-        directory = self.work_root / _name(key)
+        directory = self.work_root / container_name(key)
         # Pre-migration jobs used the first 32 characters of their key.
         prefix = key[:32]
         if not directory.exists() and re.fullmatch(r"[a-zA-Z0-9_-]+", prefix):
@@ -193,7 +194,7 @@ class LocalDockerExecutor:
                 state = "failed"
             (directory / "stderr.txt").write_text(_bounded_stderr(_text(done.stderr)), encoding="utf-8")
         except subprocess.TimeoutExpired as expired:
-            killed = ask_docker(["docker", "kill", _name(idempotency_key)])
+            killed = ask_docker(["docker", "kill", container_name(idempotency_key)])
             said = _bounded_stderr(_text(expired.stderr)) + f"\n[stopped after the {spec.timeout_s} s limit]\n"
             if killed is None or killed.returncode:
                 said += "[the container could not be confirmed stopped]\n"
@@ -206,7 +207,7 @@ class LocalDockerExecutor:
     @staticmethod
     def _remove_container(key: str) -> None:
         # --force also stops a container that is still running (a kill that was not answered).
-        ask_docker(["docker", "rm", "--force", _name(key)])
+        ask_docker(["docker", "rm", "--force", container_name(key)])
 
     def find(self, idempotency_key: str) -> str | None:
         return idempotency_key if self._dir(idempotency_key).is_dir() else None
@@ -219,7 +220,7 @@ class LocalDockerExecutor:
         if marker.exists():
             return JobStatus(job_id, marker.read_text(encoding="utf-8").strip())
         inspected = ask_docker(
-            ["docker", "inspect", "--type", "container", "--format", "{{json .State}}", _name(job_id)], text=True)
+            ["docker", "inspect", "--type", "container", "--format", "{{json .State}}", container_name(job_id)], text=True)
         if inspected is None or inspected.returncode:
             raise ExecutorError("cannot establish Docker job state; automatic resubmission is blocked")
         info = json.loads(inspected.stdout)
@@ -231,7 +232,7 @@ class LocalDockerExecutor:
         return JobStatus(job_id, "queued" if info["Status"] == "created" else "running")
 
     def cancel(self, job_id: str) -> None:
-        stopped = ask_docker(["docker", "kill", _name(job_id)])
+        stopped = ask_docker(["docker", "kill", container_name(job_id)])
         if stopped is None or stopped.returncode:
             raise ExecutorError("could not confirm Docker cancellation")
         # The submitter may still record the exit code from the same successful kill.

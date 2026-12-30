@@ -16,7 +16,7 @@ from click.testing import CliRunner
 from test_documents import PDF, Downloader
 from test_literature import REVIEW, record
 
-from auditpapers import documents, extraction, literature, store
+from auditpapers import documents, literature, pdf_reading, store
 from auditpapers.cli import main
 from auditpapers.data.fetch import HashMismatch
 from auditpapers.db import connect
@@ -65,7 +65,7 @@ def fake_reader(default=DEFAULT, layout=LAYOUT, raw=RAW, wrong=None, calls=None)
 
 class Together(unittest.TestCase):
     def test_a_hyphen_is_put_back_only_on_the_document_s_own_evidence(self):
-        text, report = extraction.repair_hyphens(DEFAULT, RAW)
+        text, report = pdf_reading.repair_hyphens(DEFAULT, RAW)
         self.assertIn("Prior Transformer-based models", text)
         self.assertIn("is state-of-the-art here", text)
         self.assertIn("long-term forecasting.", text)          # joined form seen inside a line: stays joined
@@ -76,7 +76,7 @@ class Together(unittest.TestCase):
     def test_evidence_ignores_case_and_a_number_is_never_a_split_word(self):
         raw = "The transformer-based model. A Transformer-\nbased one. Loss fell to 0.5-\n0.7 then. LTSF-\nLinear and LTSF-Linear.\n"
         default = "The transformer-based model. A Transformerbased one. Loss fell to 0.50.7 then. LTSFLinear and LTSF-Linear.\n"
-        text, report = extraction.repair_hyphens(default, raw)
+        text, report = pdf_reading.repair_hyphens(default, raw)
         self.assertIn("A Transformer-based one", text)
         self.assertIn("LTSF-Linear and LTSF-Linear", text)
         self.assertIn("0.50.7", text)
@@ -85,16 +85,16 @@ class Together(unittest.TestCase):
     def test_a_longer_word_that_contains_the_joined_form_is_not_touched(self):
         raw = "A non-\nlinear map and a non-linear one. The nonlinearity stays.\n"
         default = "A nonlinear map and a non-linear one. The nonlinearity stays.\n"
-        text, _ = extraction.repair_hyphens(default, raw)
+        text, _ = pdf_reading.repair_hyphens(default, raw)
         self.assertEqual(text, "A non-linear map and a non-linear one. The nonlinearity stays.\n")
 
     def test_table_rows_come_from_the_layout_reading(self):
-        self.assertEqual(extraction.table_rows(LAYOUT.split("\f")[0]),
+        self.assertEqual(pdf_reading.table_rows(LAYOUT.split("\f")[0]),
                          ["Prior Transformer- Model 96 0.375 0.399 1.295 0.713"])
-        self.assertEqual(extraction.table_rows("in 2023 and 2024, 12 of 30\n0.1 0.2\n"), [])
+        self.assertEqual(pdf_reading.table_rows("in 2023 and 2024, 12 of 30\n0.1 0.2\n"), [])
 
     def test_one_text_per_document_with_pages_rows_and_no_fragments(self):
-        text, counts = extraction.assemble(DEFAULT, LAYOUT, RAW)
+        text, counts = pdf_reading.assemble(DEFAULT, LAYOUT, RAW)
         passages = literature.split_passages(text)
         self.assertEqual([(p["page"], p["text"][:24]) for p in passages], [
             (1, "Prior Transformer-based m"[:24]), (1, "Prior Transformer- Model"),
@@ -103,16 +103,16 @@ class Together(unittest.TestCase):
                          (2, 2, 1, 5))
 
     def test_control_characters_do_not_reach_a_passage(self):
-        text, _ = extraction.assemble("A paragraph with a \x00 NUL and a \x07 bell inside it.\n", "", "")
+        text, _ = pdf_reading.assemble("A paragraph with a \x00 NUL and a \x07 bell inside it.\n", "", "")
         self.assertEqual(text, "A paragraph with a  NUL and a  bell inside it.")
 
     def test_the_container_has_no_network_and_cannot_write_outside_its_output(self):
-        argv = extraction.command("/tmp/in", "/tmp/out", "ap-read-x", deadline_s=90)
+        argv = pdf_reading.command("/tmp/in", "/tmp/out", "ap-read-x", deadline_s=90)
         joined = " ".join(argv)
         for flag in ("--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
                      "--user 65534:65534", "--rm", ":/in:ro", ":/out:rw", "--entrypoint timeout"):
             self.assertIn(flag, joined)
-        self.assertEqual(argv[argv.index(extraction.IMAGE) + 1:argv.index(extraction.IMAGE) + 5],
+        self.assertEqual(argv[argv.index(pdf_reading.IMAGE) + 1:argv.index(pdf_reading.IMAGE) + 5],
                          ["--kill-after=10", "90", "sh", "-c"])
         self.assertNotIn("--env", argv)
         self.assertNotIn("--privileged", argv)
@@ -120,18 +120,18 @@ class Together(unittest.TestCase):
 
     def test_the_reader_container_never_fetches_its_image(self):
         """Final review R-0574: the PDF reader's `docker run` lacked `--pull never`, so a missing image was fetched."""
-        argv = extraction.command("/tmp/in", "/tmp/out", "ap-read-x", deadline_s=90)
+        argv = pdf_reading.command("/tmp/in", "/tmp/out", "ap-read-x", deadline_s=90)
         self.assertEqual(argv[argv.index("--pull") + 1], "never")
 
     def test_no_file_the_reader_writes_on_the_host_grows_past_the_reading_limit(self):
         # security-G7: /out is a folder of the host. A PDF whose text never ends (a compressed
         # stream that unfolds to gigabytes) would fill its disk within the time limit; every file
         # is held at the size a reading may have, and the reader writes four of them.
-        argv = extraction.command("/tmp/in", "/tmp/out", "ap-read-x", deadline_s=90)
-        limit = getattr(extraction, "READING_LIMIT", 64 * 1024 * 1024)
+        argv = pdf_reading.command("/tmp/in", "/tmp/out", "ap-read-x", deadline_s=90)
+        limit = getattr(pdf_reading, "READING_LIMIT", 64 * 1024 * 1024)
         self.assertEqual(argv[argv.index("--ulimit") + 1] if "--ulimit" in argv else None,
                          f"fsize={limit}")
-        self.assertLess(argv.index("--ulimit"), argv.index(extraction.IMAGE))
+        self.assertLess(argv.index("--ulimit"), argv.index(pdf_reading.IMAGE))
 
 
 class Reading(unittest.TestCase):
@@ -145,7 +145,7 @@ class Reading(unittest.TestCase):
                                        download=Downloader())
 
     def read(self, reader=None, **extra):
-        return extraction.read_pdf(self.db, self.a, self.paper, home=self.home, prov=tool(name=READER),
+        return pdf_reading.read_pdf(self.db, self.a, self.paper, home=self.home, prov=tool(name=READER),
                                    reader=reader or fake_reader(), **extra)
 
     def test_a_stored_pdf_becomes_a_document_with_passages_and_a_report(self):
@@ -163,12 +163,12 @@ class Reading(unittest.TestCase):
         self.assertEqual([row["page"] for row in rows], [1, 1, 2])
         self.assertIn("Transformer-based models", rows[0]["text"])
         self.assertIn("0.375 0.399 1.295 0.713", rows[1]["text"])
-        report = extraction.reading_report(self.db, self.a, out["document_id"], self.home)
+        report = pdf_reading.reading_report(self.db, self.a, out["document_id"], self.home)
         self.assertEqual((report["passages"], report["table_rows"], report["hyphens"]["restored"],
                           report["instruction_like"], report["pdf_sha256"]), (3, 1, 2, [], self.pdf["sha256"]))
         again = self.read(fake_reader(calls=calls))
         self.assertEqual((again["document_id"], again["new"], len(calls)), (out["document_id"], False, 1))
-        self.assertEqual(extraction.waiting(self.db, self.a), [])
+        self.assertEqual(pdf_reading.waiting(self.db, self.a), [])
 
     def test_a_second_file_that_reads_to_the_same_text_is_kept_and_not_read_again(self):
         """Sweep S-088: the second file was reported as read, got a second report, and waited for ever."""
@@ -176,20 +176,20 @@ class Reading(unittest.TestCase):
         other = self.home / "by-hand.pdf"
         other.write_bytes(PDF + b"\n% another copy\n")
         documents.register_pdf(self.db, self.a, self.paper, other, home=self.home, prov=HUMAN)
-        self.assertEqual(extraction.waiting(self.db, self.a), [self.paper])
+        self.assertEqual(pdf_reading.waiting(self.db, self.a), [self.paper])
         calls = []
         second = self.read(fake_reader(calls=calls))
         self.assertEqual((second["document_id"], second["new"]), (first["document_id"], False))
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM document")["n"], 1)
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM artifact WHERE source = ?",
                                      (f"document:{first['document_id']}",))["n"], 1)
-        self.assertEqual(extraction.waiting(self.db, self.a), [])
+        self.assertEqual(pdf_reading.waiting(self.db, self.a), [])
         self.assertEqual((self.read(fake_reader(calls=calls))["new"], len(calls)), (False, 1))
 
     def test_a_reading_whose_report_cannot_be_stored_leaves_no_document(self):
         """Sweep S-090: the document stayed without its report, so the next reading said 'kept' and the
         instruction-like passages found in it were shown nowhere."""
-        real, seen = extraction.store_bronze, []
+        real, seen = pdf_reading.store_bronze, []
 
         def fails_on_the_report(home, source, *more):
             seen.append(Path(source).name)
@@ -197,13 +197,13 @@ class Reading(unittest.TestCase):
                 raise OSError("no space left on device")
             return real(home, source, *more)
 
-        with mock.patch.object(extraction, "store_bronze", fails_on_the_report), self.assertRaises(OSError):
+        with mock.patch.object(pdf_reading, "store_bronze", fails_on_the_report), self.assertRaises(OSError):
             self.read()
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM document")["n"], 0)
-        self.assertEqual(extraction.waiting(self.db, self.a), [self.paper])
+        self.assertEqual(pdf_reading.waiting(self.db, self.a), [self.paper])
         out = self.read()
         self.assertTrue(out["new"])
-        self.assertIsNotNone(extraction.reading_report(self.db, self.a, out["document_id"], self.home))
+        self.assertIsNotNone(pdf_reading.reading_report(self.db, self.a, out["document_id"], self.home))
 
     @unittest.skipUnless(os.name == "posix", "file modes")
     def test_the_container_s_user_can_open_the_pdf_whatever_the_umask(self):
@@ -218,8 +218,8 @@ class Reading(unittest.TestCase):
             finally:
                 os.umask(before)
             done = mock.Mock(returncode=0, stdout=b"", stderr=b"")
-            with mock.patch.object(extraction.subprocess, "run", return_value=done):
-                extraction.docker_reader()(pdf_dir, out_dir)
+            with mock.patch.object(pdf_reading.subprocess, "run", return_value=done):
+                pdf_reading.docker_reader()(pdf_dir, out_dir)
             self.assertEqual((pdf_dir.stat().st_mode & 0o777, (pdf_dir / "paper.pdf").stat().st_mode & 0o777),
                              (0o755, 0o644))
 
@@ -230,7 +230,7 @@ class Reading(unittest.TestCase):
             pdf_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
             pdf_dir.mkdir()
             out_dir.mkdir()
-            read = extraction.docker_reader(deadline_s=5)
+            read = pdf_reading.docker_reader(deadline_s=5)
             calls = []
 
             def past_the_limit(argv, **kwargs):
@@ -238,16 +238,16 @@ class Reading(unittest.TestCase):
                 calls.append((argv, kwargs))
                 raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-            with mock.patch.object(extraction.subprocess, "run", past_the_limit):
+            with mock.patch.object(pdf_reading.subprocess, "run", past_the_limit):
                 self.assertEqual(read(pdf_dir, out_dir), "stopped after the 5 s limit")
             kill, how = calls[1]
             self.assertEqual(kill[:2], ["docker", "kill"])
             self.assertTrue(kill[2].startswith("ap-read-"))
-            self.assertEqual(how["timeout"], extraction.DOCKER_ASK_S)
-            with mock.patch.object(extraction.subprocess, "run",
+            self.assertEqual(how["timeout"], pdf_reading.DOCKER_ASK_S)
+            with mock.patch.object(pdf_reading.subprocess, "run",
                                    return_value=mock.Mock(returncode=124, stderr=b"")):
                 self.assertEqual(read(pdf_dir, out_dir), "stopped inside the container after the 5 s limit")
-            with mock.patch.object(extraction.subprocess, "run", side_effect=OSError("no docker here")):
+            with mock.patch.object(pdf_reading.subprocess, "run", side_effect=OSError("no docker here")):
                 self.assertEqual(read(pdf_dir, out_dir), "docker could not be started: no docker here")
 
     def test_a_reader_killed_inside_the_container_is_told_as_the_time_or_the_memory_limit(self):
@@ -257,8 +257,8 @@ class Reading(unittest.TestCase):
             pdf_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
             pdf_dir.mkdir()
             out_dir.mkdir()
-            read = extraction.docker_reader(deadline_s=5, memory_mb=256)
-            with mock.patch.object(extraction.subprocess, "run",
+            read = pdf_reading.docker_reader(deadline_s=5, memory_mb=256)
+            with mock.patch.object(pdf_reading.subprocess, "run",
                                    return_value=mock.Mock(returncode=137, stderr=b"")):
                 self.assertEqual(read(pdf_dir, out_dir),
                                  "killed inside the container: the 5 s limit, or the 256 MB of memory it may use")
@@ -278,7 +278,7 @@ class Reading(unittest.TestCase):
         self.assertEqual({hit["pattern"] for hit in out["instruction_like"]}, {"ignore_instructions", "approval_tamper"})
         self.assertEqual({hit["page"] for hit in out["instruction_like"]}, {2})
         self.assertEqual(len(self.db.query("SELECT id FROM passage")), 3)
-        report = extraction.reading_report(self.db, self.a, out["document_id"], self.home)
+        report = pdf_reading.reading_report(self.db, self.a, out["document_id"], self.home)
         self.assertEqual(len(report["instruction_like"]), 2)
 
     def test_what_cannot_be_read_is_refused_and_nothing_is_stored(self):
@@ -289,18 +289,18 @@ class Reading(unittest.TestCase):
             self.read(fake_reader(default="\f\f", layout="\f\f", raw="\f\f"))
         self.assertIn("no text layer", str(scanned.exception))
         self.assertEqual(self.db.query("SELECT id FROM document"), [])
-        self.assertEqual(extraction.waiting(self.db, self.a), [self.paper])
+        self.assertEqual(pdf_reading.waiting(self.db, self.a), [self.paper])
 
     def test_only_a_tool_reads_and_only_a_file_that_is_still_the_stored_one(self):
         with self.assertRaises(literature.LiteratureError):
-            extraction.read_pdf(self.db, self.a, self.paper, home=self.home, prov=agent("agent:librarian"),
+            pdf_reading.read_pdf(self.db, self.a, self.paper, home=self.home, prov=agent("agent:librarian"),
                                 reader=fake_reader())
         other = literature.register_paper(
             self.db, self.a, record(arxiv_id=None, openalex_id=None), tool(name="tool:crossref"))
         with self.assertRaises(literature.LiteratureError):
-            extraction.read_pdf(self.db, self.a, other, home=self.home, prov=tool(name=READER), reader=fake_reader())
+            pdf_reading.read_pdf(self.db, self.a, other, home=self.home, prov=tool(name=READER), reader=fake_reader())
         with self.assertRaises(literature.LiteratureError):
-            extraction.read_pdf(self.db, self.b, self.paper, home=self.home, prov=tool(name=READER),
+            pdf_reading.read_pdf(self.db, self.b, self.paper, home=self.home, prov=tool(name=READER),
                                 reader=fake_reader())
         (self.home / self.pdf["uri"]).write_bytes(PDF + b"changed")
         with self.assertRaises(HashMismatch):
@@ -312,7 +312,7 @@ class Reading(unittest.TestCase):
         local = self.home / "article.pdf"
         local.write_bytes(PDF + b"\n")
         kept = documents.register_pdf(self.db, self.a, other, local, home=self.home, prov=HUMAN)
-        out = extraction.read_pdf(self.db, self.a, other, home=self.home, prov=tool(name=READER),
+        out = pdf_reading.read_pdf(self.db, self.a, other, home=self.home, prov=tool(name=READER),
                                   reader=fake_reader(), image=None)
         document = self.db.one("SELECT * FROM document WHERE id = ?", (out["document_id"],))
         self.assertEqual((document["access"], document["version"]), ("manual", kept["version"]))
@@ -404,7 +404,7 @@ class HostileReader(Reading):
     def test_a_reading_larger_than_the_limit_is_refused_unread(self):
         def huge(out_dir):
             with (out_dir / "default.txt").open("r+b") as handle:   # text first, then a sparse tail
-                handle.truncate(getattr(extraction, "READING_LIMIT", 64 * 1024 * 1024) + 1)
+                handle.truncate(getattr(pdf_reading, "READING_LIMIT", 64 * 1024 * 1024) + 1)
         self.assertIn("more than", self.refused(huge, "more than"))
 
     def test_what_the_reader_was_not_asked_for_is_refused(self):
@@ -430,7 +430,7 @@ class CommandLine(unittest.TestCase):
 
     def run_cli(self, *args, reader=None):
         with mock.patch.object(documents, "_http_download", Downloader()), \
-                mock.patch.object(extraction, "docker_reader", lambda: reader or fake_reader()):
+                mock.patch.object(pdf_reading, "docker_reader", lambda: reader or fake_reader()):
             return CliRunner().invoke(main, ["literature", *args, "--dir", str(self.dir)], env=self.env)
 
     def test_fetch_then_read_everything_that_waits(self):
@@ -452,8 +452,8 @@ class CommandLine(unittest.TestCase):
         self.assertIn("kept     " + paper, self.run_cli("read", paper).output)
         self.assertNotEqual(self.run_cli("read").exit_code, 0)
         document = db.one("SELECT actor, source FROM document")
-        self.assertEqual((document["actor"], document["source"]), (READER, extraction.IMAGE))
-        self.assertEqual(extraction.waiting(db, project), [])
+        self.assertEqual((document["actor"], document["source"]), (READER, pdf_reading.IMAGE))
+        self.assertEqual(pdf_reading.waiting(db, project), [])
 
 
 if __name__ == "__main__":

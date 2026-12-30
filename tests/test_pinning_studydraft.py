@@ -6,7 +6,7 @@ from unittest import mock
 from test_studydraft import parts, said
 from test_studydraft_write import CODE, Folder
 
-from auditpapers import design, studydraft
+from auditpapers import studycheck, studydraft
 
 
 class Fit(unittest.TestCase):
@@ -81,7 +81,7 @@ class Write(Folder):
         files = self.write(source=self.root / "asked")
         self.assertNotIn("Written.py", [path.name for path in files])
         self.assertIn("models/Written.py is not in the study's folder",
-                      " ".join(design.file_problems(self.draft, self.root / "drafted")))
+                      " ".join(studycheck.file_problems(self.draft, self.root / "drafted")))
 
     def source(self, text=CODE):
         path = self.root / "workspace" / "model.py"

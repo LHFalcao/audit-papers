@@ -13,7 +13,7 @@ from unittest import mock
 import numpy as np
 from _util import temp_home
 
-from auditpapers import remote, training
+from auditpapers import remote_smoke, training
 from auditpapers.executors import kaggle, manual
 from auditpapers.executors.base import ExecutorError
 from auditpapers.hashing import sha256_file
@@ -24,7 +24,7 @@ class ByHand(unittest.TestCase):
         self._tmp = temp_home()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
-        self.spec = remote.smoke_package(self.root / "package")
+        self.spec = remote_smoke.smoke_package(self.root / "package")
         self.built = manual.build_package(self.spec, "by-hand-key", self.root / "work")
 
     def run_there(self, built=None, name="there") -> Path:
@@ -58,12 +58,12 @@ class ByHand(unittest.TestCase):
         out = self.run_there()
         collected, folder = manual.accept(self.built["staged_dir"], out)
         self.assertEqual(sorted(item.name for item in collected), ["environment.json", "predictions.npy"])
-        self.assertTrue(remote.smoke_check(folder)["identical"])
+        self.assertTrue(remote_smoke.smoke_check(folder)["identical"])
         packed = shutil.make_archive(str(self.root / "returned"), "zip", root_dir=out.parent, base_dir="out")
         collected, folder = manual.accept(self.built["staged_dir"], packed)
         self.assertEqual(len(collected), 2)
         self.assertEqual(folder, self.built["staged_dir"] / "returned" / "out")
-        self.assertTrue(remote.smoke_check(folder)["identical"])
+        self.assertTrue(remote_smoke.smoke_check(folder)["identical"])
 
     def test_a_file_changed_on_the_way_back_is_refused(self):
         out = self.run_there()
@@ -73,7 +73,7 @@ class ByHand(unittest.TestCase):
             manual.accept(self.built["staged_dir"], out)
 
     def test_the_return_of_another_package_is_refused(self):
-        other_spec = remote.smoke_package(self.root / "other-package", timeout_s=60)
+        other_spec = remote_smoke.smoke_package(self.root / "other-package", timeout_s=60)
         (Path(other_spec.data_dir) / "job.json").write_text(json.dumps({"horizon": 12, "lookback": 96}),
                                                             encoding="utf-8")
         other = manual.build_package(other_spec, "other-key", self.root / "work")
@@ -90,7 +90,7 @@ class ByHand(unittest.TestCase):
         self.assertTrue(all(item.path.parent == folder and sha256_file(item.path) == item.sha256 for item in collected))
         accepted = {path.name: sha256_file(path) for path in folder.iterdir()}
         beside = sorted(path.name for path in self.built["staged_dir"].iterdir())
-        other_spec = remote.smoke_package(self.root / "other-package", timeout_s=60)
+        other_spec = remote_smoke.smoke_package(self.root / "other-package", timeout_s=60)
         (Path(other_spec.data_dir) / "job.json").write_text(json.dumps({"horizon": 12, "lookback": 96}),
                                                             encoding="utf-8")
         other = manual.build_package(other_spec, "other-key", self.root / "work")
@@ -199,8 +199,8 @@ class ByHand(unittest.TestCase):
             manual.accept(self.built["staged_dir"], out)
 
     def test_what_a_failing_job_said_comes_back_with_the_refusal(self):
-        spec = remote.smoke_package(self.root / "failing-package")
-        (Path(spec.code_dir) / remote.ENTRY).write_text(
+        spec = remote_smoke.smoke_package(self.root / "failing-package")
+        (Path(spec.code_dir) / remote_smoke.ENTRY).write_text(
             "raise SystemExit('the job asks for something this machine has not')\n", encoding="utf-8")
         built = manual.build_package(spec, "failing-key", self.root / "work")
         there = self.root / "failing"

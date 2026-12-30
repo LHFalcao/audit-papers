@@ -14,7 +14,7 @@ from test_literature_gate import ONE, approve
 from test_review_grades import AGAINST, Survey
 from test_synthesis import NIE_MSE, ZENG_MSE, build, statement
 
-from auditpapers import approvals, review_report
+from auditpapers import approvals, literature_report
 from auditpapers import literature as lit
 from auditpapers import literature_gate as gate
 from auditpapers import review_conclusions as conclusions
@@ -27,7 +27,7 @@ OTHER = "Nie2022 reports an MSE of 0.370 on ETTh1."
 
 class Asked(Survey):
     def report(self):
-        return review_report.report(self.db, self.a, self.pid, HUMAN)
+        return literature_report.report(self.db, self.a, self.pid, HUMAN)
 
     def ready(self):
         """One statement graded `supported`, and a report that is current."""
@@ -128,7 +128,7 @@ class TheRequest(Asked):
 
     def test_only_literature_submit_makes_the_request(self):
         self.ready()
-        row, _ = lit._review_protocol(self.db, self.a, self.pid)
+        row, _ = lit.review_protocol(self.db, self.a, self.pid)
         for prov in (agent("agent:planner"), HUMAN, tool(name="tool:flow")):
             with self.assertRaises(approvals.ApprovalError) as raised:
                 approvals.request(self.db, project_id=self.a, gate=4, action="approve_synthesis",
@@ -231,7 +231,7 @@ class WhatChangesIt(Asked):
     def test_a_request_made_while_a_grade_is_out_of_date_is_never_approved(self):
         claim, _ = self.judged()
         self.report()
-        row, _ = lit._review_protocol(self.db, self.a, self.pid)
+        row, _ = lit.review_protocol(self.db, self.a, self.pid)
         asked = approvals.request(                                 # not through `submit`, which refuses
             self.db, project_id=self.a, gate=4, action="approve_synthesis", subject_type="review_conclusions",
             subject_id=self.pid, bundle=conclusions.bundle(self.db, self.a, self.pid), max_budget_usd=0.0,

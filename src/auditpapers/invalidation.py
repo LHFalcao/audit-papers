@@ -67,9 +67,9 @@ def _cancel_conclusions(db: Database, claim_id: str, reason: str, prov: Provenan
     if claim is None or claim["experiment_id"] is None:
         return
     canceller = Provenance("tool:invalidation", f"claim:{claim_id}", run_ref=prov.run_ref or claim_id)
-    for row in db.query("SELECT id FROM approval WHERE project_id = ? AND gate = 4 AND action = 'approve_conclusions' "
-                        "AND subject_type = 'experiment' AND subject_id = ? AND state = 'waiting'",
-                        (claim["project_id"], claim["experiment_id"])):
+    for row in db.query("SELECT id FROM approval WHERE project_id = ? AND gate = ? AND action = ? "
+                        "AND subject_type = ? AND subject_id = ? AND state = 'waiting'",
+                        (claim["project_id"], *approvals.CONCLUSIONS, claim["experiment_id"])):
         approvals.invalidate(db, row["id"], f"a claim of these conclusions is stale: {reason}", canceller)
 
 

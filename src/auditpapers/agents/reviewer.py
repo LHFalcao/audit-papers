@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 
 from .. import roles
+from ..provenance import REVIEWER
 from ..providers.base import (
     ProviderError,
     RunContext,
@@ -36,7 +37,7 @@ from ..review import checklist
 from ..security.prompts import scan_injection
 from ..security.static_checks import check_code
 
-ROLE = "agent:reviewer"
+ROLE = REVIEWER
 
 
 def blind_input(spec: dict, code: str) -> dict:

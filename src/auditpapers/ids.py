@@ -29,7 +29,7 @@ def new_id(prefix: str) -> str:
     the tail is random for the first id of a millisecond and is incremented after that.
     Timestamps have millisecond precision, so queries that mean "in creation order"
     break ties by id. Guards frozen in migration 019 (``review_count``) and
-    ``review_report.newest`` read "the row written last" as the largest id, so this format
+    ``literature_report.newest`` read "the row written last" as the largest id, so this format
     must keep sorting by time; changing it needs a new migration.
     """
     global _last
@@ -44,6 +44,15 @@ def new_id(prefix: str) -> str:
             tail = secrets.randbits(58)          # two spare bits of headroom for the increments
         _last = (millis, tail)
     return f"{prefix}_{_b32(millis, 10)}{_b32(tail, 12)}"
+
+
+def written_before(row_id: str, other_id: str) -> bool:
+    """Was row ``row_id`` written before row ``other_id``, whatever their tables?
+
+    Ids are ``<prefix>_<time><tail>`` (``new_id``) and sort in the order rows were written; the
+    part after the prefix compares across tables.
+    """
+    return row_id.split("_", 1)[-1] < other_id.split("_", 1)[-1]
 
 
 def utcnow() -> str:

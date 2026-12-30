@@ -21,7 +21,8 @@ import json
 import re
 import urllib.parse
 
-from ..literature import ARXIV_DOI_PREFIX, LiteratureError, normalize_arxiv_id, normalize_doi
+from .. import USER_AGENT
+from ..literature_text import ARXIV_DOI_PREFIX, LiteratureError, normalize_arxiv_id, normalize_doi
 from .base import RegistryError, SearchResult, Transport, http_get, short_note
 
 __all__ = ["OpenAlex", "to_record"]
@@ -128,7 +129,7 @@ class OpenAlex:
         self._transport = transport or _http_get
 
     def _headers(self) -> dict:
-        headers = {"User-Agent": "auditpapers/0.0.1", "Accept": "application/json"}
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         if self._credential:
             headers["Authorization"] = f"Bearer {self._credential}"
         return headers

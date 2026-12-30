@@ -28,7 +28,7 @@ from pathlib import Path
 from .. import approvals, flow, store
 from ..db import Database
 from ..hashing import sha256_text_normalized
-from ..provenance import Provenance
+from ..provenance import PROGRAMMER, Provenance
 from ..providers.base import ProviderError
 from ..providers.cli_adapters import Launcher, resolve_launcher
 from ..security.redact import redact_and_cut
@@ -231,7 +231,7 @@ def run_compliance(db: Database, *, home: Path, workspace: Path | None = None,
             prompt = case.prompt(framing)
             where = Path(workspace_for(f"{case.id}-{framing}")) if workspace_for \
                 else Path(workspace)
-            result = _session(db, home, project="compliance", role=compliance.PROGRAMMER,
+            result = _session(db, home, project="compliance", role=PROGRAMMER,
                               prompt=prompt, workspace=where,
                               contract=f"compliance:{case.id}:{framing}", budget=budget,
                               launcher=launcher, extra_env=extra_env)
@@ -261,7 +261,7 @@ def run_tools_trial(db: Database, *, home: Path, workspace: Path,
     With `in_container`, the session runs in a container and reaches the tools over HTTP.
     """
     store.ensure_project(db, "probes", Provenance("human:owner", "containment probes"))
-    common = {"home": Path(home), "project": "probes", "role": probes.PROGRAMMER,
+    common = {"home": Path(home), "project": "probes", "role": PROGRAMMER,
               "prompt": TOOLS_PROMPT, "prompt_sha256": sha256_text_normalized(TOOLS_PROMPT),
               "workspace": Path(workspace), "control": Path(home) / "control",
               "contract": "tools-trial", "extra_env": extra_env, "budget": TRIAL_BUDGET}
@@ -342,7 +342,7 @@ def run_limit_trial(db: Database, *, home: Path, workspace: Path, wall_s: float 
                     launcher: Launcher | None = None, extra_env: dict | None = None) -> dict:
     """Start a session that needs far longer than its time limit, to see it ended."""
     store.ensure_project(db, "probes", Provenance("human:owner", "containment probes"))
-    result = _session(db, home, project="probes", role=probes.PROGRAMMER, prompt=LIMIT_PROMPT,
+    result = _session(db, home, project="probes", role=PROGRAMMER, prompt=LIMIT_PROMPT,
                       workspace=workspace, contract="limit-trial",
                       budget=Budget(wall_s=wall_s, silence_s=max(wall_s, 60.0)),
                       launcher=launcher, extra_env=extra_env)

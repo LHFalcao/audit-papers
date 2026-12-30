@@ -16,6 +16,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Protocol
 
+from ..hashing import sha256_file
 from ..session.policy import PROTECTED_DIRS, SECRET_NAMES
 
 
@@ -176,8 +177,6 @@ class FakeExecutor:
         self.jobs[job_id]["state"] = "cancelled"
 
     def collect(self, job_id: str, destination: Path) -> list[Collected]:
-        from ..hashing import sha256_file
-
         destination.mkdir(parents=True, exist_ok=True)
         out = []
         for name, payload in self.outputs.items():

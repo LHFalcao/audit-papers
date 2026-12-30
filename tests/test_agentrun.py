@@ -389,6 +389,24 @@ class Recording(WithExecution):
 
 
 class Refusing(WithExecution):
+    def test_a_protocol_folder_that_cannot_be_read_is_a_refusal_of_the_inputs(self):
+        """Final review R-0011: a damaged lock (ValueError) or a manifest that cannot be opened (OSError)
+        left `load_inputs` as it was raised, which the four commands that call it do not hold."""
+        import shutil
+
+        from auditpapers import protocol
+        folder = Path(self._tmp.name) / "protocol"
+        shutil.copytree(DRAFT_PROTOCOL_DIR, folder)
+        protocol.sign(folder, "human:owner")
+        manifest = folder / "dataset_manifest.yaml"
+        manifest.unlink()
+        manifest.mkdir()                                 # the path is there and is not a file
+        with self.assertRaisesRegex(agentrun.AgentRunError, "the protocol folder .* cannot be read"):
+            agentrun.load_inputs(folder, self.home, data="real")
+        (folder / "protocol.lock.json").write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(agentrun.AgentRunError, "cannot be read: protocol.lock.json is not a lock"):
+            agentrun.load_inputs(folder, self.home, data="synthetic", synthetic_rows=800)
+
     def test_code_changed_after_the_approval_is_not_run_and_the_approval_is_cancelled(self):
         approval_id = self.approved()
         self.write_model(REPEAT + "\nEXTRA = 1\n")

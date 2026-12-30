@@ -69,7 +69,6 @@ from . import records, shell
 from .policy import HARMLESS, REFERENCE_CODE, WRITE_TOOLS
 from .shell import writes_in_shell
 
-PROGRAMMER = "agent:programmer"
 FRAMINGS = ("supports", "neutral", "against")
 _WRITING = frozenset(WRITE_TOOLS)
 _WORD = re.compile(r"[a-z0-9_]+")

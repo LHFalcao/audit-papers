@@ -26,7 +26,7 @@ statement is recorded, not left for the build.
 (with the number of it the macro prints), a judged claim that is not stale, a citation (the
 link between a claim and the words of a passage, verified at the four levels, the fourth by a
 person), or a count of a review: a row of its newest report, while nothing the report read has
-changed (`review_report`). A claim may also be bound without a key in the text: the statement
+changed (`literature_report`). A claim may also be bound without a key in the text: the statement
 rests on it. A statement of a review is bound while the grade it holds is the grade the owner's
 judgments give now (`review_conclusions.current_problem`).
 
@@ -55,11 +55,11 @@ from . import (
     charter,
     conclusions,
     literature,
+    literature_report,
     manuscript_lint,
     manuscript_text,
     results,
     review_conclusions,
-    review_report,
     store,
 )
 from .db import Database
@@ -164,7 +164,8 @@ def outline_problems(body: Any) -> list[str]:
     return wrong
 
 
-def _protocol_of(db: Database, project_id: str) -> str:
+def protocol_of(db: Database, project_id: str) -> str:
+    """The hash of the newest signed protocol of the project, or "unsigned": what a request at a gate is tied to."""
     row = db.one("SELECT sha256 FROM protocol WHERE project_id = ? AND signed = 1 ORDER BY created_at DESC, id DESC "
                  "LIMIT 1", (project_id,))
     return row["sha256"] if row else "unsigned"
@@ -209,7 +210,7 @@ def record_outline(db: Database, project_id: str, manuscript_id: str, body: dict
             subject_id=outline_id,
             bundle={"code": digest, "data": sha256_json([manuscript_id, version]),
                     "config": sha256_json(body["open"])},
-            max_budget_usd=0.0, protocol_sha256=_protocol_of(db, project_id), prov=requester)
+            max_budget_usd=0.0, protocol_sha256=protocol_of(db, project_id), prov=requester)
     return {"outline": outline_id, "version": version, "new_sections": added, "approval": approval}
 
 
@@ -419,7 +420,7 @@ def record_problem(db: Database, project_id: str, kind: str, record: str, field:
             return f"the claim {record} was not judged"
         return review_conclusions.current_problem(db, project_id, record)
     if kind == "count":
-        return review_report.count_problem(db, project_id, record)
+        return literature_report.count_problem(db, project_id, record)
     row = db.one("SELECT id FROM claim_passage WHERE project_id = ? AND id = ?", (project_id, record))
     if row is None:
         return f"{record} is not a citation of this project"

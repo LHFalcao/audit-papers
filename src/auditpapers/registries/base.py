@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from ..http_open import open_without_redirect
 
 Transport = Callable[[str, dict], bytes]
-USER_AGENT = "auditpapers/0.0.1"
 
 
 class RegistryError(RuntimeError):

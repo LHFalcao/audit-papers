@@ -35,6 +35,12 @@ asked for before the owner judges, only while no second reader has read any; the
 internal review are asked for before the owner answers the comments. He may do them in another
 order: nothing refuses it.
 
+**Acts chosen by a sentence.** Some acts are told apart by words of a sentence another module
+writes for the owner. Each such phrase has one name, in the module that writes it, and is matched
+here by that name: `literature.NO_OWNER_DECISION`, `literature_gate.UNJUDGED`,
+`review_conclusions.HIS_COMMANDS`, `article.CLAIMS_NOT_SENT`, and `response.NO_ITEM`,
+`WAITS_FOR_DECISION`, `NO_NEWER_BUILD` and `NO_RESUBMISSION`.
+
 The folders of a review and of the studies are known to the caller only: `Given` carries them, and
 a command is printed with a placeholder where one was not given.
 
@@ -52,12 +58,14 @@ import yaml
 
 from . import (
     article,
+    design,
     extractor,
     flow,
     ideas,
     literature,
     literature_gate,
     manuscript,
+    manuscript_build,
     manuscript_review,
     protocol,
     release,
@@ -68,10 +76,11 @@ from . import (
     synthesis,
 )
 from .db import Database
+from .ids import written_before
 from .signing import RATIONALE
 
-OWNER, GATE, MODEL, CODE, CELL = "owner", "gate", "model", "code", "cell"
-KINDS = (OWNER, GATE, MODEL, CODE, CELL)
+KIND_OWNER, KIND_GATE, KIND_MODEL, KIND_CODE, KIND_CELL = "owner", "gate", "model", "code", "cell"
+KINDS = (KIND_OWNER, KIND_GATE, KIND_MODEL, KIND_CODE, KIND_CELL)
 REVIEW_DIR, STUDY_DIR = "<review folder>", "<study folder>"
 # The gate of each stage of an agents' experiment, by the phase the stage is.
 _FLOW_GATE = {3: 1, 4: 2, 5: 3, 7: 4}
@@ -125,7 +134,7 @@ def _show(approval_id: str) -> str:
 
 
 def _gate(phase: int, name: str, what: str, approval_id: str) -> Act:
-    return Act(phase, name, GATE, f"{what} waits for you ({approval_id}): `auditpapers inbox approve` or "
+    return Act(phase, name, KIND_GATE, f"{what} waits for you ({approval_id}): `auditpapers inbox approve` or "
                                   "`inbox reject` decides it", _show(approval_id), (approval_id,))
 
 
@@ -160,7 +169,7 @@ def _inclusion_act(db: Database, project_id: str, review: dict, given: Given) ->
     # version is among what is missing, only papers that wait and an empty list.
     missing = literature_gate.problems(db, project_id, protocol_id, "inclusion")
     if not missing:
-        return Act(1, "literature.submit-inclusion", OWNER,
+        return Act(1, "literature.submit-inclusion", KIND_OWNER,
                    f"the inclusion list of {name} can be sent to gate 6",
                    _lit(given, "submit", "--part", "inclusion", review=name))
     listed = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)
@@ -169,22 +178,22 @@ def _inclusion_act(db: Database, project_id: str, review: dict, given: Given) ->
                           "AND actor = ?", (project_id, protocol_id, screening.ROLE))["n"]
         count = len(listed["waiting"])
         first = [item for item in listed["waiting"] if item["stage"] == screening.STAGE
-                 and item["why"].endswith(f"has no decision of the owner at {screening.STAGE}")]
+                 and item["why"].endswith(f"{literature.NO_OWNER_DECISION}{screening.STAGE}")]
         if first and not proposed:
-            return Act(1, "literature.screen", MODEL,
+            return Act(1, "literature.screen", KIND_MODEL,
                        f"{len(first)} paper(s) of {name} wait for your first decision and no screener has read any: a model "
                        "may screen them first (your decisions stay blind to what it says)",
                        _lit(given, "screen", "--provider", "claude", review=name))
         # P-58: his decision is made before he sees a proposal; `triage` and `next` show none.
-        return Act(1, "literature.triage", OWNER, f"{count} paper(s) of {name} wait for your decision: "
+        return Act(1, "literature.triage", KIND_OWNER, f"{count} paper(s) of {name} wait for your decision: "
                                                   f"{listed['waiting'][0]['why']}", _lit(given, "triage", review=name))
     if listed["not_retrieved"] and not listed["included"]:
-        return Act(1, "literature.texts", OWNER,
+        return Act(1, "literature.texts", KIND_OWNER,
                    f"{len(listed['not_retrieved'])} paper(s) of {name} reached the full text and no text is stored: "
                    "fetch, read or add one (`literature fetch-pdf`, `read`, `add-pdf`)",
                    _lit(given, "fetch-pdf", review=name),
                    look=(_lit(given, "status", review=name),))
-    return Act(1, "literature.inclusion-missing", OWNER, f"the inclusion list of {name} cannot be sent: {missing[0]}",
+    return Act(1, "literature.inclusion-missing", KIND_OWNER, f"the inclusion list of {name} cannot be sent: {missing[0]}",
                _lit(given, "status", review=name))
 
 
@@ -194,7 +203,7 @@ def _citations_act(db: Database, project_id: str, review: dict, given: Given) ->
         included = literature.inclusion(db, project_id=project_id, protocol_id=protocol_id)["included"]
         stored = _with_text(db, project_id, included)
         if not stored:
-            return Act(1, "literature.texts", OWNER,
+            return Act(1, "literature.texts", KIND_OWNER,
                        f"no included paper of {name} has a text stored: fetch, read or add one "
                        "(`literature fetch-pdf`, `read`, `add-pdf`)", _lit(given, "fetch-pdf", review=name))
         answered = {row["paper_id"] for row in db.query(
@@ -202,27 +211,27 @@ def _citations_act(db: Database, project_id: str, review: dict, given: Given) ->
             (project_id, protocol_id, extractor.ROLE))}
         left = [paper for paper in stored if paper not in answered]
         if left:
-            return Act(1, "literature.extract", MODEL,
+            return Act(1, "literature.extract", KIND_MODEL,
                        f"{len(left)} included paper(s) of {name} have a text and no extraction",
                        _lit(given, "extract", "--provider", "claude", review=name))
-        return Act(1, "literature.synthesize", MODEL, f"no statement of a synthesis is recorded for {name}",
+        return Act(1, "literature.synthesize", KIND_MODEL, f"no statement of a synthesis is recorded for {name}",
                    _lit(given, "synthesize", "--provider", "claude", review=name))
     missing = literature_gate.problems(db, project_id, protocol_id, "citations")
-    unjudged = [line for line in missing if line.endswith("has no judgment of the owner")]
+    unjudged = [line for line in missing if line.endswith(literature_gate.UNJUDGED)]
     if unjudged and not synthesis.reader_agreement(db, project_id, protocol_id):
-        return Act(1, "literature.challenge", MODEL,
+        return Act(1, "literature.challenge", KIND_MODEL,
                    f"{len(unjudged)} citation(s) of {name} wait for your judgment and no second reader has read any: "
                    "a model of another family may read them first (your judgment stays blind to it)",
                    _lit(given, "challenge", "--provider", "codex", review=name))
     if unjudged:
         # P-58: `literature claims` prints the second reader's verdict; it is not advised while he judges.
-        return Act(1, "literature.judge", OWNER, f"{len(unjudged)} citation(s) of {name} wait for your judgment "
+        return Act(1, "literature.judge", KIND_OWNER, f"{len(unjudged)} citation(s) of {name} wait for your judgment "
                                                  "(`literature judge` records each)",
                    _lit(given, "next", "--citations", review=name))
     if missing:
-        return Act(1, "literature.citations-missing", OWNER, f"the citations of {name} cannot be sent: {missing[0]}",
+        return Act(1, "literature.citations-missing", KIND_OWNER, f"the citations of {name} cannot be sent: {missing[0]}",
                    _lit(given, "claims", review=name))
-    return Act(1, "literature.submit-citations", OWNER, f"the citations of {name} can be sent to gate 6",
+    return Act(1, "literature.submit-citations", KIND_OWNER, f"the citations of {name} can be sent to gate 6",
                _lit(given, "submit", "--part", "citations", review=name))
 
 
@@ -240,9 +249,9 @@ def _literature(db: Database, project_id: str, given: Given) -> Act | None:
     signed = db.one("SELECT COUNT(*) AS n FROM decision WHERE project_id = ? AND subject_type = 'protocol' "
                     "AND rationale = ? AND verdict = 'approved'", (project_id, RATIONALE["review_protocol"]))["n"]
     if not signed:
-        return Act(1, "literature.sign", OWNER, "no review protocol of this article is signed", _lit(given, "sign"),
+        return Act(1, "literature.sign", KIND_OWNER, "no review protocol of this article is signed", _lit(given, "sign"),
                    look=(_lit(given, "show"),))
-    return Act(1, "literature.search", OWNER,
+    return Act(1, "literature.search", KIND_OWNER,
                "a review protocol is signed and that version is not recorded with its papers: a search records it "
                "(it goes to the network)", _lit(given, "search"), look=(_lit(given, "status"),))
 
@@ -255,10 +264,10 @@ def _ideation(db: Database, project_id: str, project: str) -> Act | None:
     listed = _ap("article", "ideas", "--project", project)
     fresh = [item["id"] for item in ideas.ideas(db, project_id) if item["state"] == ideas.NOT_ASKED]
     if fresh:
-        return Act(2, "ideation.select", OWNER,
+        return Act(2, "ideation.select", KIND_OWNER,
                    f"{len(fresh)} idea(s) are recorded and none was sent to gate 1: choose one, or reject them",
                    _ap("article", "select-idea", fresh[0]), tuple(fresh), (listed,))
-    return Act(2, "ideation.idea", OWNER,
+    return Act(2, "ideation.idea", KIND_OWNER,
                ("no idea of the article is recorded" if not found["count"] else "every idea recorded was rejected")
                + ": write yours (`auditpapers article ideate` asks an agent for proposals instead)",
                _ap("article", "idea", "--project", project, "--text", "<the contribution>", "--refuted-if",
@@ -270,7 +279,7 @@ def _study_dir(given: Given, name: str) -> str:
     """The folder given for this study, by the id its protocol file states; a placeholder with none."""
     for folder in given.studies:
         try:
-            if protocol.load(Path(folder), "study_protocol").body.get("id") == name:
+            if protocol.load(Path(folder), design.CONTRACT).body.get("id") == name:
                 return folder
         except (OSError, ValueError, yaml.YAMLError):  # a folder that cannot be read is not this study's
             continue
@@ -292,8 +301,8 @@ def _flow_act(db: Database, project_id: str, project: str, number: int, phase: a
             # The flow's sentence comes first: it says what blocks the flow, when something does.
             return _gate(number, "flow.gate", f"{phase.what} The request at gate {_FLOW_GATE[number]}",
                          waiting[0]["id"])
-        return Act(number, "flow.owner", OWNER, phase.what, _ap("flow", "status", "--project", project))
-    return Act(number, "flow.step", CELL, f"{phase.what} (the next step is {phase.next}'s; `flow run` may ask a model)",
+        return Act(number, "flow.owner", KIND_OWNER, phase.what, _ap("flow", "status", "--project", project))
+    return Act(number, "flow.step", KIND_CELL, f"{phase.what} (the next step is {phase.next}'s; `flow run` may ask a model)",
                _ap("flow", "run", "--project", project, "--protocol-dir", "<protocol folder>", "--workspace",
                    "<working copy>", "--request", "<what the experiment is asked to do>"),
                phase.ids, (_ap("flow", "status", "--project", project),))
@@ -303,10 +312,10 @@ def _study_act(db: Database, number: int, name: str, phase: article.Phase, folde
     if phase.state == article.CLOSED:
         return None
     if number == 3:
-        return Act(3, "study.sign", OWNER, phase.what, _ap("study", "sign", folder), phase.ids,
+        return Act(3, "study.sign", KIND_OWNER, phase.what, _ap("study", "sign", folder), phase.ids,
                    (_ap("study", "check", folder),))
     if number == 5 and phase.next:
-        return Act(5, "study.run", OWNER, f"{phase.what} (the runs are yours to start: they take machine time)",
+        return Act(5, "study.run", KIND_OWNER, f"{phase.what} (the runs are yours to start: they take machine time)",
                    _ap("study", "run", folder), phase.ids, (_ap("study", "status", folder),))
     if number != 7 or not phase.next:
         return None
@@ -318,9 +327,9 @@ def _study_act(db: Database, number: int, name: str, phase: article.Phase, folde
     if asked and asked["state"] == "waiting":
         return _gate(7, "study.gate", f"the conclusions of the study {name}", phase.ids[0])
     # Written and not sent, or the request was cancelled and a claim still stands.
-    if (asked and asked["standing"]) or (not asked and "not sent to gate 4" in phase.what):
-        return Act(7, "study.submit", CODE, phase.what, _ap("study", "submit", folder))
-    return Act(7, "study.conclude", CODE, phase.what, _ap("study", "conclude", folder))
+    if (asked and asked["standing"]) or (not asked and article.CLAIMS_NOT_SENT in phase.what):
+        return Act(7, "study.submit", KIND_CODE, phase.what, _ap("study", "submit", folder))
+    return Act(7, "study.conclude", KIND_CODE, phase.what, _ap("study", "conclude", folder))
 
 
 def _experiment(db: Database, project_id: str, project: str, position: article.Position, given: Given,
@@ -336,7 +345,7 @@ def _experiment(db: Database, project_id: str, project: str, position: article.P
             return act
     if number == 3 and not position.experiments:
         folder = given.studies[0] if given.studies else STUDY_DIR
-        return Act(3, "study.sign", OWNER,
+        return Act(3, "study.sign", KIND_OWNER,
                    "no study protocol of this article is signed and no plan was proposed: sign a study (`study draft` "
                    "asks an agent for a first version), or start an agents' experiment with `flow init`",
                    _ap("study", "sign", folder), look=(_ap("study", "check", folder),))
@@ -352,13 +361,12 @@ def _survey(db: Database, project_id: str, given: Given) -> Act | None:
             return _gate(7, "survey.gate", f"the conclusions of {name}", review["approval"])
         missing = review_conclusions.problems(db, project_id, review["protocol_id"])
         if not missing:
-            return Act(7, "survey.submit", OWNER, f"the conclusions of {name} can be sent to gate 4",
+            return Act(7, "survey.submit", KIND_OWNER, f"the conclusions of {name} can be sent to gate 4",
                        _lit(given, "submit", "--part", review_conclusions.PART, review=name))
-        for ending, key in (("run `literature conclude`", "conclude"), ("run `literature report`", "report"),
-                            ("run `literature report` again", "report")):
+        for ending, key in review_conclusions.HIS_COMMANDS.items():
             said = [line for line in missing if line.endswith(ending)]
             if said:
-                return Act(7, f"survey.{key}", CODE, f"{name}: {said[0]}", _lit(given, key, review=name))
+                return Act(7, f"survey.{key}", KIND_CODE, f"{name}: {said[0]}", _lit(given, key, review=name))
     return None
 
 
@@ -370,7 +378,7 @@ def _on(project: str, name: str) -> tuple[str, ...]:
 def _manuscript(db: Database, project_id: str, project: str) -> Act | None:
     rows = article.texts(db, project_id)
     if not rows:
-        return Act(8, "manuscript.create", OWNER, "no manuscript of this article is open",
+        return Act(8, "manuscript.create", KIND_OWNER, "no manuscript of this article is open",
                    _ap("manuscript", "create", "--project", project, "<name>"))
     builds = {build["manuscript_id"]: build for build in article.newest_builds(db, project_id)}
     for row in rows:
@@ -390,12 +398,12 @@ def _manuscript(db: Database, project_id: str, project: str) -> Act | None:
                 (project_id, manuscript.OUTLINE_SUBJECT, row["id"]))
             if asked:
                 return _gate(8, "manuscript.gate-outline", f"the outline of the manuscript '{row['name']}'", asked["id"])
-            return Act(8, "manuscript.outline", OWNER, f"the manuscript '{row['name']}' has no approved outline",
+            return Act(8, "manuscript.outline", KIND_OWNER, f"the manuscript '{row['name']}' has no approved outline",
                        _ap("manuscript", "outline", *on, "<outline.yaml>"), (row["id"],))
         written = {item["section"] for item in manuscript.statements(db, project_id, row["id"])}
         empty = [section["key"] for section in current["sections"] if section["key"] not in written]
         if empty:
-            return Act(8, "manuscript.state", OWNER,
+            return Act(8, "manuscript.state", KIND_OWNER,
                        f"the manuscript '{row['name']}' has no statement in: {', '.join(empty)} (`manuscript write` "
                        "asks an agent for a draft of a section from the records you name)",
                        _ap("manuscript", "state", *on, "--section", empty[0], "<the sentence>"), (row["id"],), (show,))
@@ -405,7 +413,7 @@ def _manuscript(db: Database, project_id: str, project: str) -> Act | None:
             has = "a newest build that is stale"
         else:
             has = "a newest build that is " + (build["state"] or "not at gate 4")
-        return Act(8, "manuscript.build", OWNER,
+        return Act(8, "manuscript.build", KIND_OWNER,
                    f"the manuscript '{row['name']}' has {has}: build it (a build that passes its checks is sent to "
                    "gate 4)", _ap("manuscript", "build", *on), (row["id"],), (_ap("manuscript", "check", *on), show))
     return None
@@ -428,7 +436,7 @@ def _internal_review(db: Database, project_id: str, project: str) -> Act | None:
         found, on = manuscript_review.state(db, project_id, row["id"]), _on(project, row["name"])
         if found["build"] is None:
             continue
-        build = manuscript_review.newest_build(db, project_id, row["id"])
+        build = manuscript_build.newest(db, project_id, row["id"])
         if build["stale"] or build["state"] != "approved":
             continue                                 # the build is phase 8's: nothing is read before it stands
         comments = _ap("manuscript", "comments", *on)
@@ -441,7 +449,7 @@ def _internal_review(db: Database, project_id: str, project: str) -> Act | None:
             barred = {*manuscript_review.writers(db, project_id, found["build"])["families"],
                       *found["readers"][lacking[0]]}
             judge = next((option for option, family in _JUDGES if family not in barred), None)
-            return Act(9, "review.read", MODEL,
+            return Act(9, "review.read", KIND_MODEL,
                        f"the build {found['build']} of '{row['name']}' lacks a reading by: {', '.join(lacking)}"
                        + (" (a second family for the board)" if second else "")
                        + "; a judge of the family that wrote the text is refused"
@@ -450,7 +458,7 @@ def _internal_review(db: Database, project_id: str, project: str) -> Act | None:
                        _ap("manuscript", "review", *on, "--profile", lacking[0], "--provider", judge or _ANOTHER_JUDGE),
                        (found["build"],), (comments,))
         if found["open"]:
-            return Act(9, "review.resolve", OWNER,
+            return Act(9, "review.resolve", KIND_OWNER,
                        f"{len(found['open'])} comment(s) on '{row['name']}' wait for your answer",
                        _ap("manuscript", "resolve", "--project", project, found["open"][0], "--as",
                            "<fix|limitation|rejected>", "--reason", "<why>"), tuple(found["open"]),
@@ -459,12 +467,12 @@ def _internal_review(db: Database, project_id: str, project: str) -> Act | None:
             again = found["rereads"][0]
             answer = next(item["resolution_id"] for item in manuscript_review.comments(db, project_id, row["id"])
                           if item["id"] == again["comment"])
-            if not manuscript_review.made_after(build["id"], answer):
-                return Act(9, "review.revise", OWNER,
+            if not written_before(answer, build["id"]):
+                return Act(9, "review.revise", KIND_OWNER,
                            f"your answer to {again['comment']} asks for a change in '{row['name']}': revise the text "
                            f"and build it; the {again['profile']} ({again['family']}) reads the new build",
                            _ap("manuscript", "build", *on), (again["comment"],), (comments,))
-            return Act(9, "review.reread", MODEL,
+            return Act(9, "review.reread", KIND_MODEL,
                        f"the {again['profile']} ({again['family']}) is to read a build of '{row['name']}' made after "
                        f"your answer to {again['comment']}: the newest build is one",
                        _ap("manuscript", "review", *on, "--profile", again["profile"], "--provider",
@@ -487,17 +495,17 @@ def _submission(db: Database, project_id: str, project: str, home: Path) -> Act 
         checklist = _ap("article", "checklist", *on)
         bundle = _fresh_bundle(db, project_id, found["build"])
         if bundle and not found["failed"]:
-            return Act(10, "submission.record", OWNER,
+            return Act(10, "submission.record", KIND_OWNER,
                        f"the bundle {bundle['bundle']} of '{row['name']}' is exported and no submission is recorded: "
                        "submit it by hand to the venue, then record it",
                        _ap("article", "submitted", "--project", project, "--bundle", bundle["bundle"], "--on",
                            "<YYYY-MM-DD>"), (bundle["bundle"],), (checklist,))
         if found["failed"]:
             item = next(item for item in found["items"] if item["key"] == found["failed"][0])
-            return Act(10, "submission.checklist", OWNER,
+            return Act(10, "submission.checklist", KIND_OWNER,
                        f"the checklist of '{row['name']}' fails on {item['key']}: {item['what']}", checklist,
                        (found["build"],))
-        return Act(10, "submission.bundle", CODE,
+        return Act(10, "submission.bundle", KIND_CODE,
                    f"no item of the checklist of '{row['name']}' fails and the build {found['build']} has no bundle: "
                    "export it (some items are yours to judge: the checklist names them)",
                    _ap("article", "bundle", *on), (found["build"],), (checklist,))
@@ -513,36 +521,36 @@ def _response(db: Database, project_id: str, project: str) -> Act | None:
         if not missing:
             continue
         # The sentences are those response.state writes in `missing`; the act is chosen by the
-        # first words of the first one, so a sentence reworded there is reworded here too.
+        # words of the first one that response names.
         first = missing[0]
-        if first.startswith("no response item"):
+        if first.startswith(response.NO_ITEM):
             answered = {item["review"] for item in response.items(db, project_id)}
             review = next((found for found in at["reviews"] if found not in answered), at["reviews"][0])
-            return Act(11, "response.items", OWNER,
+            return Act(11, "response.items", KIND_OWNER,
                        f"{first} (`article respond` sends the review to a provider: that is yours to judge)",
                        _ap("article", "response-item", "--project", project, "--review", review, "--quote",
                            "<the reviewer's words>", "--action", "<action>", "--proposal", "<what is done or answered>"),
                        tuple(at["reviews"]), (shown,))
-        if "wait for your decision" in first:
-            return Act(11, "response.decide", OWNER, first,
+        if response.WAITS_FOR_DECISION in first:
+            return Act(11, "response.decide", KIND_OWNER, first,
                        _ap("article", "response-decide", "--project", project, at["waiting"][0],
                            "<verdict>", "--reason", "<why>"), tuple(at["waiting"]), (shown,))
         name = names.get(at["manuscript"], "<name>")
-        if first.startswith("no build of the manuscript newer"):
-            return Act(11, "response.revise", OWNER, f"{first}: revise '{name}' and build it (it goes to gate 4 again)",
+        if first.startswith(response.NO_NEWER_BUILD):
+            return Act(11, "response.revise", KIND_OWNER, f"{first}: revise '{name}' and build it (it goes to gate 4 again)",
                        _ap("manuscript", "build", *_on(project, name)), (at["build"],), (shown,))
-        if first.startswith("no resubmission is recorded"):
+        if first.startswith(response.NO_RESUBMISSION):
             bundle = at["revised"] and _fresh_bundle(db, project_id, at["revised"])
             if not bundle:
-                return Act(11, "response.bundle", CODE,
+                return Act(11, "response.bundle", KIND_CODE,
                            f"the revised build of '{name}' has no bundle: a resubmission names one",
                            _ap("article", "bundle", *_on(project, name)), (at["build"],),
                            (_ap("article", "checklist", *_on(project, name)), shown))
-            return Act(11, "response.resubmit", OWNER,
+            return Act(11, "response.resubmit", KIND_OWNER,
                        f"everything of the answer is there: resubmit the bundle {bundle['bundle']} by hand, then record it",
                        _ap("article", "resubmitted", "--project", project, "--bundle", bundle["bundle"], "--on",
                            "<YYYY-MM-DD>"), (bundle["bundle"],), (_ap("article", "diff", "--project", project), shown))
-        return Act(11, "response.letter", OWNER, first, shown, tuple(at["reviews"]))
+        return Act(11, "response.letter", KIND_OWNER, first, shown, tuple(at["reviews"]))
     return None
 
 
@@ -550,23 +558,23 @@ def _archive(db: Database, project_id: str, project: str, home: Path) -> Act | N
     proposed = [row["id"] for row in db.query(
         "SELECT id FROM lesson WHERE project_id = ? AND status = 'proposed' ORDER BY id", (project_id,))]
     if proposed:
-        return Act(12, "archive.lessons", OWNER, f"{len(proposed)} lesson(s) of the article wait for your decision",
+        return Act(12, "archive.lessons", KIND_OWNER, f"{len(proposed)} lesson(s) of the article wait for your decision",
                    _ap("lessons", "decide", proposed[0], "<approved|rejected>", "--reason", "<why>"), tuple(proposed),
                    (_ap("lessons", "list", "--status", "proposed"),))
     made = release.newest(db, project_id)
     missing = release.not_in(db, project_id, made, home) if made is not None else []
     if made is not None and missing is None:
-        return Act(12, "archive.unread", OWNER,
+        return Act(12, "archive.unread", KIND_OWNER,
                    f"the manifest of the release bundle {made['id']} cannot be read, so nothing says what it "
                    "holds: verify it, or make a new one",
                    _ap("article", "verify-release", "--project", project), (made["id"],))
     behind = bool(missing)
     if made is None or behind:
-        return Act(12, "archive.release", OWNER,
+        return Act(12, "archive.release", KIND_OWNER,
                    "no release bundle was made" if made is None else
                    f"an approved build is not in the release bundle {made['id']}: make a new one",
                    _ap("article", "release", "--project", project), (made["id"],) if made else ())
-    return Act(12, "archive.archive", OWNER,
+    return Act(12, "archive.archive", KIND_OWNER,
                f"the release bundle {made['id']} holds what is approved: archiving the project closes the article",
                _ap("project", "status", project, "archived"), (made["id"],),
                (_ap("article", "verify-release", "--project", project),))

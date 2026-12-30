@@ -6,3 +6,5 @@ code that produced it.
 """
 
 __version__ = "0.0.1"
+# What the program tells a server it is, in every request it sends.
+USER_AGENT = f"auditpapers/{__version__}"

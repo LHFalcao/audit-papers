@@ -408,7 +408,7 @@ class TheInclusionRequest(Review):
         approve(self.db, asked)
 
     def direct(self, part, prov):
-        row, _ = lit._review_protocol(self.db, self.a, self.pid)
+        row, _ = lit.review_protocol(self.db, self.a, self.pid)
         action, subject = gate.PARTS[part]
         return approvals.request(self.db, project_id=self.a, gate=6, action=action, subject_type=subject,
                                  subject_id=self.pid, bundle=gate.bundle(self.db, self.a, self.pid, part),
@@ -628,7 +628,7 @@ class TheCitationsRequest(Citations):
         (claim,) = self.synthesize(statement(STATEMENT, ZENG_MSE, NIE_MSE))
         first, second = self.links(claim)
         self.judge(first)
-        row, _ = lit._review_protocol(self.db, self.a, self.pid)
+        row, _ = lit.review_protocol(self.db, self.a, self.pid)
         asked = approvals.request(self.db, project_id=self.a, gate=6, action="approve_citations",
                                   subject_type="citation_list", subject_id=self.pid,
                                   bundle=gate.bundle(self.db, self.a, self.pid, "citations"), max_budget_usd=0.0,

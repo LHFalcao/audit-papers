@@ -23,6 +23,7 @@ from pathlib import Path
 
 import yaml
 
+from .. import USER_AGENT
 from ..contracts import load_yaml
 from ..hashing import sha256_file
 from ..ids import utcnow
@@ -97,7 +98,7 @@ def _download(url: str, home: str | Path, pinned: str | None, timeout: int) -> t
     filename = _bronze_name(url)
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / filename
-        request = urllib.request.Request(url, headers={"User-Agent": "auditpapers/0.0.1"})
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:  # nosec B310
             arrived_from = str(response.geturl() or url)
             if not arrived_from.startswith("https://"):
